@@ -121,7 +121,10 @@ Invoke-SwitchRelaunch B
   Check 'stuck app: --relaunch aborts with exit 1' ($LASTEXITCODE -eq 1 -and $out -match 'ABORTED') "rc=$LASTEXITCODE out=$out"
   Check 'stuck app: no switch, no kill, no launch' ($out -cnotmatch 'SWITCHED|KILLED|LAUNCHED') $out
   Check 'stuck app: the abort says to quit it from the tray and retry' ($out -match 'system tray' -and $out -match 'tray icon') $out
-  Check 'stuck app: the retry steps fit in the dashboard''s 200 characters, the reason follows on the same line' ($out -match 'ABORTED: .{0,150}tray icon and run this again\. Reason: PIDs 7 still running') $out
+  $abort = ($out -split "`r?`n" | Where-Object { $_ -match '^ABORTED: ' } | Select-Object -First 1)
+  # usage-history.py switch_outcome shows "Failed (exit 1): " + the line's first 200 characters
+  Check 'stuck app: the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $abort.IndexOf('Reason: ') -le 200 -and $abort -match 'still closing, wait a minute') $abort
+  Check 'stuck app: the reason follows the retry steps on the same line' ($abort -match 'run this again\. Reason: PIDs 7 still running') $abort
 
   # an app that closes: returns $true
   $script:closed = @()

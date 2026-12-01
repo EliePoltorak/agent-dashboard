@@ -179,7 +179,7 @@ function Close-AppGracefully {
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
-  if ($left.Count) { $script:CloseWhy = "PIDs $($left.Id -join ', ') still running $($script:CloseWaitSec) s after it was asked to quit; it may still be closing, so wait a minute before running this again"; return $false }
+  if ($left.Count) { $script:CloseWhy = "PIDs $($left.Id -join ', ') still running $($script:CloseWaitSec) s after it was asked to quit"; return $false }
   $true
 }
 function Find-AppLauncher {
@@ -218,7 +218,7 @@ function Invoke-SwitchRelaunch([string]$label) {
   $wasRunning = @(Get-AppProcs).Count -gt 0
   if (-not (Close-AppGracefully)) {
     # the dashboard shows only this line's first 200 characters, so the reason (it can list many PIDs) goes last
-    Write-Host "ABORTED: the Claude app did not quit; nothing was switched or force-closed. Quit it from its system tray icon and run this again. Reason: $($script:CloseWhy)." -ForegroundColor Red
+    Write-Host "ABORTED: the Claude app did not quit; nothing was switched or force-closed. If it is still closing, wait a minute; else quit it from its system tray icon. Then run this again. Reason: $($script:CloseWhy)." -ForegroundColor Red
     exit 1
   }
   $script:SwitchDone = $false
