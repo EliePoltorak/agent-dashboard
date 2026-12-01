@@ -37,6 +37,29 @@ if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 from rotator_access import access_code, is_subscription_disabled, marker_belongs, token_fingerprint
 
+# owner 2026-12-01: route Fable to seat B until exhausted. The pin lives in one shared state file
+# (~/.claude/scripts/fable_seat_pin.py); if that helper is missing the proxy behaves exactly as before.
+try:
+    sys.path.append(os.path.join(os.path.expanduser("~"), ".claude", "scripts"))
+    from fable_seat_pin import is_fable, mark_exhausted as pin_exhausted, pinned_seat
+except Exception:   # never let the pin stop the proxy
+    is_fable = lambda m: False          # noqa: E731
+    pinned_seat = lambda: None          # noqa: E731
+    pin_exhausted = lambda *a, **k: False  # noqa: E731
+
+
+def pin_reset(headers):
+    """The reset epoch of whichever window refused a pinned Fable request, else Retry-After from now."""
+    for k in ("7d_oi", "7d", "5h"):
+        if headers.get(RL + k + "-status") == "rejected" and headers.get(RL + k + "-reset"):
+            return headers.get(RL + k + "-reset")
+    if headers.get(RL + "reset"):
+        return headers.get(RL + "reset")
+    try:
+        return int(time.time() + float(headers.get("retry-after")))
+    except (TypeError, ValueError):
+        return None
+
 PORT = int(os.environ.get("CLAUDE_ROTATE_PROXY_PORT", "18484"))
 UPSTREAM = "api.anthropic.com"
 ROOT = os.path.join(os.path.expanduser("~"), ".claude-cli-accounts")
@@ -567,8 +590,18 @@ class Handler(BaseHTTPRequestHandler):
         tokens, by_label = load_tokens()
         ours = bearer(self.headers) in tokens
         label = None
+        # owner 2026-12-01: route Fable to seat B until exhausted. First attempt only; a refusal from
+        # the pinned seat ends the pin and the retry goes to the active seat (the existing selection).
+        pin = pinned_seat() if ours and is_fable(model) else None
         for attempt in (0, 1):
-            if ours:
+            pinned = bool(attempt == 0 and pin and pin in by_label and pin != active_label()
+                          and not access_disabled_fresh(pin))
+            if pinned:
+                label = pin
+                fwd = {k: v for k, v in fwd.items() if k.lower() != "authorization"}
+                fwd["Authorization"] = "Bearer " + by_label[pin]
+                tok = by_label[pin]
+            elif ours:
                 label = active_label()
                 # Known-disabled seats are not sent upstream. One ask of the rotator, then either
                 # the seat it picked or a local 403. A network failure never reaches this branch.
@@ -596,6 +629,23 @@ class Handler(BaseHTTPRequestHandler):
                 rec = usage_record(label, r.status, model, hdrs)
                 if rec:
                     write_cache(label, rec)
+            if pinned and r.status in (429, 403):
+                spent = r.read()
+                self._release(conn, r)
+                # A 429 whose headers say "allowed" is a per-minute burst: relay it, keep the pin.
+                if r.status == 429 and (is_quota_rejection(429, hdrs) or hdrs.get(RL + "status") != "allowed"):
+                    pin_exhausted(label, pin_reset(hdrs), "proxy 429 on %s" % model)
+                    log("Fable pin: '%s' refused %s (429) - pin ended, retrying on the active seat" % (label, model))
+                    continue
+                if is_subscription_disabled(r.status, spent):
+                    write_access_disabled(label, access_code(spent) or "subscription_disabled", tok)
+                    log("Fable pin: '%s' 403 subscription disabled - retrying on the active seat" % label)
+                    continue
+                self._head(r)
+                self.wfile.write(spent)
+                return
+            if ours and pin and label == pin and is_quota_rejection(r.status, hdrs):
+                pin_exhausted(label, pin_reset(hdrs), "proxy 429 on %s (pinned seat was active)" % model)
             if ours and r.status == 403:
                 spent = r.read()
                 self._release(conn, r)
