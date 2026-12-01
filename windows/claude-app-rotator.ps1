@@ -23,7 +23,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   claude-app-rotator.ps1 --switch <label>    # back up current login, load profile <label>
   claude-app-rotator.ps1 --switch <label> --relaunch
                                              # close the running app first (gracefully; aborts if it
-                                             # is still running 90 s after it was asked to quit;
+                                             # is still running 150 s after it was asked to quit;
                                              # each app window first gets up to 5 s to answer), switch, reopen the app;
                                              # exit 3 if the switch stood but the app could not be reopened
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
@@ -135,13 +135,13 @@ function Enter-SeatLock {
   Write-Host "BLOCKED: $p is held (the seat keep-alive is refreshing a seat). Re-run in a minute." -ForegroundColor Red
   exit 1
 }
-$script:CloseWaitSec = 90     # the app quits within ~15 s; its crash reporter (same exe) lingers up to ~50 s more (measured 2026-11-27)
+$script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6); its crash reporter lingers after
 function Send-AppEndSession([int[]]$Ids) {
   # Asks the app to quit the way Windows does at log-off: WM_QUERYENDSESSION, then WM_ENDSESSION (ENDSESSION_CLOSEAPP, as the
   # Restart Manager sends it) to every top-level window of those PIDs, hidden ones included. A plain window close only hides
   # the app to the tray, and a tray-hidden app has no MainWindowHandle at all (verified on a second app instance, 2026-11-27).
-  # The app exits as at every Windows restart; nothing is force-killed. Like a restart, that does NOT flush cookies set in the
-  # last ~30 s (measured 2026-11-27), so a login refreshed just before the quit can reach the seat's stash as the older copy.
+  # The app runs its own quit, the same code as its tray Exit; nothing is force-killed. NO quit of the app flushes cookies set in the
+  # last ~30 s (measured 2026-11-27; it never calls cookies.flushStore on quit), so a login refreshed just before can reach the stash as the older copy.
   # -> $false, and the quit is cancelled, if a window refused or did not answer, or there was no app window to ask.
   if (-not ('RotatorEndSession' -as [type])) {
     Add-Type @'
@@ -179,7 +179,7 @@ function Close-AppGracefully {
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
-  if ($left.Count) { $script:CloseWhy = "PIDs $($left.Id -join ', ') still running $($script:CloseWaitSec) s after it was asked to quit"; return $false }
+  if ($left.Count) { $script:CloseWhy = "PIDs $($left.Id -join ', ') still running $($script:CloseWaitSec) s after it was asked to quit; it may still be closing, so wait a minute before running this again"; return $false }
   $true
 }
 function Find-AppLauncher {
