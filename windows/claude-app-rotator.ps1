@@ -469,7 +469,8 @@ function Invoke-SwitchRelaunch([string]$label) {
     $wasRunning = @(Get-AppProcs).Count -gt 0
     $recorded = Get-AppAccountUuid
     if (-not (Close-AppGracefully)) {
-      Write-Host "ABORTED: the Claude app did not quit: $($script:CloseWhy). If it lives in the system tray, quit it from the tray icon and run this again. Nothing was switched; it was not force-closed (that can tear the login storage)." -ForegroundColor Red
+      # the dashboard shows only this line's first 200 characters, so the reason (it can list many PIDs) goes last
+      Write-Host "ABORTED: the Claude app did not quit; nothing was switched or force-closed. Quit it from its system tray icon and run this again. Reason: $($script:CloseWhy)." -ForegroundColor Red
       exit 1
     }
     $script:SwitchDone = $false
