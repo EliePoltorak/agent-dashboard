@@ -157,6 +157,14 @@ try {
   Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
   Check 'Test-SeatName: COM0 and LPT0 are plain names, COM1 and LPT¹ are devices' ((Test-SeatName 'COM0') -and (Test-SeatName 'LPT0') -and -not (Test-SeatName 'COM1') -and -not (Test-SeatName "LPT$([char]0xB9)"))
+  # a helper is known by its --type= switch; a main process, a switch inside another argument, or an unreadable command line is not one
+  function Get-CimInstance { if ($script:cl -eq 'throw') { throw 'WMI' }; [pscustomobject]@{ CommandLine = $script:cl } }
+  $script:cl = '"C:\A\claude.exe" --type=crashpad-handler --database=x'; $isHelper = Test-AppHelpers @(1)
+  $script:cl = '"C:\A\claude.exe"'; $main = Test-AppHelpers @(1)
+  $script:cl = '"C:\A\claude.exe" claude://open?x=--type=y'; $url = Test-AppHelpers @(1)
+  $script:cl = 'throw'; $err = Test-AppHelpers @(1)
+  Remove-Item function:Get-CimInstance     # only this stand-in: the cmdlet is back
+  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err"
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name

@@ -243,7 +243,7 @@ function Test-AppHelpers([int[]]$Ids) {
   # --type=crashpad-handler does); a main process has none. Unreadable counts as not a helper, so a stuck instance is never reopened over.
   try {
     foreach ($i in $Ids) {
-      $c = (Get-CimInstance Win32_Process -Filter "ProcessId=$i" -ErrorAction Stop).CommandLine
+      $c = (Get-CimInstance Win32_Process -Filter "ProcessId=$i" -OperationTimeoutSec 10 -ErrorAction Stop).CommandLine
       if (-not $c -or $c -notmatch '(^|\s)--type=') { return $false }
     }
     [bool]$Ids.Count
@@ -348,6 +348,7 @@ function Close-AppGracefully {
         if ($r -eq 1 -or $r -eq 2) {
           if ($sent -ne 2) { $sent = $r }
           $asked = @($asked) + @(& $tookFrom $new)
+          $sentKeys = @($new | ForEach-Object { & $key $_ }); $missedKeys = @($missedKeys | Where-Object { $sentKeys -notcontains $_ })     # this ask got through
           $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
         } elseif ($r -eq 4) { $missedKeys = @($missedKeys) + @($new | ForEach-Object { & $key $_ })
         } elseif ($r -ne -1) {
