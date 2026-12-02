@@ -61,9 +61,23 @@ try {
   Check 'refusing app: Close-AppGracefully returns $false without waiting' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10)
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
-  $script:procs = @((New-FakeProc 103 $false))
-  function Get-AppProcs { $p = $script:procs; $script:procs = @(); $p }     # gone after the first look
-  Check 'no app window: Close-AppGracefully waits and goes on once nothing is left' ((Close-AppGracefully) -eq $true)
+  $script:CloseWaitSec = 30; $script:looks = 0
+  function Get-AppProcs { $script:looks++; if ($script:looks -le 3) { New-FakeProc 103 $false } }     # still there for the first two polls of the wait
+  $t0 = Get-Date
+  Check 'no app window: Close-AppGracefully waits, then goes on once nothing is left' ((Close-AppGracefully) -eq $true -and ((Get-Date) - $t0).TotalSeconds -ge 0.9)
+  $script:CloseWaitSec = 1
+  function Get-AppProcs { New-FakeProc 104 $false }
+  Check 'no app window, still running: aborts after the wait, saying no window was asked' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^had no window to ask' -and ($script:CloseLeft -join ',') -eq '104') "why=$script:CloseWhy left=$($script:CloseLeft -join ',')"
+  # a helper that failed and returned nothing is a refusal, never a wait
+  function Send-AppEndSession([int[]]$Ids) { }
+  $script:CloseWaitSec = 30; $t0 = Get-Date
+  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^refused')
+  $script:CloseWaitSec = 1
+  # the PID re-check matches the app's exe, never the CLI's claude.exe
+  Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
+  Check 'Test-AppProc: MSIX app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__abc\app\Claude.exe' }))
+  Check 'Test-AppProc: the CLI is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\.local\bin\claude.exe' })))
+  Check 'Test-AppProc: no path is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = $null })))
   $script:procs = @((New-FakeProc 101 $true), (New-FakeProc 102 $false))
   function Get-AppProcs { $script:procs }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }

@@ -140,7 +140,8 @@ function Enter-SeatLock {
 $script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6); its crash reporter lingers after
 function Send-AppEndSession([int[]]$Ids) {
   # Asks the app to quit the way Windows does at log-off: WM_QUERYENDSESSION, then WM_ENDSESSION (ENDSESSION_CLOSEAPP, as the
-  # Restart Manager sends it) to every top-level window of those PIDs, hidden ones included. A plain window close only hides
+  # Restart Manager sends it) to the top-level windows of those PIDs, hidden ones included (after a refusal, only the windows already
+  # asked get WM_ENDSESSION, with wParam 0). A plain window close only hides
   # the app to the tray, and a tray-hidden app has no MainWindowHandle at all (verified on a second app instance, 2026-11-27).
   # The app runs its own quit, the same code as its tray Exit; nothing is force-killed. NO quit of the app flushes cookies set in the
   # last ~30 s (measured 2026-11-27; it never calls cookies.flushStore on quit), so a login refreshed just before can reach the stash as the older copy.
@@ -182,12 +183,17 @@ function Close-AppGracefully {
   if ($p.Count -eq 0) { return $true }
   Write-Host "Closing the Claude app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
   $script:CloseWhy = ''; $script:CloseLeft = @()
-  # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away.
-  if ((Send-AppEndSession @($p.Id)) -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
+  # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. Anything other than
+  # 1 or -1 (0, or nothing at all because the helper failed) cancels at once.
+  $sent = Send-AppEndSession @($p.Id)
+  if ($sent -ne 1 -and $sent -ne -1) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
-  if ($left.Count) { $script:CloseWhy = "still ran $($script:CloseWaitSec) s after it was asked to quit"; $script:CloseLeft = @($left.Id); return $false }
+  if ($left.Count) {
+    $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" } else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
+    $script:CloseLeft = @($left.Id); return $false
+  }
   $true
 }
 function Find-AppLauncher {

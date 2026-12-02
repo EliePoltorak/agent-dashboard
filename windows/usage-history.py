@@ -5726,7 +5726,7 @@ def selftest():
             hs.switch = lambda p, r, s: 1 / 0
             assert hq(ok_)[0] == 500 and hs.refreshing.acquire(timeout=5)                                   # a crash still releases the lock (just after the reply)
             hs.refreshing.release()
-            # a rotator that outlives the 120 s wait: 202 + "still switching", never killed, the lock held (409) until it exits, then logged, rebuilt, released
+            # a rotator that outlives the 240 s wait: 202 + "still switching", never killed, the lock held (409) until it exits, then logged, rebuilt, released
             hs.rebuild, rb = (lambda now: rb.append(now)), []
             p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n", slow=True)
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(p_), here)
