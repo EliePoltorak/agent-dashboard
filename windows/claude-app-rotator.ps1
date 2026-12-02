@@ -189,8 +189,8 @@ function Test-InsideApp([int[]]$AppIds) {
   try {
     $p = Get-Process -Id $PID -ErrorAction Stop; $via = @()
     for ($n = 0; $n -lt 64; $n++) {
-      # .Parent is $null at the top of the chain, for a process this run cannot open (warned below), and for a live parent pwsh cannot
-      # query (its start time unreadable; not warned): in the last two cases the answer is unsure
+      # .Parent is $null at the top of the chain, for a process this run cannot open with full rights (warned
+      # below), and for a live parent it cannot open even to read its start time (not warned): in the last two cases the answer is unsure
       # (get_Handle(), not .Handle: PowerShell turns a throwing property getter into $null, so only the method call reaches the catch)
       $q = $p.Parent
       if (-not $q) { try { $null = $p.get_Handle() } catch { Write-Host "Could not check past $($p.ProcessName) $($p.Id) whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }; break }

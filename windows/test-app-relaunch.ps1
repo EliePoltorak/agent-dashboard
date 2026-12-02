@@ -44,13 +44,16 @@ try {
   $realInside = ${function:Test-InsideApp}
   function Test-InsideApp { $false }
   $script:CloseWaitSec = 1
+  # each abort below keeps the line the rotator prints from its real CloseWhy/CloseSteps (a wait as the real 150 s), measured at the end
+  $script:abortLines = @()
+  function Keep-AbortLine { $script:abortLines += "ABORTED: the Claude app $($script:CloseWhy -replace '\b\d+ s\b', '150 s'). Nothing switched or force-closed. $($script:CloseSteps)" }
 
   # an app that ignores the close request: abort, never force-kill
   $script:procs = @((New-FakeProc 101), (New-FakeProc 102))
   function Get-AppProcs { $script:procs }
   $t0 = Get-Date
   $r = Close-AppGracefully
-  Check 'stuck app: Close-AppGracefully returns $false' ($r -eq $false)
+  Check 'stuck app: Close-AppGracefully returns $false' ($r -eq $false); Keep-AbortLine
   Check 'stuck app: asked every app PID to quit, hidden ones too' (($script:closed -join ',') -eq '101,102') "closed=$($script:closed -join ',')"
   Check 'stuck app: nothing force-killed' ($script:killed.Count -eq 0)
   Check 'stuck app: waited about CloseWaitSec' (((Get-Date) - $t0).TotalSeconds -ge 0.9)
@@ -58,7 +61,7 @@ try {
   # an app that refuses the quit: abort at once, not after the full wait
   function Send-AppEndSession([int[]]$Ids) { 0 }
   $script:CloseWaitSec = 30; $t0 = Get-Date
-  Check 'refusing app: Close-AppGracefully returns $false without waiting' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10)
+  Check 'refusing app: Close-AppGracefully returns $false without waiting' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10); Keep-AbortLine
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
   $script:CloseWaitSec = 30; $script:looks = 0
@@ -67,17 +70,17 @@ try {
   Check 'no app window: Close-AppGracefully waits, then goes on once nothing is left' ((Close-AppGracefully) -eq $true -and ((Get-Date) - $t0).TotalSeconds -ge 0.9)
   $script:CloseWaitSec = 1
   function Get-AppProcs { New-FakeProc 104 }
-  Check 'no app window, still running: aborts after the wait, saying no window was asked' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^had no window to ask' -and ($script:CloseLeft -join ',') -eq '104') "why=$script:CloseWhy left=$($script:CloseLeft -join ',')"
+  Check 'no app window, still running: aborts after the wait, saying no window was asked' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^had no window to ask' -and ($script:CloseLeft -join ',') -eq '104') "why=$script:CloseWhy left=$($script:CloseLeft -join ',')"; Keep-AbortLine
   # a helper that failed and returned nothing aborts at once, never waits, and says the app was not asked
   function Send-AppEndSession([int[]]$Ids) { }
   $script:CloseWaitSec = 30; $t0 = Get-Date
-  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^was not asked to quit: the quit helper failed' -and $script:CloseSteps -notmatch 'wait a minute')
+  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^was not asked to quit: the quit helper failed' -and $script:CloseSteps -notmatch 'wait a minute'); Keep-AbortLine
   $script:CloseWaitSec = 1
   # run from a session inside the app: abort before anything is sent, with its own advice
   function Test-InsideApp { $true }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }     # records a send, so asking first would show
   $script:closed = @()
-  Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseWhy -match '^started this run' -and $script:CloseSteps -match 'outside the Claude app') "closed=$($script:closed -join ',') why=$script:CloseWhy"
+  Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseWhy -match '^started this run' -and $script:CloseSteps -match 'outside the Claude app') "closed=$($script:closed -join ',') why=$script:CloseWhy"; Keep-AbortLine
   function Test-InsideApp { $false }
   # the real parent walk, on the real process table: this test's own parent is "the app", an unused PID is not
   $mine = (Get-Process -Id $PID).Parent
@@ -92,15 +95,9 @@ try {
   $said = & $realInside @(1) 6>&1
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
-  # every abort reason, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  foreach ($r in @(@('refused to quit, or did not answer', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
-                   @('still ran 150 s after it was asked to quit', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
-                   @('had no window to ask and still ran 150 s', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
-                   @('was not asked to quit: the quit helper failed (run this in a terminal to see why)', 'Quit it from its system tray icon, then run this again.'),
-                   @('started this run, and its quit could end it', 'Run this again from a terminal outside the Claude app.'))) {
-    $line = "ABORTED: the Claude app $($r[0]). Nothing switched or force-closed. $($r[1])"
-    Check "abort line fits in 200 characters: $($r[0])" ($line.Length -le 200) "$($line.Length)"
-  }
+  # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
+  Check 'abort lines: one kept per abort case' ($script:abortLines.Count -eq 5) "kept=$($script:abortLines.Count)"
+  foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
   Check 'Test-AppProc: MSIX app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__abc\app\Claude.exe' }))
@@ -139,6 +136,7 @@ Set-Content "$Log.ready" 1
 foreach (`$a in 1, 0, 2) {
   `$log = Join-Path '$root' "qform`$a.txt"
   `$c = Start-Process pwsh -ArgumentList "-NoProfile -File ""$qf"" `$a ""`$log""" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
+  try { `$c.PriorityClass = 'Normal' } catch { }     # this test runs at Idle; the window must answer within 5 s on a busy machine, like the real app at Normal
   `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
   `$sent = [RotatorEndSession]::Send(@(`$c.Id))
   `$t = Get-Date; while (-not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 30) { Start-Sleep 1 }
