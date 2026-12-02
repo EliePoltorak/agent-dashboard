@@ -69,7 +69,7 @@ try {
   # a helper that failed and returned nothing is a refusal, never a wait
   function Send-AppEndSession([int[]]$Ids) { }
   $script:CloseWaitSec = 30; $t0 = Get-Date
-  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^refused')
+  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^was not asked: the quit helper failed')
   $script:CloseWaitSec = 1
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))

@@ -24,7 +24,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   claude-app-rotator.ps1 --switch <label> --relaunch
                                              # close the running app first (gracefully; aborts if it
                                              # is still running 150 s after it was asked to quit;
-                                             # each app window first gets up to 5 s to answer), switch, reopen the app;
+                                             # each app window first gets up to 5 s to answer, 5 s more to take the quit), switch, reopen the app;
                                              # exit 3 if the switch stood but the app could not be reopened
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
   claude-app-rotator.ps1 --capture <label>   # save the CURRENT login as profile <label>
@@ -191,7 +191,8 @@ function Close-AppGracefully {
   # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. Anything other than
   # 1 or -1 (0, or nothing at all because the helper failed) cancels at once.
   $sent = Send-AppEndSession @($p.Id)
-  if ($sent -ne 1 -and $sent -ne -1) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
+  if ($sent -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
+  if ($sent -ne 1 -and $sent -ne -1) { $script:CloseWhy = 'was not asked: the quit helper failed'; return $false }
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
