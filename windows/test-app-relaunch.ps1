@@ -83,6 +83,11 @@ try {
   $script:closed = @()
   Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseWhy -match '^started this run' -and $script:CloseSteps -match 'outside the Claude app') "closed=$($script:closed -join ',') why=$script:CloseWhy"; Keep-AbortLine
   function Test-InsideApp { $false }
+  # an app process in another Windows session: stop before asking anything, naming it
+  $script:closed = @()
+  function Get-AppProcs { [pscustomobject]@{ Id = 301; SessionId = (Get-Process -Id $PID).SessionId }, [pscustomobject]@{ Id = 302; SessionId = 2147483000 } }
+  Check 'app in another Windows session: aborts before asking it to quit, naming that process' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseWhy -match 'another Windows session' -and ($script:CloseLeft -join ',') -eq '302') "closed=$($script:closed -join ',') why=$script:CloseWhy left=$($script:CloseLeft -join ',')"; Keep-AbortLine
+  function Get-AppProcs { $script:procs }
   # the real parent walk, on the real process table: this test's own parent is "the app", an unused PID is not
   $mine = (Get-Process -Id $PID).Parent
   # (a launcher with no readable parent or grandparent, e.g. one that has exited, cannot show these: SKIP, not FAIL)
@@ -98,7 +103,7 @@ try {
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  Check 'abort lines: one kept per abort case' ($script:abortLines.Count -eq 5) "kept=$($script:abortLines.Count)"
+  Check 'abort lines: one kept per abort case' ($script:abortLines.Count -eq 6) "kept=$($script:abortLines.Count)"
   foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
@@ -149,7 +154,10 @@ foreach ($a in 1, 0, 2, 4) {
     if (-not (Test-Path "$log.ready")) { "R $a fixture-not-ready exited=$($c.HasExited)"; continue }     # a window that never came up is not a message failure
     if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
     $sent = [RotatorEndSession]::Send(@($c.Id))
-    if ($a -eq 4) { Start-Sleep 3 }     # (4) does not exit on the cancel: give every queued message time to arrive before reading its records
+    if ($a -eq 4) {     # (4) does not exit on the cancel: wait until the asked window records it (an Idle window can be slow), then a grace second for any other
+      $t = Get-Date; while (-not (Get-ChildItem "$log.m*" | Where-Object { (Get-Content $_.FullName -Raw) -match '16' }) -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep -Milliseconds 250 }
+      Start-Sleep 1
+    }
     else { $t = Get-Date; while (-not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep 1 } }
     $wp = if (Test-Path $log) { (Get-Content $log -Raw).Trim() } else { 'none' }
     if ($a -eq 4) { $wp = "$(@(Get-ChildItem "$log.m*").Count) $((Get-ChildItem "$log.m*" | ForEach-Object { (Get-Content $_.FullName -Raw).Trim() }) -join '|')" }
@@ -200,6 +208,8 @@ Invoke-SwitchRelaunch B
   New-Item -ItemType Directory -Path $poison -Force | Out-Null
   '{"lastKnownAccountUuid":"u-other"}' | Set-Content (Join-Path $poison 'config.json')
   'u-p' | Set-Content (Join-Path $poison 'owner-uuid.txt')
+  'B' | Set-Content (Join-Path $root '.claude-app-seats\.active')     # a file in the seat root, and a dot-folder: neither is a seat
+  New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats\.swap-backups') -Force | Out-Null
   $gate = @'
 . $env:RELAUNCH_TEST_SCRIPT
 function Get-AppProcs { [pscustomobject]@{ Id = 7 } }
@@ -214,6 +224,8 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
                      @('Invoke-SwitchRelaunch', 'P', 1, "REFUSED: seat 'P' snapshot holds account uuid u-other"),
                      @('Invoke-Switch', 'NoSuchSeat', 1, "No captured profile 'NoSuchSeat'"),
                      @('Invoke-Switch', 'P', 1, "REFUSED: seat 'P' snapshot holds account uuid u-other"),
+                     @('Invoke-SwitchRelaunch', '.active', 1, "No captured profile '.active'"),
+                     @('Invoke-SwitchRelaunch', '.swap-backups', 1, "No captured profile '.swap-backups'"),
                      @('Invoke-Switch', 'B', 9, 'PASSEDGATE'))) {
       $env:RELAUNCH_TEST_CMD = $g[0]; $env:RELAUNCH_TEST_SEAT = $g[1]
       $out = & pwsh -NoProfile -Command $gate 2>&1 | Out-String

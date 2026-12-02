@@ -223,6 +223,14 @@ function Close-AppGracefully {
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
   $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
+  # an app process in another Windows session (another sign-in to this account) has no window this run can reach: asking only the
+  # local one would close it and then wait 150 s for the other. Stop before asking anything.
+  $here = try { (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch { $null }
+  $away = @(if ($null -ne $here) { $p | Where-Object { $null -ne $_.SessionId -and $_.SessionId -ne $here } })
+  if ($away.Count) {
+    $script:CloseWhy = 'is also running in another Windows session, which this run cannot ask to quit'; $script:CloseSteps = 'Quit it there, then run this again.'
+    $script:CloseLeft = @($away.Id); return $false
+  }
   if (Test-InsideApp @($p.Id)) {
     $script:CloseWhy = 'started this run, and its quit could end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
   }
@@ -310,7 +318,8 @@ function Test-SwitchTarget([string]$label) {
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
-  if (-not (Test-Path $src)) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
+  # a seat is a folder whose name does not start with a dot: never .active (a file) or .swap-backups, which would pass a bare Test-Path
+  if ($label -match '^\.' -or -not (Test-Path -LiteralPath $src -PathType Container)) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
   # Integrity gate: never apply a seat whose snapshot holds a different account than the
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
