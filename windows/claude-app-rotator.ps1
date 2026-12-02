@@ -313,8 +313,9 @@ function Close-AppGracefully {
             # an instance that said yes is already quitting: let it finish (nothing is switched), so the caller can reopen the app on its old login
             while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains $_.Id }).Count) { Start-Sleep -Milliseconds 500 }
             $rest = @(Get-AppProcs)
-            if (-not @($rest | Where-Object { $asked -contains $_.Id }).Count -and -not (& $awayIn $rest)) {
-              $script:CloseAppGone = $true; $script:CloseGoneWhy = 'quit, but another instance of it refused to quit or did not answer'
+            if (& $awayIn $rest) { return $false }     # one in another Windows session now: its own stop line, no reopen
+            if (-not @($rest | Where-Object { $asked -contains $_.Id }).Count) {
+              $script:CloseAppGone = $true; $script:CloseGoneWhy = 'quit, but another instance refused or did not answer'
             }
           }
           $sent = $r; . $refused; return $false

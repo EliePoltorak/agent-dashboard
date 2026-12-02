@@ -115,11 +115,14 @@ try {
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { $script:askedIds = @(116); $script:quitAt = Get-Date; 1 } else { 0 } }
   function Get-AppProcs { if (-not $script:quitAt -or ((Get-Date) - $script:quitAt).TotalSeconds -lt 7) { New-FakeProc 116 }; New-FakeProc 117 }     # 116 quits 7 s after its yes
   $script:CloseWaitSec = 30
-  Check 'a later instance refuses after a yes: stops, and once the first has quit marks the app for reopening' ((Close-AppGracefully) -eq $false -and $script:CloseAppGone -and $script:CloseGoneWhy -match 'another instance of it refused' -and $script:CloseWhy -match '^refused to quit') "gone=$script:CloseAppGone why=$script:CloseWhy"
+  Check 'a later instance refuses after a yes: stops, and once the first has quit marks the app for reopening' ((Close-AppGracefully) -eq $false -and $script:CloseAppGone -and $script:CloseGoneWhy -match 'another instance refused' -and $script:CloseWhy -match '^refused to quit') "gone=$script:CloseAppGone why=$script:CloseWhy"
+  # every reopen line (reason + steps, the wait shown as the real one) fits in the dashboard's 200 characters
+  foreach ($w in $script:CloseGoneWhy, "quit, but a helper of it still ran $realWait s") { foreach ($st in 'Reopened it on the old login; run this again in a minute.', 'Could not reopen it; it is on the old login: open it from the Start menu.') { $script:abortLines += Format-AbortLine $w $st } }
   # a survivor in another Windows session at the end of the wait is no helper: never reopened over it
   $here = (Get-Process -Id $PID).SessionId; $script:askedIds = @(118); $script:CloseAskSec = 0
   function Send-AppEndSession([int[]]$Ids) { 1 }
-  function Get-AppProcs { [pscustomobject]@{ Id = 119; SessionId = $here + 1 } }
+  $script:looks = 0     # the first look sees only a local instance (which says yes and quits); then only one in another session is left
+  function Get-AppProcs { $script:looks++; if ($script:looks -le 1) { [pscustomobject]@{ Id = 118; SessionId = $here } } else { [pscustomobject]@{ Id = 119; SessionId = $here + 1 } } }
   $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
   $script:CloseWaitSec = 1
   Check 'a survivor in another session at the end: not reopened, and the line names the other session' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and $script:CloseWhy -match 'another Windows session') "gone=$script:CloseAppGone why=$script:CloseWhy"
@@ -167,7 +170,7 @@ try {
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  Check 'abort lines: one kept per abort case' ($script:abortLines.Count -eq 8) "kept=$($script:abortLines.Count)"
+  Check 'abort lines: one kept per abort case, and the four reopen lines' ($script:abortLines.Count -eq 12) "kept=$($script:abortLines.Count)"
   foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
