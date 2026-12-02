@@ -112,6 +112,12 @@ function Get-ProfileEmail([string]$name) {
   return '(no email)'
 }
 function Test-SameSeat([string]$a, [string]$b) { [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase) }     # ordinal, as Resolve-Label matches
+function Test-SeatAlias([string]$l) {
+  # $true when <label> reaches an existing folder under the seat root that is not listed by that name: an 8.3 short name (WORKSE~1)
+  # of another seat. A switch or capture through it would act on that other seat's folder.
+  (Test-Path -LiteralPath (Join-Path $SeatRoot $l)) -and -not @(Get-ChildItem -LiteralPath $SeatRoot -Force -ErrorAction SilentlyContinue |
+    Where-Object { [string]::Equals($_.Name, $l, [StringComparison]::OrdinalIgnoreCase) }).Count
+}
 function Resolve-Label([string]$l) {
   # Canonicalize to the seat dir's real name: NTFS is case-insensitive, so '--rotate a'
   # switches into the A dir but would record 'a' -- which the case-SENSITIVE IndexOf in
@@ -155,6 +161,7 @@ function Send-AppEndSession([int[]]$Ids) {
   # -> 1: every window agreed. 0: a window refused or did not answer; like Windows, the query stops there and the quit is cancelled.
   # -> -1: no app window to ask (a crash reporter still exiting, or the app already gone); nothing was sent.
   # -> 2: every window agreed, but Windows would not take the quit for one of them. 3: a refusal, and Windows would not take the cancel for one.
+  # -> 4: every window agreed, but Windows would not take the quit for any of them: nothing was asked to quit, so the wait asks again.
   if (-not ('RotatorEndSession' -as [type])) {
     Add-Type @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -210,7 +217,7 @@ public static class RotatorEndSession {
       if (took) who.Add((int)owner[i]); else if (Mine(hs[i], owner[i])) lost++;
     }
     Asked = new List<int>(who).ToArray();
-    if (ok && who.Count == 0) return -1;
+    if (ok && who.Count == 0) return lost > 0 ? 4 : -1;   // 4: every window agreed, and Windows would not deliver the quit to any
     return lost == 0 ? (ok ? 1 : 0) : (ok ? 2 : 3);
   }
   static bool Mine(IntPtr h, uint pid) { uint now; return IsWindow(h) && GetWindowThreadProcessId(h, out now) != 0 && now == pid; }
@@ -263,7 +270,7 @@ function Close-AppGracefully {
   # the login storage this script is about to move aside. Returns $true once no app process is left.
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
-  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseAppGone = $false; $script:CloseGoneWhy = ''; $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
+  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseAppGone = $false; $script:CloseGoneWhy = ''; $script:CloseGoneSteps = ''; $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
   # an app process in another Windows session (another sign-in to this account) has no window this run can reach: asking only the
   # local one would close it and then wait 150 s for the other. Stop before asking anything.
   $here = try { (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch { $null }
@@ -289,13 +296,18 @@ function Close-AppGracefully {
     else { $script:CloseWhy = 'refused to quit, or did not answer' }
   }
   if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
+  $missed = $sent -eq 4; if ($missed) { $sent = -1 }     # no quit delivered: as if no window was asked, and the stop line says why
   $failed = {     # the helper failed: the cause is on the lines above, which the dashboard drops (it keeps only the last line), so say where it is
     $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'
   }
   # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
   if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) { . $failed; return $false }
-  # the processes whose windows were asked (unknown: every process asked counts, so none of them is taken for a leftover helper)
-  $asked = @(if ($sent -eq 1 -or $sent -eq 2) { $a = @(Get-AskedAppIds); if ($a.Count) { $a } else { $p.Id } })
+  # A process is known by its PID and start time, so a PID Windows reuses for a new instance during the wait is a new process.
+  $key = { param($q) "$($q.Id)@$(try { $q.StartTime.Ticks } catch { '' })" }
+  $initial = @($p | ForEach-Object { & $key $_ })
+  # the processes a quit reached (unknown: every process asked counts, so none of them is taken for a leftover helper)
+  $tookFrom = { param($procs) $a = @(Get-AskedAppIds); @($procs | Where-Object { -not $a.Count -or $a -contains $_.Id } | ForEach-Object { & $key $_ }) }
+  $asked = @(if ($sent -eq 1 -or $sent -eq 2) { & $tookFrom $p })
   # The wait. For its first CloseAskSec it looks every 5 s for an app instance not yet asked (one still starting had no window to ask)
   # and asks it once a window appears; each yes restarts the full CloseWaitSec for the quit, so the run ends within about CloseAskSec + CloseWaitSec,
   # plus up to 5 s for each window a late ask queries.
@@ -304,26 +316,28 @@ function Close-AppGracefully {
     Start-Sleep -Milliseconds 500
     if ((Get-Date) -lt $askUntil -and (Get-Date) -ge $again) {
       $again = (Get-Date).AddSeconds(5)
-      $now = @(Get-AppProcs); $new = @($now | Where-Object { $asked -notcontains $_.Id })
+      $now = @(Get-AppProcs); $new = @($now | Where-Object { $asked -notcontains (& $key $_) })
       if ($new.Count) {
         if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
         $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
         if ($r -eq 0 -or $r -eq 3) {
           if ($sent -eq 1 -or $sent -eq 2) {
             # an instance that said yes is already quitting: let it finish (nothing is switched), so the caller can reopen the app on its old login
-            while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains $_.Id }).Count) { Start-Sleep -Milliseconds 500 }
+            while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains (& $key $_) }).Count) { Start-Sleep -Milliseconds 500 }
             $rest = @(Get-AppProcs)
             if (& $awayIn $rest) { return $false }     # one in another Windows session now: its own stop line, no reopen
-            if (-not @($rest | Where-Object { $asked -contains $_.Id }).Count) {
+            if (-not @($rest | Where-Object { $asked -contains (& $key $_) }).Count) {
               $script:CloseAppGone = $true; $script:CloseGoneWhy = 'quit, but another instance refused or did not answer'
+              $script:CloseGoneSteps = 'Reopened it on the old login; quit the other one from its tray icon, then retry.'
             }
           }
           $sent = $r; . $refused; return $false
         }
         if ($r -eq 1 -or $r -eq 2) {
           if ($sent -ne 2) { $sent = $r }
-          $a = @(Get-AskedAppIds); $asked = @($asked) + @(if ($a.Count) { $a } else { $new.Id })
+          $asked = @($asked) + @(& $tookFrom $new)
           $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
+        } elseif ($r -eq 4) { $missed = $true
         } elseif ($r -ne -1) {
           if ($sent -ne 1 -and $sent -ne 2) { . $failed; return $false }
           Write-Host 'Could not look for another app window; still waiting for the quit.' -ForegroundColor DarkYellow     # the app already said yes: its quit goes on
@@ -334,12 +348,18 @@ function Close-AppGracefully {
   $left = @(Get-AppProcs)
   if ($left.Count) {
     if (& $awayIn $left) { return $false }     # one started in another Windows session after the looks ended: it has no window here, but it is no helper
-    # the app agreed, none of the processes whose windows were asked is left, and what is left has no window (often its crash
-    # reporter): the app itself is gone, the caller reopens it. A main process still exiting after its windows closed is one it asked: no reopen
-    $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and $asked.Count -gt 0 -and -not @($left.Id | Where-Object { $asked -contains $_ }).Count -and
-                           (Get-AppWindowCount @($left.Id)) -eq 0
-    if ($script:CloseAppGone) { $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s" }
-    $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
+    # the app agreed, none of the processes a quit reached is left, and what is left has no window and was already running when this
+    # run began (often its crash reporter): the app itself is gone, the caller reopens it. A main process still exiting after its windows
+    # closed is one a quit reached, and an instance started during the wait was not there at the start: neither is reopened over
+    $leftKeys = @($left | ForEach-Object { & $key $_ })
+    $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and $asked.Count -gt 0 -and -not @($leftKeys | Where-Object { $asked -contains $_ }).Count -and
+                           -not @($leftKeys | Where-Object { $initial -notcontains $_ }).Count -and (Get-AppWindowCount @($left.Id)) -eq 0
+    if ($script:CloseAppGone) {
+      $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseGoneSteps = 'Reopened it on the old login; retry once the PIDs left have exited.'
+    }
+    if ($sent -eq -1 -and $missed) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }     # not still closing: it was never told
+    $script:CloseWhy = if ($sent -eq -1 -and $missed) { "agreed to quit, but Windows would not deliver it; still ran $($script:CloseWaitSec) s" }
+                       elseif ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
     $script:CloseLeft = @($left.Id); return $false
@@ -386,7 +406,7 @@ function Invoke-SwitchRelaunch([string]$label) {
     # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait
     if ($script:CloseAppGone) {
       $script:CloseWhy = $script:CloseGoneWhy
-      $script:CloseSteps = if (Start-ClaudeApp) { 'Reopened it on the old login; run this again in a minute.' } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
+      $script:CloseSteps = if (Start-ClaudeApp) { $script:CloseGoneSteps } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
     }
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
     $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
@@ -432,6 +452,7 @@ function Test-SwitchTarget([string]$label) {
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
   if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
   if (-not (Test-SeatRoot)) { return $false }
+  if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: use the seat's own name (--list)." -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
   # only an existing folder directly under the seat root (hidden ones too), matched exactly (Resolve-Label returns the input unchanged when nothing matches)
@@ -591,6 +612,7 @@ switch ($mode) {
     if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
     if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; exit 1 }
     if (-not (Test-SeatRoot)) { exit 1 }
+    if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: capture under the seat's own name (--list)." -ForegroundColor Red; exit 1 }
     Assert-Closed
     # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
     # that seat under a new name — then "switching" to the new label silently lands on the

@@ -117,7 +117,9 @@ try {
   $script:CloseWaitSec = 30
   Check 'a later instance refuses after a yes: stops, and once the first has quit marks the app for reopening' ((Close-AppGracefully) -eq $false -and $script:CloseAppGone -and $script:CloseGoneWhy -match 'another instance refused' -and $script:CloseWhy -match '^refused to quit') "gone=$script:CloseAppGone why=$script:CloseWhy"
   # every reopen line (reason + steps, the wait shown as the real one) fits in the dashboard's 200 characters
-  foreach ($w in $script:CloseGoneWhy, "quit, but a helper of it still ran $realWait s") { foreach ($st in 'Reopened it on the old login; run this again in a minute.', 'Could not reopen it; it is on the old login: open it from the Start menu.') { $script:abortLines += Format-AbortLine $w $st } }
+  $script:abortLines += Format-AbortLine $script:CloseGoneWhy $script:CloseGoneSteps
+  foreach ($w in $script:CloseGoneWhy, "quit, but a helper of it still ran $realWait s") { $script:abortLines += Format-AbortLine $w 'Could not reopen it; it is on the old login: open it from the Start menu.' }
+  $script:abortLines += Format-AbortLine "quit, but a helper of it still ran $realWait s" 'Reopened it on the old login; retry once the PIDs left have exited.'
   # a survivor in another Windows session at the end of the wait is no helper: never reopened over it
   $here = (Get-Process -Id $PID).SessionId; $script:askedIds = @(118); $script:CloseAskSec = 0
   function Send-AppEndSession([int[]]$Ids) { 1 }
@@ -127,9 +129,33 @@ try {
   $script:CloseWaitSec = 1
   Check 'a survivor in another session at the end: not reopened, and the line names the other session' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and $script:CloseWhy -match 'another Windows session') "gone=$script:CloseAppGone why=$script:CloseWhy"
   Set-Item function:Get-AppWindowCount $realCount; $script:CloseAskSec = 60
+  # every window agreed but Windows delivered the quit to none: waits as with no window, and the stop line says the quit was not delivered
+  function Send-AppEndSession([int[]]$Ids) { 4 }
+  function Get-AppProcs { New-FakeProc 125 }
+  $script:CloseWaitSec = 1
+  Check 'quit delivered to no window: waits, then says Windows would not deliver it' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^agreed to quit, but Windows would not deliver it' -and -not $script:CloseAppGone) "why=$script:CloseWhy"; Keep-AbortLine
+  # an instance that started during the wait (not there at the start) and has no window yet is not taken for a helper
+  $script:askedIds = @(120); $script:looks = 0
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  function Get-AppProcs { $script:looks++; if ($script:looks -le 1) { New-FakeProc 120 } else { New-FakeProc 121 } }
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'a windowless process that started during the wait: not reopened' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone) "gone=$script:CloseAppGone why=$script:CloseWhy"
+  Set-Item function:Get-AppWindowCount $realCount; $script:CloseAskSec = 60
+  # a PID Windows reuses for a new instance during the wait is a new process: it is asked
+  $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }
+  function Get-AppProcs { $script:looks++; if ($script:sends -ge 2) { return }; [pscustomobject]@{ Id = 122; StartTime = $(if ($script:looks -le 2) { $t1 } else { $t2 }) } }
+  $script:CloseWaitSec = 30
+  Check 'a reused PID: the new instance behind it is asked too' ((Close-AppGracefully) -eq $true -and $script:sends -eq 2) "sends=$script:sends"
   Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
+  # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
+  function Test-Path { $true }     # stands in for Windows resolving the short name
+  Check 'Test-SeatAlias: a short name that reaches another folder' (Test-SeatAlias 'WORKSE~1')
+  Remove-Item function:Test-Path     # only this stand-in: the cmdlet is back
+  Check 'Test-SeatAlias: a name that reaches nothing is no alias' (-not (Test-SeatAlias 'NOPE~1'))
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
   $script:CloseWaitSec = 30; $script:looks = 0
@@ -170,7 +196,7 @@ try {
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  Check 'abort lines: one kept per abort case, and the four reopen lines' ($script:abortLines.Count -eq 12) "kept=$($script:abortLines.Count)"
+  Check 'abort lines: one kept per abort case, and the four reopen lines' ($script:abortLines.Count -eq 13) "kept=$($script:abortLines.Count)"
   foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
@@ -275,16 +301,16 @@ Invoke-SwitchRelaunch B
   Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
   Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
   # the app quit but a windowless helper of it (its crash reporter) outlived the wait: nothing switched, the app reopened on its old login
-  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Get-AppProcs { `$script:n++; if (`$script:n -le 2) { [pscustomobject]@{ Id = 5 } }; [pscustomobject]@{ Id = 7 } }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
   Check 'only a helper left: aborts with exit 1, nothing switched, the app reopened on its old login' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED' -and $out -cmatch 'LAUNCHED' -and $out -match 'a helper of it still ran 1 s' -and $out -match 'Reopened it on the old login') "rc=$LASTEXITCODE out=$out"
   # the process whose window was asked is still there, its windows already closed (a main process still exiting): not reopened
   $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 7 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
   Check 'the asked process still exiting with no window: aborts with exit 1, not reopened' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $out -match 'still ran 1 s after it was asked to quit') "rc=$LASTEXITCODE out=$out"
   # the asked process is gone but what is left owns a window (a second instance, not a helper): not reopened
-  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 1 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 1 }`nfunction Get-AskedAppIds { 5 }`nfunction Get-AppProcs { `$script:n++; if (`$script:n -le 2) { [pscustomobject]@{ Id = 5 } }; [pscustomobject]@{ Id = 7 } }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
   Check 'the asked process gone, but what is left owns a window: aborts with exit 1, not reopened' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $out -match 'still ran 1 s after it was asked to quit') "rc=$LASTEXITCODE out=$out"
   # only a helper left, and the app cannot be reopened: the last line says so, not "quit it from the tray"
-  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { `$null }") 2>&1 | Out-String
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Get-AppProcs { `$script:n++; if (`$script:n -le 2) { [pscustomobject]@{ Id = 5 } }; [pscustomobject]@{ Id = 7 } }`nfunction Find-AppLauncher { `$null }") 2>&1 | Out-String
   $last = ($out.Trim() -split "`r?`n")[-1]
   Check 'only a helper left, reopen fails: exit 1, the last line says to open it from the Start menu' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $last -match 'Could not reopen it; it is on the old login: open it from the Start menu') "rc=$LASTEXITCODE out=$out"
   # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
