@@ -314,18 +314,22 @@ function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH
 
 function Test-SeatName([string]$l) {
   # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
-  # no wildcard (the copy steps read seat paths as PowerShell wildcards). Checked before --capture writes and before a switch.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]]')
+  # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
+  # Checked before --capture writes, before a switch, and for --rotate's candidates.
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]]' -and $l -notmatch '[. ]$')
 }
 function Test-SwitchTarget([string]$label) {
   # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
   if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
+  # the switch's copy steps read the seat root as a PowerShell wildcard path: a [ or ] in it (a profile folder like C:\Users\Sam[1])
+  # would make them skip the snapshot and still report success, so refuse plainly (main refused it too, as 'No captured profile')
+  if ($SeatRoot -match '[\[\]*?]') { Write-Host "The seat folder $SeatRoot contains [ ] * or ?, which this script cannot copy from. Nothing switched." -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
-  # only an existing folder directly under the seat root, matched exactly (Resolve-Label returns the input unchanged when nothing matches)
-  if (-not @(Get-ChildItem -LiteralPath $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ceq $label }).Count) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
+  # only an existing folder directly under the seat root (hidden ones too), matched exactly (Resolve-Label returns the input unchanged when nothing matches)
+  if (-not @(Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ceq $label }).Count) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
   # Integrity gate: never apply a seat whose snapshot holds a different account than the
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
@@ -515,7 +519,8 @@ switch ($mode) {
     # other machine) joins the cycle, and --rotate silently lands on it: Invoke-Switch moves the
     # current login aside, copies nothing in, and you are logged out mid-session with no warning.
     # --switch <label> still targets an empty seat deliberately, which is how you get the login prompt.
-    $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
+    # (a folder whose name is not a seat name, e.g. one from before the name rule, is skipped: every switch would refuse it)
+    $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-SeatName $_.Name) -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
     if ($names.Count -lt 2) { Write-Host "Need at least 2 CAPTURED profiles to rotate (have $($names.Count)). Seats with no config.json are staged but not captured -- use --switch <label> to log into one." -ForegroundColor Red; exit 1 }
     $cur = if (Test-Path "$SeatRoot\.active") { Resolve-Label ((Get-Content "$SeatRoot\.active" -Raw).Trim()) } else { '' }
     $idx = [array]::IndexOf($names, $cur)
