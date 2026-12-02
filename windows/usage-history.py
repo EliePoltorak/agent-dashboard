@@ -2352,7 +2352,7 @@ def run_reset(seat, script, popen=subprocess.Popen):
 
 
 SWITCH_TIMEOUT = 120                                     # s: the Codex usage command, and every rotator call but a Claude app --relaunch
-ROTATOR_TIMEOUT = 240                                    # s: a Claude app --relaunch closes the app (waiting up to 60 + 150 s for its own quit), switches and reopens it
+ROTATOR_TIMEOUT = 240                                    # s: a Claude app --relaunch closes the app (waiting about 60 + 150 s, plus 5 s per window asked, for its own quit), switches and reopens it
 SWITCH_ROLES = {"claude": ("cli", "app", "best"), "codex": ("both", "best")}     # what /api/switch accepts; Codex's CLI and app share one login
 SEAT_RE = re.compile(r"[A-Za-z]+")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2431,7 +2431,7 @@ def switch_result(p, outs):
 
 
 def switch_timeout(argv):
-    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait up to 60 + 150 s for the app to quit), else
+    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait about 60 + 150 s, plus 5 s per window asked, for the app to quit), else
     SWITCH_TIMEOUT, so a stalled Codex or CLI switch hands over to the background waiter as soon as before."""
     return ROTATOR_TIMEOUT if "--relaunch" in argv else SWITCH_TIMEOUT
 

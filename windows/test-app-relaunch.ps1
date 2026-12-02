@@ -110,6 +110,20 @@ try {
   function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { throw 'EnumWindows failed' } else { 1 } }
   function Get-AppProcs { $script:looks++; if ($script:looks -le 30) { (New-FakeProc 112), (New-FakeProc 113) } }     # gone after ~10 s, past the first 5 s look
   Check 'a failed look after a yes: keeps waiting, and goes on once the app quits' ((Close-AppGracefully) -eq $true -and $script:asks -ge 2) "asks=$script:asks why=$script:CloseWhy"
+  # an instance that said yes quits, and one asked later refuses: stop, and the caller reopens the app on its old login
+  $script:sends = 0; $script:quitAt = $null
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { $script:askedIds = @(116); $script:quitAt = Get-Date; 1 } else { 0 } }
+  function Get-AppProcs { if (-not $script:quitAt -or ((Get-Date) - $script:quitAt).TotalSeconds -lt 7) { New-FakeProc 116 }; New-FakeProc 117 }     # 116 quits 7 s after its yes
+  $script:CloseWaitSec = 30
+  Check 'a later instance refuses after a yes: stops, and once the first has quit marks the app for reopening' ((Close-AppGracefully) -eq $false -and $script:CloseAppGone -and $script:CloseGoneWhy -match 'another instance of it refused' -and $script:CloseWhy -match '^refused to quit') "gone=$script:CloseAppGone why=$script:CloseWhy"
+  # a survivor in another Windows session at the end of the wait is no helper: never reopened over it
+  $here = (Get-Process -Id $PID).SessionId; $script:askedIds = @(118); $script:CloseAskSec = 0
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  function Get-AppProcs { [pscustomobject]@{ Id = 119; SessionId = $here + 1 } }
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $script:CloseWaitSec = 1
+  Check 'a survivor in another session at the end: not reopened, and the line names the other session' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and $script:CloseWhy -match 'another Windows session') "gone=$script:CloseAppGone why=$script:CloseWhy"
+  Set-Item function:Get-AppWindowCount $realCount; $script:CloseAskSec = 60
   Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
@@ -413,6 +427,8 @@ Invoke-SwitchRelaunch B
   Check 'a failed launch returns $false and still restores Idle' ((-not (Start-ClaudeApp 6>$null)) -and "$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
+} catch {
+  $fail++; Write-Host "  FAIL  the test run stopped early: $($_.Exception.Message)" -ForegroundColor Red     # an aborted run is never 'all passed'
 } finally {
   foreach ($k in $keep.Keys) { Set-Item "env:$k" $keep[$k] }
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue

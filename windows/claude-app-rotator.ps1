@@ -170,7 +170,7 @@ public static class RotatorEndSession {
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
   // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is, no more than reading the exe path needs: an open handle holds the PID
   public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
-  // the PIDs whose windows the last Send queried (the app's window owners at the time it was asked)
+  // the PIDs the last Send delivered its quit (or cancel) to
   public static int[] Asked = new int[0];
   // how many top-level windows those PIDs own; nothing is sent. A failed enumeration throws (as in Send), so it is never read as none
   public static int Windows(int[] ids) {
@@ -201,13 +201,16 @@ public static class RotatorEndSession {
     // Each handle is re-checked against the process it was listed under, so a handle Windows reused for another window gets nothing.
     // A message Windows will not take (a full message queue) for a window that is still the app's is counted, not ignored.
     if (q.Count == 0) return -1;   // every window listed had closed before its turn: nothing was asked
-    var who = new HashSet<int>(); foreach (int i in q) who.Add((int)owner[i]); Asked = new List<int>(who).ToArray();
-    int lost = 0;
+    // Asked = the processes a quit was actually delivered to: one whose queried windows all closed before the quit reached them,
+    // or missed it, can be asked again (through a window it opens later); none delivered on a yes counts as nothing asked (-1)
+    var who = new HashSet<int>(); int lost = 0;
     foreach (int i in q) {
       if (!Mine(hs[i], owner[i])) continue;
       bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
-      if (!took && Mine(hs[i], owner[i])) lost++;
+      if (took) who.Add((int)owner[i]); else if (Mine(hs[i], owner[i])) lost++;
     }
+    Asked = new List<int>(who).ToArray();
+    if (ok && who.Count == 0) return -1;
     return lost == 0 ? (ok ? 1 : 0) : (ok ? 2 : 3);
   }
   static bool Mine(IntPtr h, uint pid) { uint now; return IsWindow(h) && GetWindowThreadProcessId(h, out now) != 0 && now == pid; }
@@ -229,7 +232,7 @@ function Get-AppWindowCount([int[]]$Ids) {
   try { [RotatorEndSession]::Windows($Ids) } catch { 1 }
 }
 function Get-AskedAppIds {
-  # the PIDs whose windows the last Send-AppEndSession asked; empty when unknown
+  # the PIDs the last Send-AppEndSession delivered its quit to; empty when unknown
   try { @([RotatorEndSession]::Asked) } catch { @() }
 }
 function Test-InsideApp([int[]]$AppIds) {
@@ -260,7 +263,7 @@ function Close-AppGracefully {
   # the login storage this script is about to move aside. Returns $true once no app process is left.
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
-  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseAppGone = $false; $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
+  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseAppGone = $false; $script:CloseGoneWhy = ''; $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
   # an app process in another Windows session (another sign-in to this account) has no window this run can reach: asking only the
   # local one would close it and then wait 150 s for the other. Stop before asking anything.
   $here = try { (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch { $null }
@@ -294,7 +297,8 @@ function Close-AppGracefully {
   # the processes whose windows were asked (unknown: every process asked counts, so none of them is taken for a leftover helper)
   $asked = @(if ($sent -eq 1 -or $sent -eq 2) { $a = @(Get-AskedAppIds); if ($a.Count) { $a } else { $p.Id } })
   # The wait. For its first CloseAskSec it looks every 5 s for an app instance not yet asked (one still starting had no window to ask)
-  # and asks it once a window appears; each yes restarts the full CloseWaitSec for the quit, so the run ends within CloseAskSec + CloseWaitSec.
+  # and asks it once a window appears; each yes restarts the full CloseWaitSec for the quit, so the run ends within about CloseAskSec + CloseWaitSec,
+  # plus up to 5 s for each window a late ask queries.
   $start = Get-Date; $deadline = $start.AddSeconds($script:CloseWaitSec); $askUntil = $start.AddSeconds($script:CloseAskSec); $again = $start.AddSeconds(5)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) {
     Start-Sleep -Milliseconds 500
@@ -304,7 +308,17 @@ function Close-AppGracefully {
       if ($new.Count) {
         if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
         $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
-        if ($r -eq 0 -or $r -eq 3) { $sent = $r; . $refused; return $false }
+        if ($r -eq 0 -or $r -eq 3) {
+          if ($sent -eq 1 -or $sent -eq 2) {
+            # an instance that said yes is already quitting: let it finish (nothing is switched), so the caller can reopen the app on its old login
+            while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains $_.Id }).Count) { Start-Sleep -Milliseconds 500 }
+            $rest = @(Get-AppProcs)
+            if (-not @($rest | Where-Object { $asked -contains $_.Id }).Count -and -not (& $awayIn $rest)) {
+              $script:CloseAppGone = $true; $script:CloseGoneWhy = 'quit, but another instance of it refused to quit or did not answer'
+            }
+          }
+          $sent = $r; . $refused; return $false
+        }
         if ($r -eq 1 -or $r -eq 2) {
           if ($sent -ne 2) { $sent = $r }
           $a = @(Get-AskedAppIds); $asked = @($asked) + @(if ($a.Count) { $a } else { $new.Id })
@@ -318,10 +332,12 @@ function Close-AppGracefully {
   }
   $left = @(Get-AppProcs)
   if ($left.Count) {
+    if (& $awayIn $left) { return $false }     # one started in another Windows session after the looks ended: it has no window here, but it is no helper
     # the app agreed, none of the processes whose windows were asked is left, and what is left has no window (often its crash
     # reporter): the app itself is gone, the caller reopens it. A main process still exiting after its windows closed is one it asked: no reopen
     $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and $asked.Count -gt 0 -and -not @($left.Id | Where-Object { $asked -contains $_ }).Count -and
                            (Get-AppWindowCount @($left.Id)) -eq 0
+    if ($script:CloseAppGone) { $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s" }
     $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
@@ -368,7 +384,7 @@ function Invoke-SwitchRelaunch([string]$label) {
   if (-not (Close-AppGracefully)) {
     # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait
     if ($script:CloseAppGone) {
-      $script:CloseWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"
+      $script:CloseWhy = $script:CloseGoneWhy
       $script:CloseSteps = if (Start-ClaudeApp) { 'Reopened it on the old login; run this again in a minute.' } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
     }
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
