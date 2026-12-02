@@ -75,12 +75,14 @@ try {
   $script:CloseWaitSec = 1
   # run from a session inside the app: abort before anything is sent, with its own advice
   function Test-InsideApp { $true }
+  function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }     # records a send, so asking first would show
   $script:closed = @()
-  Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseSteps -match 'outside the Claude app')
+  Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseWhy -match '^started this run' -and $script:CloseSteps -match 'outside the Claude app') "closed=$($script:closed -join ',') why=$script:CloseWhy"
   function Test-InsideApp { $false }
   # the real parent walk, on the real process table: this test's own parent is "the app", an unused PID is not
   $mine = (Get-Process -Id $PID).Parent
   Check 'Test-InsideApp: a parent of this run counts' ($mine -and (& $realInside @($mine.Id))) "parent=$($mine.Id)"
+  Check 'Test-InsideApp: a grandparent counts too' ($mine.Parent -and (& $realInside @($mine.Parent.Id))) "grandparent=$($mine.Parent.Id)"
   Check 'Test-InsideApp: a process that is not a parent does not' (-not (& $realInside @(2147483000)))
   # every abort reason, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
   foreach ($r in @(@('refused to quit, or did not answer', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),

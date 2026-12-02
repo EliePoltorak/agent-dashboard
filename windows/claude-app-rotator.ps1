@@ -187,8 +187,11 @@ function Test-InsideApp([int[]]$AppIds) {
   # the app's quit could then end this run before it switched or reopened anything. Only process parentage is seen. pwsh's
   # Process.Parent (no WMI) skips a parent PID that was reused by a newer process; Windows PowerShell has no .Parent and sees none.
   try {
-    $p = Get-Process -Id $PID -ErrorAction Stop
-    for ($n = 0; $n -lt 64 -and ($p = $p.Parent); $n++) { if ($AppIds -contains $p.Id) { return $true } }
+    $p = Get-Process -Id $PID -ErrorAction Stop; $via = @()
+    for ($n = 0; $n -lt 64 -and ($p = $p.Parent); $n++) {
+      if ($AppIds -contains $p.Id) { Write-Host "This run was started by the Claude app (PID $($p.Id)), through: $(if ($via) { $via -join ' <- ' } else { 'nothing in between' })." -ForegroundColor DarkYellow; return $true }
+      $via += "$($p.ProcessName) $($p.Id)"
+    }
   } catch { Write-Host "Could not check whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }
   $false
 }
