@@ -33,6 +33,7 @@ try {
   Check '--relaunch alone exits 2' ($LASTEXITCODE -eq 2) "rc=$LASTEXITCODE"
 
   . $script_          # functions only (the dot-source guard returns before any mode runs)
+  $realWait = $script:CloseWaitSec     # the rotator's real wait, before the tests shorten it
   Check 'dot-source parsed no --relaunch' (-not $Relaunch)
 
   # --- injected processes ---
@@ -44,9 +45,9 @@ try {
   $realInside = ${function:Test-InsideApp}
   function Test-InsideApp { $false }
   $script:CloseWaitSec = 1
-  # each abort below keeps the line the rotator prints from its real CloseWhy/CloseSteps (a wait as the real 150 s), measured at the end
+  # each abort below keeps the line the rotator prints from its real CloseWhy/CloseSteps (a wait shown as the real one), measured at the end
   $script:abortLines = @()
-  function Keep-AbortLine { $script:abortLines += "ABORTED: the Claude app $($script:CloseWhy -replace '\b\d+ s\b', '150 s'). Nothing switched or force-closed. $($script:CloseSteps)" }
+  function Keep-AbortLine { $script:abortLines += Format-AbortLine ($script:CloseWhy -replace '\b\d+ s\b', "$realWait s") $script:CloseSteps }
 
   # an app that ignores the close request: abort, never force-kill
   $script:procs = @((New-FakeProc 101), (New-FakeProc 102))
@@ -136,7 +137,6 @@ Set-Content "$Log.ready" 1
 foreach (`$a in 1, 0, 2) {
   `$log = Join-Path '$root' "qform`$a.txt"
   `$c = Start-Process pwsh -ArgumentList "-NoProfile -File ""$qf"" `$a ""`$log""" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
-  try { `$c.PriorityClass = 'Normal' } catch { }     # this test runs at Idle; the window must answer within 5 s on a busy machine, like the real app at Normal
   `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
   `$sent = [RotatorEndSession]::Send(@(`$c.Id))
   `$t = Get-Date; while (-not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 30) { Start-Sleep 1 }
@@ -147,6 +147,7 @@ foreach (`$a in 1, 0, 2) {
 "R nowin `$([RotatorEndSession]::Send(@(3)))"
 "@
   $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String
+  # the test windows run at Idle, like every test process: on a fully busy machine one can miss the 5 s answer and read 'R 1 0 0'; rerun when idle
   Check 'real messages, window answers 1: Send returns 1, WM_ENDSESSION carries 1' ($out -match 'R 1 1 1') $out
   Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
@@ -174,7 +175,7 @@ Invoke-SwitchRelaunch B
   $abort = ($out -split "`r?`n" | Where-Object { $_ -match '^ABORTED: ' } | Select-Object -First 1)
   # usage-history.py switch_outcome shows "Failed (exit 1): " + the line's first 200 characters
   # the reason and the retry steps fit even with a 3-digit wait; only the PID list may be cut
-  $long = "$abort" -replace 'still ran 1 s', 'still ran 150 s'
+  $long = "$abort" -replace 'still ran 1 s', "still ran $realWait s"
   Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
   Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
 

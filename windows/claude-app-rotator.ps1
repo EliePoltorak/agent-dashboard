@@ -201,6 +201,10 @@ function Test-InsideApp([int[]]$AppIds) {
   } catch { Write-Host "Could not check whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }
   $false
 }
+function Format-AbortLine([string]$Why, [string]$Steps, [string]$Pids = '') {
+  # the line --relaunch prints when the app would not close; the dashboard shows its first 200 characters, so the PID list goes last
+  "ABORTED: the Claude app $Why. Nothing switched or force-closed. $Steps$Pids"
+}
 function Close-AppGracefully {
   # --relaunch: ask the app to quit (Send-AppEndSession), then wait. Never force-kills: a kill mid-write can tear
   # the login storage this script is about to move aside. Returns $true once no app process is left.
@@ -265,7 +269,7 @@ function Invoke-SwitchRelaunch([string]$label) {
   if (-not (Close-AppGracefully)) {
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
     $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
-    Write-Host "ABORTED: the Claude app $($script:CloseWhy). Nothing switched or force-closed. $($script:CloseSteps)$pids" -ForegroundColor Red
+    Write-Host (Format-AbortLine $script:CloseWhy $script:CloseSteps $pids) -ForegroundColor Red
     exit 1
   }
   $script:SwitchDone = $false
