@@ -139,9 +139,10 @@ function Enter-SeatLock {
 }
 $script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6); its crash reporter lingers after
 function Send-AppEndSession([int[]]$Ids) {
-  # Asks the app to quit the way Windows does at log-off: WM_QUERYENDSESSION, then WM_ENDSESSION (ENDSESSION_CLOSEAPP, as the
-  # Restart Manager sends it) to the top-level windows of those PIDs, hidden ones included (after a refusal, only the windows already
-  # asked get WM_ENDSESSION, with wParam 0). A plain window close only hides
+  # Asks the app to quit with the end-session messages Windows sends at log-off, flagged ENDSESSION_CLOSEAPP as the Restart Manager
+  # sends them to close an app for an installer (not ENDSESSION_LOGOFF): WM_QUERYENDSESSION, then WM_ENDSESSION, to the top-level
+  # windows of those PIDs, hidden ones included. After a refusal only the windows already asked get the cancel (WM_ENDSESSION, wParam 0),
+  # posted so it is never dropped and reaches a window after a query that timed out on it. A plain window close only hides
   # the app to the tray, and a tray-hidden app has no MainWindowHandle at all (verified on a second app instance, 2026-11-27).
   # The app runs its own quit, the same code as its tray Exit; nothing is force-killed. NO quit of the app flushes cookies set in the
   # last ~30 s (measured 2026-11-27; it never calls cookies.flushStore on quit), so a login refreshed just before can reach the stash as the older copy.
@@ -156,6 +157,7 @@ public static class RotatorEndSession {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
     var hs = new List<IntPtr>();
@@ -166,7 +168,9 @@ public static class RotatorEndSession {
       asked++;
       if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? IsWindow(h) : r == IntPtr.Zero) { ok = false; break; }
     }
-    for (int i = 0; i < asked; i++) SendMessageTimeout(hs[i], 0x16, (IntPtr)(ok ? 1 : 0), (IntPtr)1, 2, 5000, out r);   // WM_ENDSESSION only to the windows queried
+    // WM_ENDSESSION only to the windows queried. A cancel is posted: a query that timed out is still delivered once the window is free,
+    // and a posted message is handled after it; a cancel sent with SMTO_ABORTIFHUNG to that busy window could be dropped.
+    for (int i = 0; i < asked; i++) { if (ok) SendMessageTimeout(hs[i], 0x16, (IntPtr)1, (IntPtr)1, 2, 5000, out r); else PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1); }
     return ok ? 1 : 0;
   }
 }

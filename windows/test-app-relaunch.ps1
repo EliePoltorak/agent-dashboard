@@ -37,18 +37,14 @@ try {
 
   # --- injected processes ---
   $script:closed = @(); $script:killed = @(); $script:started = @()
-  function New-FakeProc([int]$id, [bool]$win) {
-    $o = [pscustomobject]@{ Id = $id; MainWindowHandle = $(if ($win) { [IntPtr]1 } else { [IntPtr]::Zero }) }
-    $o | Add-Member -MemberType ScriptMethod -Name CloseMainWindow -Value { $script:closed += $this.Id; $true }
-    $o
-  }
+  function New-FakeProc([int]$id) { [pscustomobject]@{ Id = $id } }
   function Stop-Process { $script:killed += 1 }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
   function Start-Process { param($FilePath, $ArgumentList) $script:started += , @($FilePath, @($ArgumentList)) }
   $script:CloseWaitSec = 1
 
   # an app that ignores the close request: abort, never force-kill
-  $script:procs = @((New-FakeProc 101 $true), (New-FakeProc 102 $false))
+  $script:procs = @((New-FakeProc 101), (New-FakeProc 102))
   function Get-AppProcs { $script:procs }
   $t0 = Get-Date
   $r = Close-AppGracefully
@@ -64,11 +60,11 @@ try {
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
   $script:CloseWaitSec = 30; $script:looks = 0
-  function Get-AppProcs { $script:looks++; if ($script:looks -le 3) { New-FakeProc 103 $false } }     # still there for the first two polls of the wait
+  function Get-AppProcs { $script:looks++; if ($script:looks -le 3) { New-FakeProc 103 } }     # still there for the first two polls of the wait
   $t0 = Get-Date
   Check 'no app window: Close-AppGracefully waits, then goes on once nothing is left' ((Close-AppGracefully) -eq $true -and ((Get-Date) - $t0).TotalSeconds -ge 0.9)
   $script:CloseWaitSec = 1
-  function Get-AppProcs { New-FakeProc 104 $false }
+  function Get-AppProcs { New-FakeProc 104 }
   Check 'no app window, still running: aborts after the wait, saying no window was asked' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^had no window to ask' -and ($script:CloseLeft -join ',') -eq '104') "why=$script:CloseWhy left=$($script:CloseLeft -join ',')"
   # a helper that failed and returned nothing is a refusal, never a wait
   function Send-AppEndSession([int[]]$Ids) { }
@@ -80,7 +76,7 @@ try {
   Check 'Test-AppProc: MSIX app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__abc\app\Claude.exe' }))
   Check 'Test-AppProc: the CLI is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\.local\bin\claude.exe' })))
   Check 'Test-AppProc: no path is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = $null })))
-  $script:procs = @((New-FakeProc 101 $true), (New-FakeProc 102 $false))
+  $script:procs = @((New-FakeProc 101), (New-FakeProc 102))
   function Get-AppProcs { $script:procs }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
   $script:CloseWaitSec = 1
@@ -125,7 +121,7 @@ foreach (`$a in 1, 0, 2) {
   $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String
   Check 'real messages, window answers 1: Send returns 1, WM_ENDSESSION carries 1' ($out -match 'R 1 1 1') $out
   Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out
-  Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent' ($out -match 'R 2 0 (0|none)') $out
+  Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
 
@@ -136,7 +132,7 @@ foreach (`$a in 1, 0, 2) {
   $child = @"
 . '$script_'
 `$script:CloseWaitSec = 1
-function Get-AppProcs { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o }
+function Get-AppProcs { [pscustomobject]@{ Id = 7 } }
 function Send-AppEndSession { 1 }
 function Stop-Process { Write-Host 'KILLED' }
 function Start-Process { Write-Host 'LAUNCHED' }
@@ -156,7 +152,7 @@ Invoke-SwitchRelaunch B
 
   # an app that closes: returns $true
   $script:closed = @()
-  $script:procs = @((New-FakeProc 201 $true))
+  $script:procs = @((New-FakeProc 201))
   function Get-AppProcs { $p = $script:procs; $script:procs = @(); $p }     # gone after the first look
   Check 'closing app: returns $true' ((Close-AppGracefully) -eq $true)
   Check 'not running: returns $true, nothing closed' ((Close-AppGracefully) -eq $true -and $script:closed.Count -eq 1)
@@ -167,7 +163,7 @@ Invoke-SwitchRelaunch B
     $child = @"
 . '$script_'
 `$script:n = 0
-function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o } }
+function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { [pscustomobject]@{ Id = 7 } } }
 function Send-AppEndSession { 1 }
 function Start-Process { param(`$FilePath) Write-Host "LAUNCHED `$FilePath" }
 function Find-AppLauncher { @{ file = 'fake-claude.exe'; args = @() } }
@@ -182,7 +178,7 @@ Invoke-SwitchRelaunch B
   $child = @"
 . '$script_'
 `$script:n = 0
-function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o } }
+function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { [pscustomobject]@{ Id = 7 } } }
 function Send-AppEndSession { 1 }
 function Start-Process { param(`$FilePath) Write-Host "LAUNCHED `$FilePath" }
 function Find-AppLauncher { `$null }
@@ -196,7 +192,7 @@ Invoke-SwitchRelaunch B
   $child = @"
 . '$script_'
 `$script:n = 0
-function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o } }
+function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { [pscustomobject]@{ Id = 7 } } }
 function Send-AppEndSession { 1 }
 function Find-AppLauncher { `$null }
 function Invoke-Switch { Write-Host 'REFUSED: seat B'; exit 1 }
