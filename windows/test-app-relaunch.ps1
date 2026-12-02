@@ -3,7 +3,9 @@ test-app-relaunch.ps1 — mocked tests for claude-app-rotator.ps1 --switch <labe
 
 Nothing real is closed, switched or launched: the profile folders are a temp dir, the process list is
 injected (Get-AppProcs is shadowed), Stop-Process and Start-Process are shadowed to record calls, and
-the arg-parse cases run in a child pwsh that exits before any action.
+the arg-parse cases run in a child pwsh that exits before any action. The one exception is the real
+window-message section (Windows only, skipped elsewhere): it starts its own hidden pwsh test windows,
+sends them the quit messages, and stops any that are left by their own PID.
 
   pwsh -NoProfile -File windows/test-app-relaunch.ps1
 #>
@@ -84,6 +86,7 @@ try {
   $script:CloseWaitSec = 1
 
   # the real window messages, against a hidden test window that answers the quit query with 1 or 0, or (2) only after 8 s
+  if ($IsWindows) {   # (the body below is not re-indented: it holds here-strings)
   $qf = Join-Path $root 'qform.ps1'
   @'
 param([int]$Answer, [string]$Log)
@@ -124,6 +127,7 @@ foreach (`$a in 1, 0, 2) {
   Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent' ($out -match 'R 2 0 (0|none)') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
+  } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
 
   # the whole --relaunch path with a stuck app, in a child pwsh: ABORTED, exit 1, nothing switched, nothing launched
   $seat = Join-Path $root '.claude-app-seats\B'
