@@ -171,8 +171,8 @@ foreach ($a in 1, 0, 2, 4) {
     $c = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$env:RELAUNCH_TEST_QF`"", $a, "`"$log`"" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
     $t = Get-Date; while (-not (Test-Path "$log.ready") -and -not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 120) { Start-Sleep 1 }
     if (-not (Test-Path "$log.ready")) { "R $a fixture-not-ready exited=$($c.HasExited)"; continue }     # a window that never came up is not a message failure
-    if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }
-    if ($a -eq 0) { "R count $([RotatorEndSession]::Windows([int[]]@($c.Id)) -ge 1)" }     # the window count sees the test window     # the PID re-check: a pwsh test window is not the app, so nothing is sent
+    if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
+    if ($a -eq 0) { "R count $([RotatorEndSession]::Windows([int[]]@($c.Id)) -ge 1)" }     # the window count sees the test window
     # (1) goes through Send-AppEndSession, with the fixture standing in for the app, so the pin and exe check are on the path that consents
     $sent = if ($a -eq 1) { function Test-AppProc($p) { $p.Id -eq $c.Id }; Send-AppEndSession @($c.Id) } else { [RotatorEndSession]::Send(@($c.Id)) }
     if ($a -eq 4) {     # (4) does not exit on the cancel: wait until the asked window records it (an Idle window can be slow), then a grace second for any other
@@ -231,6 +231,9 @@ Invoke-SwitchRelaunch B
   # the process whose window was asked is still there, its windows already closed (a main process still exiting): not reopened
   $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 7 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
   Check 'the asked process still exiting with no window: aborts with exit 1, not reopened' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $out -match 'still ran 1 s after it was asked to quit') "rc=$LASTEXITCODE out=$out"
+  # the asked process is gone but what is left owns a window (a second instance, not a helper): not reopened
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 1 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
+  Check 'the asked process gone, but what is left owns a window: aborts with exit 1, not reopened' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $out -match 'still ran 1 s after it was asked to quit') "rc=$LASTEXITCODE out=$out"
   # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
   # quit (--relaunch) and before anything is switched (plain switch). Seat B passing the gate shows the stand-in Assert-Closed is reached.
   $poison = Join-Path $root '.claude-app-seats\P'
