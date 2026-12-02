@@ -183,6 +183,21 @@ try {
   $script:CloseWaitSec = 7
   Check 'a missed quit delivered on a later look: the stop line does not say a window missed it' ((Close-AppGracefully) -eq $false -and $script:sends -ge 2 -and $script:CloseWhy -match 'after it was asked to quit') "sends=$script:sends why=$script:CloseWhy"
   Set-Item function:Get-MissedAppIds $realMissed
+  # an instance started after the looks ended is the only one left: the line says it was never asked, with the tray steps
+  $script:askedIds = @(136); $script:looks = 0
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  function Get-AppProcs { $script:looks++; if ($script:looks -le 2) { New-FakeProc 136 } else { New-FakeProc 137 } }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'only a late instance left: the line says it was started too late to be asked, with the tray steps' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'too late to be asked' -and $script:CloseSteps -match 'tray icon' -and -not $script:CloseAppGone) "why=$script:CloseWhy"; Keep-AbortLine
+  $script:CloseAskSec = 60
+  # one window takes the quit and another of the same process misses it: the miss is kept, and the line says so
+  $script:askedIds = @(138)
+  $realMissed = ${function:Get-MissedAppIds}; function Get-MissedAppIds { 138 }
+  function Send-AppEndSession([int[]]$Ids) { 2 }
+  function Get-AppProcs { New-FakeProc 138 }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'a process with one window told and one missed: the miss is kept' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'one window missed the quit') "why=$script:CloseWhy"
+  Set-Item function:Get-MissedAppIds $realMissed; $script:CloseAskSec = 60
   # a PID Windows reuses for a new instance during the wait is a new process: it is asked
   $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }
@@ -199,10 +214,16 @@ try {
   $script:cl = '"C:\A\claude.exe" claude://open?x=--type=y'; $url = Test-AppHelpers @(1)
   $script:cl = 'throw'; $err = Test-AppHelpers @(1)
   $script:cl = '"C:\A\claude.exe" --user-data-dir="C:\P\Work --type=qa"'; $quoted = Test-AppHelpers @(1)     # a --type= inside a quoted path
+  $script:cl = '"C:\A\claude.exe" "note\" --type=example"'; $escq = Test-AppHelpers @(1)     # inside a quoted argument after an escaped quote
   $script:cl = 'gone'; $gone = Test-AppHelpers @(1)     # exited since it was listed: nothing confirmed
   Remove-Item function:Get-CimInstance     # only this stand-in: the cmdlet is back
   Check 'Test-AppHelpers: a process that exited meanwhile is not confirmed as a helper' (-not $gone)
-  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not $quoted -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err quoted=$quoted"
+  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not $quoted -and -not $escq -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err quoted=$quoted escq=$escq"
+  # command lines split as Windows splits them
+  $sp = { param($l) (Split-CommandLine $l) -join '|' }
+  Check 'Split-CommandLine: quotes, escaped quotes and backslashes as Windows reads them' (
+    (& $sp 'a "b c" d') -eq 'a|b c|d' -and (& $sp '"note\" --type=example"') -eq 'note" --type=example' -and
+    (& $sp 'x\\"y z"') -eq 'x\y z' -and (& $sp 'C:\a\b "C:\p q\"') -eq 'C:\a\b|C:\p q"' -and (& $sp '  ') -eq '' -and (& $sp '""') -eq '') "got: $(& $sp '"note\" --type=example"') / $(& $sp 'x\\"y z"')"
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name
@@ -249,7 +270,7 @@ try {
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  Check 'abort lines: one kept per abort case, and the four reopen lines' ($script:abortLines.Count -eq 13) "kept=$($script:abortLines.Count)"
+  Check 'abort lines: one kept per abort case, and the four reopen lines' ($script:abortLines.Count -eq 14) "kept=$($script:abortLines.Count)"
   foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
