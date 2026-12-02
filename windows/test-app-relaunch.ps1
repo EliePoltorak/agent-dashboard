@@ -171,7 +171,8 @@ foreach ($a in 1, 0, 2, 4) {
     $c = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$env:RELAUNCH_TEST_QF`"", $a, "`"$log`"" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
     $t = Get-Date; while (-not (Test-Path "$log.ready") -and -not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 120) { Start-Sleep 1 }
     if (-not (Test-Path "$log.ready")) { "R $a fixture-not-ready exited=$($c.HasExited)"; continue }     # a window that never came up is not a message failure
-    if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
+    if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }
+    if ($a -eq 0) { "R count $([RotatorEndSession]::Windows([int[]]@($c.Id)) -ge 1)" }     # the window count sees the test window     # the PID re-check: a pwsh test window is not the app, so nothing is sent
     # (1) goes through Send-AppEndSession, with the fixture standing in for the app, so the pin and exe check are on the path that consents
     $sent = if ($a -eq 1) { function Test-AppProc($p) { $p.Id -eq $c.Id }; Send-AppEndSession @($c.Id) } else { [RotatorEndSession]::Send(@($c.Id)) }
     if ($a -eq 4) {     # (4) does not exit on the cancel: wait until the asked window records it (an Idle window can be slow), then a grace second for any other
@@ -181,6 +182,7 @@ foreach ($a in 1, 0, 2, 4) {
     else { $t = Get-Date; while (-not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep 1 } }
     $wp = if (Test-Path $log) { (Get-Content $log -Raw).Trim() } else { 'none' }
     if ($a -eq 4) { $wp = "$(@(Get-ChildItem "$log.m*").Count) $((Get-ChildItem "$log.m*" | ForEach-Object { (Get-Content $_.FullName -Raw).Trim() }) -join '|')" }
+    if ($a -eq 0) { "R asked $([RotatorEndSession]::Asked -contains $c.Id)" }     # the window owner is recorded as asked
     "R $a $sent $wp"
   } finally { if ($c -and -not $c.HasExited) { Stop-Process -Id $c.Id } }     # only the PID this test started, even when interrupted
 }
@@ -194,6 +196,7 @@ foreach ($a in 1, 0, 2, 4) {
   Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
+  Check 'real messages: the window count sees the test window, and its PID is recorded as asked' ($out -match 'R count True' -and $out -match 'R asked True') $out
   Check 'real messages, two refusing windows: only the first is asked, and only it gets the cancel' ($out -match 'R 4 0 1 11 16') $out
   Check 'real messages: the PID re-check sends nothing to a process that is not the app' ($out -match 'R recheck -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
@@ -223,8 +226,11 @@ Invoke-SwitchRelaunch B
   Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
   Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
   # the app quit but a windowless helper of it (its crash reporter) outlived the wait: nothing switched, the app reopened on its old login
-  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
   Check 'only a helper left: aborts with exit 1, nothing switched, the app reopened on its old login' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED' -and $out -cmatch 'LAUNCHED' -and $out -match 'a helper of it still ran 1 s' -and $out -match 'Reopened it on the old login') "rc=$LASTEXITCODE out=$out"
+  # the process whose window was asked is still there, its windows already closed (a main process still exiting): not reopened
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 7 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
+  Check 'the asked process still exiting with no window: aborts with exit 1, not reopened' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $out -match 'still ran 1 s after it was asked to quit') "rc=$LASTEXITCODE out=$out"
   # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
   # quit (--relaunch) and before anything is switched (plain switch). Seat B passing the gate shows the stand-in Assert-Closed is reached.
   $poison = Join-Path $root '.claude-app-seats\P'
@@ -257,6 +263,9 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
                      @('Invoke-SwitchRelaunch', 'W``x', 1, '''W``x'' is not a seat name'),
                      @('Invoke-SwitchRelaunch', 'NUL', 1, "'NUL' is not a seat name"),
                      @('Invoke-SwitchRelaunch', 'con.txt', 1, "'con.txt' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'CONIN$', 1, "'CONIN$' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', "COM$([char]0xB9)", 1, "'COM$([char]0xB9)' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'nul .txt', 1, "'nul .txt' is not a seat name"),
                      @('Invoke-SwitchRelaunch', "$([char]0xAD)P", 1, "No captured profile"),     # a soft hyphen: an ordinal match, so not seat P
                      @('Invoke-Switch', 'B', 9, 'PASSEDGATE'),
                      @('Invoke-Switch', 'b', 9, 'PASSEDGATE'))) {     # a seat name in another case still finds its folder

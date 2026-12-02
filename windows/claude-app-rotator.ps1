@@ -117,7 +117,7 @@ function Resolve-Label([string]$l) {
   # rotate then can't find, breaking the cycle. Resolve once at every entry point.
   if (-not $l) { return $l }
   $hit = Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue |     # hidden seat folders too
-    Where-Object { $_.Name -notmatch '^\.' -and [string]::Equals($_.Name, $l, [StringComparison]::OrdinalIgnoreCase) }     # ordinal: a culture match ignores a soft hyphen | Select-Object -First 1
+    Where-Object { $_.Name -notmatch '^\.' -and [string]::Equals($_.Name, $l, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1     # ordinal: a culture match ignores a soft hyphen
   if ($hit) { $hit.Name } else { $l }
 }
 function Assert-Closed {
@@ -168,15 +168,18 @@ public static class RotatorEndSession {
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
   // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is, no more than reading the exe path needs: an open handle holds the PID
   public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
-  // how many top-level windows those PIDs own; nothing is sent
+  // the PIDs whose windows the last Send queried (the app's window owners at the time it was asked)
+  public static int[] Asked = new int[0];
+  // how many top-level windows those PIDs own; nothing is sent. A failed enumeration throws (as in Send), so it is never read as none
   public static int Windows(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i); int n = 0;
-    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) n++; return true; }, IntPtr.Zero);
+    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) n++; return true; }, IntPtr.Zero))
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
     return n;
   }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
-    var hs = new List<IntPtr>(); var owner = new List<uint>();
+    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0];
     // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
     if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
@@ -196,6 +199,7 @@ public static class RotatorEndSession {
     // whether the app then exits is what the caller's process wait checks.
     // Each handle is re-checked against the process it was listed under, so a handle Windows reused for another window gets nothing.
     // A message Windows will not take (a full message queue) for a window that is still the app's is counted, not ignored.
+    var who = new HashSet<int>(); for (int i = 0; i < asked; i++) who.Add((int)owner[i]); Asked = new List<int>(who).ToArray();
     int lost = 0;
     for (int i = 0; i < asked; i++) {
       if (!Mine(hs[i], owner[i])) continue;
@@ -221,6 +225,10 @@ public static class RotatorEndSession {
 function Get-AppWindowCount([int[]]$Ids) {
   # top-level windows those PIDs own (the helper is loaded by Send-AppEndSession, which always ran first); unknown counts as some
   try { [RotatorEndSession]::Windows($Ids) } catch { 1 }
+}
+function Get-AskedAppIds {
+  # the PIDs whose windows the last Send-AppEndSession asked; empty when unknown
+  try { @([RotatorEndSession]::Asked) } catch { @() }
 }
 function Test-InsideApp([int[]]$AppIds) {
   # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:
@@ -271,6 +279,7 @@ function Close-AppGracefully {
     else { $script:CloseWhy = 'refused to quit, or did not answer' }
   }
   if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
+  $asked = if ($sent -eq 1 -or $sent -eq 2) { @(Get-AskedAppIds) } else { @() }
   # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
   if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) {
     # the cause is on the lines above, which the dashboard drops (it keeps only this last line): say the app was never asked, and where the cause is
@@ -281,15 +290,17 @@ function Close-AppGracefully {
     Start-Sleep -Milliseconds 500
     if ($sent -eq -1 -and (Get-Date) -ge $again) {     # no window yet (an app still starting): look again every 5 s, and ask once one appears
       $again = (Get-Date).AddSeconds(5)
-      $r = try { Send-AppEndSession @(@(Get-AppProcs).Id) } catch { -1 }
-      if ($r -in 0, 1, 2, 3) { $sent = $r }
+      $r = try { Send-AppEndSession @(@(Get-AppProcs).Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; -1 }
+      if ($r -in 0, 1, 2, 3) { $sent = $r; if ($r -eq 1 -or $r -eq 2) { $asked = @(Get-AskedAppIds) } }
       if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
     }
   }
   $left = @(Get-AppProcs)
   if ($left.Count) {
-    # the app agreed, and what is left has no window (often its crash reporter): the app itself is gone, the caller reopens it
-    $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and (Get-AppWindowCount @($left.Id)) -eq 0
+    # the app agreed, none of the processes whose windows were asked is left, and what is left has no window (often its crash
+    # reporter): the app itself is gone, the caller reopens it. A main process still exiting after its windows closed is one it asked: no reopen
+    $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and $asked.Count -gt 0 -and -not @($left.Id | Where-Object { $asked -contains $_ }).Count -and
+                           (Get-AppWindowCount @($left.Id)) -eq 0
     $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
@@ -364,8 +375,8 @@ function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH
 function Test-SeatName([string]$l) {
   # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
   # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
-  # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, COM1...). Checked before --capture writes, before a switch, and for --rotate's candidates.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)')
+  # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, 'nul .txt', COM1, COM¹, CONIN$...). Checked before --capture writes, before a switch, and for --rotate's candidates.
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\.|$)')
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
