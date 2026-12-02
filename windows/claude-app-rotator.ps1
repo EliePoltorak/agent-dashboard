@@ -422,6 +422,7 @@ function Close-AppGracefully {
     # (a new instance) is no helper of the app that quit: no reopen, and the stop line names what is there now
     $after = @(Get-AppProcs)
     if (-not $after.Count) { $script:CloseAppGone = $false; return $true }
+    if (& $awayIn $after) { $script:CloseAppGone = $false; return $false }     # one started meanwhile in another Windows session: its own stop line
     if (@($after | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) { $script:CloseAppGone = $false }
     $left = $after; $leftKeys = @($left | ForEach-Object { & $key $_ })
     # a survivor Windows would not deliver the quit to, and that no later ask reached: it was never told, so it is not still closing
