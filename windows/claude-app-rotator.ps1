@@ -163,6 +163,10 @@ public static class RotatorEndSession {
   [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
   [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is and the same that reading the exe path needs: an open handle holds the PID
+  public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
     var hs = new List<IntPtr>(); var owner = new List<uint>();
@@ -192,13 +196,14 @@ public static class RotatorEndSession {
 '@
   }
   # Get-AppProcs can take minutes on a loaded machine: drop any PID that has since become something other than the app.
-  # Each process's handle is opened before its exe is checked and stays open until the messages are out, so Windows cannot give its
-  # PID to another program meanwhile. A process whose handle cannot be opened is not asked; the caller's wait then ends the run unswitched.
-  $all = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue })
+  # Each PID is pinned (an open handle) before its exe is checked and stays pinned until the messages are out, so Windows cannot give it
+  # to another program meanwhile. A process that cannot be pinned is not asked; the caller's wait then ends the run unswitched.
+  $pins = [System.Collections.Generic.List[IntPtr]]::new()
   try {
-    $keep = @($all | Where-Object { try { $null = $_.get_Handle(); Test-AppProc $_ } catch { $false } })
-    [RotatorEndSession]::Send([int[]]@($keep | ForEach-Object Id))
-  } finally { $all | ForEach-Object { $_.Dispose() } }
+    $keep = @(foreach ($p in @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue })) {
+      $h = [RotatorEndSession]::Pin($p.Id); if ($h -ne [IntPtr]::Zero) { $pins.Add($h); if (Test-AppProc $p) { $p.Id } } })
+    [RotatorEndSession]::Send([int[]]$keep)
+  } finally { foreach ($h in $pins) { [void][RotatorEndSession]::CloseHandle($h) } }
 }
 function Test-InsideApp([int[]]$AppIds) {
   # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:

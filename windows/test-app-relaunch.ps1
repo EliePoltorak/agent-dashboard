@@ -153,7 +153,8 @@ foreach ($a in 1, 0, 2, 4) {
     $t = Get-Date; while (-not (Test-Path "$log.ready") -and -not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 120) { Start-Sleep 1 }
     if (-not (Test-Path "$log.ready")) { "R $a fixture-not-ready exited=$($c.HasExited)"; continue }     # a window that never came up is not a message failure
     if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
-    $sent = [RotatorEndSession]::Send(@($c.Id))
+    # (1) goes through Send-AppEndSession, with the fixture standing in for the app, so the pin and exe check are on the path that consents
+    $sent = if ($a -eq 1) { function Test-AppProc($p) { $p.Id -eq $c.Id }; Send-AppEndSession @($c.Id) } else { [RotatorEndSession]::Send(@($c.Id)) }
     if ($a -eq 4) {     # (4) does not exit on the cancel: wait until the asked window records it (an Idle window can be slow), then a grace second for any other
       $t = Get-Date; while (-not (Get-ChildItem "$log.m*" | Where-Object { (Get-Content $_.FullName -Raw) -match '16' }) -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep -Milliseconds 250 }
       Start-Sleep 1
@@ -164,7 +165,7 @@ foreach ($a in 1, 0, 2, 4) {
     "R $a $sent $wp"
   } finally { if ($c -and -not $c.HasExited) { Stop-Process -Id $c.Id } }     # only the PID this test started, even when interrupted
 }
-"R nowin $([RotatorEndSession]::Send(@(3)))"
+"R nowin $([RotatorEndSession]::Send([int[]]@()))"     # no PID: no window to ask
 '@
   $env:RELAUNCH_TEST_SCRIPT = $script_; $env:RELAUNCH_TEST_ROOT = $root; $env:RELAUNCH_TEST_QF = $qf
   try { $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String }
