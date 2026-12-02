@@ -117,7 +117,7 @@ function Resolve-Label([string]$l) {
   # rotate then can't find, breaking the cycle. Resolve once at every entry point.
   if (-not $l) { return $l }
   $hit = Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue |     # hidden seat folders too
-    Where-Object { $_.Name -notmatch '^\.' -and $_.Name -ieq $l } | Select-Object -First 1
+    Where-Object { $_.Name -notmatch '^\.' -and [string]::Equals($_.Name, $l, [StringComparison]::OrdinalIgnoreCase) }     # ordinal: a culture match ignores a soft hyphen | Select-Object -First 1
   if ($hit) { $hit.Name } else { $l }
 }
 function Assert-Closed {
@@ -168,6 +168,12 @@ public static class RotatorEndSession {
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
   // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is, no more than reading the exe path needs: an open handle holds the PID
   public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
+  // how many top-level windows those PIDs own; nothing is sent
+  public static int Windows(int[] ids) {
+    var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i); int n = 0;
+    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) n++; return true; }, IntPtr.Zero);
+    return n;
+  }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
     var hs = new List<IntPtr>(); var owner = new List<uint>();
@@ -212,6 +218,10 @@ public static class RotatorEndSession {
     [RotatorEndSession]::Send([int[]]$keep)
   } finally { foreach ($h in $pins) { [void][RotatorEndSession]::CloseHandle($h) } }
 }
+function Get-AppWindowCount([int[]]$Ids) {
+  # top-level windows those PIDs own (the helper is loaded by Send-AppEndSession, which always ran first); unknown counts as some
+  try { [RotatorEndSession]::Windows($Ids) } catch { 1 }
+}
 function Test-InsideApp([int[]]$AppIds) {
   # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:
   # the app's quit could then end this run before it switched or reopened anything. Only process parentage is seen. pwsh's
@@ -240,7 +250,7 @@ function Close-AppGracefully {
   # the login storage this script is about to move aside. Returns $true once no app process is left.
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
-  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
+  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseAppGone = $false; $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
   # an app process in another Windows session (another sign-in to this account) has no window this run can reach: asking only the
   # local one would close it and then wait 150 s for the other. Stop before asking anything.
   $here = try { (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch { $null }
@@ -256,19 +266,30 @@ function Close-AppGracefully {
   # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. 0 and 3 (a refusal) and
   # anything else (nothing at all because the helper failed) stop at once; 1, 2 and -1 wait.
   $sent = try { Send-AppEndSession @($p.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
-  if ($sent -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
-  if ($sent -eq 3) {
-    $script:CloseWhy = 'refused to quit or did not answer; one window missed the cancel'; $script:CloseSteps = 'If it acts oddly, quit it from its tray icon; then run this again.'; return $false
+  $refused = {     # 0 or 3: stop at once
+    if ($sent -eq 3) { $script:CloseWhy = 'refused to quit or did not answer; one window missed the cancel'; $script:CloseSteps = 'If it acts oddly, quit it from its tray icon; then run this again.' }
+    else { $script:CloseWhy = 'refused to quit, or did not answer' }
   }
+  if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
   # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
   if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) {
     # the cause is on the lines above, which the dashboard drops (it keeps only this last line): say the app was never asked, and where the cause is
     $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'; return $false
   }
-  $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
-  while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
+  $deadline = (Get-Date).AddSeconds($script:CloseWaitSec); $again = (Get-Date).AddSeconds(5)
+  while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) {
+    Start-Sleep -Milliseconds 500
+    if ($sent -eq -1 -and (Get-Date) -ge $again) {     # no window yet (an app still starting): look again every 5 s, and ask once one appears
+      $again = (Get-Date).AddSeconds(5)
+      $r = try { Send-AppEndSession @(@(Get-AppProcs).Id) } catch { -1 }
+      if ($r -in 0, 1, 2, 3) { $sent = $r }
+      if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
+    }
+  }
   $left = @(Get-AppProcs)
   if ($left.Count) {
+    # the app agreed, and what is left has no window (often its crash reporter): the app itself is gone, the caller reopens it
+    $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and (Get-AppWindowCount @($left.Id)) -eq 0
     $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
@@ -313,6 +334,10 @@ function Invoke-SwitchRelaunch([string]$label) {
   if (-not (Test-SwitchTarget $label)) { exit 1 }
   $wasRunning = @(Get-AppProcs).Count -gt 0
   if (-not (Close-AppGracefully)) {
+    # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait
+    if ($script:CloseAppGone -and (Start-ClaudeApp)) {
+      $script:CloseWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseSteps = 'Reopened it on the old login; run this again in a minute.'
+    }
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
     $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
     Write-Host (Format-AbortLine $script:CloseWhy $script:CloseSteps $pids) -ForegroundColor Red
@@ -339,8 +364,8 @@ function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH
 function Test-SeatName([string]$l) {
   # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
   # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
-  # No backtick either: PowerShell reads `` in a path as an escape. Checked before --capture writes, before a switch, and for --rotate's candidates.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$')
+  # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, COM1...). Checked before --capture writes, before a switch, and for --rotate's candidates.
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)')
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
@@ -360,7 +385,7 @@ function Test-SwitchTarget([string]$label) {
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
   # only an existing folder directly under the seat root (hidden ones too), matched exactly (Resolve-Label returns the input unchanged when nothing matches)
-  if (-not @(Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ceq $label }).Count) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
+  if (-not @(Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { [string]::Equals($_.Name, $label, [StringComparison]::Ordinal) }).Count) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
   # Integrity gate: never apply a seat whose snapshot holds a different account than the
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.

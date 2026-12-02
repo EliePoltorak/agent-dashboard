@@ -72,6 +72,15 @@ try {
   $script:CloseWaitSec = 1
   Check 'quit not delivered to one window: waits, then says so' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'one window missed the quit') "why=$script:CloseWhy"; Keep-AbortLine
   $script:CloseWaitSec = 30
+  # an app with no window yet (still starting): asked again once a window appears, then goes on when it quits
+  $script:asks = 0; $script:gone = $false
+  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { $script:gone = $true; 1 } else { -1 } }
+  function Get-AppProcs { if (-not $script:gone) { New-FakeProc 105 } }
+  $script:CloseWaitSec = 30
+  Check 'no window yet: asks again within the wait, and goes on once the app quits' ((Close-AppGracefully) -eq $true -and $script:asks -eq 2) "asks=$script:asks"
+  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { 0 } else { -1 } }
+  $script:asks = 0; $script:gone = $false
+  Check 'no window yet, then a refusal: stops at once' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^refused to quit') "why=$script:CloseWhy"
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
   $script:CloseWaitSec = 30; $script:looks = 0
@@ -148,7 +157,8 @@ public class QForm : Form {
 "@
 if ($Answer -eq 4) { $forms = foreach ($n in 1, 2) { $g = [QForm]::new(); $g.Answer = 0; $g.Log = $Log; $g.Mark = "$Log.m$n"; $null = $g.Handle; $g } }     # both kept alive
 else { $f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handle }
-Set-Content "$Log.ready" 1
+# ready only once the message loop runs (Idle fires from inside it), so the driver's 5 s query never starts before the window can answer
+[System.Windows.Forms.Application]::add_Idle({ if (-not (Test-Path "$Log.ready")) { Set-Content "$Log.ready" 1 } }.GetNewClosure())
 [System.Windows.Forms.Application]::Run()
 '@ | Set-Content $qf
   # the paths reach the child as data (environment), never inside its source: a temp path can hold a quote
@@ -212,6 +222,9 @@ Invoke-SwitchRelaunch B
   $long = "$abort" -replace 'still ran 1 s', "still ran $realWait s"
   Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
   Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
+  # the app quit but a windowless helper of it (its crash reporter) outlived the wait: nothing switched, the app reopened on its old login
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
+  Check 'only a helper left: aborts with exit 1, nothing switched, the app reopened on its old login' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED' -and $out -cmatch 'LAUNCHED' -and $out -match 'a helper of it still ran 1 s' -and $out -match 'Reopened it on the old login') "rc=$LASTEXITCODE out=$out"
   # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
   # quit (--relaunch) and before anything is switched (plain switch). Seat B passing the gate shows the stand-in Assert-Closed is reached.
   $poison = Join-Path $root '.claude-app-seats\P'
@@ -242,6 +255,9 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
                      @('Invoke-SwitchRelaunch', 'B.', 1, "'B.' is not a seat name"),
                      @('Invoke-SwitchRelaunch', 'B ', 1, "'B ' is not a seat name"),
                      @('Invoke-SwitchRelaunch', 'W``x', 1, '''W``x'' is not a seat name'),
+                     @('Invoke-SwitchRelaunch', 'NUL', 1, "'NUL' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'con.txt', 1, "'con.txt' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', "$([char]0xAD)P", 1, "No captured profile"),     # a soft hyphen: an ordinal match, so not seat P
                      @('Invoke-Switch', 'B', 9, 'PASSEDGATE'),
                      @('Invoke-Switch', 'b', 9, 'PASSEDGATE'))) {     # a seat name in another case still finds its folder
       $env:RELAUNCH_TEST_CMD = $g[0]; $env:RELAUNCH_TEST_SEAT = $g[1]
