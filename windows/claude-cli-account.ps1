@@ -36,13 +36,20 @@ USAGE
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Args)
 
 $ErrorActionPreference = 'Continue'
-$Root      = "$env:USERPROFILE\.claude-cli-accounts"
+# LINUX-PORT: map the Windows profile env vars so every path below resolves unchanged on the box.
+if ($IsLinux) { if (-not $env:USERPROFILE) { $env:USERPROFILE = $HOME }; if (-not $env:APPDATA) { $env:APPDATA = Join-Path $HOME '.config' } }
+$Root      = Join-Path $env:USERPROFILE '.claude-cli-accounts'
 $Active    = Join-Path $Root '.active'
 $EnvName   = 'CLAUDE_CODE_OAUTH_TOKEN'
 
 # ---------- helpers ----------
 function ShortHash { param([string]$s); if (-not $s) { return '(none)' }
   $h=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($s)); (([BitConverter]::ToString($h)) -replace '-','').Substring(0,12).ToLower() }
+# Live CLI seats are the non-hidden top-level profiles that hold a token. A leading '.' or '_'
+# keeps a directory out of the set — `.inactive` is where old identities are stored, and it is
+# not a candidate list. No letter is reserved: A is a normal seat when it has a token here.
+# The only automatic identity exclusion is the desktop app's current account (Get-AppSeatLabel),
+# applied when a target is chosen, plus a seat in a subscription-disabled cooldown.
 function Get-Candidates { @(Get-ChildItem $Root -Directory -ErrorAction SilentlyContinue |
   Where-Object { $_.Name -notmatch '^[_.]' -and (Test-Path (Join-Path $_.FullName 'token.txt')) } | ForEach-Object { $_.Name } | Sort-Object) }
 function Resolve-Label { param([string]$l); if (-not $l) { return $null }
@@ -53,13 +60,129 @@ function Profile-TokenFile { param([string]$l); Join-Path (Join-Path $Root $l) '
 function Profile-TokenHash { param([string]$l); $f = Profile-TokenFile $l; if (Test-Path $f) { ShortHash (Get-Content $f -Raw).Trim() } else { '(none)' } }
 function Get-ActiveLabel { if (Test-Path $Active) { (Get-Content $Active -Raw).Trim() } else { $null } }
 
+# A subscription-disabled 403 is an explicit access refusal. It is not a quota 429 and not a
+# network failure. The phrases are the API's own (oauth_org_not_allowed / the Claude Code text).
+# Anything else — timeout, 5xx, a different 403 — stays "unknown" and must not mark seats disabled.
+$AccessCooldownSec = 1800
+$script:UnknownProbeMemo = @{}
+function ConvertTo-SanitizedNote([string]$Text) {
+  if (-not $Text) { return '' }
+  $t = $Text -replace 'sk-ant-[A-Za-z0-9_\-]+', '[redacted]'
+  $t = $t -replace '(?i)Bearer\s+\S+', 'Bearer [redacted]'
+  $t = ($t -replace '\s+', ' ').Trim()
+  if ($t.Length -gt 180) { $t = $t.Substring(0, 180) }
+  return $t
+}
+function Test-SubscriptionDisabled {
+  param([int]$Status, [string]$Body)
+  if ($Status -ne 403 -or -not $Body) { return $false }
+  return ($Body -match 'oauth_org_not_allowed' -or
+          $Body -match 'disabled Claude subscription access' -or
+          $Body -match 'OAuth authentication is currently not allowed')
+}
+function Get-AccessCode([string]$Body) {
+  if ($Body -match 'oauth_org_not_allowed') { return 'oauth_org_not_allowed' }
+  return 'subscription_disabled'
+}
+function Get-ErrorMessage([string]$Body) {
+  if (-not $Body) { return '' }
+  try {
+    $j = $Body | ConvertFrom-Json
+    $m = $j.error.message
+    if (-not $m) { $m = $j.message }
+    if ($m) { return ConvertTo-SanitizedNote ([string]$m) }
+  } catch {}
+  return ConvertTo-SanitizedNote $Body
+}
+function Get-AccessMarkerPath([string]$Label) { Join-Path (Join-Path $Root $Label) 'access-disabled.json' }
+# A token's fingerprint: the first 16 hex characters of SHA-256 over its UTF-8 bytes (claude-rotate-proxy.py / rotator_access.token_fingerprint
+# computes the same). The refusal marker's `tok` field. Never the token, never a prefix of it.
+function Get-TokenFingerprint([string]$Tok) {
+  if (-not $Tok) { return '' }
+  $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($Tok))
+  return ((($h | ForEach-Object { $_.ToString('x2') }) -join '').Substring(0, 16))
+}
+# The refusal marker, or $null when absent, expired, or belonging to a replaced credential: a marker carrying `tok` (the refused token's
+# fingerprint) is ignored once the seat's token.txt holds a different token. A marker without `tok` (older code), or an unreadable or
+# empty token.txt, keeps the plain cooldown rule.
+function Read-AccessDisabled([string]$Label) {
+  if (-not $Label) { return $null }
+  $f = Get-AccessMarkerPath $Label
+  if (-not (Test-Path -LiteralPath $f)) { return $null }
+  try {
+    $j = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json
+    $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ([int64]$j.until -le $now) { return $null }
+    if ([string]$j.tok) {
+      $cur = ''
+      try { $cur = (Get-Content -LiteralPath (Profile-TokenFile $Label) -Raw -ErrorAction Stop).Trim() } catch {}
+      if ($cur -and ([string]$j.tok) -ne (Get-TokenFingerprint $cur)) { return $null }
+    }
+    return $j
+  } catch { return $null }
+}
+function Write-AccessDisabled {
+  # -TokFp = fingerprint of the token that was actually sent and refused (Get-TokenFingerprint), never a re-read of token.txt, which a
+  # --replace may already have changed. Without it the marker carries no `tok` and is honoured until it expires, as before.
+  param([string]$Label, [int]$Http = 403, [string]$Code = 'oauth_org_not_allowed', [string]$TokFp = '')
+  if (-not $Label) { return }
+  # Marker only. Never creates, rewrites, or deletes token.txt.
+  $dir = Join-Path $Root $Label
+  if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+  $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $obj = [ordered]@{ ts = $now; until = ($now + $AccessCooldownSec); http = $Http; code = $Code; kind = 'subscription_disabled' }
+  if ($TokFp) { $obj['tok'] = $TokFp }
+  $path = Get-AccessMarkerPath $Label
+  $tmp = "$path.tmp-$PID"
+  try {
+    ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8 -NoNewline
+    [IO.File]::Move($tmp, $path, $true)
+  } catch {}
+}
+function Clear-AccessDisabled([string]$Label) {
+  $f = Get-AccessMarkerPath $Label
+  if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue }
+}
+function New-AccessDisabledResult {
+  param([string]$Label, [string]$Code = 'oauth_org_not_allowed', [string]$Message = '', [string]$TokFp = '')
+  $note = "subscription disabled (403 ${Code})"
+  if ($Message) { $note += ": $Message" }
+  [pscustomobject]@{ label=$Label; ok=$false; access='disabled'; http=403; code=$Code; note=(ConvertTo-SanitizedNote $note); tokfp=$TokFp }
+}
+function New-ProbeUnknownResult {
+  # -Network marks a transport failure (timeout, DNS, reset): the one kind the access-refusal fallback may step onto.
+  # An HTTP error status (a dead token's 401, a 5xx), a missing token or an unreadable catalog is not.
+  param([string]$Label, [string]$Note, [switch]$Network)
+  [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=[bool]$Network; note=(ConvertTo-SanitizedNote $Note) }
+}
+function Write-SeatHealth {
+  param([bool]$Ok, [string]$Active, [string]$Reason)
+  $p = Join-Path $Root '.seat-health.json'
+  $obj = [ordered]@{ ok = $Ok; active = $Active; reason = $Reason; ts = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+  $tmp = "$p.tmp-$PID"
+  try {
+    ($obj | ConvertTo-Json -Compress) | Set-Content -LiteralPath $tmp -Encoding UTF8 -NoNewline
+    [IO.File]::Move($tmp, $p, $true)
+  } catch {}
+}
+
+# A secret's temp file is created owner-only (0600 on Linux) BEFORE the secret is written, never chmod-ed afterwards: a
+# 0644 window would let another user read it. CreateNew: a planted or stale file is never reused. Throws on any failure.
+function Write-OwnerOnly([string]$Path, [string]$Text) {
+  Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+  $o = [IO.FileStreamOptions]::new(); $o.Mode = 'CreateNew'; $o.Access = 'Write'
+  if ($IsLinux) { $o.UnixCreateMode = [IO.UnixFileMode]'UserRead, UserWrite' }
+  $fs = [IO.FileStream]::new($Path, $o)
+  try { $b = [Text.UTF8Encoding]::new($false).GetBytes($Text); $fs.Write($b, 0, $b.Length) } finally { $fs.Dispose() }
+}
+
 # Write the active account's setup-token into ~/.claude/.credentials.json too, so that
 # app-spawned / desktop-app-bridged Claude Code sessions follow the switch. Those sessions
 # read this file and IGNORE CLAUDE_CODE_OAUTH_TOKEN, so the env var alone never switched them.
 # Auth-only: leaves skills, MCP connectors, and session logs untouched. Backs up first.
 function Set-DiskCredential {
   param([string]$Token)
-  $cred = Join-Path $env:USERPROFILE '.claude\.credentials.json'
+  $cred = Join-Path (Join-Path $env:USERPROFILE '.claude') '.credentials.json'   # LINUX-PORT: '/' not '\'
   if (-not (Test-Path $cred)) {
     Write-Host "  note: ~/.claude/.credentials.json not found — terminal sessions still switch via the env var," -ForegroundColor DarkYellow
     Write-Host "        but app-spawned sessions need a one-time interactive 'claude' login to create it first." -ForegroundColor DarkYellow
@@ -75,7 +198,8 @@ function Set-DiskCredential {
     $j.claudeAiOauth.expiresAt   = [int64][DateTimeOffset]::UtcNow.AddYears(10).ToUnixTimeMilliseconds()
     if ($j.claudeAiOauth.PSObject.Properties.Name -contains 'refreshToken') { $j.claudeAiOauth.refreshToken = '' }
     # Temp file + one replace: a crash mid-write must not truncate the credentials file (Grok review 2026-10-30).
-    $tmp = "$cred.tmp-$PID"; [IO.File]::WriteAllText($tmp, ($j | ConvertTo-Json -Depth 20)); [IO.File]::Move($tmp, $cred, $true)
+    $tmp = "$cred.tmp-$PID"; Write-OwnerOnly $tmp ($j | ConvertTo-Json -Depth 20)   # LINUX-PORT: owner-only from creation
+    [IO.File]::Move($tmp, $cred, $true)
     Write-Host "  + updated ~/.claude/.credentials.json — app-spawned & desktop-bridged sessions follow too (new sessions)." -ForegroundColor DarkGreen
   } catch {
     Write-Host "  WARN: could not update ~/.claude/.credentials.json ($($_.Exception.Message)). Terminal switch still applied." -ForegroundColor DarkYellow
@@ -92,6 +216,9 @@ function Set-DiskCredential {
 # the taskbar inherit the new token exactly as before — we just don't block on 27 windows.
 function Set-UserEnvFast {
   param([string]$Name, [string]$Value)
+  # LINUX-PORT: no HKCU user-env / WM_SETTINGCHANGE on Linux. Box sessions are NOT pinned to an env token;
+  # they read ~/.claude/.credentials.json, which Set-DiskCredential swaps, so this is a deliberate no-op.
+  if ($IsLinux) { return }
   if ([string]::IsNullOrEmpty($Value)) { Remove-ItemProperty -Path 'HKCU:\Environment' -Name $Name -ErrorAction SilentlyContinue }
   else { Set-ItemProperty -Path 'HKCU:\Environment' -Name $Name -Value $Value -Type String }
   try {
@@ -165,22 +292,80 @@ function Resolve-ProbeCatalogModel {
   return $current[0].id
 }
 
+# The installed CLI's version, read ONCE per script run (cached in $script:CliVersion) with a hard timeout: it used to be spawned on every probe with none, so a
+# hung `claude` froze every probe. Only the process started here is ever killed (with the children it started), and only by its pid. The binary is the one the
+# `claude` wrapper runs, ~/.local/bin/claude.exe, when it exists, else whatever `claude` resolves to. The fallback is for when `claude` is not runnable.
+function Get-CliVersion {
+  param([string]$Preferred = (Join-Path $HOME '.local\bin\claude.exe'), [int]$TimeoutMs = 15000)      # both are test seams
+  if ($script:CliVersion) { return $script:CliVersion }
+  $v = ''
+  $exePath = $Preferred
+  if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+    $found = Get-Command claude -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $exePath = if ($found) { $found.Source } else { '' }
+  }
+  if ($exePath) {
+    $p = $null
+    try {
+      $psi = [System.Diagnostics.ProcessStartInfo]::new($exePath, '--version')
+      $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+      $sw = [System.Diagnostics.Stopwatch]::StartNew()
+      $me = Get-Process -Id $PID; $was = $me.PriorityClass      # the child starts at Idle (it inherits this shell's class at start), then this shell goes back
+      try { $me.PriorityClass = 'Idle'; $p = [System.Diagnostics.Process]::Start($psi) } finally { try { $me.PriorityClass = $was } catch {} }
+      $out = $p.StandardOutput.ReadToEndAsync(); $null = $p.StandardError.ReadToEndAsync()      # both drained, so a chatty stderr cannot fill its pipe and stall the wait
+      # One budget for the exit AND the read: a child that exits but leaves a grandchild holding the stdout pipe open would otherwise block `.Result` forever.
+      $done = $p.WaitForExit($TimeoutMs) -and $out.Wait([int][Math]::Max(0, $TimeoutMs - $sw.ElapsedMilliseconds))
+      if ($done) { $v = (($out.Result) -replace '^\s*(\d+\.\d+\.\d+).*','$1').Trim() }
+      else { try { $p.Kill($true) } catch { try { $p.Kill() } catch {} } }     # our own child and its tree, by handle: never by name (Kill($true) needs PowerShell 7; 5.1 kills the child only). An already-exited child is a no-op
+    } catch { $v = '' } finally { if ($p) { $p.Dispose() } }
+  }
+  if ($v -notmatch '^\d+\.\d+\.\d+$') { $v = '2.1.322' }
+  $script:CliVersion = $v
+  return $v
+}
+
 function Probe-Usage {
   param([string]$Label, [string]$Model = 'haiku')
+  # Regression tests inject a fixture. Production never sets the variable, so this is not a backdoor.
+  if ($env:CLAUDE_ROTATOR_SELFTEST -eq '1' -and $global:ClaudeRotatorProbeOverride) {
+    return & $global:ClaudeRotatorProbeOverride $Label $Model
+  }
   $tf = Profile-TokenFile $Label
-  if (-not (Test-Path $tf)) { return [pscustomobject]@{ label=$Label; ok=$false; note='no token' } }
+  if (-not (Test-Path $tf)) { return (New-ProbeUnknownResult $Label 'no token') }
   $tok = (Get-Content $tf -Raw).Trim()
-  if (-not $tok) { return [pscustomobject]@{ label=$Label; ok=$false; note='empty token' } }
+  if (-not $tok) { return (New-ProbeUnknownResult $Label 'empty token') }
+  # The fable gate rejects UAs older than its minimum, so track the installed CLI; the fallback is only for when `claude` is not runnable.
+  $cliVer = Get-CliVersion
   $hdr  = @{ Authorization = "Bearer $tok"; 'anthropic-version' = '2023-06-01'
              'anthropic-beta' = 'oauth-2025-04-20,claude-code-20250219'
-             'User-Agent' = 'claude-cli/2.1.287 (external, cli)' }   # ponytail: hardcoded; the fable gate rejects UAs older than its minimum (2.1.251 on 2026-10-02) -- bump to `claude --version` when fable reads n/a with http 400
+             'User-Agent' = "claude-cli/$cliVer (external, cli)" }
   # Live discovery precedes the one-token usage probe; failure spends nothing.
+  # -SkipHttpErrorCheck keeps the status and body. Invoke-RestMethod used to throw them
+  # away as "model discovery failed", so a 403 oauth_org_not_allowed looked like a blip
+  # and the watcher went blind instead of rotating.
+  $family = $Model
   try {
-    if ($Model -notin @('haiku','fable')) { throw 'Usage probes require a family selector' }
-    $catalog = Invoke-RestMethod -Method Get -Uri 'https://api.anthropic.com/v1/models?limit=100' -Headers $hdr -TimeoutSec 12
-    $Model = Resolve-ProbeCatalogModel $catalog $Model
+    if ($family -notin @('haiku','fable')) { throw 'Usage probes require a family selector' }
+    $cat = Invoke-WebRequest -SkipHttpErrorCheck -Method Get -Uri 'https://api.anthropic.com/v1/models?limit=100' -Headers $hdr -TimeoutSec 12
   } catch {
-    return [pscustomobject]@{ label=$Label; ok=$false; note='model discovery failed; no inference' }
+    return (New-ProbeUnknownResult $Label ("probe failed: network; not marking disabled (" + $_.Exception.Message + ")") -Network)
+  }
+  $catBody = [string]$cat.Content
+  $catStatus = [int]$cat.StatusCode
+  if (Test-SubscriptionDisabled $catStatus $catBody) {
+    return (New-AccessDisabledResult $Label (Get-AccessCode $catBody) (Get-ErrorMessage $catBody) (Get-TokenFingerprint $tok))
+  }
+  if ($catStatus -ge 400) {
+    $msg = Get-ErrorMessage $catBody
+    $detail = "probe failed: http $catStatus"
+    if ($msg) { $detail += ": $msg" }
+    return (New-ProbeUnknownResult $Label ($detail + '; not marking disabled'))
+  }
+  try {
+    $catalog = $catBody | ConvertFrom-Json
+    $Model = Resolve-ProbeCatalogModel $catalog $family
+  } catch {
+    return (New-ProbeUnknownResult $Label ("model discovery failed; no inference (" + $_.Exception.Message + ")"))
   }
   $body = (@{ model=$Model; max_tokens=1
               system=@(@{ type='text'; text="You are Claude Code, Anthropic's official CLI for Claude." })
@@ -189,7 +374,10 @@ function Probe-Usage {
     $r = Invoke-WebRequest -SkipHttpErrorCheck -Method Post -Uri 'https://api.anthropic.com/v1/messages' `
            -Headers $hdr -Body $body -ContentType 'application/json' -TimeoutSec 12
   } catch {
-    return [pscustomobject]@{ label=$Label; ok=$false; note=("probe failed: " + $_.Exception.Message) }
+    return (New-ProbeUnknownResult $Label ("probe failed: network; not marking disabled (" + $_.Exception.Message + ")") -Network)
+  }
+  if (Test-SubscriptionDisabled ([int]$r.StatusCode) ([string]$r.Content)) {
+    return (New-AccessDisabledResult $Label (Get-AccessCode ([string]$r.Content)) (Get-ErrorMessage ([string]$r.Content)) (Get-TokenFingerprint $tok))
   }
   # $get reads one header value (PS7 returns header values as string arrays). Named to
   # avoid the single-letter `h` -> Get-History alias collision.
@@ -198,14 +386,16 @@ function Probe-Usage {
   # A non-2xx (model not on this plan, ZDR-blocked, etc.) still lands here — Invoke-WebRequest
   # with -SkipHttpErrorCheck never throws on it — but carries no ratelimit headers. Surface the
   # API's error message instead of a bare "n/a" so a missing model isn't indistinguishable from
-  # a real probe failure.
+  # a real probe failure. A quota 429 that carries utilization headers stays ok=$true so the
+  # existing cap path can rotate; it is not an access-disable.
   $note = ''
   if (-not $s5util) {
     $note = "http $([int]$r.StatusCode)"
     try { $e = ($r.Content | ConvertFrom-Json).error; $note += ": $($e.type): $($e.message)" } catch {}
+    $note = ConvertTo-SanitizedNote $note
   }
-  [pscustomobject]@{
-    label    = $Label; ok = $true; http = [int]$r.StatusCode; model = $Model; note = $note
+  $reading = [pscustomobject]@{
+    label    = $Label; ok = $true; access = 'ok'; http = [int]$r.StatusCode; model = $Model; note = $note
     org      = (& $get 'anthropic-organization-id')
     status   = (& $get 'anthropic-ratelimit-unified-status')
     s5_util  = $s5util
@@ -220,49 +410,255 @@ function Probe-Usage {
     oi7_reset = (& $get 'anthropic-ratelimit-unified-7d_oi-reset')
     claim    = (& $get 'anthropic-ratelimit-unified-representative-claim')
   }
+  Set-FableClaimInference $reading
+}
+
+# The server refused (not a 2xx) naming the Fable window, but sent no 7d_oi-status: record that window as rejected
+# (marked inferred), as the proxy's usage_record does, so every Fable-cap reader (ranking, fallback, the watcher) sees
+# one Fable cap. A 2xx was served, so it is never read as a Fable cap this way. Returns the reading.
+function Set-FableClaimInference($Reading) {
+  $http = 0; $null = [int]::TryParse([string]$Reading.http, [ref]$http)
+  if ($Reading.status -eq 'rejected' -and -not $Reading.oi7_stat -and $Reading.claim -eq 'seven_day_overage_included' -and
+      -not ($http -ge 200 -and $http -lt 300)) {
+    $Reading | Add-Member -NotePropertyName oi7_stat -NotePropertyValue 'rejected' -Force   # an older proxy's record may lack the property
+    $Reading | Add-Member -NotePropertyName oi7_stat_inferred -NotePropertyValue $true -Force
+  }
+  $Reading
+}
+
+# A proxy before the claim inference saved a Fable-claimed refusal with no oi7_stat. Infer it once, as the record is
+# read (in memory: the file is not rewritten), so every reader (ordering, the cap checks, carry-forward) sees one Fable cap.
+function Set-CacheClaimInference($Record) {
+  if ($Record.data -is [pscustomobject] -and -not $Record.data.oi7_stat) { $null = Set-FableClaimInference $Record.data }
+  if ($Record.fable_cap.data -is [pscustomobject] -and -not $Record.fable_cap.data.oi7_stat) { $null = Set-FableClaimInference $Record.fable_cap.data }
+  $Record
+}
+
+function Read-UsageCacheFile($Path, [switch]$ForUpdate) {
+  try {
+    $file = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $reader = [IO.StreamReader]::new($file)
+    try {
+      $text = $reader.ReadToEnd()
+      try { $record = $text | ConvertFrom-Json -ErrorAction Stop }
+      catch { throw [IO.InvalidDataException]::new('Invalid usage cache JSON', $_.Exception) }
+      if ($ForUpdate -and ($record -isnot [pscustomobject] -or $record.data -isnot [pscustomobject] -or
+          ($record.fable_cap -and $record.fable_cap.data -isnot [pscustomobject]))) {
+        throw [IO.InvalidDataException]::new('Incomplete usage cache')
+      }
+      return (Set-CacheClaimInference $record)
+    } finally { $reader.Dispose() }
+  } catch [IO.FileNotFoundException] {} catch { if ($ForUpdate) { throw } }
+}
+
+function Get-CacheObservationMs($Cache) {
+  $stamp = [long]0
+  if ([long]::TryParse([string]$Cache.observed_ms, [ref]$stamp) -and $stamp -gt 0) { return $stamp }
+  if ([long]::TryParse([string]$Cache.ts, [ref]$stamp) -and $stamp -gt 0 -and $stamp -le 253402300799) { return ($stamp * 1000) }
+  return 0
+}
+
+# A proxy Fable observation (a rejection or an allowance) in the default cache: at the top level (an older proxy's
+# only copy, the backup when the -fable write was skipped, or a Fable-only response on a seat with no default reading
+# to nest under) or nested as fable_cap (a Fable-only proxy response, kept under the default reading). The newer
+# reading wins.
+# Despite the name (and the fable_cap key it fills), the result can be an allowance: never read it as "capped".
+# The newer of the record's own proxy reading and the one nested under it wins.
+function Get-LegacyFableCap($Cache) {
+  $nested = $Cache.fable_cap
+  if ($Cache.data.ok -and $Cache.data.src -eq 'proxy' -and ($Cache.data.oi7_stat -or $null -ne $Cache.data.oi7_util)) {
+    $own = @{ ts = $Cache.ts; observed_ms = (Get-CacheObservationMs $Cache); data = $Cache.data }
+    if (-not $nested -or (Get-CacheObservationMs $nested) -le $own.observed_ms) { return $own }
+  }
+  return $nested
+}
+
+function Get-FableObservationMs($Cache) {
+  $reading = if ($Cache.fable_cap) { $Cache.fable_cap } else { $Cache }
+  $http = 0; $null = [int]::TryParse([string]$reading.data.http, [ref]$http)   # malformed metadata must not block its repair
+  if ($reading.data.ok -and ($reading.data.oi7_stat -or $null -ne $reading.data.oi7_util -or
+      ($http -ge 200 -and $http -lt 300))) {
+    return (Get-CacheObservationMs $reading)
+  }
+  $stamp = [long]0
+  if ([long]::TryParse([string]$Cache.fable_confirmed_ms, [ref]$stamp)) { return $stamp }
+  return 0
+}
+
+function Read-FableUsageCache($Seat) {
+  $cached = Read-UsageCacheFile (Join-Path $Seat 'usage-cache-fable.json')
+  $reading = if ($cached.fable_cap) { $cached.fable_cap } else { $cached }
+  $legacy = Get-LegacyFableCap (Read-UsageCacheFile (Join-Path $Seat 'usage-cache.json'))
+  $legacyAt = Get-CacheObservationMs $legacy
+  $fableAt = Get-FableObservationMs $cached
+  $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+  $future = $fableAt -gt $nowMs
+  if ($future) { $fableAt = 0 }   # a future-dated Fable reading (a clock set back) outranks nothing
+  if ($legacyAt -gt 0 -and $legacyAt -le $nowMs -and $legacyAt -gt $fableAt) {
+    return $legacy
+  }
+  if ($future) { return $null }   # nor is it returned: its reset must not count as a cap in force
+  return $reading
+}
+
+function Write-UsageCacheFile($Path, $Label, $Entry, [bool]$IsFable) {
+  $guard = $null
+  $failure = $null
+  $locked = $false
+  $tmp = "$Path.tmp-$([guid]::NewGuid().ToString('N'))"
+  try {
+    # Both writers lock the same byte of this path's guard. Readers see an atomic replacement.
+    $guard = [IO.File]::Open("$Path.lock", 'OpenOrCreate', 'ReadWrite', 'ReadWrite')
+    for ($attempt = 0; ; $attempt++) {
+      try { $guard.Lock(0, 1); $locked = $true; break }
+      catch { if ($attempt -ge 4) { throw }; Start-Sleep -Milliseconds 25 }
+    }
+    try { $prior = Read-UsageCacheFile $Path -ForUpdate }
+    catch [IO.InvalidDataException] {
+      # An old writer can still be publishing in place. Retry once before replacing invalid cache data.
+      Start-Sleep -Milliseconds 25
+      try { $prior = Read-UsageCacheFile $Path -ForUpdate } catch [IO.InvalidDataException] { $prior = $null }
+    }
+    $priorAt = if ($IsFable) { Get-FableObservationMs $prior } else { Get-CacheObservationMs $prior }
+    if ($priorAt -gt [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { $priorAt = 0 }
+    if ($Entry.observed_ms -le $priorAt) { return }
+    $d = $Entry.data
+    $non2xx = [int]$d.http -lt 200 -or [int]$d.http -ge 300
+    if ($IsFable) {
+      if ($non2xx -and -not $d.oi7_stat -and $null -eq $d.oi7_util) {
+        if (Test-CapCached $Label 'fable') { return }
+        # A headerless response cannot clear a legacy cap or undo an earlier Fable allowance.
+        if ($priorAt) { $Entry.fable_confirmed_ms = $priorAt }
+      }
+      # A future-dated measurement (a clock set back) is not kept, or its timestamp would outlive this write.
+      if ($d.oi7_stat -and $null -eq $d.oi7_util -and $null -ne $prior.data.oi7_util -and
+          (Get-CacheObservationMs $prior) -le $Entry.observed_ms) {
+        $Entry = @{ ts = $prior.ts; observed_ms = $prior.observed_ms; data = $prior.data; fable_cap = $Entry }
+      }
+    } else {
+      if ($non2xx -and -not $d.status -and -not $d.s5_stat -and -not $d.w7_stat -and $null -eq $d.s5_util -and
+          (Test-CapCached $Label 'default')) { return }
+      # A default-model refresh has no authority over a Fable observation (a rejection or an allowance), older or newer.
+      $legacy = Get-LegacyFableCap $prior
+      # A future-dated cap (a clock set back) is dropped, or it would come back once the clock passes it.
+      # Only a reading without Fable fields leaves it to the cap (as in the proxy, which keeps it under a Fable reading only when it is newer).
+      if ($legacy -and -not $d.oi7_stat -and $null -eq $d.oi7_util -and
+          (Get-CacheObservationMs $legacy) -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { $Entry.fable_cap = $legacy }   # newer than this reading is fine
+    }
+    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Entry -Depth 6))
+    try { [IO.File]::Move($tmp, $Path, $true) }
+    catch [IO.IOException], [UnauthorizedAccessException] {
+      Start-Sleep -Milliseconds 25
+      [IO.File]::Move($tmp, $Path, $true)
+    }
+  } catch { $failure = $_.Exception.Message } finally {
+    if ($locked) { try { $guard.Unlock(0, 1) } catch {} }
+    if ($guard) { $guard.Dispose() }
+    try { [IO.File]::Delete($tmp) } catch {}
+  }
+  # Logged after the unlock, so a slow console or log file does not hold the proxy's cache writes.
+  if ($failure) { Write-RotateLog ("usage cache write failed for '{0}': {1}" -f $Label, $failure) DarkYellow }
 }
 
 function Get-UsageCached {
-  param([string]$Label, [bool]$Refresh, [string]$Model = 'haiku', [string]$CacheSuffix = '', [bool]$CacheOnly = $false)
-  $cf  = Join-Path (Join-Path $Root $Label) "usage-cache$CacheSuffix.json"
-  $ttl = if ($Model -like '*fable*') { $FableTTL } else { $UsageTTL }
+  param([string]$Label, [bool]$Refresh, [string]$Model = 'haiku', [string]$CacheSuffix = '', [bool]$CacheOnly = $false, [bool]$HonorAccessCooldown = $true)
+  if (-not $script:UnknownProbeMemo) { $script:UnknownProbeMemo = @{} }
+  $memoKey = "$Label|$CacheSuffix"
+  # A network failure is remembered for this process only, so the detail line and the
+  # fallback don't each open another wave of timeouts. It is NOT written to disk: the next
+  # tick probes again, and a timeout must not mark the seat subscription-disabled.
+  if ($HonorAccessCooldown -and $script:UnknownProbeMemo.ContainsKey($memoKey)) {
+    return $script:UnknownProbeMemo[$memoKey]
+  }
+  if ($HonorAccessCooldown) {
+    $marked = Read-AccessDisabled $Label
+    if ($marked) { return (New-AccessDisabledResult $Label ([string]$marked.code) 'cooldown, not re-probed') }
+  }
+  $seat = Join-Path $Root $Label
+  $cf  = Join-Path $seat "usage-cache$CacheSuffix.json"
+  $isFable = $Model -like '*fable*'
+  $ttl = if ($isFable) { $FableTTL } else { $UsageTTL }
   $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  if (-not $Refresh -and (Test-Path $cf)) {
+  if (-not $Refresh) {
     try {
-      $c = Get-Content $cf -Raw | ConvertFrom-Json
-      if ($c.ts -and (($now - [int64]$c.ts) -le $ttl)) {
+      $c = if ($isFable) { Read-FableUsageCache $seat } else { Read-UsageCacheFile $cf }
+      if ($c.ts -and [int64]$c.ts -le $now -and (($now - [int64]$c.ts) -le $ttl) -and
+          (-not $isFable -or $c.data.oi7_stat -ne 'rejected' -or (Test-FableReadingCap $c $now))) {
         $d = $c.data; $d | Add-Member -NotePropertyName ageSec -NotePropertyValue ([int]($now - [int64]$c.ts)) -Force
         return $d
       }
     } catch {}
   }
   # CacheOnly = a switch/rotate readout. It must never pay for a live probe (see Show-Usage).
-  if ($CacheOnly) { return [pscustomobject]@{ label=$Label; ok=$false; note='not probed (run claude-usage)' } }
+  if ($CacheOnly) { return [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; note='not probed (run claude-usage)' } }
   $d = Probe-Usage $Label $Model
+  # Order competing cache records by when the response was observed. A proxy can write while the probe is in flight.
+  $observedAt = [DateTimeOffset]::UtcNow
+  if (-not ($d.PSObject.Properties.Name -contains 'access') -or -not $d.access) {
+    $d | Add-Member -NotePropertyName access -NotePropertyValue $(if ($d.ok) { 'ok' } else { 'unknown' }) -Force
+  }
   $d | Add-Member -NotePropertyName ageSec -NotePropertyValue 0 -Force
-  if ($d.ok) { try { @{ ts=$now; data=$d } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $cf -Encoding UTF8 } catch {} }
+  if ($d.access -eq 'disabled') {
+    Write-AccessDisabled $Label 403 $(if ($d.code) { [string]$d.code } else { 'oauth_org_not_allowed' }) -TokFp ([string]$d.tokfp)    # the token the probe sent, not a re-read of token.txt
+  } elseif ($d.ok) {
+    # Only a Fable probe that PROVES access clears the seat's shared refusal marker: a 2xx carrying the usage headers. A Haiku probe
+    # running beside a refused Fable one, or an ok=$true 500 / unrelated 403 with no usage headers, proves nothing.
+    $proved = ([int]$d.http -ge 200 -and [int]$d.http -lt 300 -and ($d.status -or $d.s5_util -or $d.oi7_util))
+    if ($isFable -and $proved) { Clear-AccessDisabled $Label }
+    if ($script:UnknownProbeMemo.ContainsKey($memoKey)) { [void]$script:UnknownProbeMemo.Remove($memoKey) }
+    Write-UsageCacheFile $cf $Label @{ ts = $observedAt.ToUnixTimeSeconds(); observed_ms = $observedAt.ToUnixTimeMilliseconds(); data = $d } $isFable
+  } elseif ($HonorAccessCooldown -and $d.access -eq 'unknown') {
+    $script:UnknownProbeMemo[$memoKey] = $d
+  }
   return $d
+}
+
+# The probes Prefetch-Usage runs: every (label, model) pair, minus the pairs this process's memo already holds a failure for when the cooldown is honoured.
+# A worker starts with an empty memo, so without this a probe the caller already saw fail would be sent again, adding a timeout wave; Get-UsageCached
+# would have answered those from the memo anyway. A Refresh (not honouring the cooldown) re-probes on purpose, so it keeps every pair. The key is Get-UsageCached's.
+function Get-PrefetchWork {
+  param([string[]]$Labels, $Models, [bool]$HonorAccessCooldown = $true)
+  foreach ($l in $Labels) { foreach ($mm in $Models) {
+    if ($HonorAccessCooldown -and $script:UnknownProbeMemo -and $script:UnknownProbeMemo.ContainsKey("$l|$($mm.s)")) { continue }
+    @{ l=$l; m=$mm.m; s=$mm.s }
+  } }
 }
 
 # Fire every probe at once instead of one at a time. Ten serial round-trips (2 per account)
 # took ~27s for 5 accounts, dominated by the fable probes' server-side queueing; concurrently
 # the wall clock is the slowest SINGLE probe (~8-11s). Each worker writes the very same cache
 # file Get-UsageCached would have written, so the ordered print loop below then just reads
-# cache hits — no duplicated probe logic, and nothing to keep in sync.
+# cache hits — no duplicated probe logic, and nothing to keep in sync. One exception: a
+# headerless non-2xx probe does not overwrite a cap still in force, so a seat in that
+# state is probed once more by the loop when its cached cap is past the TTL.
 function Prefetch-Usage {
-  param([string[]]$Labels, [bool]$Refresh, [bool]$WithFable = $true)
-  $fnText = ('Profile-TokenFile','Resolve-ProbeCatalogModel','Probe-Usage','Get-UsageCached' |
-    ForEach-Object { "function $_ {" + (Get-Command $_ -CommandType Function).Definition + "}" }) -join "`n"
+  param([string[]]$Labels, [bool]$Refresh, [bool]$WithFable = $true, [bool]$HonorAccessCooldown = $true)
   $models = @(@{ m='haiku'; s='' })
   if ($WithFable) { $models += @{ m='fable'; s='-fable' } }
-  $work = @(foreach ($l in $Labels) { foreach ($mm in $models) { @{ l=$l; m=$mm.m; s=$mm.s } } })
-  $work | ForEach-Object -ThrottleLimit 12 -Parallel {
+  # The regression suite injects Probe-Usage. -Parallel would run in a clean runspace and miss
+  # that fixture (and would be free to touch the network). In-process here is test-only.
+  if ($env:CLAUDE_ROTATOR_SELFTEST -eq '1') {
+    foreach ($l in $Labels) { foreach ($mm in $models) { $null = Get-UsageCached $l $Refresh $mm.m $mm.s $false $HonorAccessCooldown } }
+    return
+  }
+  $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
+    ForEach-Object { "function $_ {" + (Get-Command $_ -CommandType Function).Definition + "}" }) -join "`n"
+  $work = @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)
+  $cliVer = Get-CliVersion      # once, here: each clean runspace below would otherwise start its own `claude --version`
+  $memo = $work | ForEach-Object -ThrottleLimit 12 -Parallel {
     # Re-create what the probe needs inside the runspace: -Parallel starts a clean session,
     # so script-scope functions and variables are NOT inherited.
-    $Root = $using:Root; $UsageTTL = $using:UsageTTL; $FableTTL = $using:FableTTL
+    $Root = $using:Root; $UsageTTL = $using:UsageTTL; $FableTTL = $using:FableTTL; $AccessCooldownSec = $using:AccessCooldownSec
+    $RotateLog = $using:RotateLog
+    $script:UnknownProbeMemo = @{}
+    $script:CliVersion = $using:cliVer
     . ([scriptblock]::Create($using:fnText))
-    $null = Get-UsageCached $_.l $using:Refresh $_.m $_.s
-  } | Out-Null
+    $null = Get-UsageCached $_.l $using:Refresh $_.m $_.s $false $using:HonorAccessCooldown
+    # A failed probe is memoized in this runspace only: hand it back, so the ranking below does not probe it again.
+    foreach ($k in @($script:UnknownProbeMemo.Keys)) { [pscustomobject]@{ k = $k; v = $script:UnknownProbeMemo[$k] } }
+  }
+  if (-not $script:UnknownProbeMemo) { $script:UnknownProbeMemo = @{} }
+  foreach ($m in @($memo)) { if ($m.k) { $script:UnknownProbeMemo[$m.k] = $m.v } }
 }
 
 function UsageBar { param([double]$frac, [int]$width=10)
@@ -278,6 +674,7 @@ function RelReset { param($epoch)
 
 # Renewal time: countdown + the actual local clock time the window resets at.
 function FmtReset { param($epoch)
+  $epoch = Get-UsableReset $epoch
   if (-not $epoch) { return '(unknown)' }
   $secs = [int64]$epoch - [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   if ($secs -le 0) { return 'available now' }
@@ -303,7 +700,9 @@ function Show-Usage {
     $anyFresh = @($cands | Where-Object { (Get-UsageCached $_ $false 'haiku' '' $true).ok }).Count
     if (-not $anyFresh) { Write-Host "  (usage not shown - nothing cached; run claude-usage for a live read)" -ForegroundColor DarkGray; return }
   } else {
-    Prefetch-Usage $cands $Refresh
+    # A manual live read may re-check a cooled-down seat once. The watcher does not: it calls
+    # Get-UsageCached with the cooldown honored, so a disabled seat is not probed every tick.
+    Prefetch-Usage $cands $Refresh $true (-not $Refresh)
     # The prefetch just wrote every cache file. Leaving $Refresh set here would make the
     # ordered print loop below ignore those files and probe all ten AGAIN, serially — which
     # is exactly the cost the prefetch exists to remove.
@@ -359,12 +758,68 @@ function Show-Usage {
 # Which seat is the DESKTOP APP logged into? That seat is never a CLI rotation target (owner,
 # 2026-08-16): the app and the CLI would draw on ONE account's quota, so rotating onto it burns
 # that seat twice as fast and takes the app down together with the CLI.
-# Ground truth is the app's live account uuid in %APPDATA%\Claude\config.json.
+# Ground truth is the app's live account uuid in %APPDATA%\Claude\config.json, matched to a
+# captured seat's owner-uuid.txt. The exclusion is that identity, whichever label it is — there
+# is no reserved letter. An explicit --switch still overrides.
 # claude-app-rotator.ps1 is emphatic that its own .active pointer DRIFTS whenever you log in or
 # out inside the app by hand, so .active is only the fallback for a uuid matching no captured seat.
+# LINUX-PORT (owner ruling 2026-10-20): the box must never use the seat the laptop's Claude desktop
+# app is on AT THAT MOMENT. The box has no desktop app and cannot poll the laptop, so the laptop
+# PUSHES its live app seat (app-seat-publish.ps1, every 5 min + on every claude-app-rotator switch)
+# into the body of one heartbeat issue in the heartbeat repo (rotator.local.json heartbeatRepo, default your-org/claude-config-backup). This reads it and
+# refreshes ~/.claude-app-seats/.active, which Get-AppSeatLabel below already falls back to.
+# FAIL-SAFE: freshness is judged on GitHub's own updated_at (server clock, so laptop clock skew
+# cannot fake it). Record older than StaleMin, unreadable, or gh down -> .active is left as the
+# LAST KNOWN seat, so that seat stays excluded, and the episode is logged once (not every tick).
+# One read per pwsh run (~1s); --check-rotate, --best, --usage and --switch best all pass here.
+$AppSeatSyncTitle = 'app-seat heartbeat (laptop -> box rotator)'
+function Sync-AppSeatFromLaptop {
+  if ($env:CLAUDE_ROTATOR_SKIP_APP_SYNC -eq '1') { return }
+  if ($script:AppSeatSynced) { return }; $script:AppSeatSynced = $true
+  $appRoot = Join-Path $env:USERPROFILE '.claude-app-seats'
+  New-Item -ItemType Directory -Path $appRoot -Force | Out-Null     # a fresh install has none yet; .active and the sync state live here
+  $act  = Join-Path $appRoot '.active'
+  $conf = Join-Path $appRoot '.laptop-sync.json'
+  $local = try { Get-Content (Join-Path $PSScriptRoot 'rotator.local.json') -Raw -ErrorAction Stop | ConvertFrom-Json } catch { $null }
+  $hbRepo = if ($local -and $local.heartbeatRepo) { [string]$local.heartbeatRepo } else { 'your-org/claude-config-backup' }
+  $c = [ordered]@{ repo = $hbRepo; issue = 0; staleMin = 15; lastSeen = ''; lastUpdated = ''; staleLogged = $false; unconfLogged = $false }
+  if (Test-Path $conf) { try { $j = Get-Content $conf -Raw | ConvertFrom-Json; foreach ($k in @($c.Keys)) { if ($null -ne $j.$k) { $c[$k] = $j.$k } } } catch {} }
+  $save = { try { $c | ConvertTo-Json | Set-Content -LiteralPath $conf -Encoding UTF8 } catch {} }
+  if ([string]$c.repo -ne $hbRepo) { $c.repo = $hbRepo; $c.issue = 0; $c.unconfLogged = $false; $c.staleLogged = $false; $c.lastSeen = ''; $c.lastUpdated = ''; & $save }   # the configured heartbeat repo always wins over the cache: another repo's issue number and logged-once flags mean nothing here
+  $known = if (Test-Path $act) { (Get-Content $act -Raw).Trim() } else { '' }
+  $gh = { param([string]$path, [string]$jq) $o = & timeout 15 gh api $path --jq $jq 2>$null; if ($LASTEXITCODE -ne 0) { return $null }; $o }
+  if (-not [int]$c.issue) {
+    $n = & $gh "repos/$($c.repo)/issues?state=open&per_page=100" (".[] | select(.title == `"$AppSeatSyncTitle`") | .number")
+    $n = @($n | Where-Object { $_ -match '^\d+$' })[0]
+    if (-not $n) {
+      if (-not $c.unconfLogged) { Write-RotateLog "APP-SEAT SYNC: no heartbeat issue '$AppSeatSyncTitle' in $($c.repo) yet (laptop side not installed) - excluding last known app seat '$known'" DarkYellow; $c.unconfLogged = $true; & $save }
+      return
+    }
+    $c.issue = [int]$n; $c.unconfLogged = $false; & $save
+  }
+  $raw = & $gh "repos/$($c.repo)/issues/$($c.issue)" '[.updated_at, .body] | @json'
+  $seat = ''; $upd = $null
+  if ($raw) { try { $r = ($raw -join "`n") | ConvertFrom-Json; $v = $r[0]; $upd = if ($v -is [datetime]) { [DateTimeOffset]::new($v.ToUniversalTime()) } else { [DateTimeOffset]::Parse([string]$v, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal) }; if ([string]$r[1] -match '(?m)^app-seat:\s*([A-Za-z])\s*$') { $seat = $Matches[1].ToUpper() } } catch {} }
+  $ageMin = if ($upd) { ([DateTimeOffset]::UtcNow - $upd).TotalMinutes } else { [double]::MaxValue }
+  if (-not $seat -or $ageMin -gt [double]$c.staleMin) {
+    if (-not $c.staleLogged) {
+      $why = if (-not $raw) { 'heartbeat unreadable (gh/network)' } elseif (-not $seat) { 'heartbeat has no app-seat line' } else { "heartbeat is {0:n0} min old (> $($c.staleMin))" -f $ageMin }
+      Write-RotateLog "APP-SEAT SYNC STALE: $why - FAIL-SAFE, still excluding last known app seat '$known'" DarkYellow
+      $c.staleLogged = $true; & $save
+    }
+    return
+  }
+  if ($c.staleLogged) { Write-RotateLog "APP-SEAT SYNC fresh again (laptop app on '$seat')" Gray; $c.staleLogged = $false }
+  if ($seat -ne $known) {
+    try { $tmp = "$act.tmp"; Set-Content -LiteralPath $tmp -Value $seat -Encoding UTF8 -NoNewline; Move-Item -LiteralPath $tmp -Destination $act -Force
+          Write-RotateLog "APP-SEAT SYNC: laptop desktop app is now on '$seat' (was '$known') - excluded from box rotation" Cyan } catch {}
+  }
+  $c.lastSeen = $seat; $c.lastUpdated = $upd.ToString('o'); & $save
+}
 function Get-AppSeatLabel {
   $appRoot = Join-Path $env:USERPROFILE '.claude-app-seats'
-  $cfg     = Join-Path $env:APPDATA 'Claude\config.json'
+  if ($IsLinux) { Sync-AppSeatFromLaptop }   # LINUX-PORT: live laptop app seat -> .active (see above)
+  $cfg     = Join-Path (Join-Path $env:APPDATA 'Claude') 'config.json'   # LINUX-PORT: no desktop app on the box -> falls back to ~/.claude-app-seats/.active
   $uuid    = ''
   if (Test-Path $cfg) {
     try { $j = Get-Content $cfg -Raw | ConvertFrom-Json -AsHashtable
@@ -393,23 +848,46 @@ function Rank-Accounts {
     $u  = Get-UsageCached $l $false
     $fu = if ($WithFable) { Get-UsageCached $l $false 'fable' '-fable' }
           else { [pscustomobject]@{ ok = $false; note = 'not probed' } }
-    if (-not $u.ok) { [pscustomobject]@{ label=$l; usable=$false; why=$u.note; score=9 }; continue }
+    if (-not $u.ok) {
+      $whyAccess = if ($u.access) { [string]$u.access } else { 'unknown' }
+      [pscustomobject]@{ label=$l; usable=$false; why=$u.note; access=$whyAccess; net=[bool]$u.net; score=9 }
+      continue
+    }
     $s5 = [double]$u.s5_util; $w7 = [double]$u.w7_util
-    $capped = ($u.s5_stat -eq 'rejected') -or ($u.w7_stat -eq 'rejected') -or ($u.status -eq 'rejected')
+    # The cached cap counts only for the reading Write-UsageCacheFile keeps a cached cap through (the same test): an ok non-2xx
+    # carrying none of the session/weekly window's fields. Any other reading is not checked against the cache (though within the TTL,
+    # $u itself may be the cached reading: Get-UsageCached serves a fresh-enough file).
+    $capLive = ($u.s5_stat -eq 'rejected') -or ($u.w7_stat -eq 'rejected') -or
+               ($u.status -eq 'rejected' -and $u.oi7_stat -ne 'rejected')
+    $noWin   = (-not ([int]$u.http -ge 200 -and [int]$u.http -lt 300) -and -not $u.status -and -not $u.s5_stat -and -not $u.w7_stat -and $null -eq $u.s5_util)
+    $capped  = $capLive -or ($noWin -and (Test-CapCached $l 'default'))
     # A fable-capped account is NOT a rotation target (owner, 2026-08-16): Fable is what runs
     # merge-pr's Gate C, so landing on a seat that cannot run Fable trades one blocked pipeline
     # for another. An UNKNOWN fable reading is deliberately treated as not-capped — excluding on
     # a probe hiccup would wedge rotation entirely, which is the worse failure.
-    $fCapped = ($fu.ok -and $fu.oi7_stat -eq 'rejected')
+    # The cached Fable cap counts on the same terms (Write-UsageCacheFile's Fable test: an ok non-2xx with no oi7_stat or oi7_util). A failed Fable
+    # probe (an unknown ok=$false reading, e.g. network, a model-catalog HTTP or parse error, no token) stays unknown. An explicit
+    # subscription refusal is handled by $fDenied below. Using the cache after failed Fable probes is a separate follow-up (#20).
+    $fNoWin  = ($fu.ok -and -not ([int]$fu.http -ge 200 -and [int]$fu.http -lt 300) -and -not $fu.oi7_stat -and $null -eq $fu.oi7_util)
+    $fCapLive = ($fu.ok -and $fu.oi7_stat -eq 'rejected')
+    $fCapped = $fCapLive -or ($fNoWin -and (Test-FableCapCached $l))
+    $fDenied = ($fu.access -eq 'disabled')     # Fable's explicit access refusal rules the seat out, like Haiku's does above
     $isApp   = ($appSeat -and ($l -ieq $appSeat))
     $why = if ($isApp) { 'claude-account (desktop app) is on this seat' }
-           elseif ($capped -and $fCapped) { 'capped + fable capped' }
-           elseif ($capped) { 'capped' }
-           elseif ($fCapped) { 'fable capped (needed for Gate C)' } else { '' }
+           elseif ($fDenied) { 'Fable access refused (403)' }
+           elseif ($capped -and $fCapped) { if ($capLive -and $fCapLive) { 'capped + fable capped' } else { 'capped + fable capped (cached cap in force)' } }
+           elseif ($capped) { if ($capLive) { 'capped' } else { 'capped (cached cap in force)' } }
+           elseif ($fCapped) { if ($fCapLive) { 'fable capped (needed for Gate C)' } else { 'fable capped (cached cap in force, needed for Gate C)' } } else { '' }
     [pscustomobject]@{
-      label = $l; usable = (-not $capped -and -not $fCapped -and -not $isApp); why = $why
+      label = $l; usable = (-not $capped -and -not $fCapped -and -not $fDenied -and -not $isApp); why = $why; access = $(if ($fDenied) { 'disabled' } else { 'ok' })
       w7reset = $(if ($u.w7_reset) { [int64]$u.w7_reset } else { [int64]::MaxValue })
-      score = [math]::Max($s5, $w7); s5 = $s5; w7 = $w7
+      # A cap supplied only by the cache came with a reading that read no window: a number that reading did not carry is not a 0%
+      # reading (a missing s5_util or w7_util casts to 0), so report it as unknown. The NO USABLE TARGET line prints n/a for $null,
+      # and usage-history.py --backfill parses that line. A w7_util the reading did carry is kept, even beside a cached weekly cap.
+      score = [math]::Max($s5, $w7)
+      # (s5_util is always missing here: a cache-only cap needs $noWin, which requires it. w7_util is not part of $noWin.)
+      s5 = $(if ($capped -and -not $capLive) { $null } else { $s5 })
+      w7 = $(if ($capped -and -not $capLive -and $null -eq $u.w7_util) { $null } else { $w7 })
       fable = $(if ($fu.ok -and $null -ne $fu.oi7_util) { [double]$fu.oi7_util } else { $null })
       fableCapped = $fCapped
     }
@@ -515,13 +993,13 @@ $FableMaxSec     = 3600  # 1h at the arming line
 function Read-FableCache {
   param([string]$Label)
   $cf = Join-Path (Join-Path $Root $Label) 'usage-cache-fable.json'
-  if (-not (Test-Path $cf)) { return $null }
   try {
-    $c = Get-Content $cf -Raw | ConvertFrom-Json
+    $c = Read-UsageCacheFile $cf
     if ($c.data -and $null -ne $c.data.oi7_util) {
       return [pscustomobject]@{ pct = [int][math]::Round([double]$c.data.oi7_util * 100)
                                 ts  = [int64]$c.ts
-                                capped = ($c.data.oi7_stat -eq 'rejected') }
+                                # A rejection here counts only while the cap checks agree, so a newer default-cache allowance clears it as it does for ranking.
+                                capped = ($c.data.oi7_stat -eq 'rejected' -and (Test-FableCapCached $Label)) }
     }
   } catch {}
   return $null
@@ -564,11 +1042,67 @@ $ProxyFreshSec   = 120
 function Get-ProxySample {
   param([string]$Label, [bool]$RejectedOnly = $false)
   $cf = Join-Path (Join-Path $Root $Label) 'usage-cache.json'
-  if (-not (Test-Path $cf)) { return $null }
   try {
-    $c = Get-Content $cf -Raw | ConvertFrom-Json
+    $c = Read-UsageCacheFile $cf      # the shared reader: shares delete with the proxy's replace, and infers as every reader does
+    if (-not $c) { return $null }
     $age = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [int64]$c.ts
     $d = $c.data
+    # Readers key on oi7_stat; the parsers record a Fable-claimed refusal with no 7d_oi-status as oi7_stat rejected
+    # (inferred) when the response was refused (not a 2xx), and records written before they did are inferred as they are
+    # read (Read-UsageCacheFile, at the top of this try). The nested arm's own claim test adds only the claimless and served-2xx
+    # shapes (tracked in #24).
+    # A Fable-only proxy rejection is nested under the default reading (fable_cap), which keeps its own
+    # timestamp and source, or, with no default reading to nest under, stored at the top level (below). Judge the nested reading on its own freshness (not future-dated): it is the
+    # rejection that just happened, returned as its own sample, never feeding the session projection.
+    # fable_cap can also hold a carried full reading: its overall rejection counts only when it names no
+    # default window, no Fable status, and no claim other than the Fable window's. Three things override it: a fresh session or weekly cap above it (the limit to report),
+    # a newer Fable cache reading that is an allowance (a live Fable probe's; a newer rejection keeps it),
+    # and its own oi7_reset having passed (the Fable window has renewed).
+    $n = $c.fable_cap
+    $nDefault = ($null -ne $n.data.s5_util -or $n.data.s5_stat -or $null -ne $n.data.w7_util -or $n.data.w7_stat)   # the proxy's DEFAULT_WINDOW
+    $topCap = ($d.src -eq 'proxy' -and $d.ok -and ($d.s5_stat -eq 'rejected' -or $d.w7_stat -eq 'rejected') -and $age -le $ProxyFreshSec)
+    # One test for a Fable-only rejection, wherever it is stored: fresh on its own clock (not future-dated),
+    # its Fable window not yet renewed, and not superseded by a newer Fable cache allowance.
+    $fableRejection = {
+      param($r)
+      $rAt = Get-CacheObservationMs $r
+      $rAge = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $rAt
+      $fableAt = Get-FableObservationMs (Read-UsageCacheFile (Join-Path (Join-Path $Root $Label) 'usage-cache-fable.json'))
+      $superseded = ($fableAt -gt $rAt -and $fableAt -le ($rAt + $rAge) -and -not (Test-FableCapCached $Label))   # not future-dated, not a cap
+      $reset = Get-UsableReset $r.data.oi7_reset
+      $renewed = ($reset -and $reset -le [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())   # its Fable window has already renewed
+      if ($rAge -ge 0 -and $rAge -le ($ProxyFreshSec * 1000) -and -not $superseded -and -not $renewed) {
+        # oi7_util and w7_util are for the trigger log line only (usage-history backfill reads their measured %).
+        # The default reading's weekly value stands in for a nested reading only while that reading is fresh.
+        return [pscustomobject]@{ ok = $true; src = 'proxy'; status = 'rejected'; claim = $r.data.claim
+                                  oi7_stat = $r.data.oi7_stat; fable_only_rejection = $true; oi7_util = $r.data.oi7_util
+                                  observed_ms = $rAt
+                                  w7_util = $(if ($null -ne $r.data.w7_util) { $r.data.w7_util } elseif ($age -ge 0 -and $age -le $ProxyFreshSec) { $d.w7_util }) }
+      }
+    }
+    if ($n -and -not $topCap -and $n.data.src -eq 'proxy' -and $n.data.ok -and
+        ($n.data.oi7_stat -eq 'rejected' -or ($n.data.status -eq 'rejected' -and -not $nDefault -and -not $n.data.oi7_stat -and
+                                               (-not $n.data.claim -or $n.data.claim -eq 'seven_day_overage_included')))) {
+      $hit = & $fableRejection $n
+      if ($hit) { return $hit }
+    }
+    # A top-level reading whose Fable window is rejected while neither default window is (the rule Rank-Accounts
+    # and Test-CapCached use) is a Fable cap: a Fable-only response stored with no default reading to nest under
+    # (a fresh seat, or an unreadable cache), or a full Fable 429 whose 5h/7d windows say allowed. A top-level 429
+    # can come from any model, so the Fable window itself must say rejected.
+    # When it is stale, renewed or superseded, its overall rejection is the Fable cap's and must not be reported
+    # as a session cap: it is returned, for the session projection only, as a copy with its status rewritten to
+    # allowed (every other field kept), and only on a scheduled check (never --now, which probes live instead),
+    # while fresh and carrying a session value.
+    if ($d.src -eq 'proxy' -and $d.ok -and $d.oi7_stat -eq 'rejected' -and $d.s5_stat -ne 'rejected' -and
+        $d.w7_stat -ne 'rejected') {
+      $hit = & $fableRejection $c
+      if ($hit) { return $hit }
+      if ($RejectedOnly -or -not $d.s5_util -or $age -lt 0 -or $age -gt $ProxyFreshSec) { return $null }
+      $sample = $d | Select-Object *
+      $sample.status = 'allowed'
+      return $sample
+    }
     $rejected = ($d.status -eq 'rejected' -or $d.s5_stat -eq 'rejected' -or $d.w7_stat -eq 'rejected')
     if ($d.src -eq 'proxy' -and $d.ok -and ($d.s5_util -or $rejected) -and $age -le $ProxyFreshSec -and
         ($rejected -or -not $RejectedOnly)) { return $d }
@@ -595,28 +1129,72 @@ function Invoke-CheckRotateCore {
   # this very tick, because Select-RotationTarget wrote its usage-cache-fable.json on the way in.
   if ($st.acct -ne $act) { $st.acct = $act; $st.nextHaiku = 0; $st.lastWorst = 0; $st.lastTs = 0
                            $st.fableBase = 0; $st.fableTs = 0; $st.nextFable = 0 }
+  # A Fable observation time later than the clock (the clock was set back) cannot be trusted, and kept it would silence
+  # every rejection until the clock caught up. Forget it: at worst one already-counted observation is counted again.
+  if ([int64]$st.fableTs -gt $now) { $st.fableTs = 0 }
   # --now (StopFailure hook, proxy): something just hit a limit, so look immediately.
   if ($ForceNow) { $st.nextHaiku = 0 }
 
   $trigger = $null; $capped = $null
-  if ($now -ge [int64]$st.nextHaiku) {
+  # A seat already marked subscription-disabled is not probed again until the cooldown ends.
+  # That includes --now: the proxy or the hook just saw the 403 and wrote the marker.
+  $disabledNow = Read-AccessDisabled $act
+  if ($disabledNow) {
+    $trigger = "subscription access disabled on '$act' (403 $($disabledNow.code); cooldown, not re-probed)"
+    $capped = 'access'
+  } elseif ($now -ge [int64]$st.nextHaiku) {
     # A reading the proxy took off real traffic in the last 2 min is as good as a probe, and free.
     $u = Get-ProxySample $act $ForceNow
+    # A proxy Fable rejection at or before the last Fable observation counted (fableTs) is not a new one: a second check
+    # inside the freshness window (the proxy's --now, then the StopFailure hook's) probes live instead of re-firing on it.
+    if ($u.fable_only_rejection -and [int64][math]::Floor([int64]$u.observed_ms / 1000) -le [int64]$st.fableTs) { $u = $null }
     if (-not $u) { $u = Get-UsageCached $act $true }          # live, haiku only: ~1s, ~9 tokens
+    # A Fable rejection the proxy just saw (Fable-only, or a full Fable 429 whose 5h/7d windows are allowed):
+    # a Haiku probe cannot see that window, so rotate on it now.
+    if ($u.fable_only_rejection) {
+      # Measured percentages only: a status-only rejection is no utilization sample. The proxy stores raw header
+      # strings, so a malformed value is left out of the line rather than allowed to throw before the rotation.
+      $pctOf = { param($x) $v = 0.0
+        if ($null -ne $x -and [double]::TryParse([string]$x, [Globalization.NumberStyles]::Float,
+            [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -ge 0 -and $v -le 10) { [int][math]::Round($v * 100) } }
+      $fp = & $pctOf $u.oi7_util; $wp = & $pctOf $u.w7_util
+      $fk = if ($null -ne $fp) { "; fable $fp%" } else { '' }
+      $wk = if ($null -ne $wp) { "; weekly $wp%" } else { '' }
+      $trigger = "FABLE window REJECTED by the server (claim $($u.claim)$fk$wk; Gate C cannot run)"; $capped = 'fable'
+      # Count this observation once, on its own clock as the cached-cap check below does, so neither path fires on it
+      # again; the ladder stays armed at its floor if this rotation cannot move.
+      $st.fableTs = [int64][math]::Floor([int64]$u.observed_ms / 1000); $st.fableBase = 100; $st.nextFable = $now + $FableMinSec
+    }
+    # An explicit 403 (oauth_org_not_allowed / subscription disabled) is not a blip. Do not probe
+    # it twice and do not go blind: rotate. A timeout or any other non-403 is still retried once.
+    if (-not $u.ok -and $u.access -eq 'disabled') {
+      $trigger = "subscription access disabled (403 $($u.code))"
+      $capped = 'access'
+    } else {
     # Retry ONCE before going blind. A failed probe is not a neutral event: it is the watcher losing
     # sight of the only window it rotates on, and the projection below cannot see through a sample
     # that never arrived. Seat C capped at 100% on 2026-09-23 with four logged 12-second
     # `HttpClient.Timeout` failures during the climb. The failures are transient — a retry costs at
     # most one more 12s timeout against a 5-minute tick, and ~9 tokens when it succeeds.
+    # Drop the process memo so this retry is a real second probe, not the failure we just stored.
+    if ($script:UnknownProbeMemo) { [void]$script:UnknownProbeMemo.Remove("$act|") }
     if (-not $u.ok) { $u = Get-UsageCached $act $true }
-    if (-not $u.ok) {
+    if (-not $u.ok -and $u.access -eq 'disabled') {
+      $trigger = "subscription access disabled (403 $($u.code))"
+      $capped = 'access'
+    } elseif (-not $u.ok) {
       Write-RotateLog "probe of '$act' failed twice ($($u.note)) - NOT rotating, blind until the next tick" DarkYellow
       # $SessionProbeSec, never a bare 300: the task ticks every 300s and $now is read after pwsh
       # startup, so a 300 here re-creates in the failure path exactly the race that was taken out of
       # the success path — the next tick lands a second short of the deadline and skips, turning one
       # failed probe into TEN minutes of blindness instead of five.
-      $st.nextHaiku = $now + $SessionProbeSec; Save-RotateState $st; return 0
+      # Unknown stays unknown: no access-disabled marker for this seat or any other.
+      $st.nextHaiku = $now + $SessionProbeSec; Save-RotateState $st
+      Write-SeatHealth $true $act 'probe_transient'
+      return 0
     }
+    }
+    if ($trigger) { } else {
     $s5 = [int][math]::Round([double]$u.s5_util * 100); $w7 = [int][math]::Round([double]$u.w7_util * 100)
     # Project the session window forward one probe interval before testing the bar. A bare level
     # test is a test on a sample that is already up to $SessionProbeSec stale, and the margin
@@ -646,12 +1224,24 @@ function Invoke-CheckRotateCore {
     # 2026-09-22 10:06 rotation at 104%, which woke nobody, against 2026-09-20 02:56 (fable) which
     # did. Rank-Accounts has tested s5_stat all along; only this branch did not.
     elseif ($u.s5_stat -eq 'rejected') { $trigger = "SESSION window CAPPED at $s5% (weekly $w7%)"; $capped = 'session' }
-    # The server's overall verdict. Rank-Accounts already treats it as a cap and the proxy rotates
-    # on it; without this branch a rejection carried by another claim was invisible here, so the
+    # The server's overall verdict. Rank-Accounts treats it as a cap unless oi7_stat is rejected
+    # (then it is a Fable cap, judged on the Fable reading). A proxy reading of that kind never reaches this
+    # branch: Get-ProxySample reports a fresh one as its own trigger, above, and drops or rewrites a stale,
+    # renewed or superseded one. The proxy rotates on an overall rejection; without this branch a rejection carried by another claim was invisible here, so the
     # proxy re-asked every 20s and nothing moved (Fable review 2026-10-30, P2-4).
     elseif ($u.status -eq 'rejected') { $trigger = "account REJECTED by the server (claim $($u.claim); session $s5%, weekly $w7%)"; $capped = 'session' }
     elseif ($s5 -ge $sessBar)      { $trigger = "session at $s5% >= $sessBar% (weekly $w7%, left to burn)" }
     elseif ($proj -ge $sessBar)    { $trigger = "session at $s5% burning {0:n1}%/min -> {1}% by the next probe, bar $sessBar% (weekly $w7%, left to burn)" -f ($rate * 60), $proj }
+    }
+  }
+
+  # LINUX-PORT (owner ruling 2026-10-20): never SIT on the laptop desktop app's current seat either.
+  # Rank-Accounts already keeps that identity out of every target list; this makes the watcher move
+  # off it when the app switches onto the seat the box is using. Identity, not a reserved letter.
+  # Proactive, like a session-bar rotation: $capped stays unset, so no session pings.
+  if (-not $trigger -and $IsLinux) {
+    $appNow = Get-AppSeatLabel
+    if ($appNow -and ($act -ieq $appNow)) { $trigger = "is the seat the laptop's Claude desktop app is on ('$appNow') - the box never shares it (owner, 2026-10-20)" }
   }
 
   # ---- Fable: free baseline, then armed-and-escalating only once it is genuinely at risk ----
@@ -665,11 +1255,33 @@ function Invoke-CheckRotateCore {
       $st.nextFable = $fc.ts + [math]::Min($FableMaxSec, [math]::Max($FableMinSec, (100 - $fc.pct) * $FableSecPerPt))
       if ($fc.capped) { $trigger = "FABLE window CAPPED at $($fc.pct)% (Gate C cannot run)"; $capped = 'fable' }
     }
+    # A Fable cap the baseline above does not report: a status-only rejection stored nested under the older measurement
+    # (which keeps its timestamp), or the default cache's proxy Fable reading. Count it once it was observed after the
+    # last Fable reading counted here, judged by the same cap check ranking and fallback use. The baseline becomes the cap
+    # (100), so the ladder stays armed at its floor and re-probes the seat if this rotation does not move it off.
+    $capReading = if (-not $trigger) { Read-FableUsageCache (Join-Path $Root $act) }   # read once: judge and act on the same record
+    if (-not $trigger -and $capReading -and (Test-FableReadingCap $capReading ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()))) {   # a fresh clock, as Test-CapCached uses: the tick's $now predates a rejection written during the Haiku probe
+      $capAt = [int64][math]::Floor((Get-CacheObservationMs $capReading) / 1000)
+      if ($capAt -gt [int64]$st.fableTs) {
+        $st.fableTs = $capAt; $st.fableBase = 100; $st.nextFable = $now + $FableMinSec
+        $capPct = $null
+        try { if ($null -ne $capReading.data.oi7_util) { $capPct = [int][math]::Round([double]$capReading.data.oi7_util * 100) } } catch {}   # a malformed header must not stop the rotation
+        $trigger = if ($null -ne $capPct) { "FABLE window CAPPED at $capPct% (Gate C cannot run)" }
+                   else { "FABLE window CAPPED (a rejection with no utilization; Gate C cannot run)" }
+        $capped = 'fable'
+      }
+    }
     $dist = 100 - [int]$st.fableBase
     if (-not $trigger -and [int64]$st.fableTs -gt 0 -and $dist -le $FableArmAt) {
       if ($now -ge [int64]$st.nextFable) {
         $fu = Get-UsageCached $act $true 'fable' '-fable'
-        if ($fu.ok -and $null -ne $fu.oi7_util) {
+        # An explicit 403 on the Fable probe is the same subscription refusal as on the Haiku one (Get-UsageCached has already written the
+        # disabled marker): rotate now through the same access trigger. Falling through left $trigger unset, so the seat was declared 'ready'
+        # until the NEXT tick read the marker.
+        if (-not $fu.ok -and $fu.access -eq 'disabled') {
+          $trigger = "subscription access disabled (403 $($fu.code))"
+          $capped = 'access'
+        } elseif ($fu.ok -and $null -ne $fu.oi7_util) {
           $st.fableBase = [int][math]::Round([double]$fu.oi7_util * 100)
           # Record the CACHE's timestamp, not $now. Get-UsageCached stamps the file a second or
           # two later than this function's $now, so storing $now leaves our own write looking
@@ -680,6 +1292,13 @@ function Invoke-CheckRotateCore {
           $st.fableTs = if ($back) { $back.ts } else { $now }
           $dist = 100 - [int]$st.fableBase
           if ($fu.oi7_stat -eq 'rejected') { $trigger = "FABLE window CAPPED at $($st.fableBase)% (Gate C cannot run)"; $capped = 'fable' }
+        } elseif ($fu.ok -and $fu.oi7_stat -eq 'rejected') {
+          # Rejected with no utilization: the seat is capped now, so the baseline becomes the cap (100) and the ladder stays
+          # armed at its floor. Record the rejection's observation so the cached check above does not count it again.
+          $capAt = [int64][math]::Floor((Get-CacheObservationMs (Read-FableUsageCache (Join-Path $Root $act))) / 1000)
+          if ($capAt -gt [int64]$st.fableTs) { $st.fableTs = $capAt }
+          $st.fableBase = 100; $dist = 0
+          $trigger = "FABLE window CAPPED (a rejection with no utilization; Gate C cannot run)"; $capped = 'fable'
         }
         $st.nextFable = $now + [math]::Min($FableMaxSec, [math]::Max($FableMinSec, $dist * $FableSecPerPt))
       }
@@ -687,42 +1306,134 @@ function Invoke-CheckRotateCore {
   }
 
   Save-RotateState $st
-  if (-not $trigger) { return 0 }            # healthy: stay silent, the log is for events only
+  if (-not $trigger) {
+    Write-SeatHealth $true $act 'ready'
+    return 0            # healthy: stay silent, the log is for events only
+  }
   Write-RotateLog "TRIGGER: active account '$act' $trigger$(if ($Source) { " [via $Source]" })" Yellow
   $recent = @(@($st.rotations) | Where-Object { $_ -and ($now - [int64]$_) -lt $RotateCapWindow })
   if ($recent.Count -ge $RotateCapCount -and -not $DryRun) {
     Write-RotateLog "RATE CAP: $($recent.Count) rotations in the last $([int]($RotateCapWindow/60)) min - NOT rotating again. Every seat may be failing; owner action needed (claude-rotator --best)." Red
+    if ($capped -eq 'access') { Write-SeatHealth $false $act 'subscription_disabled' }
     return 3
   }
   $win = Select-RotationTarget $sessBar
+  # Access refusal only: if ranking learned nothing because the network failed, step once to the
+  # first eligible seat in label order. Do not mark those seats disabled. Do not touch a seat the
+  # desktop-app identity rule already excludes. One pick, no second wave of probes.
+  if (-not $win -and $capped -eq 'access') {
+    $win = Select-RotationTarget $sessBar -UnknownExcept $act
+    if ($win) { Write-RotateLog "fallback '$($win.label)' with usage unknown (network); not marked disabled" DarkYellow }
+  }
   if (-not $win) {
     # Never rotate onto a fable-capped seat to escape this, and never onto one that would
     # re-trigger next tick. Surface loudly and leave it to the owner — the same boundary
     # codex_failover_review.py draws around redeeming a reset.
     $detail = (Rank-Accounts $false $false | ForEach-Object {
-                 "{0}=s{1}%/w{2}%{3}" -f $_.label, [int][math]::Round($_.s5*100), [int][math]::Round($_.w7*100),
-                 $(if ($_.why) { "($($_.why))" } else { '' }) }) -join ' '
+                 $sTxt = if ($null -eq $_.s5) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.s5*100) }
+                 $wTxt = if ($null -eq $_.w7) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.w7*100) }
+                 "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
-    Write-RotateLog "  every alternative is capped, fable-capped, or already >= $sessBar% session. Owner action needed." Red
+    Write-RotateLog "  every alternative is capped, fable-capped, the desktop-app seat, or already >= $sessBar% session. Owner action needed." Red
+    if ($capped -eq 'access') { Write-SeatHealth $false $act 'exhausted' }
     return 3
   }
-  if ($win.label -eq $act) { Write-RotateLog "'$act' is still the best available - staying put" Yellow; return 0 }
+  if ($win.label -eq $act) {
+    Write-RotateLog "'$act' is still the best available - staying put" Yellow
+    $still = Read-AccessDisabled $act
+    Write-SeatHealth (-not [bool]$still) $act $(if ($still) { 'subscription_disabled' } else { 'ready' })
+    return 0
+  }
 
-  $target = "{0} ({1}) session {2}%, weekly {3}%, fable {4}" -f $win.label, (Profile-Email $win.label),
+  $target = if ($win.usageUnknown) {
+    "{0} ({1}) usage unknown (network); not marked disabled" -f $win.label, (Profile-Email $win.label)
+  } else {
+    "{0} ({1}) session {2}%, weekly {3}%, fable {4}" -f $win.label, (Profile-Email $win.label),
             [int][math]::Round($win.s5 * 100), [int][math]::Round($win.w7 * 100),
             $(if ($null -eq $win.fable) { 'unknown' } else { "$([int][math]::Round($win.fable*100))%" })
-  if ($DryRun) { Write-RotateLog "DRY RUN: would rotate '$act' -> $target" Cyan; return 0 }
+  }
+  if ($DryRun) {
+    Write-RotateLog "DRY RUN: would rotate '$act' -> $target" Cyan
+    if ($capped -eq 'access') { Write-SeatHealth $false $act 'subscription_disabled' }
+    return 0
+  }
   $rc = Apply-Active $win.label
   if ($rc -ne 0) { Write-RotateLog "rotation to '$($win.label)' FAILED" Red; return $rc }
   Write-RotateLog "ROTATED '$act' -> $target" Green
   $st.rotations = @($recent + $now); Save-RotateState $st
+  Write-SeatHealth $true $win.label 'ready'
   # Only after a CAP (owner, 2026-08-16). A proactive session rotation happens BEFORE anything is
   # blocked, so there is nothing to tell a session it can now resume — pinging then would just
-  # interrupt working sessions for no reason.
+  # interrupt working sessions for no reason. Subscription-disabled is a cap: the session is stuck.
   if ($capped) {
-    Ping-ActiveSessions ("Usage reset: the {0} limit capped, so the CLI account was rotated to {1}. Fresh {0} quota is available now - continue where you left off." -f $capped, $win.label)
+    $ping = if ($capped -eq 'access') {
+      "Claude subscription access was refused on the previous seat, so the CLI account was rotated to $($win.label). Continue where you left off."
+    } else {
+      "Usage reset: the {0} limit capped, so the CLI account was rotated to {1}. Fresh {0} quota is available now - continue where you left off." -f $capped, $win.label
+    }
+    Ping-ActiveSessions $ping
   }
   return 0
+}
+
+# Leave a seat that is already known subscription-disabled, before the next CLI request.
+# A healthy seat, including seat A, is left exactly where it is. No letter is special.
+function Invoke-EnsureCliSeat {
+  $act = Get-ActiveLabel
+  if (-not $act -or -not (Read-AccessDisabled $act)) { return 0 }
+  return (Invoke-CheckRotate 0 $false $true 'ensure')
+}
+
+function Get-UsableReset($Value) {
+  $epoch = [int64]0
+  if ([int64]::TryParse([string]$Value, [ref]$epoch) -and $epoch -gt 0 -and $epoch -le 253402300799) { return $epoch }
+  return 0
+}
+
+function Test-FableReadingCap($Reading, [int64]$Now) {
+  if (-not $Reading.data.ok -or $Reading.data.oi7_stat -ne 'rejected') { return $false }
+  $reset = Get-UsableReset $Reading.data.oi7_reset
+  if ($reset) { return ($reset -gt $Now) }
+  $sampledAt = [int64]0
+  return ([int64]::TryParse([string]$Reading.ts, [ref]$sampledAt) -and $sampledAt -gt 0 -and
+          $sampledAt -le $Now -and ($Now - $sampledAt) -lt (7 * 86400))
+}
+
+# Does this seat's cached reading say a window is capped, with the cap still in force? Which = 'fable' reads the weekly Fable window
+# (usage-cache-fable.json, oi7_*); 'default' reads the default-model reading (usage-cache.json): the session window (s5_*), the weekly
+# window (w7_*), or an overall rejection with no rejected window named. A rejection holds until its reset (epoch seconds).
+# Without a usable reset, it holds for up to seven days from the cache timestamp. A newer reading can replace the cap earlier
+# through Get-UsageCached or the proxy's write_cache. The cache freshness TTL used by Get-UsageCached is independent of this check.
+# Never probes.
+function Test-CapCached {
+  param([string]$Label, [string]$Which = 'default')
+  $seat = Join-Path $Root $Label
+  $c = if ($Which -eq 'fable') { Read-FableUsageCache $seat } else { Read-UsageCacheFile (Join-Path $seat 'usage-cache.json') }
+  $d = $c.data
+  if (-not $d -or -not $d.ok) { return $false }
+  $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  if ($Which -eq 'fable') { return (Test-FableReadingCap $c $now) }
+  $sampledAt = [int64]0
+  [void][int64]::TryParse([string]$c.ts, [ref]$sampledAt)
+  $withinWeek = $sampledAt -gt 0 -and $sampledAt -le $now -and ($now - $sampledAt) -lt (7 * 86400)
+  $inForce = {
+    param($stat, $resetRaw)
+    if ($stat -ne 'rejected') { return $false }
+    $reset = Get-UsableReset $resetRaw
+    if (-not $reset) { return $withinWeek }
+    return ($reset -gt $now)
+  }
+  if (& $inForce $d.s5_stat $d.s5_reset) { return $true }
+  if (& $inForce $d.w7_stat $d.w7_reset) { return $true }
+  # The proxy also writes Fable rejections to the Fable cache. An overall rejection tied to that window belongs there.
+  return ($withinWeek -and $d.status -eq 'rejected' -and $d.s5_stat -ne 'rejected' -and
+          $d.w7_stat -ne 'rejected' -and $d.oi7_stat -ne 'rejected')
+}
+
+# The Fable-window cap alone (see Test-CapCached).
+function Test-FableCapCached {
+  param([string]$Label)
+  return (Test-CapCached $Label 'fable')
 }
 
 # Rank on the HAIKU probe only — ~1s for every account at once. Probing fable for all five up
@@ -730,7 +1441,23 @@ function Invoke-CheckRotateCore {
 # enough to look broken, and long enough to burn several more points at ~2%/min. Fable is only
 # needed to REJECT a capped target, so buy it one candidate at a time — normally exactly one.
 function Select-RotationTarget {
-  param([int]$Bar)
+  param([int]$Bar, [string]$UnknownExcept)
+  if ($PSBoundParameters.ContainsKey('UnknownExcept')) {
+    # The access-refusal fallback: usage unknown (network), so no session bar, but every other exclusion
+    # still holds - the active seat, the desktop-app seat, a seat marked disabled, and a seat whose cached
+    # reading says a cap is still in force (see Test-CapCached). Only a seat whose probe failed on the network qualifies:
+    # a 401 (dead token), a 5xx, or a missing token is a seat the CLI cannot use, not an unknown one.
+    $appSeat = Get-AppSeatLabel
+    $unknown = @(Rank-Accounts $false $false | Where-Object {
+      $_.access -eq 'unknown' -and $_.net -and $_.label -ne $UnknownExcept -and -not ($appSeat -and ($_.label -ieq $appSeat)) -and -not (Read-AccessDisabled $_.label)
+    } | Sort-Object label)
+    foreach ($c in $unknown) {
+      if (Test-CapCached $c.label 'default') { continue }             # a session or weekly cap still in force: the seat cannot serve
+      if (Test-CapCached $c.label 'fable') { continue }               # Gate C needs Fable
+      return [pscustomobject]@{ label = $c.label; s5 = 0; w7 = 0; fable = $null; usageUnknown = $true }
+    }
+    return $null
+  }
   $viable = @(Rank-Accounts $true $false | Where-Object {
                 $_.usable -and ([int][math]::Round($_.s5 * 100)) -lt $Bar })
   if (-not $viable) { return $null }
@@ -744,7 +1471,13 @@ function Select-RotationTarget {
   $ordered = if ($roomy) { @($roomy | Sort-Object { [int64]$_.w7reset }) } else { @($viable | Sort-Object s5) }
   foreach ($c in $ordered) {
     $fu = Get-UsageCached $c.label $true 'fable' '-fable'
+    if ($fu.access -eq 'disabled') { continue }                       # the Fable probe was an explicit access refusal: never a target
     if ($fu.ok -and $fu.oi7_stat -eq 'rejected') { continue }         # Gate C needs Fable
+    $fNoWin = ($fu.ok -and -not ([int]$fu.http -ge 200 -and [int]$fu.http -lt 300) -and -not $fu.oi7_stat -and $null -eq $fu.oi7_util)
+    if ($fNoWin -and (Test-FableCapCached $c.label)) {               # an ok non-2xx that read no Fable window left a cap in force on disk (Write-UsageCacheFile)
+      Write-RotateLog ("skipped '{0}' as a target: its Fable probe (http {1}) read no Fable window and a cached Fable cap is still in force" -f $c.label, $fu.http) Yellow
+      continue
+    }
     $c | Add-Member -NotePropertyName fable -NotePropertyValue $(if ($fu.ok -and $null -ne $fu.oi7_util) { [double]$fu.oi7_util } else { $null }) -Force
     return $c
   }
@@ -794,12 +1527,18 @@ function Save-ProfileToken {
     }
   }
   $dst = Join-Path $Root $Label; $tf = Join-Path $dst 'token.txt'
+  $changed = -not (Test-Path $tf) -or ((Get-Content $tf -Raw).Trim()) -ne $Tok
   if ((Test-Path $tf) -and ((Get-Content $tf -Raw).Trim()) -ne $Tok) {
     if (-not $Replace) { Write-Host "Refusing: '$Label' already holds a different token (fingerprint $(Profile-TokenHash $Label)). Pass --replace to overwrite it (the old one is backed up)." -ForegroundColor Red; exit 1 }
     Copy-Item $tf (Join-Path $dst ("token.txt.bak-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))) -Force
   }
   New-Item -ItemType Directory -Path $dst -Force | Out-Null
-  $tmp = "$tf.tmp-$PID"; Set-Content -LiteralPath $tmp -Value $Tok -Encoding UTF8 -NoNewline; [IO.File]::Move($tmp, $tf, $true)
+  $tmp = "$tf.tmp-$PID"; Write-OwnerOnly $tmp $Tok   # LINUX-PORT: token files are owner-only from creation
+  [IO.File]::Move($tmp, $tf, $true)
+  if ($changed) {      # the refusal marker and the cached readings (caps included) belong to the old token; the next probe reads the new one
+    Clear-AccessDisabled $Label
+    foreach ($c in 'usage-cache.json', 'usage-cache-fable.json') { Remove-Item -LiteralPath (Join-Path $dst $c) -Force -ErrorAction SilentlyContinue }
+  }
 }
 
 function Resolve-Target {
@@ -835,6 +1574,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
     '^--?(usage|u)$'                   { $mode='usage' }
     '^--?(best|headroom)$'             { $mode='best' }
     '^--?(check-?rotate|auto-?rotate|monitor)$' { $mode='checkrotate' }
+    '^--?(ensure-cli-seat|ensure)$'    { $mode='ensure' }
     '^--?(dry-?run|whatif)$'           { $DryRun = $true }
     '^--?(threshold|at)$'              { if ($i+1 -lt $a.Count -and $a[$i+1] -match '^\d+$') { $Threshold=[int]$a[$i+1]; $i++ } }
     '^--?(refresh|fresh)$'             { $Refresh = $true }
@@ -851,6 +1591,9 @@ for ($i=0; $i -lt $a.Count; $i++) {
   }
 }
 if (-not $mode) { $mode = if ($unknown.Count) { 'unknown' } else { 'status' } }
+# Dot-sourcing imports the functions for the regression tests. A normal `pwsh -File` run
+# falls through and executes the mode below. Tests never reach the network from here.
+if ($MyInvocation.InvocationName -eq '.') { return }
 New-Item -ItemType Directory -Path $Root -Force | Out-Null
 
 # ---------- modes ----------
@@ -864,8 +1607,10 @@ switch ($mode) {
     Write-Host "  --usage   (--refresh)    session(5h)+weekly(7d)+fable(weekly) usage for every account (also: claude-usage)"
     Write-Host "  --best    (--headroom)   rank accounts by headroom; 'best' is also a switch target:"
     Write-Host "                           claude-rotator --switch best   (skips capped + fable-capped)"
-    Write-Host "  --check-rotate           rotate when the ACTIVE account passes the session bar (80%), or"
-    Write-Host "                           when its weekly/fable window CAPS. Add --dry-run to preview."
+    Write-Host "  --ensure-cli-seat        if the active seat is subscription-disabled, rotate before the next request"
+    Write-Host "  --check-rotate           rotate when the ACTIVE account passes the session bar (85%), or"
+    Write-Host "                           when its weekly/fable window CAPS, or on a subscription-disabled 403."
+    Write-Host "                           Add --dry-run to preview. No seat letter is reserved."
     Write-Host "                           Runs every 5 min as the 'Claude usage auto-rotate' task."
     Write-Host "                           After a CAP rotation it pings running sessions that quota is back."
     Write-Host "  --capture <l>            paste a setup-token (from `claude setup-token`) into profile <l>"
@@ -919,6 +1664,7 @@ switch ($mode) {
   # must not hand back an hour-old fable number. --refresh is now a no-op here (kept working).
   'usage' { Show-Usage $true $false; break }
   'checkrotate' { exit (Invoke-CheckRotate $Threshold $DryRun $NowCheck $Source) }
+  'ensure' { exit (Invoke-EnsureCliSeat) }
   'best' {
     $r = Rank-Accounts $true
     # Same order the watcher rotates in, so what you read is what it would do.
