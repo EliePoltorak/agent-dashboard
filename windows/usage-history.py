@@ -2351,7 +2351,8 @@ def run_reset(seat, script, popen=subprocess.Popen):
     return res, settled, (codex_seat_from_read(rd.get("rate_limits_before"), math.ceil(time.time())) if isinstance(rd, dict) and rd.get("status") == "checked" else None)
 
 
-SWITCH_TIMEOUT = 120                                     # s: an app rotator closes the app, switches and reopens it
+SWITCH_TIMEOUT = 120                                     # s: the Codex usage command
+ROTATOR_TIMEOUT = 240                                    # s: an app rotator closes the app (--relaunch waits up to 150 s for its own quit), switches and reopens it
 SWITCH_ROLES = {"claude": ("cli", "app", "best"), "codex": ("both", "best")}     # what /api/switch accepts; Codex's CLI and app share one login
 SEAT_RE = re.compile(r"[A-Za-z]+")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2430,14 +2431,14 @@ def switch_result(p, outs):
 
 
 def run_switch(argv, popen=subprocess.Popen):
-    """Start one rotator call with no window and wait up to SWITCH_TIMEOUT s -> (switch_result(), None). A rotator still running then is NEVER killed (a kill
+    """Start one rotator call with no window and wait up to ROTATOR_TIMEOUT s -> (switch_result(), None). A rotator still running then is NEVER killed (a kill
     mid-switch can leave a login moved aside but not replaced): -> ({"outcome": "running", ...}, the process), and the caller waits for it."""
     try:
         p = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CHILD_FLAGS)
     except (OSError, subprocess.SubprocessError) as e:
         return {"outcome": "error", "text": "The rotator could not run: %s." % type(e).__name__}, None
     try:
-        return switch_result(p, p.communicate(timeout=SWITCH_TIMEOUT)), None
+        return switch_result(p, p.communicate(timeout=ROTATOR_TIMEOUT)), None
     except subprocess.TimeoutExpired:                    # communicate() can be called again without losing output
         return {"outcome": "running", "text": SWITCH_RUNNING}, p
 
@@ -2713,19 +2714,19 @@ class Store:
 
     def switch(self, provider, role, seat, popen=subprocess.Popen, here=None):
         """Run one rotator action (the caller holds `refreshing`), log it, and rebuild, which reads the in-use seats again so the badges move. A rotator still
-        running after SWITCH_TIMEOUT s is never killed: a background thread takes over `refreshing` (other actions get 409 meanwhile), waits for it with no
+        running after ROTATOR_TIMEOUT s is never killed: a background thread takes over `refreshing` (other actions get 409 meanwhile), waits for it with no
         upper bound, logs and rebuilds, then releases the lock. The result's outcome is then "running" and the caller must NOT release the lock."""
         what = "%s %s%s" % (provider, role, " " + seat if seat else "")
         res, p = run_switch(switch_argv(provider, role, seat, here), popen)
         if p is None:
             self.switch_done(what, res)
             return res
-        applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, SWITCH_TIMEOUT, p.pid))
+        applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, ROTATOR_TIMEOUT, p.pid))
         threading.Thread(target=self.switch_wait, args=(what, p), daemon=True).start()
         return res
 
     def switch_wait(self, what, p):
-        """The waiter for a rotator that outlived SWITCH_TIMEOUT: its outcome, logged and rebuilt, then `refreshing` back, whatever happens."""
+        """The waiter for a rotator that outlived ROTATOR_TIMEOUT: its outcome, logged and rebuilt, then `refreshing` back, whatever happens."""
         try:
             try:
                 res = switch_result(p, p.communicate())
@@ -5631,7 +5632,7 @@ def selftest():
         assert switch_outcome(3, "") == {"outcome": "error", "text": "Failed (exit 3)."} and switch_outcome(0, None)["text"] == "Done."
         assert len(switch_outcome(0, "y " * 300)["text"]) <= 206
         assert switch_outcome(0, "  only indented\n")["text"] == "Done: only indented"
-        # the runner: argv as given, no window, waits SWITCH_TIMEOUT; stderr when stdout is empty; a missing pwsh is an error, never a raise; a rotator
+        # the runner: argv as given, no window, waits ROTATOR_TIMEOUT; stderr when stdout is empty; a missing pwsh is an error, never a raise; a rotator
         # that outlives the wait is handed back still running, never killed
         seen = []
 
@@ -5659,8 +5660,8 @@ def selftest():
             return lambda argv, **kw: (seen.append((argv, kw)), proc)[1]
         a_ = switch_argv("claude", "app", "B", here)
         p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n")
-        assert run_switch(a_, pop(p_)) == ({"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, None) and p_.calls == [("communicate", SWITCH_TIMEOUT)]
-        assert seen[0][0] == a_ and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
+        assert run_switch(a_, pop(p_)) == ({"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, None) and p_.calls == [("communicate", ROTATOR_TIMEOUT)]
+        assert seen[0][0] == a_ and ROTATOR_TIMEOUT == 240 and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
         assert seen[0][1]["creationflags"] == (0x08000040 if os.name == "nt" else 0) and "shell" not in seen[0][1] and "timeout" not in seen[0][1]
         assert run_switch(a_, pop(P_(1, b"  \r\n", b"pwsh: boom\r\n"))) == ({"outcome": "error", "text": "Failed (exit 1): pwsh: boom"}, None)
 
@@ -5668,7 +5669,7 @@ def selftest():
             raise FileNotFoundError("pwsh")
         assert run_switch(a_, gone) == ({"outcome": "error", "text": "The rotator could not run: FileNotFoundError."}, None)
         p_ = P_(0, b"", slow=True)
-        assert run_switch(a_, pop(p_)) == ({"outcome": "running", "text": SWITCH_RUNNING}, p_) and p_.calls == [("communicate", 120)]       # no kill, no terminate
+        assert run_switch(a_, pop(p_)) == ({"outcome": "running", "text": SWITCH_RUNNING}, p_) and p_.calls == [("communicate", ROTATOR_TIMEOUT)]       # no kill, no terminate
         # Store.switch: runs the argv for the action, logs without tokens, rebuilds (which re-reads in_use)
         globals()["APPLOG"] = os.path.join(ld, "log.txt")
         fs = Store.__new__(Store)
@@ -5732,7 +5733,7 @@ def selftest():
             st_, body_ = hq(ok_)
             assert st_ == 202 and json.loads(body_) == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
             assert hq(ok_)[0] == 409 and hq(ok_)[0] == 409 and not hs.refreshing.acquire(blocking=False) and not rb
-            assert "switch: claude app B -> still running after 120 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
+            assert "switch: claude app B -> still running after 240 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
             p_.go.set()
             for _ in range(500):
                 if hs.refreshing.acquire(blocking=False):
@@ -5741,7 +5742,7 @@ def selftest():
             else:
                 raise AssertionError("the waiter never released the lock")
             hs.refreshing.release()
-            assert p_.calls == [("communicate", 120), ("communicate", None)] and len(rb) == 1, p_.calls        # waited with no bound; no kill, no terminate
+            assert p_.calls == [("communicate", ROTATOR_TIMEOUT), ("communicate", None)] and len(rb) == 1, p_.calls        # waited with no bound; no kill, no terminate
             assert "switch: claude app B -> Done: Relaunched the Claude app on seat B." in open(APPLOG, encoding="utf-8").read()
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(P_(0, b"ok")), here)
             assert hq(ok_)[0] == 200 and hs.refreshing.acquire(timeout=5)

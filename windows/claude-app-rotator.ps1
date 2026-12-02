@@ -51,6 +51,13 @@ $LoginFiles = @('config.json')
 $LoginDirs  = @('Local Storage','Session Storage','Network','Partitions','IndexedDB')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
+function Test-AppProc($p) {
+  # The desktop app's own exe (either install flavour), never the CLI, which is also named claude.exe.
+  try {
+    $p.Path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
+    $p.Path -like '*\AnthropicClaude\*\claude.exe'
+  } catch { $false }
+}
 function Get-AppProcs {
   # Match BOTH desktop-app install flavours. The MSIX (WindowsApps) build was removed
   # on 2026-08-09 after Windows flagged it Modified/NeedsRemediation and refused to
@@ -58,12 +65,7 @@ function Get-AppProcs {
   # Matching only the MSIX path made this return nothing, so Assert-Closed silently
   # passed and a switch would have swapped Local Storage / Network / IndexedDB out
   # from under a RUNNING app. Keep both patterns so either install is detected.
-  Get-Process -ErrorAction SilentlyContinue | Where-Object {
-    try {
-      $_.Path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
-      $_.Path -like '*\AnthropicClaude\*\claude.exe'
-    } catch { $false }
-  }
+  Get-Process -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ }
 }
 function Get-LiveAccountEmail {
   if (Test-Path $HomeState) {
@@ -119,7 +121,7 @@ function Assert-Closed {
   $p = @(Get-AppProcs)
   if ($p.Count -gt 0) {
     Write-Host "BLOCKED: the Claude desktop app is RUNNING (PIDs: $($p.Id -join ', '))." -ForegroundColor Red
-    Write-Host "Fully quit it first (tray icon > Quit, or close every window), then re-run." -ForegroundColor Yellow
+    Write-Host "Fully quit it first (tray icon > Quit; closing its windows only hides it to the tray), then re-run." -ForegroundColor Yellow
     Write-Host "Note: quitting the app also ends any CLI session bridged through it." -ForegroundColor DarkGray
     exit 1
   }
@@ -142,7 +144,8 @@ function Send-AppEndSession([int[]]$Ids) {
   # the app to the tray, and a tray-hidden app has no MainWindowHandle at all (verified on a second app instance, 2026-11-27).
   # The app runs its own quit, the same code as its tray Exit; nothing is force-killed. NO quit of the app flushes cookies set in the
   # last ~30 s (measured 2026-11-27; it never calls cookies.flushStore on quit), so a login refreshed just before can reach the stash as the older copy.
-  # -> $false, and the quit is cancelled, if a window refused or did not answer, or there was no app window to ask.
+  # -> 1: every window agreed. 0: a window refused or did not answer; like Windows, the query stops there and the quit is cancelled.
+  # -> -1: no app window to ask (a crash reporter still exiting, or the app already gone); nothing was sent.
   if (-not ('RotatorEndSession' -as [type])) {
     Add-Type @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -152,21 +155,24 @@ public static class RotatorEndSession {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
-  public static bool Send(int[] ids) {
+  public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
     var hs = new List<IntPtr>();
     EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) hs.Add(h); return true; }, IntPtr.Zero);
-    if (hs.Count == 0) return false;
-    bool ok = true; IntPtr r;
-    foreach (var h in hs) if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? IsWindow(h) : r == IntPtr.Zero) ok = false;   // no answer from a live window is a refusal, not consent
-    foreach (var h in hs) SendMessageTimeout(h, 0x16, (IntPtr)(ok ? 1 : 0), (IntPtr)1, 2, 5000, out r);
-    return ok;
+    if (hs.Count == 0) return -1;
+    bool ok = true; IntPtr r; int asked = 0;
+    foreach (var h in hs) {   // no answer from a live window is a refusal, not consent; the first refusal ends the query
+      asked++;
+      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? IsWindow(h) : r == IntPtr.Zero) { ok = false; break; }
+    }
+    for (int i = 0; i < asked; i++) SendMessageTimeout(hs[i], 0x16, (IntPtr)(ok ? 1 : 0), (IntPtr)1, 2, 5000, out r);   // WM_ENDSESSION only to the windows queried
+    return ok ? 1 : 0;
   }
 }
 '@
   }
   # Get-AppProcs can take minutes on a loaded machine: drop any PID that has since become something other than the app.
-  $Ids = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'claude' | ForEach-Object Id })
+  $Ids = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ } | ForEach-Object Id })
   [RotatorEndSession]::Send($Ids)
 }
 function Close-AppGracefully {
@@ -175,11 +181,13 @@ function Close-AppGracefully {
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
   Write-Host "Closing the Claude app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
-  if (-not (Send-AppEndSession @($p.Id))) { $script:CloseWhy = 'it refused or did not answer the request to quit (or had no window to ask)'; return $false }
+  $script:CloseWhy = ''; $script:CloseLeft = @()
+  # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away.
+  if ((Send-AppEndSession @($p.Id)) -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
-  if ($left.Count) { $script:CloseWhy = "PIDs $($left.Id -join ', ') still running $($script:CloseWaitSec) s after it was asked to quit"; return $false }
+  if ($left.Count) { $script:CloseWhy = "still ran $($script:CloseWaitSec) s after it was asked to quit"; $script:CloseLeft = @($left.Id); return $false }
   $true
 }
 function Find-AppLauncher {
@@ -217,8 +225,9 @@ function Invoke-SwitchRelaunch([string]$label) {
   # Exit 3: switched, but the app could not be reopened.
   $wasRunning = @(Get-AppProcs).Count -gt 0
   if (-not (Close-AppGracefully)) {
-    # the dashboard shows only this line's first 200 characters, so the reason (it can list many PIDs) goes last
-    Write-Host "ABORTED: the Claude app did not quit; nothing was switched or force-closed. If it is still closing, wait a minute; else quit it from its system tray icon. Then run this again. Reason: $($script:CloseWhy)." -ForegroundColor Red
+    # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
+    $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
+    Write-Host "ABORTED: the Claude app $($script:CloseWhy). Nothing switched or force-closed. If still closing, wait a minute; else quit it from its system tray icon, then run this again.$pids" -ForegroundColor Red
     exit 1
   }
   $script:SwitchDone = $false

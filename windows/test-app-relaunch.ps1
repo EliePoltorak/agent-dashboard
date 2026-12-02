@@ -41,7 +41,7 @@ try {
     $o
   }
   function Stop-Process { $script:killed += 1 }
-  function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; $true }
+  function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
   function Start-Process { param($FilePath, $ArgumentList) $script:started += , @($FilePath, @($ArgumentList)) }
   $script:CloseWaitSec = 1
 
@@ -56,13 +56,20 @@ try {
   Check 'stuck app: waited about CloseWaitSec' (((Get-Date) - $t0).TotalSeconds -ge 0.9)
 
   # an app that refuses the quit: abort at once, not after the full wait
-  function Send-AppEndSession([int[]]$Ids) { $false }
+  function Send-AppEndSession([int[]]$Ids) { 0 }
   $script:CloseWaitSec = 30; $t0 = Get-Date
   Check 'refusing app: Close-AppGracefully returns $false without waiting' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10)
-  function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; $true }
+  # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
+  function Send-AppEndSession([int[]]$Ids) { -1 }
+  $script:procs = @((New-FakeProc 103 $false))
+  function Get-AppProcs { $p = $script:procs; $script:procs = @(); $p }     # gone after the first look
+  Check 'no app window: Close-AppGracefully waits and goes on once nothing is left' ((Close-AppGracefully) -eq $true)
+  $script:procs = @((New-FakeProc 101 $true), (New-FakeProc 102 $false))
+  function Get-AppProcs { $script:procs }
+  function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
   $script:CloseWaitSec = 1
 
-  # the real window messages, against a hidden test window that answers the quit query with 1 or 0
+  # the real window messages, against a hidden test window that answers the quit query with 1 or 0, or (2) only after 8 s
   $qf = Join-Path $root 'qform.ps1'
   @'
 param([int]$Answer, [string]$Log)
@@ -73,7 +80,7 @@ using System.Windows.Forms;
 public class QForm : Form {
   public int Answer; public string Log;
   protected override void WndProc(ref Message m) {
-    if (m.Msg == 0x11) { m.Result = (System.IntPtr)Answer; return; }
+    if (m.Msg == 0x11) { if (Answer == 2) { System.Threading.Thread.Sleep(8000); m.Result = (System.IntPtr)1; } else m.Result = (System.IntPtr)Answer; return; }
     if (m.Msg == 0x16) { System.IO.File.WriteAllText(Log, m.WParam.ToString()); Application.ExitThread(); return; }
     base.WndProc(ref m);
   }
@@ -86,9 +93,9 @@ Set-Content "$Log.ready" 1
   $child = @"
 . '$script_'
 [void](Send-AppEndSession @())
-foreach (`$a in 1, 0) {
+foreach (`$a in 1, 0, 2) {
   `$log = Join-Path '$root' "qform`$a.txt"
-  `$c = Start-Process pwsh -ArgumentList '-NoProfile', '-File', '$qf', `$a, `$log -PassThru -WindowStyle Hidden
+  `$c = Start-Process pwsh -ArgumentList "-NoProfile -File ""$qf"" `$a ""`$log""" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
   `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
   `$sent = [RotatorEndSession]::Send(@(`$c.Id))
   `$t = Get-Date; while (-not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 30) { Start-Sleep 1 }
@@ -99,9 +106,10 @@ foreach (`$a in 1, 0) {
 "R nowin `$([RotatorEndSession]::Send(@(3)))"
 "@
   $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String
-  Check 'real messages, window answers 1: Send returns True, WM_ENDSESSION carries 1' ($out -match 'R 1 True 1') $out
-  Check 'real messages, window answers 0: Send returns False, WM_ENDSESSION carries 0' ($out -match 'R 0 False 0') $out
-  Check 'real messages: no window at all is a refusal' ($out -match 'R nowin False') $out
+  Check 'real messages, window answers 1: Send returns 1, WM_ENDSESSION carries 1' ($out -match 'R 1 1 1') $out
+  Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out
+  Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent' ($out -match 'R 2 0 (0|none)') $out
+  Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
 
   # the whole --relaunch path with a stuck app, in a child pwsh: ABORTED, exit 1, nothing switched, nothing launched
   $seat = Join-Path $root '.claude-app-seats\B'
@@ -111,7 +119,7 @@ foreach (`$a in 1, 0) {
 . '$script_'
 `$script:CloseWaitSec = 1
 function Get-AppProcs { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o }
-function Send-AppEndSession { `$true }
+function Send-AppEndSession { 1 }
 function Stop-Process { Write-Host 'KILLED' }
 function Start-Process { Write-Host 'LAUNCHED' }
 function Invoke-Switch { Write-Host 'SWITCHED' }
@@ -123,8 +131,10 @@ Invoke-SwitchRelaunch B
   Check 'stuck app: the abort says to quit it from the tray and retry' ($out -match 'system tray' -and $out -match 'tray icon') $out
   $abort = ($out -split "`r?`n" | Where-Object { $_ -match '^ABORTED: ' } | Select-Object -First 1)
   # usage-history.py switch_outcome shows "Failed (exit 1): " + the line's first 200 characters
-  Check 'stuck app: the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $abort.IndexOf('Reason: ') -le 200 -and $abort -match 'still closing, wait a minute') $abort
-  Check 'stuck app: the reason follows the retry steps on the same line' ($abort -match 'run this again\. Reason: PIDs 7 still running') $abort
+  # the reason and the retry steps fit even with a 3-digit wait; only the PID list may be cut
+  $long = "$abort" -replace 'still ran 1 s', 'still ran 150 s'
+  Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
+  Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
 
   # an app that closes: returns $true
   $script:closed = @()
@@ -140,7 +150,7 @@ Invoke-SwitchRelaunch B
 . '$script_'
 `$script:n = 0
 function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o } }
-function Send-AppEndSession { `$true }
+function Send-AppEndSession { 1 }
 function Start-Process { param(`$FilePath) Write-Host "LAUNCHED `$FilePath" }
 function Find-AppLauncher { @{ file = 'fake-claude.exe'; args = @() } }
 function Invoke-Switch { $($case.body) }
@@ -155,7 +165,7 @@ Invoke-SwitchRelaunch B
 . '$script_'
 `$script:n = 0
 function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o } }
-function Send-AppEndSession { `$true }
+function Send-AppEndSession { 1 }
 function Start-Process { param(`$FilePath) Write-Host "LAUNCHED `$FilePath" }
 function Find-AppLauncher { `$null }
 function Invoke-Switch { `$script:SwitchDone = `$true }
@@ -169,7 +179,7 @@ Invoke-SwitchRelaunch B
 . '$script_'
 `$script:n = 0
 function Get-AppProcs { `$script:n++; if (`$script:n -eq 1) { `$o = [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]1 }; `$o | Add-Member ScriptMethod CloseMainWindow { `$true }; `$o } }
-function Send-AppEndSession { `$true }
+function Send-AppEndSession { 1 }
 function Find-AppLauncher { `$null }
 function Invoke-Switch { Write-Host 'REFUSED: seat B'; exit 1 }
 Invoke-SwitchRelaunch B
