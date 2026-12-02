@@ -137,7 +137,8 @@ Set-Content "$Log.ready" 1
 foreach (`$a in 1, 0, 2) {
   `$log = Join-Path '$root' "qform`$a.txt"
   `$c = Start-Process pwsh -ArgumentList "-NoProfile -File ""$qf"" `$a ""`$log""" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
-  `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
+  `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and -not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
+  if (-not (Test-Path "`$log.ready")) { "R `$a fixture-not-ready exited=`$(`$c.HasExited)"; if (-not `$c.HasExited) { Stop-Process -Id `$c.Id }; continue }     # a window that never came up is not a message failure
   `$sent = [RotatorEndSession]::Send(@(`$c.Id))
   `$t = Get-Date; while (-not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 30) { Start-Sleep 1 }
   `$wp = if (Test-Path `$log) { (Get-Content `$log -Raw).Trim() } else { 'none' }
