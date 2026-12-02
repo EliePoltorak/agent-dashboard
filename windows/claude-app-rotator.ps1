@@ -309,7 +309,10 @@ function Close-AppGracefully {
           if ($sent -ne 2) { $sent = $r }
           $a = @(Get-AskedAppIds); $asked = @($asked) + @(if ($a.Count) { $a } else { $new.Id })
           $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
-        } elseif ($r -ne -1) { . $failed; return $false }
+        } elseif ($r -ne -1) {
+          if ($sent -ne 1 -and $sent -ne 2) { . $failed; return $false }
+          Write-Host 'Could not look for another app window; still waiting for the quit.' -ForegroundColor DarkYellow     # the app already said yes: its quit goes on
+        }
       }
     }
   }

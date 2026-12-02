@@ -105,6 +105,11 @@ try {
   function Get-AppProcs { New-FakeProc 111 }
   $t0 = Get-Date
   Check 'helper fails on a later look: stops at once, saying the helper failed' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 15 -and $script:CloseWhy -match '^was not asked to quit: the quit helper failed') "why=$script:CloseWhy"
+  # the app already said yes and a later look fails: its quit goes on, the wait is not cut short
+  $script:asks = 0; $script:looks = 0; $script:askedIds = @(112)
+  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { throw 'EnumWindows failed' } else { 1 } }
+  function Get-AppProcs { $script:looks++; if ($script:looks -le 30) { (New-FakeProc 112), (New-FakeProc 113) } }     # gone after ~10 s, past the first 5 s look
+  Check 'a failed look after a yes: keeps waiting, and goes on once the app quits' ((Close-AppGracefully) -eq $true -and $script:asks -ge 2) "asks=$script:asks why=$script:CloseWhy"
   Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
@@ -264,7 +269,7 @@ Invoke-SwitchRelaunch B
   # only a helper left, and the app cannot be reopened: the last line says so, not "quit it from the tray"
   $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { `$null }") 2>&1 | Out-String
   $last = ($out.Trim() -split "`r?`n")[-1]
-  Check 'only a helper left, reopen fails: exit 1, the last line says to open it from the Start menu' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $last -match 'Could not reopen it; it is on the old login: open it from the Start menu') "rc=$LASTEXITCODE out=$out\"
+  Check 'only a helper left, reopen fails: exit 1, the last line says to open it from the Start menu' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $last -match 'Could not reopen it; it is on the old login: open it from the Start menu') "rc=$LASTEXITCODE out=$out"
   # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
   # quit (--relaunch) and before anything is switched (plain switch). Seat B passing the gate shows the stand-in Assert-Closed is reached.
   $poison = Join-Path $root '.claude-app-seats\P'
