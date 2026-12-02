@@ -166,6 +166,23 @@ try {
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
   Check 'the helper exits during the helper check: the close goes on, not reopened' ((Close-AppGracefully) -eq $true -and -not $script:CloseAppGone) "gone=$script:CloseAppGone why=$script:CloseWhy"
   Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
+  # a new instance starts while the helper check runs: not reopened over, and the stop line names it
+  $script:askedIds = @(132); $script:looks = 0; $script:checked = $false
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  function Get-AppProcs { $script:looks++; if ($script:checked) { New-FakeProc 134; return }; if ($script:looks -le 2) { New-FakeProc 132 }; New-FakeProc 133 }
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $realHelpers = ${function:Test-AppHelpers}; function Test-AppHelpers { $script:checked = $true; $true }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'a new instance starts during the helper check: not reopened, its PID named' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and ($script:CloseLeft -join ',') -eq '134') "gone=$script:CloseAppGone left=$($script:CloseLeft -join ',')"
+  Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
+  # a window misses the quit (2), a later look delivers it: the stop line no longer says a window missed it
+  $script:sends = 0; $script:askedIds = @(135)
+  $realMissed = ${function:Get-MissedAppIds}; function Get-MissedAppIds { if ($script:sends -eq 1) { 135 } }
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { 2 } else { 1 } }
+  function Get-AppProcs { New-FakeProc 135 }
+  $script:CloseWaitSec = 7
+  Check 'a missed quit delivered on a later look: the stop line does not say a window missed it' ((Close-AppGracefully) -eq $false -and $script:sends -ge 2 -and $script:CloseWhy -match 'after it was asked to quit') "sends=$script:sends why=$script:CloseWhy"
+  Set-Item function:Get-MissedAppIds $realMissed
   # a PID Windows reuses for a new instance during the wait is a new process: it is asked
   $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }

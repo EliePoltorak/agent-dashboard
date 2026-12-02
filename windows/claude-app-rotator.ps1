@@ -183,7 +183,9 @@ public static class RotatorEndSession {
   // windows this run already delivered a quit to: a later Send asks only windows created since, so a process asked through one window
   // (a hidden startup window, say) is asked again through a window it opens later, and a window that agreed is never asked twice
   // the processes those windows belong to, by PID and creation time, so a PID Windows reuses for a new instance is not one of them
-  static HashSet<IntPtr> told = new HashSet<IntPtr>(); static Dictionary<uint, long> quitting = new Dictionary<uint, long>();
+  // told: each window handle with the process (PID, creation time) it belonged to, so a handle Windows reuses for another process is new
+  static Dictionary<IntPtr, Tuple<uint, long>> told = new Dictionary<IntPtr, Tuple<uint, long>>(); static Dictionary<uint, long> quitting = new Dictionary<uint, long>();
+  static bool Told(IntPtr h, uint pid) { Tuple<uint, long> t; return told.TryGetValue(h, out t) && t.Item1 == pid && t.Item2 != 0 && t.Item2 == Created(pid); }
   [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
   static long Created(uint pid) {   // 0 when it cannot be read
     IntPtr h = OpenProcess(0x1000, false, (int)pid); if (h == IntPtr.Zero) return 0;
@@ -203,7 +205,7 @@ public static class RotatorEndSession {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
     var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0]; Refuser = 0;
     // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
-    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid) && !told.Contains(h)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
+    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid) && !Told(h, pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
     if (hs.Count == 0) return -1;
     bool ok = true; IntPtr r; var q = new List<int>();   // the windows actually queried
@@ -213,7 +215,8 @@ public static class RotatorEndSession {
       // 0x22 = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: a window whose thread ends mid-query fails the send (then not a refusal, as it is no longer ours)
       if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) {
         // a window opened during its quit by a process that already took one is not a refusal: skip it, so the windows after it are still asked
-        if (Quitting(owner[i])) { q.RemoveAt(q.Count - 1); continue; }
+        // its query is withdrawn but may still be running: the cancel is posted behind it, so a late yes is not left standing
+        if (Quitting(owner[i])) { q.RemoveAt(q.Count - 1); PostMessage(h, 0x16, IntPtr.Zero, (IntPtr)1); continue; }
         ok = false; Refuser = (int)owner[i]; break;
       }
     }
@@ -231,7 +234,7 @@ public static class RotatorEndSession {
     foreach (int i in q) {
       if (!Mine(hs[i], owner[i])) continue;
       bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
-      if (took) { who.Add((int)owner[i]); if (ok) { told.Add(hs[i]); quitting[owner[i]] = Created(owner[i]); } } else if (Mine(hs[i], owner[i])) { lost++; miss.Add((int)owner[i]); }
+      if (took) { who.Add((int)owner[i]); if (ok) { long c = Created(owner[i]); told[hs[i]] = Tuple.Create(owner[i], c); quitting[owner[i]] = c; } } else if (Mine(hs[i], owner[i])) { lost++; miss.Add((int)owner[i]); }
     }
     Asked = new List<int>(who).ToArray(); Missed = new List<int>(miss).ToArray();
     if (ok && who.Count == 0) return lost > 0 ? 4 : -1;   // 4: every window agreed, and Windows would not deliver the quit to any
@@ -350,9 +353,10 @@ function Close-AppGracefully {
   # the processes a quit reached (unknown: every process asked counts, so none of them is taken for a leftover helper)
   # $asked: the processes a quit reached; $missedKeys: those Windows would not deliver one to, until a later ask reaches them.
   # $record runs after an ask of $procs that answered $r (1, 2 or 4). Unknown (no helper lists): a yes counts for every process asked.
-  $asked = @(); $missedKeys = @()
+  $asked = @(); $missedKeys = @(); $missUnknown = $false
   $record = {
     $a = @(Get-AskedAppIds); $m = @(Get-MissedAppIds)
+    if ($r -eq 2 -and -not $m.Count) { $missUnknown = $true }     # a window missed the quit, but not known whose: the stop line keeps saying so
     $got = @($procs | Where-Object { $r -ne 4 -and (-not $a.Count -or $a -contains $_.Id) } | ForEach-Object { & $key $_ })
     $lostKeys = @($procs | Where-Object { if ($m.Count) { $m -contains $_.Id } else { $r -eq 4 } } | ForEach-Object { & $key $_ })
     $asked = @($asked) + $got; $missedKeys = @(@($missedKeys) + $lostKeys | Where-Object { $got -notcontains $_ })
@@ -414,13 +418,18 @@ function Close-AppGracefully {
     if ($script:CloseAppGone) {
       $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseGoneSteps = 'Reopened it on the old login; retry once the PIDs left have exited.'
     }
-    if (-not @(Get-AppProcs).Count) { $script:CloseAppGone = $false; return $true }     # the last of them exited while they were being checked: closed after all
+    # the helper check can take seconds: look again. Nothing left: closed after all. Anything not among the survivors just checked
+    # (a new instance) is no helper of the app that quit: no reopen, and the stop line names what is there now
+    $after = @(Get-AppProcs)
+    if (-not $after.Count) { $script:CloseAppGone = $false; return $true }
+    if (@($after | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) { $script:CloseAppGone = $false }
+    $left = $after; $leftKeys = @($left | ForEach-Object { & $key $_ })
     # a survivor Windows would not deliver the quit to, and that no later ask reached: it was never told, so it is not still closing
     $undelivered = [bool]@($leftKeys | Where-Object { $missedKeys -contains $_ -and $asked -notcontains $_ }).Count
     if ($undelivered) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }
     $script:CloseWhy = if ($undelivered) { "agreed to quit, but Windows would not deliver it; still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
-                       elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
+                       elseif ($sent -eq 2 -and ($missUnknown -or @($leftKeys | Where-Object { $missedKeys -contains $_ }).Count)) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
     $script:CloseLeft = @($left.Id); return $false
   }
