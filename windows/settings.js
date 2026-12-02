@@ -160,7 +160,7 @@
 
   function seatCard(p, s) {
     const act = s.active || {};
-    const badges = (act.cli ? '<span class="bdg">CLI</span>' : '') + (act.app ? '<span class="bdg app">App</span>' : '') + (act.login ? '<span class="bdg">In use</span>' : '') +
+    const badges = (act.cli ? '<span class="bdg">CLI</span>' : '') + (act.app ? '<span class="bdg app">App</span>' : '') +
       (s.roles && !s.roles.cli ? '<span class="muted">App only</span>' : '') + (s.roles && !s.roles.app ? '<span class="muted">CLI only</span>' : '');
     const inUse = Object.values(act).some(Boolean);
     const sw = [];
@@ -168,7 +168,6 @@
     if (p.can.includes('cli.switch') && s.roles && s.roles.cli && !act.cli) sw.push(`<button data-a="sw-cli" data-l="${L}"${dis()}>Use for CLI</button>`);
     if (p.can.includes('app.switch') && s.roles && s.roles.app && !act.app) sw.push(`<button data-a="sw-app" data-l="${L}"${dis()}>Use for app</button>`);
     if (p.kind === 'codex' && p.can.includes('switch') && !act.app) sw.push(`<button data-a="sw-codex" data-l="${L}"${dis()}>Use for CLI + app</button>`);
-    if (p.kind === 'cred' && !act.login) sw.push(`<button data-a="sw-cred" data-l="${L}"${dis()}>Switch to this</button>`);
     const h = s.health || {};
     return `<div class="seat"><div class="nm"><b>${L}</b>${badges}</div>` +
       `<div>${s.plan ? `<span class="muted">${esc(s.plan)}</span>` : ''}</div>` +
@@ -190,21 +189,13 @@
         `<div class="hint">App seat: sign in to the account in the Claude app, quit the app completely, then save it under the seat name above.</div>` +
         `<div class="row"><button data-a="app-capture"${dis()}>Save the app's current login</button></div>`;
     }
-    if (p.kind === 'codex') {
-      return `<h3>Add a seat</h3><div class="hint">Use an account that is not already a seat. A new seat name only: an existing one would be overwritten.</div>` +
+    return `<h3>Add a seat</h3><div class="hint">Use an account that is not already a seat. A new seat name only: an existing one would be overwritten.</div>` +
         `<div class="row">${nameIn}<button data-a="codex-add"${dis()}>1. Open the sign-in window</button><button class="primary" data-a="codex-check"${dis()}>2. Check the login</button></div>`;
-    }
-    const cur = p.current || {};
-    const signin = p.signin && !cur.present
-      ? `<div class="qs err" role="status"><b>${esc(p.name)} is installed but not signed in.</b> Press the button: ${esc(p.name)} opens in a new window and asks you to log in. When you are done, press Check again.` +
-        `<div class="row"><button class="primary" data-a="cred-signin"${dis()}>Open ${esc(p.name)} to sign in</button><button data-a="recheck"${dis()}>Check again</button></div></div>` : '';
-    return signin + `<h3>Add a seat</h3>` +
-      `<div class="hint">Current login: ${cur.present ? (cur.saved ? 'already saved as a seat' : (emailsOn() && cur.email ? esc(cur.email) : 'not saved yet')) : 'none found'}.</div>` +
-      `<div class="row">${nameIn}<label><input type="checkbox" id="qs-replace"${f.replace ? ' checked' : ''}> Replace an existing seat</label>` +
-      `<button class="primary" data-a="cred-capture"${dis()}${cur.present ? '' : ' disabled title="Sign in first: there is no login to save yet"'}>Save the current login</button></div>`;
   }
 
   function providerView(p) {
+    if (p.kind === 'later') return `<div class="qs">Seat switching for ${esc(p.name)} is coming in a later update. Its usage and sign-in state are on the main dashboard.</div>` +
+      (p.signin ? `<div class="row"><button class="primary" data-a="cred-signin"${dis()}>Open ${esc(p.name)} to sign in</button></div>` : '');
     if (p.kind === 'unsupported') return `<div class="qs">${esc(p.how)}</div>` +
       (p.id === 'muse' && p.signin ? `<div class="row"><button class="primary" data-a="muse-login"${dis()}>Open Muse to sign in</button></div>` : '');
     const bestBtn = p.can.includes('best') && p.seats.length > 1 ? `<button data-a="best"${dis()}>Switch to the seat with most headroom</button>` : '';
@@ -224,7 +215,7 @@
     return `<h3>Scheduled jobs</h3>${tasks}` +
       `<div class="task"><div>Wake up running Claude sessions after a limit rotation<small>${a.autoResume ? 'On' : 'Off'}</small></div><label><input type="checkbox" data-resume="1"${a.autoResume ? ' checked' : ''}${dis()}> On</label></div>` +
       `<h3>Rotate proxy</h3><div class="task"><div>${a.proxy.up ? (a.proxy.ok ? 'Running and healthy' : 'Running, but not healthy (a seat is refused)') : 'Not running'}</div><button data-a="proxy-restart"${dis()}>Restart</button></div>` +
-      `<h3>Actions</h3><div class="row"><button data-a="sync-history"${dis()}>Sync the Claude app's history now</button><button data-a="keepalive-status"${dis()}>Check the app-seat keepalive</button></div>` +
+      `<h3>Actions</h3><div class="row"><button data-a="keepalive-status"${dis()}>Check the app-seat keepalive</button></div>` +
       log(a.keepaliveLog, 'Claude app-seat keepalive, last lines') + log(a.codexKeepaliveLog, 'Codex keepalive, last lines');
   }
 
@@ -304,10 +295,9 @@
     if (a === 'sw-cli') return act({ action: 'claude.cli.switch', label: l });
     if (a === 'sw-app') return confirmDlg('Switch the Claude app to seat ' + l + '?', ['This closes the Claude app and opens it again on seat ' + l + '.', 'Sessions running in the app end.'], () => act({ action: 'claude.app.switch', label: l }), 'Switch');
     if (a === 'sw-codex') return confirmDlg('Switch Codex to seat ' + l + '?', ['This closes the Codex app and opens it again on seat ' + l + '.', 'Anything the Codex app is doing stops.'], () => act({ action: 'codex.switch', label: l }), 'Switch');
-    if (a === 'sw-cred') return confirmDlg('Switch to seat ' + l + '?', ['The program must be closed first; it will say so if it is not.', 'The login you have now is backed up first, and you can switch back any time.'], () => act({ action: 'cred.switch', provider: p, label: l }), 'Switch');
     if (a === 'best') {
       if (p === 'claude') return act({ action: 'best', provider: 'claude' });
-      return confirmDlg('Switch to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', p === 'codex' ? 'This closes and reopens the Codex app.' : 'The program must be closed first.'], () => act({ action: 'best', provider: p }), 'Switch');
+      return confirmDlg('Switch to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', 'This closes and reopens the Codex app.'], () => act({ action: 'best', provider: p }), 'Switch');
     }
     if (a === 'remove') return confirmDlg('Remove seat ' + l + '?', ['Its login is moved to "Removed seats" on this PC. Nothing is deleted.', 'You can restore it from that list at any time.'], () => act({ action: 'remove', provider: p, label: l }), 'Remove');
     if (a === 'restore') return act({ action: 'restore', provider: p, id: b.dataset.id });
@@ -323,12 +313,9 @@
     if (a === 'codex-check') { if (!need()) return; return act({ action: 'codex.check', label: f.label }); }
     if (a === 'cred-signin') return act({ action: 'cred.signin', provider: p });
     if (a === 'muse-login') return act({ action: 'muse.login' });
-    if (a === 'recheck') { S.note = null; return load(); }
-    if (a === 'cred-capture') { if (!need()) return; return act({ action: 'cred.capture', provider: p, label: f.label, replace: f.replace }); }
     if (a === 'upd-check') return act({ action: 'update.check' }, () => { S.upd = null; });
     if (a === 'upd-now') return updateNow();
     if (a === 'proxy-restart') return act({ action: 'proxy.restart' }, () => { S.auto = null; });
-    if (a === 'sync-history') return act({ action: 'sync.history' });
     if (a === 'keepalive-status') return act({ action: 'keepalive.status' });
   });
   // Escape closes the drawer (the dialog's own behaviour; a confirmation open on top closes first), and focus goes back to the gear, found again because the page rebuilds it.
