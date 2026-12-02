@@ -24,7 +24,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   claude-app-rotator.ps1 --switch <label> --relaunch
                                              # close the running app first (gracefully; aborts if it
                                              # is still running 150 s after it was asked to quit, or at once if a window
-                                             # refuses or does not answer, or if this runs inside the app;
+                                             # refuses or does not answer, if the quit helper fails, or if the app started this run;
                                              # each app window first gets up to 5 s to answer, 5 s more to take the quit), switch, reopen the app;
                                              # exit 3 if the switch stood but the app could not be reopened
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
@@ -183,18 +183,13 @@ public static class RotatorEndSession {
   [RotatorEndSession]::Send($Ids)
 }
 function Test-InsideApp([int[]]$AppIds) {
-  # $true when this script runs under one of those app processes (a CLI session bridged through the app): the app's quit would end
-  # this run too, before it could switch or reopen anything. A parent started after its child is a reused PID, and ends the walk.
+  # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:
+  # the app's quit could then end this run before it switched or reopened anything. Only process parentage is seen. pwsh's
+  # Process.Parent (no WMI) skips a parent PID that was reused by a newer process; Windows PowerShell has no .Parent and sees none.
   try {
-    $all = @{}; Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $all[[int]$_.ProcessId] = $_ }
-    $id = $PID; $seen = @{}
-    while ($all.ContainsKey($id) -and -not $seen.ContainsKey($id)) {
-      $seen[$id] = 1; $me = $all[$id]; $up = [int]$me.ParentProcessId
-      if (-not $all.ContainsKey($up) -or $all[$up].CreationDate -gt $me.CreationDate) { break }
-      if ($AppIds -contains $up) { return $true }
-      $id = $up
-    }
-  } catch {}
+    $p = Get-Process -Id $PID -ErrorAction Stop
+    for ($n = 0; $n -lt 64 -and ($p = $p.Parent); $n++) { if ($AppIds -contains $p.Id) { return $true } }
+  } catch { Write-Host "Could not check whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }
   $false
 }
 function Close-AppGracefully {
@@ -204,7 +199,7 @@ function Close-AppGracefully {
   if ($p.Count -eq 0) { return $true }
   $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
   if (Test-InsideApp @($p.Id)) {
-    $script:CloseWhy = 'is running this command, and its quit would end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
+    $script:CloseWhy = 'started this run, and its quit could end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
   }
   Write-Host "Closing the Claude app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
   # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. Anything other than

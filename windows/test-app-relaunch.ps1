@@ -78,21 +78,16 @@ try {
   $script:closed = @()
   Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseSteps -match 'outside the Claude app')
   function Test-InsideApp { $false }
-  # the real parent walk, over a faked process table: this process <- 500 <- 900
-  $tn = Get-Date
-  function Get-CimInstance { @([pscustomobject]@{ ProcessId = $PID; ParentProcessId = 500; CreationDate = $tn }, [pscustomobject]@{ ProcessId = 500; ParentProcessId = 900; CreationDate = $tn.AddMinutes(-1) }, [pscustomobject]@{ ProcessId = 900; ParentProcessId = 4; CreationDate = $script:t900 }) }
-  $script:t900 = $tn.AddMinutes(-2)
-  Check 'Test-InsideApp: an app process up the parent chain' (& $realInside 900)
-  Check 'Test-InsideApp: no app process up the chain' (-not (& $realInside 77))
-  $script:t900 = $tn.AddMinutes(1)
-  Check 'Test-InsideApp: a parent started after its child is a reused PID, not an ancestor' (-not (& $realInside 900))
-  Remove-Item function:Get-CimInstance
+  # the real parent walk, on the real process table: this test's own parent is "the app", an unused PID is not
+  $mine = (Get-Process -Id $PID).Parent
+  Check 'Test-InsideApp: a parent of this run counts' ($mine -and (& $realInside @($mine.Id))) "parent=$($mine.Id)"
+  Check 'Test-InsideApp: a process that is not a parent does not' (-not (& $realInside @(2147483000)))
   # every abort reason, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
   foreach ($r in @(@('refused to quit, or did not answer', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
                    @('still ran 150 s after it was asked to quit', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
                    @('had no window to ask and still ran 150 s', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
                    @('was not asked to quit: the quit helper failed (see the log)', 'Quit it from its system tray icon, then run this again.'),
-                   @('is running this command, and its quit would end it', 'Run this again from a terminal outside the Claude app.'))) {
+                   @('started this run, and its quit could end it', 'Run this again from a terminal outside the Claude app.'))) {
     $line = "ABORTED: the Claude app $($r[0]). Nothing switched or force-closed. $($r[1])"
     Check "abort line fits in 200 characters: $($r[0])" ($line.Length -le 200) "$($line.Length)"
   }
