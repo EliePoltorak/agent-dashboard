@@ -238,6 +238,17 @@ function Get-AppWindowCount([int[]]$Ids) {
   # top-level windows those PIDs own (the helper is loaded by Send-AppEndSession, which always ran first); unknown counts as some
   try { [RotatorEndSession]::Windows($Ids) } catch { 1 }
 }
+function Test-AppHelpers([int[]]$Ids) {
+  # $true only when every one of those PIDs is an Electron helper of the app (its command line carries --type=, as the crash reporter's
+  # --type=crashpad-handler does); a main process has none. Unreadable counts as not a helper, so a stuck instance is never reopened over.
+  try {
+    foreach ($i in $Ids) {
+      $c = (Get-CimInstance Win32_Process -Filter "ProcessId=$i" -ErrorAction Stop).CommandLine
+      if (-not $c -or $c -notmatch '(^|\s)--type=') { return $false }
+    }
+    [bool]$Ids.Count
+  } catch { $false }
+}
 function Get-AskedAppIds {
   # the PIDs the last Send-AppEndSession delivered its quit to; empty when unknown
   try { @([RotatorEndSession]::Asked) } catch { @() }
@@ -305,6 +316,7 @@ function Close-AppGracefully {
   # A process is known by its PID and start time, so a PID Windows reuses for a new instance during the wait is a new process.
   $key = { param($q) "$($q.Id)@$(try { $q.StartTime.Ticks } catch { '' })" }
   $initial = @($p | ForEach-Object { & $key $_ })
+  $missedKeys = @(if ($missed) { $initial })     # the processes Windows would not deliver a quit to (code 4)
   # the processes a quit reached (unknown: every process asked counts, so none of them is taken for a leftover helper)
   $tookFrom = { param($procs) $a = @(Get-AskedAppIds); @($procs | Where-Object { -not $a.Count -or $a -contains $_.Id } | ForEach-Object { & $key $_ }) }
   $asked = @(if ($sent -eq 1 -or $sent -eq 2) { & $tookFrom $p })
@@ -337,7 +349,7 @@ function Close-AppGracefully {
           if ($sent -ne 2) { $sent = $r }
           $asked = @($asked) + @(& $tookFrom $new)
           $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
-        } elseif ($r -eq 4) { $missed = $true
+        } elseif ($r -eq 4) { $missedKeys = @($missedKeys) + @($new | ForEach-Object { & $key $_ })
         } elseif ($r -ne -1) {
           if ($sent -ne 1 -and $sent -ne 2) { . $failed; return $false }
           Write-Host 'Could not look for another app window; still waiting for the quit.' -ForegroundColor DarkYellow     # the app already said yes: its quit goes on
@@ -353,12 +365,15 @@ function Close-AppGracefully {
     # closed is one a quit reached, and an instance started during the wait was not there at the start: neither is reopened over
     $leftKeys = @($left | ForEach-Object { & $key $_ })
     $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and $asked.Count -gt 0 -and -not @($leftKeys | Where-Object { $asked -contains $_ }).Count -and
-                           -not @($leftKeys | Where-Object { $initial -notcontains $_ }).Count -and (Get-AppWindowCount @($left.Id)) -eq 0
+                           -not @($leftKeys | Where-Object { $initial -notcontains $_ }).Count -and (Get-AppWindowCount @($left.Id)) -eq 0 -and
+                           (Test-AppHelpers @($left.Id))
     if ($script:CloseAppGone) {
       $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseGoneSteps = 'Reopened it on the old login; retry once the PIDs left have exited.'
     }
-    if ($sent -eq -1 -and $missed) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }     # not still closing: it was never told
-    $script:CloseWhy = if ($sent -eq -1 -and $missed) { "agreed to quit, but Windows would not deliver it; still ran $($script:CloseWaitSec) s" }
+    # a survivor Windows would not deliver the quit to, and that no later ask reached: it was never told, so it is not still closing
+    $undelivered = [bool]@($leftKeys | Where-Object { $missedKeys -contains $_ -and $asked -notcontains $_ }).Count
+    if ($undelivered) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }
+    $script:CloseWhy = if ($undelivered) { "agreed to quit, but Windows would not deliver it; still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
@@ -435,7 +450,7 @@ function Test-SeatName([string]$l) {
   # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
   # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
   # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, 'nul .txt', COM1, COM¹, CONIN$...). Checked before --capture writes, before a switch, and for --rotate's candidates.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9\u00b9\u00b2\u00b3]) *(\.|$)')
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|$)')
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
