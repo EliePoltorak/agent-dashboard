@@ -126,7 +126,7 @@ public class QForm : Form {
   protected override void WndProc(ref Message m) {
     if (Mark != null && (m.Msg == 0x11 || m.Msg == 0x16)) System.IO.File.AppendAllText(Mark, m.Msg.ToString("x") + " ");
     if (m.Msg == 0x11) { if (Answer == 2) { System.Threading.Thread.Sleep(8000); m.Result = (System.IntPtr)1; } else m.Result = (System.IntPtr)Answer; return; }
-    if (m.Msg == 0x16) { System.IO.File.WriteAllText(Log, m.WParam.ToString()); Application.ExitThread(); return; }
+    if (m.Msg == 0x16) { System.IO.File.WriteAllText(Log, m.WParam.ToString()); if (Mark == null) Application.ExitThread(); return; }   // (4) keeps running: the driver stops it
     base.WndProc(ref m);
   }
 }
@@ -136,25 +136,30 @@ else { $f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handl
 Set-Content "$Log.ready" 1
 [System.Windows.Forms.Application]::Run()
 '@ | Set-Content $qf
-  $child = @"
-. '$script_'
+  # the paths reach the child as data (environment), never inside its source: a temp path can hold a quote
+  $child = @'
+. $env:RELAUNCH_TEST_SCRIPT
 [void](Send-AppEndSession @())
-foreach (`$a in 1, 0, 2, 4) {
-  `$log = Join-Path '$root' "qform`$a.txt"
-  `$c = Start-Process pwsh -ArgumentList "-NoProfile -File ""$qf"" `$a ""`$log""" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
-  `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and -not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
-  if (-not (Test-Path "`$log.ready")) { "R `$a fixture-not-ready exited=`$(`$c.HasExited)"; if (-not `$c.HasExited) { Stop-Process -Id `$c.Id }; continue }     # a window that never came up is not a message failure
-  if (`$a -eq 1) { "R recheck `$(Send-AppEndSession @(`$c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
-  `$sent = [RotatorEndSession]::Send(@(`$c.Id))
-  `$t = Get-Date; while (-not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 30) { Start-Sleep 1 }
-  `$wp = if (Test-Path `$log) { (Get-Content `$log -Raw).Trim() } else { 'none' }
-  if (`$a -eq 4) { `$wp = "`$(@(Get-ChildItem "`$log.m*").Count) `$((Get-ChildItem "`$log.m*" | ForEach-Object { (Get-Content `$_.FullName -Raw).Trim() }) -join '|')" }
-  "R `$a `$sent `$wp"
-  if (-not `$c.HasExited) { Stop-Process -Id `$c.Id }
+foreach ($a in 1, 0, 2, 4) {
+  $log = Join-Path $env:RELAUNCH_TEST_ROOT "qform$a.txt"; $c = $null
+  try {
+    $c = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$env:RELAUNCH_TEST_QF`"", $a, "`"$log`"" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
+    $t = Get-Date; while (-not (Test-Path "$log.ready") -and -not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 120) { Start-Sleep 1 }
+    if (-not (Test-Path "$log.ready")) { "R $a fixture-not-ready exited=$($c.HasExited)"; continue }     # a window that never came up is not a message failure
+    if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
+    $sent = [RotatorEndSession]::Send(@($c.Id))
+    if ($a -eq 4) { Start-Sleep 3 }     # (4) does not exit on the cancel: give every queued message time to arrive before reading its records
+    else { $t = Get-Date; while (-not $c.HasExited -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep 1 } }
+    $wp = if (Test-Path $log) { (Get-Content $log -Raw).Trim() } else { 'none' }
+    if ($a -eq 4) { $wp = "$(@(Get-ChildItem "$log.m*").Count) $((Get-ChildItem "$log.m*" | ForEach-Object { (Get-Content $_.FullName -Raw).Trim() }) -join '|')" }
+    "R $a $sent $wp"
+  } finally { if ($c -and -not $c.HasExited) { Stop-Process -Id $c.Id } }     # only the PID this test started, even when interrupted
 }
-"R nowin `$([RotatorEndSession]::Send(@(3)))"
-"@
-  $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String
+"R nowin $([RotatorEndSession]::Send(@(3)))"
+'@
+  $env:RELAUNCH_TEST_SCRIPT = $script_; $env:RELAUNCH_TEST_ROOT = $root; $env:RELAUNCH_TEST_QF = $qf
+  try { $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String }
+  finally { Remove-Item env:RELAUNCH_TEST_SCRIPT, env:RELAUNCH_TEST_ROOT, env:RELAUNCH_TEST_QF -ErrorAction SilentlyContinue }
   # the test windows run at Idle, like every test process: on a fully busy machine one can miss the 5 s answer and read 'R 1 0 0'; rerun when idle
   Check 'real messages, window answers 1: Send returns 1, WM_ENDSESSION carries 1' ($out -match 'R 1 1 1') $out
   Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out

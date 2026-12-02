@@ -155,7 +155,7 @@ function Send-AppEndSession([int[]]$Ids) {
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
 public static class RotatorEndSession {
   delegate bool EnumProc(IntPtr h, IntPtr l);
-  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool EnumWindows(EnumProc cb, IntPtr l);
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
@@ -163,22 +163,28 @@ public static class RotatorEndSession {
   [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
-    var hs = new List<IntPtr>();
-    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) hs.Add(h); return true; }, IntPtr.Zero);
+    var hs = new List<IntPtr>(); var owner = new List<uint>();
+    // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
+    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
     if (hs.Count == 0) return -1;
     bool ok = true; IntPtr r; int asked = 0;
-    foreach (var h in hs) {   // no answer from a live window is a refusal, not consent; the first refusal ends the query
+    for (int i = 0; i < hs.Count; i++) {   // no answer from a live window is a refusal, not consent; the first refusal ends the query
       asked++;
-      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? IsWindow(h) : r == IntPtr.Zero) { ok = false; break; }
+      if (!Mine(hs[i], owner[i])) continue;   // closed meanwhile (its handle may even belong to another window now): nothing to ask
+      var h = hs[i];
+      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) { ok = false; break; }
     }
     // WM_ENDSESSION only to the windows queried, and never with SMTO_ABORTIFHUNG, which returns without delivering to a window that looks hung.
     // A send that times out before the window takes it is withdrawn, never delivered later (so a timed-out query is simply unasked).
     // The cancel is posted, so it waits behind a query the window is still handling. The consent goes by SendNotifyMessage: a sent
     // message (as the Restart Manager sends it) that is not waited for and cannot time out, so a window busy after agreeing still gets it;
     // whether the app then exits is what the caller's process wait checks.
-    for (int i = 0; i < asked; i++) { if (ok) SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1); else PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1); }
+    // Each handle is re-checked against the process it was listed under, so a handle Windows reused for another window gets nothing.
+    for (int i = 0; i < asked; i++) { if (!Mine(hs[i], owner[i])) continue; if (ok) SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1); else PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1); }
     return ok ? 1 : 0;
   }
+  static bool Mine(IntPtr h, uint pid) { uint now; return IsWindow(h) && GetWindowThreadProcessId(h, out now) != 0 && now == pid; }
 }
 '@
   }
