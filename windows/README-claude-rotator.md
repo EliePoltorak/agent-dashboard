@@ -128,8 +128,16 @@ soonest weekly renewal first — and names the winner.
 excluded outright, not merely ranked last — Fable runs merge-pr's Gate C. A cap still counts when
 the live probe answered without reading it: a non-2xx carrying none of `status`, `s5_stat`,
 `w7_stat` or `s5_util` (for Fable: none of `oi7_stat` or `oi7_util`). The cap kept in the seat's
-`usage-cache[-fable].json` then counts until its own reset, or until a reading replaces the file (a
-2xx, or a non-2xx carrying one of those fields; see `Test-CapCached`). A Fable probe that fails
+`usage-cache[-fable].json` then counts until its own reset. Without a usable reset, it counts for up
+to seven days from the cached reading. A new reading can replace it sooner (a 2xx, or a non-2xx
+carrying one of those fields). The proxy saves a Fable rejection to `usage-cache-fable.json` even
+when the response has no Fable utilization. The last measured utilization keeps its original
+timestamp, unless that timestamp is in the future (a clock set back), when the rejection is saved alone. A proxy Fable rejection kept in the default cache (an older proxy's only copy, the backup when
+the Fable cache write was skipped, a Fable-only response nested under the default reading, or one stored at the top level
+because the seat had no readable default reading), with or without utilization, survives default-model refreshes
+until a newer Fable reading supersedes it. A proxy Fable allowance kept the same way supersedes an
+older Fable cache rejection.
+A Fable probe that fails
 (any unknown reading, e.g. the network, a model-catalog HTTP or parse error, no token) still reads
 as not-capped, as any unknown Fable reading does (see the inference note below; #20).
 
@@ -236,6 +244,7 @@ Why this is cheap: a **capped** account 429s instantly and spends nothing, so th
 costs anything is "high but not yet capped". A quiet day costs **zero** Fable tokens; a seat parked
 at 90% costs 48 probes/day (~1.5k tokens), and at the 15-min floor at most 96/day (~3k).
 An armed Fable probe that is refused outright (a 403 subscription refusal) rotates the active seat at once, through the same access trigger as a refused Haiku probe.
+A Fable rejection that comes with no utilization rotates the active seat too: an armed probe's 429, or a cap found in the cache on any tick, armed or not (a status-only rejection the baseline cannot show, or the default cache's proxy Fable reading). Each observation is counted once, and the baseline then counts as the cap (100%), so the ladder stays armed at its 15-minute floor and re-probes a seat it could not leave.
 
 ⚠ **No safety net, by explicit choice.** While disarmed nothing re-reads Fable, so a seat that
 climbs past the arming line with no rotation and no manual `--usage`/`--status`/`--best` in between
@@ -356,8 +365,9 @@ live; the cache is the answer.
 1. **It reads usage off every real response.** The `anthropic-ratelimit-unified-*` headers,
    including the Fable `7d_oi` ones when a Fable request goes through, are written to the same
    `<label>\usage-cache[-fable].json` files a probe writes, tagged `src=proxy`. The watcher uses a
-   proxy reading younger than 2 min instead of probing, and the Fable ladder picks it up as a free
-   baseline. This closes the blind spells behind the 09-20/09-22/09-23 caps.
+   proxy reading younger than 2 min instead of probing (except a Fable rejection it has already
+   counted: each observation is counted once, on its own clock, so a second check probes live),
+   and the Fable ladder picks it up as a free baseline. This closes the blind spells behind the 09-20/09-22/09-23 caps.
 2. **A quota 429, or an explicit subscription-disabled 403, retries on the next seat.** When a
    window is `rejected`, or the body is an `oauth_org_not_allowed` / "subscription access disabled"
    403, the proxy runs `--check-rotate --now --source proxy` and retries the request once on
@@ -540,11 +550,12 @@ another account/seat — never appear in the app's history on their own.
 (pruning was removed 2026-11-16). A session is copied to the seats that lack it only if it is **recent**
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
-machine, is copied too, whatever its age. This follows the records' `isStarred` flag, which the sync
+machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
+that has its transcript on this machine (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
 spreads to every seat, not the sidebar's own pin list (see below).
 
 **Old sessions are archived (2026-11-16).** A `-Cwd` session whose transcript is on this machine
-and was last written more than `-MaxAgeDays` ago (UTC) is archived on every seat. It is then remembered in
+and was last written more than `-MaxAgeDays` ago (UTC) is archived on every seat (not one whose only transcript is in an app worktree folder). It is then remembered in
 `.flag-state.json` (`autoArchived`, session id → value), so this sync will not archive it again for age while the entry stays. The value is one of four kinds:
 
 - a plain date: archived for age by this sync; if its transcript is written again after that date and is recent (a resume, or a CLI process exiting after a long idle, which appends a few lines) it is un-archived once, and archived again when it goes stale (if its records were all removed and recreated meanwhile, it simply stays un-archived);
@@ -565,7 +576,7 @@ more (the exclusions above still apply), un-archived ones included. Rolling back
 sessions again, kept ones included, and forgets `autoArchived`; redeploying this version does not bring them back:
 restore them from `.pruned-history-backups`. Opening the app while the sync is writing can undo an auto-archive; the next
 run then reads that as your un-archive and records the session as `kept`.
-The sync runs at Idle CPU priority and puts the caller's priority back when it ends (the rotator runs it in its own process).
+The sync runs at Idle CPU priority and puts the caller's priority back when it ends, including when it stops on an error (the rotator runs it in-process after a switch).
 
 1. **Substantive** (the only category kept by default) — not an automated dispatch (merge-pr /
    address-pr, review agents, ping tests, bare slash commands) and ≥ `-MinAssistant` assistant
@@ -603,7 +614,8 @@ whose uuid isn't in the transcript, sessions touched in the last 10 minutes, and
 since the sync read them are left alone. A record that can't be written or added, or an account folder
 that can't be created, is skipped with a warning and retried next run; the rest of the sync carries on. A record
 that can't be read is skipped too, but warned about only when the archive/pin step runs and the record was
-known from the last run; otherwise silently. Every record the sync writes or
+known from the last run, or (outside `-Quiet`) counted in the notice when no record matches the workspace;
+otherwise silently. Every record the sync writes or
 creates goes through a temp file and an atomic replace, so a killed run can't leave one half-written.
 
 **Archive and pin flags follow you across seats (2026-11-03).** Each seat keeps its own record
@@ -643,21 +655,71 @@ The script itself lives at `%USERPROFILE%\.grok\bin\sync-app-history.ps1` (the s
 there to deploy a change. `rotator-sync --pull` does not deploy it: it copies the file into the live rotator folder,
 which nothing runs it from, so a clean `rotator-sync --check` does not mean the running copy is current.
 
+Before deploying this version, save the absolute workspace path as a single unquoted UTF-8 line in
+`%USERPROFILE%\.claude\history-sync-workspace.txt`. The account-switch hook and the scheduled task
+read that file on each run. Use the spelling recorded by Claude Code, including a final backslash
+when the workspace is a share root and Claude Code recorded it with one.
+
+Run this PowerShell command and paste the path at the prompt.
+
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.claude" | Out-Null
+Set-Content -LiteralPath "$env:USERPROFILE\.claude\history-sync-workspace.txt" -Encoding utf8 -Value (Read-Host 'Workspace path')
+```
+
+For a workspace the desktop app has never used, start and save one session in the app on any account
+so the sync can reuse the app's workspace ID. Before replacing the installed script, run the checkout
+copy from the repo root in PowerShell. The preview runs at Idle priority in its own process.
+
+```powershell
+pwsh -NoProfile -Command {
+  (Get-Process -Id $PID).PriorityClass = 'Idle'
+  & .\windows\sync-app-history.ps1 -DryRun
+}
+```
+
+Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If a CLI
+session that meets the copy rules above is missing from the app, the preview should plan an addition
+or a clone. Zero is expected when every eligible session is already present or none qualify. If the
+preview says `no transcripts`, check the path and that the workspace has CLI transcripts for this user.
+If it says `no app record on any seat has workspace`, the app has not recorded this path (letter case
+aside: new records take the spelling the app already uses on that seat, or the shared one where the
+seat has none): save one session for the workspace in the
+app, or correct the path to the app's spelling. If it says
+`no readable app record`, some records could not be read (the app may be writing them): close the
+app and run the preview again before changing the path.
+
+Manual runs can pass an absolute `-Cwd` to override the file. If neither is supplied, the sync stops
+before opening the app's session index.
+
 **The app reads its index at launch** — after a sync, new records appear when the app is
 restarted (or the workspace reopened), not in an already-open window.
 
 ```
-claude-sync-history                      # sync the default project (copy recent 7d + substantive; archive older)
+claude-sync-history                      # sync the configured workspace (copy recent 7d + substantive; archive older)
 claude-sync-history -DryRun              # preview what would be added/archived, change nothing
 claude-sync-history -MaxAgeDays 14       # widen/narrow the window (0 = copy all ages, no auto-archive); also the archive age:
                                          # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
 claude-sync-history -KeepResumable       # also keep interrupted / died-pre-merge runs
 claude-sync-history -MinAssistant 10     # stricter "substantive" bar
-claude-sync-history -Cwd 'C:\Dev\other'  # a different workspace
+claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 ```
 
-- Script: `C:\Users\User\.grok\bin\sync-app-history.ps1`
+- Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
+- **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
+  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript
+  is only in an app worktree folder of `-Cwd` are classified and kept like any other, with or without a parent, but are not archived for age; they (transcripts only under `~/.claude/projects/` folders named after `<-Cwd>\.claude\worktrees\<name>`, `<enc>--claude-worktrees-*` except at a drive or share root) are carried too, only from a worktree-cwd record (so
+  they keep their worktree folder, its repo part respelled the way the destination seat spells the workspace), and are never fabricated (no well-titled worktree record on any seat: skipped, and counted
+  when some seat has a record of them). A session whose transcript is in
+  the repo folder is copied as before, from a record whose cwd is `-Cwd` (a blank-titled one as a last resort, rather than
+  fabricating). Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = `-Cwd`
+  records only; issue #31).
+  Every copy gets a new session id, as before: the same id on two seats would share state the app keys by session id for
+  the whole machine (`git-worktrees.json` leases a worktree to one, `side-session-notes\<id>`, `claude_desktop_config.json`).
+  A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is. A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
+  each seat. A family member deleted on one seat comes back on the next run while its family is kept, as a kept session
+  always has.
 - **No record is moved or deleted.** Runs before 2026-11-16 moved pruned records to
   `~/.claude-app-seats\.pruned-history-backups\<timestamp>\`. Tune what's "substantive" via
   `-MinAssistant` and the `$AutoSignature` list at the top of the script; `-NoPrune` is still

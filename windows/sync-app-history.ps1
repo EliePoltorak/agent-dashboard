@@ -31,7 +31,7 @@
   be recorded as seen or kept; both keep it as it is). A failed record write is finished on the next run (below).
   Limit: an un-archive the sync never saw as a change (made before this version first ran, or with the state
   file deleted) is not known.
-  Not archived: a session pinned (isStarred, as this run resolves it), written in the last 10 minutes, one with a
+  Not archived: a session whose only transcript is in a worktree folder, a session pinned (isStarred, as this run resolves it), written in the last 10 minutes, one with a
   record known from the last run that can't be read, or one whose pin write failed this run. If an archive write fails on
   one record, the other records are still archived and the failed one is archived next run. With a state file from before the record map (no 'cli'
   map), any unreadable known record holds every session and nothing is saved. It runs in the flag step, so only
@@ -58,6 +58,24 @@
   Categories 2 and 3 are OFF by default -- pass -KeepResumable to enable them (they're
   still CLI-resumable either way). They only count files untouched for >10 minutes.
 
+  A kept (or pinned) session also brings its FAMILY: every session connected to it through records' spawnedFrom.sessionId
+  (side sessions, what it was spawned from, their siblings and so on), whatever their length or age, if their transcripts
+  are here. Sessions whose transcript is only in an app worktree folder of -Cwd are classified and kept like any other, with
+  or without a parent, but are not archived for age; they (transcripts only in projects folders named after <-Cwd>\.claude\worktrees\<name>, records with cwd
+  = the worktree and originCwd = -Cwd) are carried the same way, only from such a worktree-cwd record (so they keep their worktree
+  folder, its repo part in the destination seat's spelling), and are never fabricated: with no well-titled worktree record on any seat to clone they are skipped (counted when some seat has a record of them). A session whose transcript is in the repo folder
+  is copied as before, from a cwd = -Cwd record only (a blank-titled one as a last resort, rather than fabricating).
+  Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = -Cwd records only;
+  issue #31). Every copy gets a new session id, as before: the same id on two
+  seats would share state the app keys by session id for the whole machine (git-worktrees.json leases a worktree to one,
+  side-session-notes\<id>, claude_desktop_config.json). A carried child's spawnedFrom names the parent id, and its startChain the
+  chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise copied as is.
+  A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the
+  session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and
+  one whose own link is dead keeps it. startChain comes from the same record; when that record has none, the source's own
+  startChain is kept only if the seat being written holds its first session (a grandparent, held or written this run).
+  A family member deleted on one seat comes back on the next run while its family is kept, as a kept session always has.
+
   TITLES
   ------
   Records get real titles, tried in order:
@@ -72,13 +90,13 @@
   better title can be derived.
 
   USAGE
-    pwsh -File sync-app-history.ps1                 # sync C:\Dev\hameishiv (copy recent 7d + substantive; archive older)
+    pwsh -File sync-app-history.ps1                 # sync the workspace in ~/.claude/history-sync-workspace.txt
     pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive)
     pwsh -File sync-app-history.ps1 -MaxAgeDays 14  # widen/narrow the window (0 = copy all ages, never auto-archive); it is also the archive age:
                                                     # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
     pwsh -File sync-app-history.ps1 -KeepResumable  # also keep interrupted / died-pre-merge runs
     pwsh -File sync-app-history.ps1 -MinAssistant 10
-    pwsh -File sync-app-history.ps1 -Cwd 'C:\Dev\other'
+    pwsh -File sync-app-history.ps1 -Cwd 'C:\path\to\project'
     -NoPrune is still accepted and does nothing (records are never removed now)
     pwsh -File sync-app-history.ps1 -Quiet          # for the launcher hook / scheduled task
     pwsh -File sync-app-history.ps1 -AssumeAppRunning   # testing: act as if the app were open (flags not synced)
@@ -105,7 +123,7 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$Cwd = 'C:\Dev\hameishiv',
+  [string]$Cwd,
   [int]$MinAssistant = 6,
   [int]$MaxAgeDays = 7,       # copy only sessions newer than this; archive older ones (0 = no age limit, no auto-archive). A smaller value archives the sessions older than it; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
   [switch]$KeepResumable,     # also keep interrupted / died-pre-merge runs (off by default: recent+substantive only)
@@ -116,18 +134,88 @@ param(
   [switch]$AssumeAppClosed    # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
 )
 $ErrorActionPreference = 'Stop'
+# Keep configuration and lock setup at Idle too, even when invoked in the caller's shell.
+$selfProc = Get-Process -Id $PID
+$prevPriority = $selfProc.PriorityClass
+$runLock = $null
+try { $selfProc.PriorityClass = 'Idle' } catch { }
+try {
+
+if (-not $PSBoundParameters.ContainsKey('Cwd')) {
+  $workspaceFile = Join-Path $env:USERPROFILE '.claude\history-sync-workspace.txt'
+  if (Test-Path -LiteralPath $workspaceFile -PathType Leaf) {
+    try {
+      $utf8 = [Text.UTF8Encoding]::new($false, $true)
+      $Cwd = $utf8.GetString([IO.File]::ReadAllBytes($workspaceFile)).TrimStart([char]0xFEFF).TrimEnd([char[]](13, 10))
+    } catch [Text.DecoderFallbackException] {
+      throw 'Save ~/.claude/history-sync-workspace.txt as UTF-8.'
+    }
+  } else {
+    throw 'No history sync workspace is configured. Save its absolute path in ~/.claude/history-sync-workspace.txt (README-claude-rotator.md, "Desktop app session history") or pass -Cwd.'
+  }
+}
+# Check syntax without touching the workspace. An offline share can still have local transcripts.
+$inputPath = [string]$Cwd
+$verbatim = $inputPath.StartsWith('\\?\', [StringComparison]::Ordinal)
+$path = if ($verbatim) { $inputPath } else { $inputPath.Replace('/', '\') }
+$device = $path -match '^\\\\[?.]\\'
+$extendedUnc = $path -match '^\\\\[?.]\\UNC(?:\\|$)'
+$unc = $extendedUnc -or (-not $device -and $path.StartsWith('\\', [StringComparison]::Ordinal))
+$pathNames = if ($extendedUnc) {
+  $path -replace '^\\\\[?.]\\UNC(?:\\|$)', '\\'
+} else {
+  $path -replace '^\\\\[?.]\\', '' -replace '^[A-Z]:(?=\\)', ''
+}
+$uncRoot = if ($unc) { [regex]::Match($pathNames, '^\\\\[^\\]*[^\\ ]\\(?!\.{1,2}(?:\\|$))[^\\]+').Value }
+$directoryNames = if ($unc) { $pathNames -replace '^\\\\[^\\]+\\', '' } else { $pathNames }
+if ([string]::IsNullOrWhiteSpace($Cwd) -or -not [IO.Path]::IsPathFullyQualified($path) -or
+    ($unc -and -not $uncRoot) -or
+    # \\server\pipe\..., \\server\mailslot\... and \\server\IPC$\... are never a file share
+    # (Windows drops trailing dots and spaces).
+    ($unc -and $uncRoot -match '^\\\\[^\\]+\\(?:pipe|mailslot|IPC\$)[. ]*$') -or
+    # A device path must name a drive or a UNC share (not \\.\pipe\..., a volume GUID or another device).
+    ($device -and -not $extendedUnc -and $path -notmatch '^\\\\[?.]\\[A-Z]:\\') -or
+    (-not $verbatim -and $directoryNames -match '(^|\\)(?!\.{1,2}(?:\\|$))[^\\]*[. ](?:\\|$)') -or
+    ($path.StartsWith('\\?\', [StringComparison]::Ordinal) -and $inputPath.Contains('/')) -or
+    ($verbatim -and ($inputPath.Substring(3).Contains('\\') -or $directoryNames -match '(^|\\)\.{1,2}(?:\\|$)')) -or
+    (-not $verbatim -and -not $unc -and $directoryNames -match '(^|\\)NUL(?:\\|$)') -or
+    -not $pathNames -or $pathNames -match '[\x00-\x1F"<>|:*?]') {
+  throw 'Use a valid absolute Windows workspace path with -Cwd or in ~/.claude/history-sync-workspace.txt. Check for quotes, trailing spaces or unsupported characters.'
+}
+$root = if ($unc) {
+  # Keep the original prefix spelling and use the same share boundary as validation.
+  $path.Substring(0, $path.Length - $pathNames.Length + $uncRoot.Length)
+} else {
+  [IO.Path]::GetPathRoot($path)
+}
+$components = [Collections.Generic.List[string]]::new()
+foreach ($component in ($path.Substring($root.Length) -split '\\')) {
+  if ([string]::Equals($component, '..', [StringComparison]::Ordinal)) {
+    if ($components.Count) { $components.RemoveAt($components.Count - 1) }
+  } elseif ($component -and -not [string]::Equals($component, '.', [StringComparison]::Ordinal)) {
+    $components.Add($component)
+  }
+}
+$Cwd = [IO.Path]::Combine($root, ($components -join '\'))
+# Share roots with a final separator already have a distinct transcript key.
+if ($unc -and -not $components.Count -and $path.EndsWith('\', [StringComparison]::Ordinal)) {
+  $Cwd = $Cwd.TrimEnd('\') + '\'
+}
 
 $ccs = Join-Path $env:APPDATA 'Claude\claude-code-sessions'
 if (-not (Test-Path -LiteralPath $ccs)) { throw "App session index not found: $ccs (is the desktop app installed?)" }
 
 
 $cwdJson = $Cwd -replace '\\', '\\'
+# A record belongs to this workspace when its cwd is a string equal to -Cwd ignoring case only. Not -eq: that
+# compares by culture, so 'é' and 'e' + combining accent match although they are two NTFS directories.
+function Test-IsWorkspace($recCwd) { $recCwd -is [string] -and [string]::Equals($recCwd, $Cwd, [StringComparison]::OrdinalIgnoreCase) }
 # One run at a time: two runs share temp-file names and the flag baseline. Held until the script ends.
 $lockDir = Join-Path $env:USERPROFILE '.claude-app-seats'
 $null = New-Item -ItemType Directory -Path $lockDir -Force
 # Interactive runs (a seat switch, claude-sync-history) wait up to 3 min for a run already in progress, so the
 # user isn't told to reopen the app while it is still writing; -Quiet (the scheduled task) skips at once.
-$runLock = $null; $lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet) { 0 } else { 3 })); $lockSaid = $false
+$lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet) { 0 } else { 3 })); $lockSaid = $false
 while (-not $runLock) {
   try { $runLock = [IO.File]::Open((Join-Path $lockDir '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
   catch [IO.IOException] {
@@ -137,12 +225,7 @@ while (-not $runLock) {
     Start-Sleep -Seconds 2
   }
 }
-# Run at Idle CPU priority so a long scan yields to anything else; the rotator runs this in its own process,
-# so the caller's priority is put back when the run ends.
-$selfProc = Get-Process -Id $PID; $prevPriority = $selfProc.PriorityClass
-try { $selfProc.PriorityClass = 'Idle' } catch { }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'   # after the lock; local time, so the repeated hour at a DST fall-back can reuse a name
-try {
 # transcripts are listed after the lock, so a run that waited sees what was written meanwhile
 # The CLI's project-folder name: every character other than A-Z, a-z, 0-9 becomes '-' (case-sensitive match, as
 # the CLI's regex is); a name over 200 characters is cut to 200 plus '-' and a hash, so look that one up by prefix.
@@ -154,11 +237,32 @@ if ($enc.Length -gt 200) {
   # more than one the run cannot tell them apart and stops. Case-insensitive, as the filesystem is.
   $cand = @(Get-ChildItem -LiteralPath $projRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($enc.Substring(0, 200) + '-', [StringComparison]::OrdinalIgnoreCase) })
   if ($cand.Count -eq 1) { $projDir = $cand[0].FullName }
-  elseif ($cand.Count -gt 1) { if (-not $Quiet) { "no transcripts for ${Cwd}: $($cand.Count) project folders share its 200-character prefix; can't tell which is this one" }; return }
+  elseif ($cand.Count -gt 1) { if (-not $Quiet) { "no transcripts for $($Cwd): $($cand.Count) project folders share its 200-character prefix; can't tell which is this one" }; return }
 }
-if (-not (Test-Path -LiteralPath $projDir)) { if (-not $Quiet) { "no transcripts for $Cwd ($projDir)" }; return }
-$transcripts = @(Get-ChildItem -LiteralPath $projDir -File -Filter '*.jsonl')
-if ($transcripts.Count -eq 0) { if (-not $Quiet) { "no transcripts for $Cwd" }; return }
+$byName = [ordered]@{}   # basename -> its transcript: one per session id, so every lookup keyed by id sees one file
+if (Test-Path -LiteralPath $projDir) { foreach ($f in @(Get-ChildItem -LiteralPath $projDir -File -Filter '*.jsonl')) { $byName[$f.BaseName] = $f } }
+# Side sessions started in an app worktree of -Cwd keep their transcripts in sibling folders named after <-Cwd>\.claude\worktrees\<name>.
+# shortcut: the CLI cuts a folder name at 200 characters and adds a hash, so a worktree folder whose name is cut before the
+# "--claude-worktrees-" prefix (a -Cwd over about 177 encoded characters) can't be matched here; its sessions are not carried.
+# A session resumed in both the repo and a worktree has a transcript in each folder: the repo copy is the one read, as
+# before worktrees were listed (classify, age, pass 1.5 all see what they always saw). A worktree copy is read only for a
+# session with no repo copy (the newest such copy), and only that makes it a worktree session (never fabricated, new id).
+$wtCli = New-Object 'System.Collections.Generic.HashSet[string]'   # basenames of the worktree-only transcripts
+# encoded from the joined path, so a drive or share root (whose -Cwd keeps its trailing separator) gets no extra '-'
+$wtPrefix = ($Cwd.TrimEnd('\') + '\.claude\worktrees\') -creplace '[^A-Za-z0-9]', '-'
+if ($enc.Length -le 200) {
+  foreach ($wd in @(Get-ChildItem -LiteralPath $projRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name.StartsWith($wtPrefix, [StringComparison]::OrdinalIgnoreCase) })) {
+    try { $wfs = @(Get-ChildItem -LiteralPath $wd.FullName -File -Filter '*.jsonl') }
+    catch { Write-Warning "could not list $($wd.FullName) ($($_.Exception.Message)); its sessions are left alone this run"; continue }
+    foreach ($wf in $wfs) {
+      if ($byName.Contains($wf.BaseName) -and -not $wtCli.Contains($wf.BaseName)) { continue }   # the repo copy stands
+      if (-not $byName.Contains($wf.BaseName) -or $wf.LastWriteTimeUtc -gt $byName[$wf.BaseName].LastWriteTimeUtc) { $byName[$wf.BaseName] = $wf }
+      [void]$wtCli.Add($wf.BaseName)
+    }
+  }
+}
+$transcripts = @($byName.Values)
+if ($transcripts.Count -eq 0) { if (-not $Quiet) { "no transcripts for $Cwd ($projDir)" }; return }
 # a run killed between writing a .sync-tmp and moving it into place leaves it in the app's index; the suffix is
 # only ours and the lock means no other run is mid-write, so any found now is a leftover
 if (-not $DryRun -and (Test-Path -LiteralPath $ccs)) {
@@ -396,8 +500,19 @@ $appUp = Test-AppUp
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
 $guidVotes = @{}   # sub  -> total count across accounts (workspace guid vote)
-$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title }
+$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only) }
+$linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from every record of this repo that carries spawnedFrom (grafted onto a source that has no link, or whose link names a parent id no seat holds)
+# A record of this repo: made in -Cwd itself, or in one of its app worktrees (their cwd differs, originCwd stays the repo).
+# A clone source: a session whose transcript is in the repo folder clones only from cwd = -Cwd records, as before; a
+# worktree-only session (transcript only in a worktree folder) clones only from a worktree-cwd record (a repo-cwd copy would
+# look for its transcript in the repo folder). The workspace vote, auto-archive and pass 1.5 still count only cwd = -Cwd records (Test-IsWorkspace), and
+# pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
+function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
+function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]'   # cliSessionIds with any record of this repo on some seat
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j }
+$unreadableRecs = 0   # records skipped below because they could not be read or parsed
+$cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
 foreach ($acct in $accts) {
   $subCounts[$acct.Name] = @{}
   foreach ($sub in @(Get-ChildItem -LiteralPath $acct.FullName -Directory)) {
@@ -405,16 +520,30 @@ foreach ($acct in $accts) {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
       $rawRec = $null; $j = $null
-      try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { continue }
-      if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
+      try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { $unreadableRecs++; continue }
+      if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $list.Add(@{ file = $f; j = $j })
-      if ($j.cwd -eq $Cwd) {
+      if ($j.cliSessionId -and (Test-OfRepo $j)) {
+        [void]$hasRec.Add([string]$j.cliSessionId)
+        if ($j.spawnedFrom.sessionId) {   # a link does not depend on the record's cwd: any record of this repo may lend it
+          $lkc = [string]$j.cliSessionId
+          if (-not $linkOf.ContainsKey($lkc)) { $linkOf[$lkc] = New-Object System.Collections.Generic.List[object] }
+          $linkOf[$lkc].Add(@{ to = [string]$j.spawnedFrom.sessionId; sf = ($j.spawnedFrom | ConvertTo-Json -Compress -Depth 20); sc = $(if ($j.startChain) { $j.startChain | ConvertTo-Json -Compress -Depth 20 } else { $null }) })
+        }
+      }
+      if (Test-IsWorkspace $j.cwd) {
         $cnt++
+        if (-not $cwdSpelling.ContainsKey($sub.Name)) { $cwdSpelling[$sub.Name] = $j.cwd }
+        if (-not $cwdSpelling.ContainsKey("$($acct.Name)|$($sub.Name)")) { $cwdSpelling["$($acct.Name)|$($sub.Name)"] = $j.cwd }
+      }
+      if (Test-CloneSrc $j) {
         $cli = [string]$j.cliSessionId
         if ($cli) {
-          $good = -not ([string]$j.title -match $DateTitleRx)
+          $good = [bool](([string]$j.title).Trim() -and -not ([string]$j.title -match $DateTitleRx))   # a blank title is not a real one
+          $rank = if ($good) { 2 } elseif (-not ([string]$j.title -match $DateTitleRx)) { 1 } else { 0 }   # blank: a last resort, above a date title
+          $sf = [bool]$j.spawnedFrom.sessionId   # prefer a record that carries its family link (a fabricated one never does)
           $cur = $recIndex[$cli]
-          if (-not $cur -or ($good -and -not $cur.good)) { $recIndex[$cli] = @{ raw = $rawRec; good = $good } }
+          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and $sf -and -not $cur.sf)) { $recIndex[$cli] = @{ raw = $rawRec; good = $good; rank = $rank; sf = $sf } }
         }
       }
     }
@@ -424,6 +553,20 @@ foreach ($acct in $accts) {
   }
 }
 $wsGuid = ($guidVotes.GetEnumerator() | Sort-Object -Property Value -Descending | Select-Object -First 1).Key
+# New records carry the app's spelling of the workspace, not the setting's (which may differ in case): the
+# destination folder's own spelling when it has one (pass 2), else this shared one.
+if ($wsGuid) { $cwdJson = $cwdSpelling[$wsGuid] -replace '\\', '\\' }
+$sharedCwdJson = $cwdJson
+# Without an app record for this exact workspace there is no workspace ID to file new records under,
+# so pass 2 adds no record on any seat (flag sync below still runs). Say so, rather than reporting a plain zero.
+if (-not $wsGuid -and -not $Quiet) {
+  if ($unreadableRecs) {
+    # A locked or half-written record may be the one that matches, so don't blame the path alone.
+    "no readable app record on any seat has workspace $($Cwd) ($unreadableRecs record(s) could not be read): retry after the desktop app closes; if it still says this, save one session for it in the desktop app, or check the path matches the app's spelling"
+  } else {
+    "no app record on any seat has workspace $($Cwd): save one session for it in the desktop app, or check the path matches the app's spelling"
+  }
+}
 
 # ---- pass 1.4: archive and pin flags follow you across seats -------------------
 # isArchived and isStarred (the record's pin flag) live in each seat's own record, with no time of change.
@@ -578,7 +721,8 @@ if (-not $flagSkip) {
       $userOffChange = $flag -eq 'isArchived' -and $changed.Count -and -not $want   # as resolved above, before any override
       $autoUserOff = $flag -eq 'isArchived' -and ($userOffChange -or [bool]($rs | Where-Object { $_.j.autoArchiveExempt -eq $true }))
       # in scope: a session of -Cwd whose transcript is here, with auto-archive on and no flag state in doubt
-      $inScope = $flag -eq 'isArchived' -and $MaxAgeDays -gt 0 -and -not $flagFail -and $allT.Contains($cli) -and @($rs | Where-Object { $_.j.cwd -eq $Cwd }).Count
+      # (a worktree-only transcript does not bring a session into scope: on main it had no transcript here)
+      $inScope = $flag -eq 'isArchived' -and $MaxAgeDays -gt 0 -and -not $flagFail -and $allT.Contains($cli) -and -not $wtCli.Contains($cli) -and @($rs | Where-Object { Test-IsWorkspace $_.j.cwd }).Count
       # An un-archive seen this run is remembered at ANY age, and in ANY run (also with -MaxAgeDays 0, another -Cwd, or no
       # transcript here: the baseline is saved for it either way, so a later run could not see it as a change), or the
       # session would be archived once it grows old. (A plain-date entry the user un-archived becomes a kept entry.)
@@ -683,7 +827,7 @@ $byCli = @{}
 foreach ($kv in $bucketRecs.GetEnumerator()) {
   foreach ($r in $kv.Value) {
     $cli = [string]$r.j.cliSessionId
-    if ($r.j.cwd -eq $Cwd -and $cli -and $r.j.lastAssistantUuid) {
+    if ((Test-IsWorkspace $r.j.cwd) -and $cli -and $r.j.lastAssistantUuid -and -not $wtCli.Contains($cli)) {
       if (-not $byCli.ContainsKey($cli)) { $byCli[$cli] = New-Object System.Collections.Generic.List[object] }
       $byCli[$cli].Add($r)
     }
@@ -738,9 +882,13 @@ foreach ($cli in @($byCli.Keys)) {
   }
   # clones for buckets that lack the session must start from the current state too
   # (from a well-titled record now at the tip: the tip record itself, or one this pass just reconciled)
-  $cloneSrc = @($rs | Where-Object { [string]$_.j.lastAssistantUuid -eq $tip -and -not ([string]$_.j.title -match $DateTitleRx) -and -not $changedOnDisk.Contains($_.file.FullName) }) | Select-Object -First 1
-  if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].good) {
-    try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = $true } }
+  # (a real title, non-blank and not a date; a record that carries its spawnedFrom link first)
+  # (a blank-titled tip record too, when the current source is no better than blank: a real title first, then a linked record)
+  $cloneSrc = @($rs | Where-Object { [string]$_.j.lastAssistantUuid -eq $tip -and -not ([string]$_.j.title -match $DateTitleRx) -and -not $changedOnDisk.Contains($_.file.FullName) } | Sort-Object -Stable { -not ([string]$_.j.title).Trim() }, { -not [bool]$_.j.spawnedFrom.sessionId }) | Select-Object -First 1
+  $cRank = if ($cloneSrc -and ([string]$cloneSrc.j.title).Trim()) { 2 } else { 1 }
+  # (a linkless tip record is fine: pass 2 grafts the link another record of the session carries)
+  if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].rank -ge 1 -and $cRank -ge $recIndex[$cli].rank) {
+    try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = ($cRank -eq 2); rank = $cRank } }
     catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the older copy" }
   }
  } catch { Write-Warning "could not reconcile session $cli ($($_.Exception.Message)); retried next run" }
@@ -749,6 +897,7 @@ if (-not $Quiet -and $reconciled -gt 0) { "$(if ($DryRun) { 'WOULD reconcile' } 
 
 # ---- pass 2: per account -- seed, retitle, add (no record is ever removed) -----
 $made = 0; $cloned = 0; $retitled = 0
+$wtSkip = New-Object 'System.Collections.Generic.HashSet[string]'   # worktree sessions due on a seat, recorded somewhere, with no titled worktree record to copy
 # A pinned session of -Cwd whose transcript is on this machine is copied to the seats that lack it, like a kept
 # one, whatever its age. "Pinned" is the records' isStarred flag as this run resolved it ($pinResolved, set in a
 # dry run too and for held sessions), else as read.
@@ -758,6 +907,36 @@ foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   $pin = if ($pinResolved.ContainsKey($pc)) { $pinResolved[$pc] } else { $r.j.isStarred -eq $true }
   if ($pin) { [void]$pinnedCli.Add($pc) }
 } }
+# FAMILIES: a session kept (or pinned) comes with the sessions linked to it by spawnedFrom (its side sessions, and what it
+# was spawned from), so a seat that gets one gets the lot. Union-find over cliSessionIds; links resolve through any seat's record.
+$sidCli = @{}
+foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
+$uf = @{}
+function Get-FamRoot([string]$x) { while ($uf.ContainsKey($x) -and $uf[$x] -ne $x) { $x = $uf[$x] }; return $x }
+foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
+  $fc = [string]$r.j.cliSessionId; $fp = $sidCli[[string]$r.j.spawnedFrom.sessionId]
+  if ($fc -and $fp) { $ra = Get-FamRoot $fc; $rb = Get-FamRoot $fp; if ($ra -ne $rb) { $uf[$ra] = $rb } }
+} }
+$fams = @{}
+foreach ($x in @($uf.Keys)) { $rt = Get-FamRoot $x; if (-not $fams.ContainsKey($rt)) { $fams[$rt] = New-Object System.Collections.Generic.List[string] }; $fams[$rt].Add($x); if ($x -ne $rt -and -not $fams[$rt].Contains($rt)) { $fams[$rt].Add($rt) } }
+$famAdded = 0
+foreach ($fm in $fams.Values) {
+  if (-not @($fm | Where-Object { $keep.Contains($_) -or ($pinnedCli.Contains($_) -and $allT.Contains($_)) }).Count) { continue }
+  foreach ($x in $fm) { if ($allT.Contains($x) -and $keep.Add($x)) { $famAdded++ } }
+}
+if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those to be on every seat" }
+# Pass 2 clones a parent before its side sessions, so a child cloned in the same pass can point at the id the parent got on that seat.
+$cliParent = @{}
+foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
+  $fc = [string]$r.j.cliSessionId; $fp = $sidCli[[string]$r.j.spawnedFrom.sessionId]
+  if ($fc -and $fp -and $fp -ne $fc -and -not $cliParent.ContainsKey($fc)) { $cliParent[$fc] = $fp }
+} }
+function Get-FamDepth([string]$x) {
+  $d = 0; $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+  while ($cliParent.ContainsKey($x) -and $seen.Add($x) -and $d -lt 50) { $x = $cliParent[$x]; $d++ }
+  return $d
+}
+$cloneOrder = @($transcripts | Sort-Object -Stable -Property @{ Expression = { Get-FamDepth $_.BaseName } })
 foreach ($acct in $accts) {
   # primary sub for this workspace = the one holding the most of this cwd's records
   $bestSubName = $null; $bestCount = 0
@@ -779,6 +958,8 @@ foreach ($acct in $accts) {
     }
   }
   $bestSub = Join-Path $acct.FullName $bestSubName
+  $destSpelling = $cwdSpelling["$($acct.Name)|$bestSubName"]
+  $cwdJson = if ($destSpelling) { $destSpelling -replace '\\', '\\' } else { $sharedCwdJson }   # read by Write-Record
 
   # Retitle datestamp-titled records; index what's present.
   # Walks EVERY sub of the account, not just the primary one (records for this cwd can sit in a secondary
@@ -808,17 +989,56 @@ foreach ($acct in $accts) {
     }
   }
 
-  # Add kept transcripts missing from this sub: clone a well-titled record from another
-  # bucket when one exists (preserves the app's own AI titles), else fabricate.
-  foreach ($m in $transcripts) {
+  # cli -> the session id this seat holds for it (first seen), plus what this pass adds: a carried child's links name these.
+  $seatSid = @{}
+  # a record Write-Record just fabricated: its id (the file name it wrote) and presence, so a child cloned later links to it
+  function Add-Made([string]$c) { $mr = $madeRecs[$madeRecs.Count - 1]; $seatSid[$c] = [IO.Path]::GetFileNameWithoutExtension($mr.path); [void]$present.Add($c) }
+  foreach ($r in $recs) { $sc = [string]$r.j.cliSessionId; if ($sc -and $r.j.sessionId -and -not $seatSid.ContainsKey($sc)) { $seatSid[$sc] = [string]$r.j.sessionId } }
+
+  # Add kept transcripts missing from this sub: clone the best record from another bucket (a real title first, preserving
+  # the app's own AI titles; a blank one as a last resort for repo sessions), else fabricate (never a worktree-only session).
+  foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
     $src = $recIndex[$m.BaseName]
-    if ($src -and $src.good) {
+    # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
+    # (one with no record at all, e.g. a CLI session in that folder, is not the app's: skipped without a count)
+    if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { if ($hasRec.Contains($m.BaseName)) { [void]$wtSkip.Add($m.BaseName) }; continue }
+    # A repo session's blank-titled record is still cloned, as before, rather than fabricated (it keeps its link and resume point)
+    if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
       else {
         try {
           $cj = $src.raw | ConvertFrom-Json -DateKind String
-          $cj.sessionId = "local_$([guid]::NewGuid().ToString())"
+          # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
+          # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
+          # resolve it; a linkless source takes any link when none resolves; startChain from the same record, or, when it has
+          # none, the source's own if this seat holds its root)
+          $ownTo = [string]$cj.spawnedFrom.sessionId
+          if ((-not $ownTo -or -not $sidCli.ContainsKey($ownTo)) -and $linkOf.ContainsKey($m.BaseName)) {
+            $lk = $null; foreach ($lkc2 in $linkOf[$m.BaseName]) { if ($null -eq $lk -and -not $ownTo) { $lk = $lkc2 }; if ($sidCli.ContainsKey($lkc2.to)) { $lk = $lkc2; break } }
+            if ($lk) {
+              $cj | Add-Member -NotePropertyName spawnedFrom -NotePropertyValue ($lk.sf | ConvertFrom-Json -DateKind String) -Force
+              if ($lk.sc) { $cj | Add-Member -NotePropertyName startChain -NotePropertyValue ($lk.sc | ConvertFrom-Json -DateKind String) -Force }
+              elseif (-not ($cj.startChain.firstSessionId -and $sidCli.ContainsKey([string]$cj.startChain.firstSessionId) -and $seatSid.ContainsKey($sidCli[[string]$cj.startChain.firstSessionId]))) { $cj.PSObject.Properties.Remove('startChain') }   # keep the source's own chain root only if this seat holds it (ancestors are written first)
+            }
+          }
+          $cj.sessionId = "local_$([guid]::NewGuid().ToString())"   # always a new id (see the header: ids the app shares per machine)
+          $seatSid[$m.BaseName] = [string]$cj.sessionId
+          # The parent sits on this seat under its own id (an older copy, or one cloned or fabricated this run): point the links at it.
+          foreach ($lk in @(@($cj.spawnedFrom, 'sessionId'), @($cj.startChain, 'firstSessionId'))) {
+            $lo = $lk[0]; $lpn = $lk[1]; if ($null -eq $lo) { continue }
+            $lv = [string]$lo.$lpn; $lc2 = if ($lv) { $sidCli[$lv] } else { $null }
+            if ($lc2 -and $seatSid.ContainsKey($lc2) -and $seatSid[$lc2] -ne $lv) { $lo.$lpn = $seatSid[$lc2] }
+          }
+          # the destination folder's spelling of the workspace (else the shared one), not the source seat's: cwd in full when it is the
+          # workspace, only its repo part when it is a worktree folder (the copy keeps its worktree folder, where its transcript is), originCwd whenever it names the workspace
+          $cloneSpelling = if ($destSpelling) { $destSpelling } else { $cwdSpelling[$wsGuid] }
+          if ($cloneSpelling) {
+            if (Test-IsWorkspace $cj.originCwd) { $cj.originCwd = $cloneSpelling }
+            if (Test-IsWorkspace $cj.cwd) { $cj.cwd = $cloneSpelling }
+            elseif ($cj.cwd -is [string] -and $cj.cwd.StartsWith(($Cwd.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {   # a worktree folder: the repo part in the same spelling
+              $cj.cwd = $cloneSpelling.TrimEnd('\') + '\' + $cj.cwd.Substring(($Cwd.TrimEnd('\') + '\').Length) }
+          }
           # the resolved flags, not the source's: pass 1.5 may have re-read a source whose flag write failed
           if ($flagWant.ContainsKey($m.BaseName)) { foreach ($fk in 'isArchived', 'isStarred') { $cj | Add-Member -NotePropertyName $fk -NotePropertyValue ([bool]$flagWant[$m.BaseName][$fk]) -Force } }
           else {   # flags not resolved, or not saved, this run: write a neutral (off) record, which the next run
@@ -828,16 +1048,21 @@ foreach ($acct in $accts) {
           $cpath = Join-Path $bestSub "$($cj.sessionId).json"
           Write-RecordFile $cpath ($cj | ConvertTo-Json -Compress -Depth 100)
           $madeRecs.Add(@{ cli = $m.BaseName; path = $cpath; isArchived = [bool]$cj.isArchived; isStarred = [bool]$cj.isStarred })
+          [void]$present.Add($m.BaseName)
           $cloned++
         } catch {
-          try { if (Write-Record $bestSub $m) { $made++ } }
-          catch { Write-Warning "could not add $($m.BaseName) to $bestSub ($($_.Exception.Message)); retried next run" }
+          [void]$seatSid.Remove($m.BaseName)
+          if ($wtCli.Contains($m.BaseName)) { Write-Warning "could not add $($m.BaseName) to $bestSub ($($_.Exception.Message)); retried next run" }   # no fabricated fallback for a worktree session
+          else {
+            try { if (Write-Record $bestSub $m) { $made++; Add-Made $m.BaseName } }
+            catch { Write-Warning "could not add $($m.BaseName) to $bestSub ($($_.Exception.Message)); retried next run" }
+          }
         }
       }
     } else {
       if ($DryRun) { $made++ }
       else {
-        try { if (Write-Record $bestSub $m) { $made++ } }
+        try { if (Write-Record $bestSub $m) { $made++; Add-Made $m.BaseName } }
         catch { Write-Warning "could not add $($m.BaseName) to $bestSub ($($_.Exception.Message)); retried next run" }
       }
     }
@@ -935,6 +1160,10 @@ if (-not $DryRun -and -not $flagSkip -and -not $flagFail) {
 if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
+  if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
-} finally { $runLock.Dispose(); try { $selfProc.PriorityClass = $prevPriority } catch { } }
+} finally {
+  try { if ($runLock) { $runLock.Dispose() } }
+  finally { try { $selfProc.PriorityClass = $prevPriority } catch { } }
+}
