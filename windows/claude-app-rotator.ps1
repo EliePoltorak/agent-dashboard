@@ -190,8 +190,9 @@ function Test-InsideApp([int[]]$AppIds) {
     $p = Get-Process -Id $PID -ErrorAction Stop; $via = @()
     for ($n = 0; $n -lt 64; $n++) {
       # .Parent is $null both at the top of the chain and for a process this run cannot open; only the second makes the answer unsure
+      # (get_Handle(), not .Handle: PowerShell turns a throwing property getter into $null, so only the method call reaches the catch)
       $q = $p.Parent
-      if (-not $q) { try { $null = $p.Handle } catch { Write-Host "Could not check past $($p.ProcessName) $($p.Id) whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }; break }
+      if (-not $q) { try { $null = $p.get_Handle() } catch { Write-Host "Could not check past $($p.ProcessName) $($p.Id) whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }; break }
       $p = $q
       if ($AppIds -contains $p.Id) { Write-Host "This run was started by the Claude app (PID $($p.Id)), through: $(if ($via) { $via -join ' <- ' } else { 'nothing in between' })." -ForegroundColor DarkYellow; return $true }
       $via += "$($p.ProcessName) $($p.Id)"

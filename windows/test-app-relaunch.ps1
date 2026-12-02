@@ -84,6 +84,14 @@ try {
   Check 'Test-InsideApp: a parent of this run counts' ($mine -and (& $realInside @($mine.Id))) "parent=$($mine.Id)"
   Check 'Test-InsideApp: a grandparent counts too' ($mine.Parent -and (& $realInside @($mine.Parent.Id))) "grandparent=$($mine.Parent.Id)"
   Check 'Test-InsideApp: a process that is not a parent does not' (-not (& $realInside @(2147483000)))
+  # a process this run cannot open: .Parent is $null and its handle throws; the walk must say it could not check, not answer silently
+  if (-not ('RotatorTestShutProc' -as [type])) {
+    Add-Type -TypeDefinition 'public class RotatorTestShutProc { public int Id { get { return 4242; } } public string ProcessName { get { return "shut"; } } public object Parent { get { return null; } } public System.IntPtr Handle { get { throw new System.UnauthorizedAccessException("Access is denied"); } } }'
+  }
+  function Get-Process { param($Id, $ErrorAction) [RotatorTestShutProc]::new() }
+  $said = & $realInside @(1) 6>&1
+  Remove-Item function:Get-Process
+  Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
   foreach ($r in @(@('refused to quit, or did not answer', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
                    @('still ran 150 s after it was asked to quit', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
