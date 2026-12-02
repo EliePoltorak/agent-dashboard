@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Tests for dashboard_settings.py: py -3 test-dashboard-settings.py
 
-Everything runs on temp folders with a fake command runner, a fake process list and a fake Credential Manager. Nothing here touches the real
-seat stores, the real credentials, the live install or the real scheduled tasks. (TestRealCredApi, off unless RUN_REAL_CRED=1, writes and deletes
-ONE throwaway Credential Manager entry of its own, to check the ctypes layer.)
+Everything runs on temp folders with a fake command runner and a fake process list. Nothing here touches the real
+seat stores, the real credentials, the live install or the real scheduled tasks.
 """
 import base64
 import http.client
@@ -67,22 +66,6 @@ class FakePopen:
         return [c[0] for c in self.calls]
 
 
-class FakeCred:
-    def __init__(self):
-        self.d, self.fail_writes_after = {}, None
-        self.writes = 0
-
-    def read(self, t):
-        v = self.d.get(t)
-        return dict(v) if v else None
-
-    def write(self, t, blob, user="", persist=2):
-        self.writes += 1
-        if self.fail_writes_after is not None and self.writes > self.fail_writes_after:
-            raise OSError("fake cred write failure")
-        self.d[t] = {"blob": blob, "user": user, "persist": persist}
-
-
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="dash-settings-test-")
@@ -93,11 +76,11 @@ class Base(unittest.TestCase):
         self.root = os.path.join(self.home, ".claude-cli-accounts")
         self.apps = os.path.join(self.home, ".claude-app-seats")
         self.homes = os.path.join(self.home, ".codex", "homes")
-        self.pop, self.cred = FakePopen(), FakeCred()
+        self.pop = FakePopen()
         self.running = []
         self.clock = [1_800_000_000]
         self.store = types.SimpleNamespace(blob={"providers": []})
-        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: list(self.running), cred=self.cred,
+        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: list(self.running),
                              now=lambda: self.clock[0], store=self.store, which=lambda n: None)
 
     def tearDown(self):
@@ -379,12 +362,7 @@ class TestAutomation(Base):
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(self.do(action="auto.resume", enabled="x")[0], 400)
 
-    def test_sync_history_and_keepalive_status_argvs(self):
-        self.wait(self.do(action="sync.history"))
-        self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", os.path.join(self.here, "sync-app-history.ps1")])
-        put(os.path.join(self.home, ".grok", "bin", "sync-app-history.ps1"))
-        self.wait(self.do(action="sync.history"))
-        self.assertEqual(self.pop.argvs()[-1][-1], os.path.join(self.home, ".grok", "bin", "sync-app-history.ps1"))      # the copy the task runs wins
+    def test_keepalive_status_argv(self):
         self.wait(self.do(action="keepalive.status"))
         self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", os.path.join(self.here, "claude-app-seat-keepalive.ps1"), "-Status"])
 
@@ -452,167 +430,13 @@ class TestHeadroom(Base):
         self.assertEqual(self.pop.argvs()[-1][-3:], ["--switch", "B", "--relaunch"])         # C has no app login
 
 
-class CredBase(Base):
-    def setUp(self):
-        Base.setUp(self)
-        self.gdir = os.path.join(self.home, ".gemini")
-
-    def gemini_login(self, email, tag):
-        put(os.path.join(self.gdir, "oauth_creds.json"), json.dumps({"access_token": "tok-" + tag, "id_token": jwt(email)}))
-        put(os.path.join(self.gdir, "google_accounts.json"), json.dumps({"active": email, "old": []}))
-        self.cred.d["gemini:antigravity"] = {"blob": json.dumps({"token": {"access_token": "app-" + tag}, "id_token_email": email}).encode(), "user": "u", "persist": 2}
-
-    def live(self):
-        return (open(os.path.join(self.gdir, "oauth_creds.json"), "rb").read(), self.cred.d["gemini:antigravity"]["blob"])
-
-
-class TestCredSeats(CredBase):
-    def test_capture_switch_round_trip_gemini(self):
-        self.gemini_login("one@x.example", "1")
-        one = self.live()
-        self.assertEqual(self.do(action="cred.capture", provider="gemini", label="one")[0], 200)
-        self.gemini_login("two@x.example", "2")
-        two = self.live()
-        self.assertEqual(self.do(action="cred.capture", provider="gemini", label="two")[0], 200)
-        st = {x["label"]: x for x in self.provider("gemini")["seats"]}
-        self.assertEqual((st["two"]["active"]["login"], st["one"]["active"]["login"], st["two"]["email"]), (True, False, "two@x.example"))
-        # the live login moves on (a token refresh), then we switch away: the refreshed copy must be kept in seat two
-        put(os.path.join(self.gdir, "oauth_creds.json"), json.dumps({"access_token": "tok-2-refreshed", "id_token": jwt("two@x.example")}))
-        refreshed = open(os.path.join(self.gdir, "oauth_creds.json"), "rb").read()
-        code, r = self.do(action="cred.switch", provider="gemini", label="one")
-        self.assertEqual(code, 200, r)
-        self.assertEqual(self.live(), one, "live login is now exactly seat one's")
-        self.assertEqual(open(os.path.join(self.gdir, "google_accounts.json")).read(), json.dumps({"active": "one@x.example", "old": []}))
-        self.assertEqual(open(os.path.join(self.s.cdir("gemini", "two"), "files", "f0"), "rb").read(), refreshed)
-        bk = os.listdir(self.s.cdir("gemini", ".swap-backups"))
-        self.assertTrue(any(n.startswith("before-one-") for n in bk), bk)
-        self.assertEqual(open(os.path.join(self.s.cdir("gemini", ".swap-backups"), [n for n in bk if n.startswith("before-one-")][0], "files", "f0"), "rb").read(), refreshed)
-        self.assertEqual(self.do(action="cred.switch", provider="gemini", label="one")[1]["text"], "Seat one is already the login in use.")
-        self.assertEqual(self.do(action="cred.switch", provider="gemini", label="two")[0], 200)
-        self.assertEqual(self.live()[0], refreshed)
-        self.assertNotEqual(two[0], refreshed)
-
-    def test_refused_while_the_app_runs_and_changes_nothing(self):
-        self.gemini_login("one@x.example", "1")
-        self.do(action="cred.capture", provider="gemini", label="one")
-        self.gemini_login("two@x.example", "2")
-        self.do(action="cred.capture", provider="gemini", label="two")
-        before = self.live()
-        self.running = [("antigravity.exe", r"C:\x\Antigravity.exe")]
-        code, r = self.do(action="cred.switch", provider="gemini", label="one")
-        self.assertEqual(code, 409)
-        self.assertIn("Antigravity", r["text"])
-        self.assertEqual(self.live(), before)
-
-    def test_capture_guards(self):
-        self.assertEqual(self.do(action="cred.capture", provider="gemini", label="x")[0], 400)           # nothing signed in
-        self.gemini_login("one@x.example", "1")
-        self.do(action="cred.capture", provider="gemini", label="one")
-        code, r = self.do(action="cred.capture", provider="gemini", label="again")                      # the same login under a second name
-        self.assertEqual(code, 400)
-        self.assertIn("seat one", r["text"])
-        self.gemini_login("two@x.example", "2")
-        self.assertEqual(self.do(action="cred.capture", provider="gemini", label="one")[0], 400)         # a different account over an existing seat
-        self.assertEqual(self.do(action="cred.capture", provider="gemini", label="one", replace=True)[0], 200)
-        self.assertTrue(any("one-replaced" in n for n in os.listdir(self.s.cdir("gemini", ".swap-backups"))))
-        self.assertEqual(self.do(action="cred.capture", provider="nope", label="one")[0], 404)
-
-    def test_a_failed_write_puts_the_old_login_back(self):
-        self.gemini_login("one@x.example", "1")
-        self.do(action="cred.capture", provider="gemini", label="one")
-        self.gemini_login("two@x.example", "2")
-        self.do(action="cred.capture", provider="gemini", label="two")
-        before = self.live()
-        self.cred.fail_writes_after = self.cred.writes            # the next credential write fails (files were already replaced)
-        code, r = self.do(action="cred.switch", provider="gemini", label="one")
-        self.assertEqual(code, 500)
-        self.assertIn("put back", r["text"])
-        self.cred.fail_writes_after = None
-        self.assertEqual(self.live()[0], before[0])
-
-    def test_remove_restore_email_weight_for_cred_seats(self):
-        self.gemini_login("one@x.example", "1")
-        self.do(action="cred.capture", provider="gemini", label="one")
-        self.gemini_login("two@x.example", "2")
-        self.do(action="cred.capture", provider="gemini", label="two")
-        self.do(action="set.email", provider="gemini", label="one", email="shown@x.example")
-        self.assertEqual({x["label"]: x["email"] for x in self.provider("gemini")["seats"]}["one"], "shown@x.example")
-        self.assertEqual(self.match("gemini", "one@x.example"), "one", "the shown address does not change which login a seat is")
-        self.do(action="set.weight", provider="gemini", label="one", weight=2)
-        self.assertEqual({x["label"]: x["weight"] for x in self.provider("gemini")["seats"]}["one"], 2)
-        code, r = self.do(action="remove", provider="gemini", label="one")
-        self.assertEqual(code, 200)
-        self.assertTrue(os.path.isfile(os.path.join(self.s.cdir("gemini"), ".removed", r["id"], "meta.json")))
-        self.assertEqual(self.do(action="restore", provider="gemini", id=r["id"])[0], 200)
-        self.assertEqual(sorted(self.s.cred_seats("gemini")), ["one", "two"])
-
-    def match(self, pid, email):
-        return self.s.match_seat(pid, email)
-
-    def test_most_headroom_uses_remembered_readings(self):
-        self.gemini_login("one@x.example", "1")
-        self.do(action="cred.capture", provider="gemini", label="one")
-        self.gemini_login("two@x.example", "2")
-        self.do(action="cred.capture", provider="gemini", label="two")
-        self.gemini_login("one@x.example", "1")                                             # one is in use: the dashboard sees one
-        self.store.blob = {"providers": [{"id": "gemini", "accounts": [{"label": "antigravity", "ok": True, "windows": [{"used": 0.8, "reset": 1_900_000_000}]}]}]}
-        self.s.handle("GET", "/api/settings/seats", {}, None)                               # opening the panel remembers it
-        self.assertEqual(self.do(action="cred.best", provider="gemini")[0], 400)           # two has no number yet: never picked blindly
-        self.gemini_login("two@x.example", "2")                                             # now two is in use and the dashboard sees two
-        self.store.blob = {"providers": [{"id": "gemini", "accounts": [{"label": "antigravity", "ok": True, "windows": [{"used": 0.1, "reset": 1_900_000_000}]}]}]}
-        self.s.handle("GET", "/api/settings/seats", {}, None)
-        self.gemini_login("one@x.example", "1")
-        self.store.blob = {"providers": [{"id": "gemini", "accounts": [{"label": "antigravity", "ok": True, "windows": [{"used": 0.8, "reset": 1_900_000_000}]}]}]}
-        self.assertEqual(self.s.pick_best("gemini"), ("two", 0.9))
-        self.assertEqual(self.do(action="cred.best", provider="gemini")[0], 200)
-        self.assertEqual(self.live()[0], json.dumps({"access_token": "tok-2", "id_token": jwt("two@x.example")}).encode())
-
-    def test_grok_file_seat(self):
-        gp = os.path.join(self.home, ".grok", "auth.json")
-        put(gp, json.dumps({"https://auth.x.ai::id": {"key": "k1", "email": "g1@x.example"}}))
-        self.do(action="cred.capture", provider="grok", label="g1")
-        put(gp, json.dumps({"https://auth.x.ai::id": {"key": "k2", "email": "g2@x.example"}}))
-        self.do(action="cred.capture", provider="grok", label="g2")
-        self.running = [("grok.exe", r"C:\x\grok.exe")]
-        self.assertEqual(self.do(action="cred.switch", provider="grok", label="g1")[0], 409)
-        self.running = []
-        self.assertEqual(self.do(action="cred.switch", provider="grok", label="g1")[0], 200)
-        self.assertEqual(json.load(open(gp))["https://auth.x.ai::id"]["key"], "k1")
-        self.assertNotIn("k1", json.dumps(self.s.state()))
-
-    def test_kimi_folder_seat(self):
-        old = os.environ.get("KIMI_CODE_HOME")
-        kh = os.path.join(self.tmp, "kimi")
-        os.environ["KIMI_CODE_HOME"] = kh
-        try:
-            s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: self.clock[0], store=self.store, which=lambda n: None)
-            self.assertEqual(s.handle("POST", "/api/settings/action", {}, {"action": "cred.capture", "provider": "kimi", "label": "k"})[0], 400)   # not signed in
-            put(os.path.join(kh, "credentials", "a.json"), '{"t": 1}')
-            put(os.path.join(kh, "credentials", "sub", "b.json"), '{"t": 2}')
-            self.assertEqual(s.handle("POST", "/api/settings/action", {}, {"action": "cred.capture", "provider": "kimi", "label": "k"})[0], 200)
-            put(os.path.join(kh, "credentials", "a.json"), '{"t": 99}')
-            put(os.path.join(kh, "credentials", "extra.json"), "x")
-            # no email is readable for Kimi, so the seat cannot be matched to the live login: a second capture under another name is allowed, and a switch applies the seat
-            self.assertEqual(s.handle("POST", "/api/settings/action", {}, {"action": "cred.switch", "provider": "kimi", "label": "k"})[0], 200)
-            self.assertEqual(open(os.path.join(kh, "credentials", "a.json")).read(), '{"t": 1}')
-            self.assertTrue(os.path.isfile(os.path.join(kh, "credentials", "sub", "b.json")))
-            self.assertFalse(os.path.exists(os.path.join(kh, "credentials", "extra.json")))
-            bk = os.listdir(s.cdir("kimi", ".swap-backups"))
-            self.assertTrue(os.path.isfile(os.path.join(s.cdir("kimi", ".swap-backups"), bk[0], "files", "d0", "extra.json")), "the replaced folder is kept")
-        finally:
-            if old is None:
-                os.environ.pop("KIMI_CODE_HOME", None)
-            else:
-                os.environ["KIMI_CODE_HOME"] = old
-
-
 class TestKimiTab(Base):
     def setUp(self):
         Base.setUp(self)
         self.old = os.environ.get("KIMI_CODE_HOME")
         self.kh = os.path.join(self.tmp, "kimi")
         os.environ["KIMI_CODE_HOME"] = self.kh
-        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: self.clock[0], store=self.store, which=lambda n: None)   # reads the folder at start
+        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], now=lambda: self.clock[0], store=self.store, which=lambda n: None)   # reads the folder at start
 
     def tearDown(self):
         if self.old is None:
@@ -624,18 +448,17 @@ class TestKimiTab(Base):
     def ids(self):
         return [p["id"] for p in self.s.state()["providers"]]
 
-    def test_not_installed_means_no_tab_and_no_sign_in(self):
-        self.assertNotIn("kimi", self.ids())
+    def test_not_installed_means_no_sign_in_button_and_no_sign_in_window(self):
+        self.assertFalse(self.provider("kimi")["signin"])
         code, r = self.do(action="cred.signin", provider="kimi")
         self.assertEqual((code, r["outcome"]), (404, "error"))
         self.assertEqual(self.pop.calls, [])
 
-    def test_installed_but_signed_out_has_a_tab_that_can_open_kimi_to_log_in(self):
+    def test_installed_means_a_sign_in_button_that_opens_kimi(self):
         exe = os.path.join(self.kh, "bin", "kimi.exe")
         put(exe)
         p = self.provider("kimi")
-        self.assertEqual((p["signin"], p["current"]["present"], p["seats"]), (True, False, []))
-        self.assertEqual(self.do(action="cred.capture", provider="kimi", label="k")[0], 400)           # nothing to save yet
+        self.assertEqual((p["signin"], p["seats"], "current" in p), (True, [], False))               # a button, no status
         code, r = self.do(action="cred.signin", provider="kimi")
         self.assertEqual((code, r["outcome"]), (200, "ok"))
         argv, kw = self.pop.calls[-1]
@@ -643,27 +466,92 @@ class TestKimiTab(Base):
         self.assertEqual(kw["creationflags"], ds.NEW_CONSOLE)
 
     def test_kimi_on_the_path_counts_as_installed(self):
-        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: 0, store=self.store, which=lambda n: "C:/x/kimi.exe" if n == "kimi" else None)
-        self.assertIn("kimi", [p["id"] for p in s.state()["providers"]])
-
-    def test_once_a_login_exists_it_can_be_saved_as_a_seat(self):
-        put(os.path.join(self.kh, "bin", "kimi.exe"))
-        put(os.path.join(self.kh, "credentials", "a.json"), '{"t": 1}')
-        self.assertTrue(self.provider("kimi")["current"]["present"])
-        self.assertEqual(self.do(action="cred.capture", provider="kimi", label="k")[0], 200)
-        self.assertEqual([x["label"] for x in self.provider("kimi")["seats"]], ["k"])
+        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], now=lambda: 0, store=self.store, which=lambda n: "C:/x/kimi.exe" if n == "kimi" else None)
+        self.assertTrue([p for p in s.state()["providers"] if p["id"] == "kimi"][0]["signin"])
 
     def test_signin_is_only_for_providers_that_have_one(self):
         self.assertEqual(self.do(action="cred.signin", provider="grok")[0], 404)
+        self.assertEqual(self.do(action="cred.signin", provider="gemini")[0], 404)
         self.assertEqual(self.do(action="cred.signin", provider="nope")[0], 404)
+
+
+class TestLaterProviders(Base):
+    """Gemini, Grok and Kimi seat switching is designed, not built (issues #36, #38): refused before dispatch, listed with no seats and no sign-in status."""
+    PIDS = ("gemini", "grok", "kimi")
+    ACTIONS = ("cred.capture", "cred.switch", "cred.best", "best", "remove", "restore", "set.email", "set.weight")        # incl. the names an old page may still send
+
+    def old_seat_data(self):
+        """Seat folders and live logins an earlier build left behind, all with an old mtime so any rewrite shows."""
+        paths = [os.path.join(self.home, ".agent-dashboard-seats", pid, "one", "meta.json") for pid in self.PIDS]
+        paths += [os.path.join(self.home, ".agent-dashboard-seats", pid, "one", "files", "f0") for pid in self.PIDS]
+        paths += [os.path.join(self.home, ".agent-dashboard-seats", "gemini", ".readings.json"), os.path.join(self.home, ".gemini", "oauth_creds.json"),
+                  os.path.join(self.home, ".grok", "auth.json"), os.path.join(self.home, ".kimi-code", "credentials", "a.json"),
+                  os.path.join(self.home, ".agent-dashboard-seats", "gemini", ".removed", "one-20260101T000000Z", "meta.json")]
+        for p in paths:
+            put(p, json.dumps({"email": "one@x.example"}))
+            os.utime(p, (1_000_000_000, 1_000_000_000))
+        return paths
+
+    def snap(self):
+        out = {}
+        for d, subdirs, files in os.walk(self.tmp):
+            for n in subdirs + files:
+                st = os.stat(os.path.join(d, n))
+                out[os.path.join(d, n)] = (st.st_mtime_ns, st.st_size)
+        return out
+
+    def test_every_seat_action_is_refused_before_dispatch_and_changes_no_file(self):
+        self.old_seat_data()
+        before = self.snap()
+        for pid in self.PIDS:
+            for a in self.ACTIONS:
+                code, r = self.do(action=a, provider=pid, label="one", id="one-20260101T000000Z", email="a@b.example", weight=2, replace=True)
+                self.assertEqual(code, 400, (pid, a))
+                self.assertIn("isn't available yet", r["text"], (pid, a))
+                self.assertIn(ds.LATER[pid], r["text"])
+        self.assertEqual(self.do(action="cred.switch", provider="kimi", label="../x")[0], 400)      # refused for what it is, before the label is even looked at
+        self.assertEqual(self.pop.calls, [])
+        self.assertEqual(self.snap(), before)
+
+    def test_any_other_action_naming_them_is_refused_but_the_sign_in_window_is_not(self):
+        self.assertEqual(self.do(action="cred.nope", provider="gemini")[0], 400)
+        self.assertEqual(self.do(action="cred.signin", provider="kimi")[0], 404)                    # not installed here: its own answer, not the refusal
+
+    def test_state_lists_no_seats_and_no_sign_in_status(self):
+        self.old_seat_data()
+        self.store.blob = {"providers": [{"id": "gemini", "accounts": [{"label": "antigravity", "ok": False, "note": "signed out", "windows": [{"used": 0.5}]}]}]}
+        for pid in self.PIDS:
+            p = self.provider(pid)
+            self.assertEqual((p["kind"], p["seats"], p["removed"], p["can"], p["name"]), ("later", [], [], [], ds.LATER[pid]))
+            self.assertNotIn("current", p)
+        self.assertEqual([self.provider(pid)["signin"] for pid in self.PIDS], [False, False, False])      # Kimi is not installed here
+        self.assertNotIn("one@x.example", json.dumps(self.s.state()))
+
+    def test_get_seats_writes_nothing(self):
+        paths = self.old_seat_data()
+        self.store.blob = {"providers": [{"id": "gemini", "accounts": [{"label": "antigravity", "windows": [{"used": 0.5, "reset": 1_900_000_000}]}]}]}
+        before = self.snap()
+        code, j = self.s.handle("GET", "/api/settings/seats", {}, None)
+        self.assertEqual(code, 200)
+        self.assertEqual([p["id"] for p in j["providers"]], ["claude", "codex", "gemini", "grok", "kimi", "muse"])
+        self.assertEqual(self.snap(), before)
+        for p in paths:
+            self.assertEqual(os.stat(p).st_mtime, 1_000_000_000, p)
+
+    def test_the_settings_sync_history_action_is_gone(self):
+        put(os.path.join(self.home, ".grok", "bin", "sync-app-history.ps1"))
+        code, r = self.do(action="sync.history")
+        self.assertEqual((code, r["outcome"]), (404, "error"))
+        self.assertEqual(self.pop.calls, [], "the script is not run")
+
 
 class MuseLogin(Base):
     def test_muse_login_opens_a_console_only_when_muse_is_installed(self):
-        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: 0, store=self.store, which=lambda n: None)
+        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], now=lambda: 0, store=self.store, which=lambda n: None)
         self.s = s
         self.assertEqual(self.do(action="muse.login")[0], 404)
         self.assertEqual(self.pop.calls, [])
-        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: 0, store=self.store, which=lambda n: "C:/x/muse.cmd" if n == "muse" else None)
+        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], now=lambda: 0, store=self.store, which=lambda n: "C:/x/muse.cmd" if n == "muse" else None)
         muse = [p for p in self.s.state()["providers"] if p["id"] == "muse"][0]
         self.assertTrue(muse["signin"])
         code, r = self.do(action="muse.login")
@@ -692,7 +580,7 @@ class TestUpdates(Base):
     def setUp(self):
         Base.setUp(self)
         self.us = FakeUpdateStore()
-        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: self.clock[0], store=self.us, which=lambda n: None)
+        self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], now=lambda: self.clock[0], store=self.us, which=lambda n: None)
 
     def test_auto_update_writes_one_key_and_keeps_the_others(self):
         put(self.s.local_cfg, json.dumps({"seatWeights": {"codex": {"B": 5}}, "hostId": "x"}))
@@ -726,7 +614,7 @@ class TestUpdates(Base):
         self.assertIn("did not finish", r["text"])
 
     def test_no_store_means_not_available_not_a_crash(self):
-        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], cred=self.cred, now=lambda: 0, store=None, which=lambda n: None)
+        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: [], now=lambda: 0, store=None, which=lambda n: None)
         self.assertEqual(s.handle("POST", "/api/settings/action", {}, {"action": "update.check"})[0], 404)
         self.assertEqual(s.handle("GET", "/api/settings/update", {}, None), (200, {"update": None}))
 
@@ -815,22 +703,6 @@ class TestHttp(Base):
         self.assertEqual(json.loads(body2)["state"], "ok")
         for b in (body, body2, self.req("GET", "/api/settings/seats")[1]):
             self.assertNotIn(SECRET.encode(), b)
-
-
-@unittest.skipUnless(os.environ.get("RUN_REAL_CRED") == "1" and os.name == "nt", "set RUN_REAL_CRED=1 on Windows to check the ctypes layer against the real Credential Manager")
-class TestRealCredApi(unittest.TestCase):
-    def test_round_trip_on_a_throwaway_entry(self):
-        c, t = ds.WinCred(), "agent-dashboard-selftest-%d" % os.getpid()
-        try:
-            self.assertIsNone(c.read(t))
-            c.write(t, b'{"a": "\xc3\xa9"}', "someone", 2)
-            r = c.read(t)
-            self.assertEqual((r["blob"], r["user"], r["persist"]), (b'{"a": "\xc3\xa9"}', "someone", 2))
-            c.write(t, b"second", "someone", 2)
-            self.assertEqual(c.read(t)["blob"], b"second")
-        finally:
-            c.delete(t)
-        self.assertIsNone(c.read(t))
 
 
 if __name__ == "__main__":

@@ -12,10 +12,9 @@ Routes (all on the dashboard's own loopback server; usage-history.py only delega
 Rules: every action calls an existing rotator / system entry point as an argv list (no shell string, no page text in a command); a label is
 ^[A-Za-z0-9_-]{1,32}$ and only ever lands in a path or an argv element; a removed seat is MOVED to <store>\\.removed\\<label>-<UTC stamp>, never
 deleted; token and credential values are never returned, logged or put in an error text. Every outside effect (starting a process, listing
-processes, the Windows Credential Manager, the clock) is a constructor argument, so test-dashboard-settings.py drives it all with fakes.
+processes, the clock) is a constructor argument, so test-dashboard-settings.py drives it all with fakes.
 """
 import base64
-import ctypes
 import glob
 import json
 import math
@@ -47,7 +46,7 @@ TASKS = {                                                          # id -> (Wind
     "codexkeepalive": ("Codex seat keepalive", "Keep the Codex logins fresh (every 4 min)"),
     "proxy": ("Claude rotate proxy", "Local rotate proxy (retries a limit-hit request on the next seat)"),
 }
-KIMI_DIRS = ("credentials", "auth", "tokens")                      # shortcut: Kimi's token folder name could not be verified (not signed in here); first that exists wins
+LATER = {"gemini": "Gemini", "grok": "xAI (Grok)", "kimi": "Kimi"}   # seat switching for these is designed, not built (issues #36, #38): every seat action naming one is refused
 
 
 class Bad(Exception):
@@ -112,47 +111,6 @@ def real_popen(argv, **kw):
     return subprocess.Popen(argv, **kw)
 
 
-class WinCred:
-    """The Windows Credential Manager, generic credentials only: read(target) -> {"blob", "user", "persist"} or None; write(target, blob, user, persist); delete(target)."""
-
-    def __init__(self):
-        from ctypes import wintypes
-        self.w = wintypes
-
-        class CRED(ctypes.Structure):
-            _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
-                        ("LastWritten", wintypes.FILETIME), ("BlobSize", wintypes.DWORD), ("Blob", ctypes.POINTER(ctypes.c_ubyte)),
-                        ("Persist", wintypes.DWORD), ("AttrCount", wintypes.DWORD), ("Attrs", ctypes.c_void_p),
-                        ("Alias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
-        self.CRED = CRED
-        a = ctypes.windll.advapi32
-        a.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CRED))]
-        a.CredWriteW.argtypes = [ctypes.POINTER(CRED), wintypes.DWORD]
-        a.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
-        a.CredFree.argtypes = [ctypes.c_void_p]
-        self.a = a
-
-    def read(self, target):
-        p = ctypes.POINTER(self.CRED)()
-        if not self.a.CredReadW(target, 1, 0, ctypes.byref(p)):
-            return None
-        try:
-            c = p.contents
-            return {"blob": ctypes.string_at(c.Blob, c.BlobSize) if c.BlobSize else b"", "user": c.UserName or "", "persist": int(c.Persist)}
-        finally:
-            self.a.CredFree(p)
-
-    def write(self, target, blob, user="", persist=2):
-        buf = (ctypes.c_ubyte * max(len(blob), 1)).from_buffer_copy(blob or b"\0")
-        c = self.CRED(Flags=0, Type=1, TargetName=target, BlobSize=len(blob), Blob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)),
-                      Persist=persist or 2, UserName=user or None)
-        if not self.a.CredWriteW(ctypes.byref(c), 0):
-            raise OSError("CredWrite failed (%d)" % ctypes.GetLastError())
-
-    def delete(self, target):
-        self.a.CredDeleteW(target, 1, 0)
-
-
 def real_procs():
     """[(image name lower-case, executable path)] of every process, from one fixed CIM query."""
     ps = ("Get-CimInstance Win32_Process | ForEach-Object { $_.Name + '|' + $_.ExecutablePath }")
@@ -169,71 +127,24 @@ def real_procs():
 
 
 class Settings:
-    def __init__(self, home=None, here=None, popen=real_popen, procs=real_procs, cred=None, now=time.time, store=None, which=shutil.which):
+    def __init__(self, home=None, here=None, popen=real_popen, procs=real_procs, now=time.time, store=None, which=shutil.which):
         self.home = home or os.path.expanduser("~")
         self.root = os.path.join(self.home, ".claude-cli-accounts")             # Claude CLI seats
         self.app_seats = os.path.join(self.home, ".claude-app-seats")           # Claude desktop-app seats
         self.codex = os.path.join(self.home, ".codex")
         self.homes = os.path.join(self.codex, "homes")                          # Codex seats
-        self.cred_root = os.path.join(self.home, ".agent-dashboard-seats")      # the generic credential-seat store (Gemini, Grok, Kimi)
         self.here = here or HERE
         self.local_cfg = os.path.join(self.here, "rotator.local.json")
         self.popen, self.procs, self.now, self.store, self.which = popen, procs, now, store, which
-        self._cred = cred
         self.busy = threading.Lock()
         self.jobs = {}
         self.jlock = threading.Lock()
-        self.providers = self.cred_specs()
 
-    # ------------------------------------------------------------ credential seat providers
-    def cred_specs(self):
-        h = self.home
-        kimi_home = os.environ.get("KIMI_CODE_HOME") or os.path.join(h, ".kimi-code")
-        kimi_dir = next((os.path.join(kimi_home, d) for d in KIMI_DIRS if os.path.isdir(os.path.join(kimi_home, d))), os.path.join(kimi_home, KIMI_DIRS[0]))
-        return {
-            "gemini": {"name": "Gemini", "app": "Antigravity", "procs": ["antigravity.exe"], "creds": ["gemini:antigravity"], "email": self.gemini_email,
-                       "files": [os.path.join(h, ".gemini", "oauth_creds.json"), os.path.join(h, ".gemini", "google_accounts.json")], "dirs": [],
-                       "how": "Sign in to Antigravity (or the Gemini CLI) with the account, close Antigravity, then save it here."},
-            "grok": {"name": "xAI (Grok)", "app": "the Grok CLI", "procs": ["grok.exe"], "creds": [], "email": self.grok_email,
-                     "files": [os.path.join(h, ".grok", "auth.json")], "dirs": [],
-                     "how": "Sign in with `grok` using the account, close Grok, then save it here."},
-            "kimi": {"name": "Kimi", "app": "Kimi", "procs": ["kimi.exe", "kimi-code.exe"], "creds": [], "email": lambda: "", "files": [], "dirs": [kimi_dir],
-                     "installed": lambda: self.kimi_exe() is not None, "signin": True,
-                     "how": "Sign in to Kimi with the account, close Kimi, then save it here. (Not tested on a real Kimi login yet.)"},
-        }
-
+    # ------------------------------------------------------------ Kimi
     def kimi_exe(self):
         """Kimi Code's executable: `kimi` on PATH, else its own bin folder (the installer does not always touch PATH); None when it is not installed."""
         kimi_home = os.environ.get("KIMI_CODE_HOME") or os.path.join(self.home, ".kimi-code")
         return self.which("kimi") or next((f for f in (os.path.join(kimi_home, "bin", "kimi.exe"), os.path.join(kimi_home, "bin", "kimi")) if os.path.isfile(f)), None)
-
-    @property
-    def cred(self):
-        if self._cred is None:
-            self._cred = WinCred()
-        return self._cred
-
-    def cread(self, target):
-        return self.cred.read(target) if (os.name == "nt" or self._cred) else None
-
-    def gemini_email(self):
-        r = self.cread("gemini:antigravity")
-        if r:
-            try:
-                e = json.loads(r["blob"].decode("utf-8")).get("id_token_email")
-                if isinstance(e, str) and e:
-                    return e
-            except (ValueError, AttributeError):
-                pass
-        o = read_json(os.path.join(self.home, ".gemini", "oauth_creds.json")) or {}
-        return jwt_email(o.get("id_token") or "") or ((read_json(os.path.join(self.home, ".gemini", "google_accounts.json")) or {}).get("active") or "")
-
-    def grok_email(self):
-        d = read_json(os.path.join(self.home, ".grok", "auth.json"))
-        for v in (d.values() if isinstance(d, dict) else ()):
-            if isinstance(v, dict) and isinstance(v.get("email"), str):
-                return v["email"]
-        return ""
 
     # ------------------------------------------------------------ paths and small readers
     def blob(self):
@@ -316,196 +227,11 @@ class Settings:
                 best = (s["label"], h)
         return best
 
-    # ------------------------------------------------------------ the generic credential-seat store
-    def cdir(self, pid, *parts):
-        return os.path.join(self.cred_root, pid, *parts)
-
-    def cred_seats(self, pid):
-        out = {}
-        for p in sorted(glob.glob(os.path.join(self.cdir(pid), "*"))):
-            m = read_json(os.path.join(p, "meta.json"))
-            if os.path.isdir(p) and isinstance(m, dict) and LABEL_RE.fullmatch(os.path.basename(p)):
-                out[os.path.basename(p)] = m
-        return out
-
-    def cred_live(self, pid):
-        """The provider's live login as {"files": {i: bytes}, "dirs": {i: path}, "creds": {target: {...}}}; a store that is not there is left out."""
-        sp, live = self.providers[pid], {"files": {}, "dirs": {}, "creds": {}}
-        for i, f in enumerate(sp["files"]):
-            if os.path.isfile(f):
-                with open(f, "rb") as fh:
-                    live["files"][i] = fh.read()
-        for i, d in enumerate(sp["dirs"]):
-            if os.path.isdir(d) and bool(os.listdir(d)):
-                live["dirs"][i] = d
-        for t in sp["creds"]:
-            r = self.cread(t)
-            if r:
-                live["creds"][t] = r
-        return live
-
-    def cred_dump(self, base, live):
-        """Write `live` under `base` (files/ and cred/), the one on-disk shape of a seat and of a backup."""
-        os.makedirs(os.path.join(base, "files"))
-        os.makedirs(os.path.join(base, "cred"))
-        for i, b in live["files"].items():
-            with open(os.path.join(base, "files", "f%d" % i), "wb") as fh:
-                fh.write(b)
-        for i, d in live["dirs"].items():
-            shutil.copytree(d, os.path.join(base, "files", "d%d" % i))
-        for n, (t, r) in enumerate(sorted(live["creds"].items())):
-            write_atomic(os.path.join(base, "cred", "c%d.json" % n), json.dumps({"target": t, "user": r["user"], "persist": r["persist"], "blob": base64.b64encode(r["blob"]).decode()}))
-
-    def cred_write_seat(self, pid, label, live, email, extra=None, backup=True):
-        """Write `live` as seat `label` (a temp folder first, then swapped in; with `backup` the folder it replaces goes to .swap-backups)."""
-        base, tmp = self.cdir(pid, label), self.cdir(pid, ".tmp-%s-%d" % (label, os.getpid()))
-        if os.path.isdir(tmp):
-            shutil.rmtree(tmp)
-        self.cred_dump(tmp, live)
-        write_atomic(os.path.join(tmp, "meta.json"), json.dumps(dict(extra or {}, email=email, captured=int(self.now()))))
-        if os.path.isdir(base):
-            if backup:
-                os.makedirs(self.cdir(pid, ".swap-backups"), exist_ok=True)
-                shutil.move(base, self.cdir(pid, ".swap-backups", "%s-replaced-%s" % (label, stamp(self.now()))))
-            else:
-                shutil.rmtree(base)      # a seat's own older snapshot, superseded by the fresher live copy (itself backed up just before)
-        os.replace(tmp, base)
-
-    def cred_read_dir(self, pid, base):
-        """A saved seat or a backup as the same shape cred_live gives (dirs are paths inside it)."""
-        sp = self.providers[pid]
-        live = {"files": {}, "dirs": {}, "creds": {}}
-        for i in range(len(sp["files"])):
-            p = os.path.join(base, "files", "f%d" % i)
-            if os.path.isfile(p):
-                with open(p, "rb") as fh:
-                    live["files"][i] = fh.read()
-        for i in range(len(sp["dirs"])):
-            p = os.path.join(base, "files", "d%d" % i)
-            if os.path.isdir(p):
-                live["dirs"][i] = p
-        for p in sorted(glob.glob(os.path.join(base, "cred", "c*.json"))):
-            j = read_json(p) or {}
-            if j.get("target") in sp["creds"]:
-                live["creds"][j["target"]] = {"blob": base64.b64decode(j.get("blob", "")), "user": j.get("user", ""), "persist": j.get("persist", 2)}
-        return live
-
-    def cred_apply(self, pid, live, onto_dirs=True):
-        """Put `live` in the provider's real places. Files and credentials are replaced in one step each; a folder is replaced by a copy."""
-        sp = self.providers[pid]
-        for i, b in live["files"].items():
-            write_atomic(sp["files"][i], b)
-        for i, src in live["dirs"].items():
-            dst = sp["dirs"][i]
-            if os.path.isdir(dst):
-                shutil.rmtree(dst)               # the live folder was copied to .swap-backups just before
-            shutil.copytree(src, dst)
-        for t, r in live["creds"].items():
-            self.cred.write(t, r["blob"], r["user"], r["persist"])
-
-    def cred_same(self, pid, a, b):
-        return (a["files"] == b["files"] and sorted(a["dirs"]) == sorted(b["dirs"])
-                and {t: r["blob"] for t, r in a["creds"].items()} == {t: r["blob"] for t, r in b["creds"].items()})
-
-    def check_closed(self, pid):
-        sp = self.providers[pid]
-        if any(n in sp["procs"] for n, _ in self.procs()):
-            raise Bad("%s is running. Close it completely (also from the system tray), then try again: it keeps the login in memory and would write it back over the switch." % sp["app"], 409)
-
-    def match_seat(self, pid, email):
-        e = (email or "").lower()
-        return next((l for l, m in self.cred_seats(pid).items() if e and (m.get("email") or "").lower() == e), None)
-
-    def cred_capture(self, pid, label, replace=False):
-        sp = self.providers[pid]
-        live = self.cred_live(pid)
-        if not (live["files"] or live["dirs"] or live["creds"]):
-            raise Bad("No %s login was found on this PC. Sign in to %s first, then save it." % (sp["name"], sp["app"]))
-        email = sp["email"]()
-        seats, other = self.cred_seats(pid), self.match_seat(pid, email)
-        if other and other != label:
-            raise Bad("This login is already saved as seat %s. A second copy of the same login can end up signing the first one out." % other)
-        old = seats.get(label)
-        if old and not replace and email and (old.get("email") or "").lower() != email.lower():
-            raise Bad("Seat %s holds a different account. Tick 'Replace an existing seat' to overwrite it (the old one is kept in a backup)." % label)
-        extra = {k: v for k, v in (old or {}).items() if k == "display"}
-        self.cred_write_seat(pid, label, live, email, extra)
-        self.note_readings(pid)
-        return {"outcome": "ok", "text": "Saved the current %s login as seat %s." % (sp["name"], label)}
-
-    def cred_switch(self, pid, label):
-        sp = self.providers[pid]
-        seats = self.cred_seats(pid)
-        if label not in seats:
-            raise Bad("There is no saved %s seat %s." % (sp["name"], label))
-        self.check_closed(pid)
-        target = self.cred_read_dir(pid, self.cdir(pid, label))
-        cur_email = sp["email"]()
-        if cur_email and (seats[label].get("email") or "").lower() == cur_email.lower():
-            return {"outcome": "ok", "text": "Seat %s is already the login in use." % label}
-        cur = self.cred_live(pid)
-        leaving = self.match_seat(pid, cur_email)
-        self.note_readings(pid)
-        bdir = self.cdir(pid, ".swap-backups", "before-%s-%s" % (label, stamp(self.now())))
-        has_cur = bool(cur["files"] or cur["dirs"] or cur["creds"])
-        if has_cur:
-            self.cred_dump(bdir, cur)
-        if has_cur and leaving and leaving != label:
-            self.cred_write_seat(pid, leaving, cur, cur_email, {k: v for k, v in seats[leaving].items() if k == "display"}, backup=False)     # keeps the leaving seat's tokens fresh
-        try:
-            self.cred_apply(pid, target)
-            if not self.cred_same(pid, self.cred_live(pid), target):
-                raise OSError("read-back differs")
-        except (OSError, Bad) as e:
-            try:
-                self.cred_apply(pid, self.cred_read_dir(pid, bdir))
-            except OSError:
-                pass
-            raise Bad("The switch failed (%s) and the previous login was put back from %s." % (type(e).__name__, os.path.basename(bdir)), 500)
-        note = "" if leaving else " The login you left was not saved as a seat, so it is only in the backup %s." % os.path.basename(bdir)
-        return {"outcome": "ok", "text": "Switched %s to seat %s.%s" % (sp["name"], label, note)}
-
-    def readings(self, pid):
-        return read_json(os.path.join(self.cdir(pid), ".readings.json")) or {}
-
-    def note_readings(self, pid):
-        """Remember the dashboard's current reading for the seat in use (the dashboard reads only the live login): the 'most headroom' pick uses it for seats not in use."""
-        try:
-            lab = self.match_seat(pid, self.providers[pid]["email"]())
-            wins = [{"used": w.get("used"), "reset": w.get("reset")} for a in self.bprov(pid).get("accounts", [])[:1] for w in a.get("windows", []) if isinstance(w.get("used"), (int, float))]
-            if lab and wins:
-                write_atomic(os.path.join(self.cdir(pid), ".readings.json"), json.dumps(dict(self.readings(pid), **{lab: {"t": int(self.now()), "windows": wins}})))
-        except (OSError, ValueError, KeyError):
-            pass
-
-    def cred_state(self, pid):
-        sp = self.providers[pid]
-        seats = self.cred_seats(pid)
-        live_email = sp["email"]() if self.cred_has_login(pid) else ""
-        active = self.match_seat(pid, live_email)
-        out = []
-        for l, m in seats.items():
-            wins = (self.bprov(pid).get("accounts") or [{}])[0].get("windows") if l == active else (self.readings(pid).get(l) or {}).get("windows")
-            ba = (self.bprov(pid).get("accounts") or [{}])[0] if l == active else {}
-            out.append({"label": l, "email": m.get("display") or m.get("email") or "", "plan": ba.get("plan") or "",
-                        "weight": self.weight_of(pid, l, {}), "active": {"login": l == active}, "headroom": self.headroom(wins), "capped": self.capped(wins),
-                        "health": {"ok": ba.get("ok", True) if l == active else None, "note": ba.get("note", "") if l == active else ""}})
-        return {"id": pid, "name": sp["name"], "kind": "cred", "app": sp["app"], "how": sp["how"], "seats": out,
-                "current": {"email": live_email, "saved": bool(active), "present": self.cred_has_login(pid)}, "signin": bool(sp.get("signin")),
-                "removed": self.removed([self.cdir(pid)]), "can": ["capture", "switch", "best", "email", "weight", "remove"]}
-
-    def cred_has_login(self, pid):
-        sp = self.providers[pid]
-        return any(os.path.isfile(f) for f in sp["files"]) or any(os.path.isdir(d) and bool(os.listdir(d)) for d in sp["dirs"]) or \
-            any(self.cread(t) for t in sp["creds"])
-
     # ------------------------------------------------------------ seat listing
     def state_for(self, pid):
         if pid == "claude":
             return self.claude_state()
-        if pid == "codex":
-            return self.codex_state()
-        return self.cred_state(pid)
+        return self.codex_state()
 
     def claude_state(self):
         labels, cli, app = self.claude_labels()
@@ -538,9 +264,8 @@ class Settings:
         provs = []
         for pid in ("claude", "codex"):
             provs.append(self.state_for(pid))
-        for pid, sp in self.providers.items():
-            if self.cred_has_login(pid) or self.cred_seats(pid) or ("installed" in sp and sp["installed"]()):     # an installed program that is signed out still gets its tab (to sign in from)
-                provs.append(self.cred_state(pid))
+        for pid, name in LATER.items():      # a tab each, with no seats and no sign-in status: only Kimi's sign-in button, when it is installed
+            provs.append({"id": pid, "name": name, "kind": "later", "seats": [], "removed": [], "can": [], "signin": pid == "kimi" and self.kimi_exe() is not None})
         provs.append({"id": "muse", "name": "Muse (Meta)", "kind": "unsupported", "seats": [], "removed": [], "can": [],
                       "how": "Seats can't be switched for Muse: this PC doesn't keep its login anywhere the dashboard can find (no login file, no Windows Credential Manager entry). To sign in or change account, press the button below.",
                       "signin": self.which("muse") is not None})
@@ -682,6 +407,9 @@ class Settings:
 
     def act(self, b):
         a = b.get("action")
+        p = b.get("provider")
+        if isinstance(p, str) and p in LATER and a != "cred.signin":        # before any dispatch, whatever the action is called (a stale page may still send cred.switch)
+            raise Bad("Seat switching for %s isn't available yet." % LATER[p])
         fn = getattr(self, "do_" + re.sub(r"[^a-z]", "_", a), None) if isinstance(a, str) and re.fullmatch(r"[a-z.]{3,40}", a) else None
         if fn is None:
             raise Bad("Unknown action.", 404)
@@ -801,26 +529,15 @@ class Settings:
             raise Bad("No other Codex seat has a usable reading right now.")
         return self.do_codex_switch({"label": best[0]})
 
-    # --- the generic credential seats
-    def cpid(self, b):
-        pid = b.get("provider")
-        if pid not in self.providers:
-            raise Bad("Unknown provider.", 404)
-        return pid
-
-    def do_cred_capture(self, b):
-        pid, l = self.cpid(b), self.label(b)
-        return self.sync(lambda: self.cred_capture(pid, l, b.get("replace") is True))
-
+    # --- sign-in windows
     def do_cred_signin(self, b):
-        pid = self.cpid(b)
-        if not self.providers[pid].get("signin"):
-            raise Bad("There is no sign-in window to open for %s." % self.providers[pid]["name"], 404)
-        exe = self.kimi_exe() if pid == "kimi" else None
+        if b.get("provider") != "kimi":
+            raise Bad("There is no sign-in window to open for that program.", 404)
+        exe = self.kimi_exe()
         if not exe:
-            raise Bad("%s is not installed on this PC." % self.providers[pid]["name"], 404)
+            raise Bad("Kimi is not installed on this PC.", 404)
         self.console(["cmd.exe", "/k", exe])
-        return {"outcome": "ok", "text": "A window opened running %s. Sign in there, then come back and press Check again." % self.providers[pid]["app"]}
+        return {"outcome": "ok", "text": "A window opened running Kimi. Sign in there; its sign-in state shows on the main dashboard."}
 
     def do_muse_login(self, b):
         exe = self.which("muse")
@@ -829,21 +546,12 @@ class Settings:
         self.console(["cmd.exe", "/k", exe, "login"])
         return {"outcome": "ok", "text": "A window opened running muse login. Sign in there, then press Refresh on the Muse tab."}
 
-    def do_cred_switch(self, b):
-        pid, l = self.cpid(b), self.label(b)
-        return self.sync(lambda: self.cred_switch(pid, l))
-
-    def do_cred_best(self, b):
-        pid = self.cpid(b)
-        best = self.pick_best(pid)
-        if not best:
-            raise Bad("No other %s seat has a usable reading right now. (A seat only has a number once it has been in use while this page was open.)" % self.providers[pid]["name"])
-        return self.sync(lambda: self.cred_switch(pid, best[0]))
-
     # --- shared by providers
     def do_best(self, b):
-        pid = b.get("provider")
-        return {"claude": self.do_claude_cli_best, "codex": self.do_codex_best}.get(pid, self.do_cred_best)(b)
+        fn = {"claude": self.do_claude_cli_best, "codex": self.do_codex_best}.get(b.get("provider"))
+        if fn is None:
+            raise Bad("Unknown provider.", 404)
+        return fn(b)
 
     def do_set_email(self, b):
         pid, l, em = b.get("provider"), self.label(b), b.get("email")
@@ -862,22 +570,13 @@ class Settings:
                 os.remove(f)
             return ok
 
-        def cred():
-            m = self.cred_seats(pid).get(l)
-            if m is None:
-                raise Bad("There is no %s seat %s." % (self.providers[pid]["name"], l))
-            m = dict(m, display=em) if em else {k: v for k, v in m.items() if k != "display"}
-            write_atomic(os.path.join(self.cdir(pid, l), "meta.json"), json.dumps(m))
-            return ok
         if pid == "claude":
             return self.sync(claude)
-        if pid in self.providers:
-            return self.sync(cred)
         raise Bad("Codex shows the address its own login gives.")
 
     def do_set_weight(self, b):
         pid, l, w = b.get("provider"), self.label(b), b.get("weight")
-        if pid not in ("claude", "codex") and pid not in self.providers:
+        if pid not in ("claude", "codex"):
             raise Bad("Unknown provider.", 404)
         if w is not None and (isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or not 0 <= w <= 100):
             raise Bad("A weight is a number from 0 to 100 (how many regular seats this one counts as).")
@@ -928,16 +627,12 @@ class Settings:
             if l in self.active_of("codex").values():
                 raise Bad("Seat %s is the one in use. Switch to another seat first." % l)
             pairs = [(self.homes, l)]
-        elif pid in self.providers:
-            if l not in self.cred_seats(pid):
-                raise Bad("There is no %s seat %s." % (self.providers[pid]["name"], l))
-            pairs = [(self.cdir(pid), l)]
         else:
             raise Bad("Unknown provider.", 404)
         return self.sync(lambda: {"outcome": "ok", "text": "Moved seat %s to Removed seats (nothing was deleted). You can restore it there." % l, "id": self.move_out(pairs)})
 
     def stores_of(self, pid):
-        return {"claude": [self.root, self.app_seats], "codex": [self.homes]}.get(pid) or ([self.cdir(pid)] if pid in self.providers else None)
+        return {"claude": [self.root, self.app_seats], "codex": [self.homes]}.get(pid)
 
     def do_restore(self, b):
         pid, rid = b.get("provider"), b.get("id")
@@ -966,13 +661,6 @@ class Settings:
         return self.sync(go)
 
     # --- automation
-    def do_sync_history(self, b):
-        grok = os.path.join(self.home, ".grok", "bin", "sync-app-history.ps1")        # the copy the scheduled task runs; the repo file is its source
-        script = grok if os.path.isfile(grok) else os.path.join(self.here, "sync-app-history.ps1")
-        if not os.path.isfile(script):
-            raise Bad("sync-app-history.ps1 was not found.", 404)
-        return self.job_of("Sync Claude app history", ["pwsh", "-NoProfile", "-File", script])
-
     def do_keepalive_status(self, b):
         self.need("claude-app-seat-keepalive.ps1")
         return self.job_of("Claude app-seat keepalive status", self.ps("claude-app-seat-keepalive.ps1", "-Status"))
@@ -1038,9 +726,6 @@ class Settings:
         """-> (HTTP code, JSON-able). Raises nothing: a refusal is {"outcome": "error", "text": ...}."""
         try:
             if method == "GET" and path == "/api/settings/seats":
-                for pid in self.providers:
-                    if self.cred_seats(pid):
-                        self.note_readings(pid)
                 return 200, self.state()
             if method == "GET" and path == "/api/settings/automation":
                 return 200, self.automation()
