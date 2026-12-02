@@ -81,6 +81,33 @@ try {
   function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { 0 } else { -1 } }
   $script:asks = 0; $script:gone = $false
   Check 'no window yet, then a refusal: stops at once' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^refused to quit') "why=$script:CloseWhy"
+  # a yes that comes late (the app had no window at first) gets the full wait for its quit, not what is left of the first one
+  $realAsked = ${function:Get-AskedAppIds}; $script:askedIds = @(); function Get-AskedAppIds { $script:askedIds }
+  $script:asks = 0; $script:yesAt = $null
+  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { $script:yesAt = Get-Date; 1 } else { -1 } }
+  function Get-AppProcs { if (-not $script:yesAt -or ((Get-Date) - $script:yesAt).TotalSeconds -lt 4) { New-FakeProc 106 } }     # quits 4 s after its yes
+  $script:CloseWaitSec = 6; $t0 = Get-Date
+  Check 'late yes: the quit gets the full wait from its yes' ((Close-AppGracefully) -eq $true -and ((Get-Date) - $t0).TotalSeconds -gt 6) "asks=$script:asks t=$(((Get-Date) - $t0).TotalSeconds)"
+  # two instances, one still starting: the one that said yes is not asked again, the other is asked once its window appears
+  $script:sends = @(); $script:gone = $false
+  function Send-AppEndSession([int[]]$Ids) { $script:sends += ($Ids -join '+'); if ($script:sends.Count -eq 1) { $script:askedIds = @(107); 1 } else { $script:askedIds = @(108); $script:gone = $true; 1 } }
+  function Get-AppProcs { if (-not $script:gone) { (New-FakeProc 107), (New-FakeProc 108) } }
+  $script:CloseWaitSec = 30
+  Check 'second instance: asked on its own once it has a window, the first not asked again' ((Close-AppGracefully) -eq $true -and ($script:sends -join ',') -eq '107+108,108') "sends=$($script:sends -join ',')"
+  # an instance that appears in another Windows session while the wait looks for windows: stop, asking nothing more
+  $script:sends = @(); $script:looks = 0; $here = (Get-Process -Id $PID).SessionId
+  function Send-AppEndSession([int[]]$Ids) { $script:sends += ($Ids -join '+'); -1 }
+  function Get-AppProcs { $script:looks++; [pscustomobject]@{ Id = 109; SessionId = $here }; if ($script:looks -gt 2) { [pscustomobject]@{ Id = 110; SessionId = $here + 1 } } }
+  Check 'another session appears during the wait: stops, nothing more asked' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'another Windows session' -and ($script:CloseLeft -join ',') -eq '110' -and $script:sends.Count -eq 1) "why=$script:CloseWhy sends=$($script:sends -join ',')"
+  # the helper failing on a later look: stop at once, saying the helper failed, not "no window"
+  $script:asks = 0
+  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { throw 'EnumWindows failed' } else { -1 } }
+  function Get-AppProcs { New-FakeProc 111 }
+  $t0 = Get-Date
+  Check 'helper fails on a later look: stops at once, saying the helper failed' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 15 -and $script:CloseWhy -match '^was not asked to quit: the quit helper failed') "why=$script:CloseWhy"
+  Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
+  # seat identity is ordinal: a soft hyphen makes another seat, case does not
+  Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
   $script:CloseWaitSec = 30; $script:looks = 0
@@ -234,6 +261,10 @@ Invoke-SwitchRelaunch B
   # the asked process is gone but what is left owns a window (a second instance, not a helper): not reopened
   $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 1 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { @{ file = 'claude.exe'; args = @() } }") 2>&1 | Out-String
   Check 'the asked process gone, but what is left owns a window: aborts with exit 1, not reopened' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $out -match 'still ran 1 s after it was asked to quit') "rc=$LASTEXITCODE out=$out"
+  # only a helper left, and the app cannot be reopened: the last line says so, not "quit it from the tray"
+  $out = & pwsh -NoProfile -Command ($child -replace 'function Send-AppEndSession \{ 1 \}', "function Send-AppEndSession { 1 }`nfunction Get-AppWindowCount { 0 }`nfunction Get-AskedAppIds { 5 }`nfunction Find-AppLauncher { `$null }") 2>&1 | Out-String
+  $last = ($out.Trim() -split "`r?`n")[-1]
+  Check 'only a helper left, reopen fails: exit 1, the last line says to open it from the Start menu' ($LASTEXITCODE -eq 1 -and $out -cnotmatch 'SWITCHED|KILLED|LAUNCHED' -and $last -match 'Could not reopen it; it is on the old login: open it from the Start menu') "rc=$LASTEXITCODE out=$out\"
   # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
   # quit (--relaunch) and before anything is switched (plain switch). Seat B passing the gate shows the stand-in Assert-Closed is reached.
   $poison = Join-Path $root '.claude-app-seats\P'

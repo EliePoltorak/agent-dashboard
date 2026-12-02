@@ -111,6 +111,7 @@ function Get-ProfileEmail([string]$name) {
   if (Test-Path $meta) { return ((Get-Content $meta -Raw) -replace '.*account=([^ ]+).*', '$1').Trim() }
   return '(no email)'
 }
+function Test-SameSeat([string]$a, [string]$b) { [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase) }     # ordinal, as Resolve-Label matches
 function Resolve-Label([string]$l) {
   # Canonicalize to the seat dir's real name: NTFS is case-insensitive, so '--rotate a'
   # switches into the A dir but would record 'a' -- which the case-SENSITIVE IndexOf in
@@ -140,6 +141,7 @@ function Enter-SeatLock {
   Write-Host "BLOCKED: $p is held (the seat keep-alive is refreshing a seat). Re-run in a minute." -ForegroundColor Red
   exit 1
 }
+$script:CloseAskSec = 60      # how long the wait keeps looking for a first window of an app instance not yet asked (one still starting)
 $script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6), not counting its
                               # crash reporter, which can outlive it; a reporter still there at 150 s aborts the run naming its PID, and a retry a minute later usually works
 function Send-AppEndSession([int[]]$Ids) {
@@ -184,11 +186,10 @@ public static class RotatorEndSession {
     if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
     if (hs.Count == 0) return -1;
-    bool ok = true; IntPtr r; int asked = 0;
+    bool ok = true; IntPtr r; var q = new List<int>();   // the windows actually queried
     for (int i = 0; i < hs.Count; i++) {   // no answer from a live window is a refusal, not consent; the first refusal ends the query
-      asked++;
       if (!Mine(hs[i], owner[i])) continue;   // closed meanwhile (its handle may even belong to another window now): nothing to ask
-      var h = hs[i];
+      q.Add(i); var h = hs[i];
       // 0x22 = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: a window whose thread ends mid-query fails the send (then not a refusal, as it is no longer ours)
       if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) { ok = false; break; }
     }
@@ -199,9 +200,10 @@ public static class RotatorEndSession {
     // whether the app then exits is what the caller's process wait checks.
     // Each handle is re-checked against the process it was listed under, so a handle Windows reused for another window gets nothing.
     // A message Windows will not take (a full message queue) for a window that is still the app's is counted, not ignored.
-    var who = new HashSet<int>(); for (int i = 0; i < asked; i++) who.Add((int)owner[i]); Asked = new List<int>(who).ToArray();
+    if (q.Count == 0) return -1;   // every window listed had closed before its turn: nothing was asked
+    var who = new HashSet<int>(); foreach (int i in q) who.Add((int)owner[i]); Asked = new List<int>(who).ToArray();
     int lost = 0;
-    for (int i = 0; i < asked; i++) {
+    foreach (int i in q) {
       if (!Mine(hs[i], owner[i])) continue;
       bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
       if (!took && Mine(hs[i], owner[i])) lost++;
@@ -262,11 +264,16 @@ function Close-AppGracefully {
   # an app process in another Windows session (another sign-in to this account) has no window this run can reach: asking only the
   # local one would close it and then wait 150 s for the other. Stop before asking anything.
   $here = try { (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch { $null }
-  $away = @(if ($null -ne $here) { $p | Where-Object { $null -ne $_.SessionId -and $_.SessionId -ne $here } })
-  if ($away.Count) {
-    $script:CloseWhy = 'is also running in another Windows session, which this run cannot ask to quit'; $script:CloseSteps = 'Quit it there, then run this again.'
-    $script:CloseLeft = @($away.Id); return $false
+  $awayIn = {     # sets the stop reason and returns $true when one of these app processes is in another Windows session
+    param($procs)
+    $away = @(if ($null -ne $here) { $procs | Where-Object { $null -ne $_.SessionId -and $_.SessionId -ne $here } })
+    if ($away.Count) {
+      $script:CloseWhy = 'is also running in another Windows session, which this run cannot ask to quit'; $script:CloseSteps = 'Quit it there, then run this again.'
+      $script:CloseLeft = @($away.Id)
+    }
+    [bool]$away.Count
   }
+  if (& $awayIn $p) { return $false }
   if (Test-InsideApp @($p.Id)) {
     $script:CloseWhy = 'started this run, and its quit could end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
   }
@@ -279,20 +286,31 @@ function Close-AppGracefully {
     else { $script:CloseWhy = 'refused to quit, or did not answer' }
   }
   if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
-  $asked = if ($sent -eq 1 -or $sent -eq 2) { @(Get-AskedAppIds) } else { @() }
-  # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
-  if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) {
-    # the cause is on the lines above, which the dashboard drops (it keeps only this last line): say the app was never asked, and where the cause is
-    $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'; return $false
+  $failed = {     # the helper failed: the cause is on the lines above, which the dashboard drops (it keeps only the last line), so say where it is
+    $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'
   }
-  $deadline = (Get-Date).AddSeconds($script:CloseWaitSec); $again = (Get-Date).AddSeconds(5)
+  # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
+  if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) { . $failed; return $false }
+  # the processes whose windows were asked (unknown: every process asked counts, so none of them is taken for a leftover helper)
+  $asked = @(if ($sent -eq 1 -or $sent -eq 2) { $a = @(Get-AskedAppIds); if ($a.Count) { $a } else { $p.Id } })
+  # The wait. For its first CloseAskSec it looks every 5 s for an app instance not yet asked (one still starting had no window to ask)
+  # and asks it once a window appears; each yes restarts the full CloseWaitSec for the quit, so the run ends within CloseAskSec + CloseWaitSec.
+  $start = Get-Date; $deadline = $start.AddSeconds($script:CloseWaitSec); $askUntil = $start.AddSeconds($script:CloseAskSec); $again = $start.AddSeconds(5)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) {
     Start-Sleep -Milliseconds 500
-    if ($sent -eq -1 -and (Get-Date) -ge $again) {     # no window yet (an app still starting): look again every 5 s, and ask once one appears
+    if ((Get-Date) -lt $askUntil -and (Get-Date) -ge $again) {
       $again = (Get-Date).AddSeconds(5)
-      $r = try { Send-AppEndSession @(@(Get-AppProcs).Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; -1 }
-      if ($r -in 0, 1, 2, 3) { $sent = $r; if ($r -eq 1 -or $r -eq 2) { $asked = @(Get-AskedAppIds) } }
-      if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
+      $now = @(Get-AppProcs); $new = @($now | Where-Object { $asked -notcontains $_.Id })
+      if ($new.Count) {
+        if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
+        $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
+        if ($r -eq 0 -or $r -eq 3) { $sent = $r; . $refused; return $false }
+        if ($r -eq 1 -or $r -eq 2) {
+          if ($sent -ne 2) { $sent = $r }
+          $a = @(Get-AskedAppIds); $asked = @($asked) + @(if ($a.Count) { $a } else { $new.Id })
+          $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
+        } elseif ($r -ne -1) { . $failed; return $false }
+      }
     }
   }
   $left = @(Get-AppProcs)
@@ -346,8 +364,9 @@ function Invoke-SwitchRelaunch([string]$label) {
   $wasRunning = @(Get-AppProcs).Count -gt 0
   if (-not (Close-AppGracefully)) {
     # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait
-    if ($script:CloseAppGone -and (Start-ClaudeApp)) {
-      $script:CloseWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseSteps = 'Reopened it on the old login; run this again in a minute.'
+    if ($script:CloseAppGone) {
+      $script:CloseWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"
+      $script:CloseSteps = if (Start-ClaudeApp) { 'Reopened it on the old login; run this again in a minute.' } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
     }
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
     $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
@@ -424,7 +443,7 @@ function Invoke-Switch([string]$label) {
   # seat A once ended up holding the Noshim login).
   $liveUuid = Get-AppAccountUuid
   $prev = Find-SeatByUuid $liveUuid
-  if ($prev -and $prev -ne $label) {
+  if ($prev -and -not (Test-SameSeat $prev $label)) {
     $pdst = Join-Path $SeatRoot $prev
     foreach ($f in $LoginFiles) { if (Test-Path "$AppDir\$f") { Copy-Item "$AppDir\$f" "$pdst\$f" -Force } }
     foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Mirror-Dir "$AppDir\$d" "$pdst\$d" } }
@@ -559,7 +578,7 @@ switch ($mode) {
     # unique across seats; log into the target account first.
     $curUuid = Get-AppAccountUuid
     $dupe = Find-SeatByUuid $curUuid
-    if ($dupe -and ($dupe -ne (Resolve-Label $label))) {
+    if ($dupe -and -not (Test-SameSeat $dupe (Resolve-Label $label))) {
       Write-Host "REFUSED: the app's current login (uuid $curUuid) is already captured as seat '$dupe' ($(Get-ProfileEmail $dupe))." -ForegroundColor Red
       Write-Host "Capturing it as '$label' would make '$label' a duplicate of '$dupe' -- switching to it would land on the same account." -ForegroundColor Yellow
       Write-Host "Open the app, log in as the '$label' account (Settings > Log out > log in), quit fully, then re-run --capture $label." -ForegroundColor Yellow
