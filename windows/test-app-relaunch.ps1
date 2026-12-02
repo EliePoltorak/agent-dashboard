@@ -132,7 +132,7 @@ public class QForm : Form {
   }
 }
 "@
-if ($Answer -eq 4) { foreach ($n in 1, 2) { $g = [QForm]::new(); $g.Answer = 0; $g.Log = $Log; $g.Mark = "$Log.m$n"; $null = $g.Handle } }
+if ($Answer -eq 4) { $forms = foreach ($n in 1, 2) { $g = [QForm]::new(); $g.Answer = 0; $g.Log = $Log; $g.Mark = "$Log.m$n"; $null = $g.Handle; $g } }     # both kept alive
 else { $f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handle }
 Set-Content "$Log.ready" 1
 [System.Windows.Forms.Application]::Run()
@@ -194,16 +194,33 @@ Invoke-SwitchRelaunch B
   $long = "$abort" -replace 'still ran 1 s', "still ran $realWait s"
   Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
   Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
-  # a seat that does not exist: refused before the app is asked to quit, so a typo never closes it
-  $child = @"
-. '$script_'
+  # the seat gates (Test-SwitchTarget): an unknown seat, and one whose snapshot holds another account, are refused before the app is asked to
+  # quit (--relaunch) and before anything is switched (plain switch). Seat B passing the gate shows the stand-in Assert-Closed is reached.
+  $poison = Join-Path $root '.claude-app-seats\P'
+  New-Item -ItemType Directory -Path $poison -Force | Out-Null
+  '{"lastKnownAccountUuid":"u-other"}' | Set-Content (Join-Path $poison 'config.json')
+  'u-p' | Set-Content (Join-Path $poison 'owner-uuid.txt')
+  $gate = @'
+. $env:RELAUNCH_TEST_SCRIPT
 function Get-AppProcs { [pscustomobject]@{ Id = 7 } }
 function Send-AppEndSession { Write-Host 'ASKED'; 1 }
 function Start-Process { Write-Host 'LAUNCHED' }
-Invoke-SwitchRelaunch NoSuchSeat
-"@
-  $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String
-  Check 'unknown seat: --relaunch exits 1 without asking the app to quit or relaunching it' ($LASTEXITCODE -eq 1 -and $out -match "No captured profile 'NoSuchSeat'" -and $out -cnotmatch 'ASKED|LAUNCHED') "rc=$LASTEXITCODE out=$out"
+function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
+& $env:RELAUNCH_TEST_CMD $env:RELAUNCH_TEST_SEAT
+'@
+  $env:RELAUNCH_TEST_SCRIPT = $script_     # as data, not in the source: a path can hold a quote
+  try {
+    foreach ($g in @(@('Invoke-SwitchRelaunch', 'NoSuchSeat', 1, "No captured profile 'NoSuchSeat'"),
+                     @('Invoke-SwitchRelaunch', 'P', 1, "REFUSED: seat 'P' snapshot holds account uuid u-other"),
+                     @('Invoke-Switch', 'NoSuchSeat', 1, "No captured profile 'NoSuchSeat'"),
+                     @('Invoke-Switch', 'P', 1, "REFUSED: seat 'P' snapshot holds account uuid u-other"),
+                     @('Invoke-Switch', 'B', 9, 'PASSEDGATE'))) {
+      $env:RELAUNCH_TEST_CMD = $g[0]; $env:RELAUNCH_TEST_SEAT = $g[1]
+      $out = & pwsh -NoProfile -Command $gate 2>&1 | Out-String
+      $clean = if ($g[2] -eq 1) { $out -cnotmatch 'ASKED|LAUNCHED|PASSEDGATE' } else { $out -cnotmatch 'ASKED|LAUNCHED' }
+      Check "seat gate: $($g[0]) $($g[1]) exits $($g[2]) ($($g[3]))$(if ($g[2] -eq 1) { ', the app never asked to quit and nothing switched' })" ($LASTEXITCODE -eq $g[2] -and $out.Contains($g[3]) -and $clean) "rc=$LASTEXITCODE out=$out"
+    }
+  } finally { Remove-Item env:RELAUNCH_TEST_SCRIPT, env:RELAUNCH_TEST_CMD, env:RELAUNCH_TEST_SEAT -ErrorAction SilentlyContinue }
 
   # an app that closes: returns $true
   $script:closed = @()

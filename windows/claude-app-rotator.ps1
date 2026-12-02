@@ -22,7 +22,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   claude-app-rotator.ps1 --list              # list captured account profiles
   claude-app-rotator.ps1 --switch <label>    # back up current login, load profile <label>
   claude-app-rotator.ps1 --switch <label> --relaunch
-                                             # close the running app first (gracefully; aborts if it
+                                             # refuses an unknown or poisoned seat before touching the app; then
+                                             # closes the running app (gracefully; aborts if it
                                              # is still running 150 s after it was asked to quit, or at once if a window
                                              # refuses or does not answer, if the quit helper fails, or if the app started this run;
                                              # each app window first gets up to 5 s to answer), switch, reopen the app;
@@ -139,7 +140,7 @@ function Enter-SeatLock {
   exit 1
 }
 $script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6), not counting its
-                              # crash reporter, which can outlive it; a reporter still there at 150 s aborts the run naming its PID, and a retry a minute later works
+                              # crash reporter, which can outlive it; a reporter still there at 150 s aborts the run naming its PID, and a retry a minute later usually works
 function Send-AppEndSession([int[]]$Ids) {
   # Asks the app to quit with the end-session messages Windows sends at log-off, flagged ENDSESSION_CLOSEAPP as the Restart Manager
   # sends them to close an app for an installer (not ENDSESSION_LOGOFF): WM_QUERYENDSESSION, then WM_ENDSESSION, to the top-level
