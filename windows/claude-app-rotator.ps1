@@ -189,7 +189,8 @@ function Test-InsideApp([int[]]$AppIds) {
   try {
     $p = Get-Process -Id $PID -ErrorAction Stop; $via = @()
     for ($n = 0; $n -lt 64; $n++) {
-      # .Parent is $null both at the top of the chain and for a process this run cannot open; only the second makes the answer unsure
+      # .Parent is $null at the top of the chain, for a process this run cannot open (warned below), and for a live parent pwsh cannot
+      # query (its start time unreadable; not warned): in the last two cases the answer is unsure
       # (get_Handle(), not .Handle: PowerShell turns a throwing property getter into $null, so only the method call reaches the catch)
       $q = $p.Parent
       if (-not $q) { try { $null = $p.get_Handle() } catch { Write-Host "Could not check past $($p.ProcessName) $($p.Id) whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }; break }
@@ -215,8 +216,8 @@ function Close-AppGracefully {
   $sent = try { Send-AppEndSession @($p.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
   if ($sent -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
   if ($sent -ne 1 -and $sent -ne -1) {
-    # the cause is on the lines above; the dashboard shows only this last line, so say it is not a refusal and the app was never asked
-    $script:CloseWhy = 'was not asked to quit: the quit helper failed (see the log)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'; return $false
+    # the cause is on the lines above, which the dashboard drops (it keeps only this last line): say the app was never asked, and where the cause is
+    $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'; return $false
   }
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }

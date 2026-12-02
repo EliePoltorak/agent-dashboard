@@ -96,7 +96,7 @@ try {
   foreach ($r in @(@('refused to quit, or did not answer', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
                    @('still ran 150 s after it was asked to quit', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
                    @('had no window to ask and still ran 150 s', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
-                   @('was not asked to quit: the quit helper failed (see the log)', 'Quit it from its system tray icon, then run this again.'),
+                   @('was not asked to quit: the quit helper failed (run this in a terminal to see why)', 'Quit it from its system tray icon, then run this again.'),
                    @('started this run, and its quit could end it', 'Run this again from a terminal outside the Claude app.'))) {
     $line = "ABORTED: the Claude app $($r[0]). Nothing switched or force-closed. $($r[1])"
     Check "abort line fits in 200 characters: $($r[0])" ($line.Length -le 200) "$($line.Length)"
