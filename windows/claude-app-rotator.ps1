@@ -166,7 +166,7 @@ public static class RotatorEndSession {
   [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
-  // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is and the same that reading the exe path needs: an open handle holds the PID
+  // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is, no more than reading the exe path needs: an open handle holds the PID
   public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
@@ -253,12 +253,12 @@ function Close-AppGracefully {
     $script:CloseWhy = 'started this run, and its quit could end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
   }
   Write-Host "Closing the Claude app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
-  # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. Anything other than
-  # 1 or -1 (0, or nothing at all because the helper failed) cancels at once.
+  # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. 0 and 3 (a refusal) and
+  # anything else (nothing at all because the helper failed) stop at once; 1, 2 and -1 wait.
   $sent = try { Send-AppEndSession @($p.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
   if ($sent -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
   if ($sent -eq 3) {
-    $script:CloseWhy = 'refused to quit; one window missed the cancel'; $script:CloseSteps = 'If it acts oddly, quit it from its tray icon; then run this again.'; return $false
+    $script:CloseWhy = 'refused to quit or did not answer; one window missed the cancel'; $script:CloseSteps = 'If it acts oddly, quit it from its tray icon; then run this again.'; return $false
   }
   # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
   if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) {

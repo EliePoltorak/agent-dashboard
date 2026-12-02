@@ -66,7 +66,7 @@ try {
   # a refusal whose cancel Windows would not take for one window: abort at once, saying so
   function Send-AppEndSession([int[]]$Ids) { 3 }
   $t0 = Get-Date
-  Check 'cancel not delivered: aborts at once, saying a window was not told' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match 'one window missed the cancel') "why=$script:CloseWhy"; Keep-AbortLine
+  Check 'cancel not delivered: aborts at once, saying a window was not told' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match 'did not answer; one window missed the cancel') "why=$script:CloseWhy"; Keep-AbortLine
   # consent that Windows would not take for one window: wait as at 1 (the others end the app), and the stop line says so
   function Send-AppEndSession([int[]]$Ids) { 2 }
   $script:CloseWaitSec = 1
