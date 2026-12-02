@@ -149,6 +149,14 @@ try {
   function Get-AppProcs { if (((Get-Date) - $script:t0).TotalSeconds -lt 2) { New-FakeProc 126 }; New-FakeProc 127 }
   $script:CloseWaitSec = 7
   Check 'the quit reached no window of the instance left: the stop line says so, with the tray steps' ((Close-AppGracefully) -eq $false -and $script:sends -ge 2 -and $script:CloseWhy -match '^agreed to quit, but Windows would not deliver it' -and $script:CloseSteps -match 'tray icon') "sends=$script:sends why=$script:CloseWhy"
+  # a process that took the quit opens a window during its quit that does not answer: not a refusal, the close goes on
+  $script:askedIds = @(128); $script:sends = 0; $script:t0 = Get-Date
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { 1 } else { 0 } }
+  $realRefuser = ${function:Get-RefuserAppId}; function Get-RefuserAppId { 128 }
+  function Get-AppProcs { if (((Get-Date) - $script:t0).TotalSeconds -lt 8) { New-FakeProc 128 } }
+  $script:CloseWaitSec = 30
+  Check 'a window opened during the quit does not answer: not a refusal, the close goes on' ((Close-AppGracefully) -eq $true -and $script:sends -ge 2) "sends=$script:sends why=$script:CloseWhy"
+  Set-Item function:Get-RefuserAppId $realRefuser     # back to the rotator's own
   # a PID Windows reuses for a new instance during the wait is a new process: it is asked
   $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }
@@ -165,9 +173,9 @@ try {
   $script:cl = '"C:\A\claude.exe" claude://open?x=--type=y'; $url = Test-AppHelpers @(1)
   $script:cl = 'throw'; $err = Test-AppHelpers @(1)
   $script:cl = '"C:\A\claude.exe" --user-data-dir="C:\P\Work --type=qa"'; $quoted = Test-AppHelpers @(1)     # a --type= inside a quoted path
-  $script:cl = 'gone'; $gone = Test-AppHelpers @(1)     # exited since it was listed: not a stuck instance
+  $script:cl = 'gone'; $gone = Test-AppHelpers @(1)     # exited since it was listed: nothing confirmed
   Remove-Item function:Get-CimInstance     # only this stand-in: the cmdlet is back
-  Check 'Test-AppHelpers: a process that exited meanwhile does not block' $gone
+  Check 'Test-AppHelpers: a process that exited meanwhile is not confirmed as a helper' (-not $gone)
   Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not $quoted -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err quoted=$quoted"
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
@@ -249,7 +257,8 @@ public class QForm : Form {
   }
 }
 "@
-if ($Answer -eq 4) { $forms = foreach ($n in 1, 2) { $g = [QForm]::new(); $g.Answer = 0; $g.Log = $Log; $g.Mark = "$Log.m$n"; $null = $g.Handle; $g } }     # both kept alive
+if ($Answer -eq 5) { $f = [QForm]::new(); $f.Answer = 1; $f.Log = $Log; $f.Mark = "$Log.m1"; $null = $f.Handle }     # says yes and stays open (the driver stops it)
+elseif ($Answer -eq 4) { $forms = foreach ($n in 1, 2) { $g = [QForm]::new(); $g.Answer = 0; $g.Log = $Log; $g.Mark = "$Log.m$n"; $null = $g.Handle; $g } }     # both kept alive
 else { $f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handle }
 # ready only once the message loop runs (Idle fires from inside it), so the driver's 5 s query never starts before the window can answer
 [System.Windows.Forms.Application]::add_Idle({ if (-not (Test-Path "$Log.ready")) { Set-Content "$Log.ready" 1 } }.GetNewClosure())
@@ -259,7 +268,7 @@ else { $f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handl
   $child = @'
 . $env:RELAUNCH_TEST_SCRIPT
 [void](Send-AppEndSession @())
-foreach ($a in 1, 0, 2, 4) {
+foreach ($a in 1, 0, 2, 4, 5) {
   $log = Join-Path $env:RELAUNCH_TEST_ROOT "qform$a.txt"; $c = $null
   try {
     $c = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$env:RELAUNCH_TEST_QF`"", $a, "`"$log`"" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
@@ -268,6 +277,7 @@ foreach ($a in 1, 0, 2, 4) {
     if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
     if ($a -eq 0) { "R count $([RotatorEndSession]::Windows([int[]]@($c.Id)) -ge 1)" }     # the window count sees the test window
     # (1) goes through Send-AppEndSession, with the fixture standing in for the app, so the pin and exe check are on the path that consents
+    if ($a -eq 5) { "R again $([RotatorEndSession]::Send(@($c.Id))) $([RotatorEndSession]::Send(@($c.Id)))"; continue }     # told once: a second Send asks it nothing (-1)
     $sent = if ($a -eq 1) { function Test-AppProc($p) { $p.Id -eq $c.Id }; Send-AppEndSession @($c.Id) } else { [RotatorEndSession]::Send(@($c.Id)) }
     if ($a -eq 4) {     # (4) does not exit on the cancel: wait until the asked window records it (an Idle window can be slow), then a grace second for any other
       $t = Get-Date; while (-not (Get-ChildItem "$log.m*" | Where-Object { (Get-Content $_.FullName -Raw) -match '16' }) -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep -Milliseconds 250 }
@@ -277,7 +287,6 @@ foreach ($a in 1, 0, 2, 4) {
     $wp = if (Test-Path $log) { (Get-Content $log -Raw).Trim() } else { 'none' }
     if ($a -eq 4) { $wp = "$(@(Get-ChildItem "$log.m*").Count) $((Get-ChildItem "$log.m*" | ForEach-Object { (Get-Content $_.FullName -Raw).Trim() }) -join '|')" }
     if ($a -eq 0) { "R asked $([RotatorEndSession]::Asked -contains $c.Id)" }     # the window owner is recorded as asked
-    if ($a -eq 1) { "R again $([RotatorEndSession]::Send(@($c.Id)))" }     # a window already told the quit is not asked again (-1), even if still there
     "R $a $sent $wp"
   } finally { if ($c -and -not $c.HasExited) { Stop-Process -Id $c.Id } }     # only the PID this test started, even when interrupted
 }
@@ -292,7 +301,7 @@ foreach ($a in 1, 0, 2, 4) {
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
   Check 'real messages: the window count sees the test window, and its PID is recorded as asked' ($out -match 'R count True' -and $out -match 'R asked True') $out
-  Check 'real messages: a window already told the quit is not asked again' ($out -match 'R again -1') $out
+  Check 'real messages: a window already told the quit is not asked again' ($out -match 'R again 1 -1') $out
   Check 'real messages, two refusing windows: only the first is asked, and only it gets the cancel' ($out -match 'R 4 0 1 11 16') $out
   Check 'real messages: the PID re-check sends nothing to a process that is not the app' ($out -match 'R recheck -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }

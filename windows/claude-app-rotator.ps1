@@ -179,6 +179,7 @@ public static class RotatorEndSession {
   public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
   // the PIDs the last Send delivered its quit (or cancel) to, and those it could not deliver the quit to (a window that is still theirs)
   public static int[] Asked = new int[0]; public static int[] Missed = new int[0];
+  public static int Refuser = 0;   // the PID whose window refused or did not answer in the last Send (0: none)
   // windows this run already delivered a quit to: a later Send asks only windows created since, so a process asked through one window
   // (a hidden startup window, say) is asked again through a window it opens later, and a window that agreed is never asked twice
   static HashSet<IntPtr> told = new HashSet<IntPtr>();
@@ -191,7 +192,7 @@ public static class RotatorEndSession {
   }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
-    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0];
+    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0]; Refuser = 0;
     // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
     if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid) && !told.Contains(h)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
@@ -201,7 +202,7 @@ public static class RotatorEndSession {
       if (!Mine(hs[i], owner[i])) continue;   // closed meanwhile (its handle may even belong to another window now): nothing to ask
       q.Add(i); var h = hs[i];
       // 0x22 = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: a window whose thread ends mid-query fails the send (then not a refusal, as it is no longer ours)
-      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) { ok = false; break; }
+      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) { ok = false; Refuser = (int)owner[i]; break; }
     }
     // WM_ENDSESSION only to the windows queried, and never with SMTO_ABORTIFHUNG, which returns without delivering to a window that looks hung.
     // A send that times out before the window takes it is withdrawn, never delivered later (so a timed-out query is simply unasked).
@@ -245,15 +246,21 @@ function Test-AppHelpers([int[]]$Ids) {
   # $true only when every one of those PIDs is an Electron helper of the app (its command line carries --type=, as the crash reporter's
   # --type=crashpad-handler does); a main process has none. Unreadable counts as not a helper, so a stuck instance is never reopened over.
   try {
+    $seen = 0
     foreach ($i in $Ids) {
       $w = Get-CimInstance Win32_Process -Filter "ProcessId=$i" -OperationTimeoutSec 10 -ErrorAction Stop
       if (-not $w) { continue }     # exited since it was listed: gone, not a stuck instance (the caller looks again)
       # whole arguments, as Windows splits them (quoted runs kept together), so a --type= inside a quoted path is not the switch
       $argv = @([regex]::Matches("$($w.CommandLine)", '(?:"[^"]*"?|[^\s"]+)+') | ForEach-Object { $_.Value -replace '"', '' })
       if (-not @($argv | Where-Object { $_ -like '--type=*' }).Count) { return $false }
+      $seen++
     }
-    [bool]$Ids.Count
+    $seen -gt 0     # every one exited meanwhile: nothing confirmed, so no reopen (the caller finds nothing left)
   } catch { $false }
+}
+function Get-RefuserAppId {
+  # the PID whose window refused or did not answer in the last Send-AppEndSession; 0 when unknown
+  try { [RotatorEndSession]::Refuser } catch { 0 }
 }
 function Get-MissedAppIds {
   # the PIDs the last Send-AppEndSession could not deliver its quit to; empty when unknown
@@ -350,7 +357,11 @@ function Close-AppGracefully {
       if ($new.Count) {
         if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
         $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
-        if ($r -eq 0 -or $r -eq 3) {
+        $no = if ($r -eq 0 -or $r -eq 3) { Get-RefuserAppId } else { 0 }
+        if ($no -and @($new | Where-Object { $_.Id -eq $no -and $asked -contains (& $key $_) }).Count) {
+          # a process that already took the quit, asked again through a window it opened since, did not say yes: it is quitting, not refusing
+          Write-Host "A window of PID $no, which is already quitting, did not answer; still waiting for the quit." -ForegroundColor DarkGray
+        } elseif ($r -eq 0 -or $r -eq 3) {
           if ($sent -eq 1 -or $sent -eq 2) {
             # an instance that said yes is already quitting: let it finish (nothing is switched), so the caller can reopen the app on its old login
             while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains (& $key $_) }).Count) { Start-Sleep -Milliseconds 500 }
