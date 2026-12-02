@@ -157,6 +157,15 @@ try {
   $script:CloseWaitSec = 30
   Check 'a window opened during the quit does not answer: not a refusal, the close goes on' ((Close-AppGracefully) -eq $true -and $script:sends -ge 2) "sends=$script:sends why=$script:CloseWhy"
   Set-Item function:Get-RefuserAppId $realRefuser     # back to the rotator's own
+  # the last helper exits while the helper check runs, after it was confirmed: the close goes on, nothing is reopened
+  $script:askedIds = @(130); $script:looks = 0; $script:allGone = $false
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  function Get-AppProcs { $script:looks++; if ($script:allGone) { return }; if ($script:looks -le 2) { New-FakeProc 130 }; New-FakeProc 131 }
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $realHelpers = ${function:Test-AppHelpers}; function Test-AppHelpers { $script:allGone = $true; $true }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'the helper exits during the helper check: the close goes on, not reopened' ((Close-AppGracefully) -eq $true -and -not $script:CloseAppGone) "gone=$script:CloseAppGone why=$script:CloseWhy"
+  Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
   # a PID Windows reuses for a new instance during the wait is a new process: it is asked
   $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }
@@ -277,7 +286,9 @@ foreach ($a in 1, 0, 2, 4, 5) {
     if ($a -eq 1) { "R recheck $(Send-AppEndSession @($c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
     if ($a -eq 0) { "R count $([RotatorEndSession]::Windows([int[]]@($c.Id)) -ge 1)" }     # the window count sees the test window
     # (1) goes through Send-AppEndSession, with the fixture standing in for the app, so the pin and exe check are on the path that consents
-    if ($a -eq 5) { "R again $([RotatorEndSession]::Send(@($c.Id))) $([RotatorEndSession]::Send(@($c.Id)))"; continue }     # told once: a second Send asks it nothing (-1)
+    if ($a -eq 5) {     # told once: a second Send asks it nothing (-1); after Reset (a new close attempt) it is asked again
+      "R again $([RotatorEndSession]::Send(@($c.Id))) $([RotatorEndSession]::Send(@($c.Id)))"; [RotatorEndSession]::Reset(); "R reset $([RotatorEndSession]::Send(@($c.Id)))"; continue
+    }     # told once: a second Send asks it nothing (-1)
     $sent = if ($a -eq 1) { function Test-AppProc($p) { $p.Id -eq $c.Id }; Send-AppEndSession @($c.Id) } else { [RotatorEndSession]::Send(@($c.Id)) }
     if ($a -eq 4) {     # (4) does not exit on the cancel: wait until the asked window records it (an Idle window can be slow), then a grace second for any other
       $t = Get-Date; while (-not (Get-ChildItem "$log.m*" | Where-Object { (Get-Content $_.FullName -Raw) -match '16' }) -and ((Get-Date) - $t).TotalSeconds -lt 30) { Start-Sleep -Milliseconds 250 }
@@ -301,7 +312,7 @@ foreach ($a in 1, 0, 2, 4, 5) {
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
   Check 'real messages: the window count sees the test window, and its PID is recorded as asked' ($out -match 'R count True' -and $out -match 'R asked True') $out
-  Check 'real messages: a window already told the quit is not asked again' ($out -match 'R again 1 -1') $out
+  Check 'real messages: a window already told the quit is not asked again' ($out -match 'R again 1 -1' -and $out -match 'R reset 1') $out
   Check 'real messages, two refusing windows: only the first is asked, and only it gets the cancel' ($out -match 'R 4 0 1 11 16') $out
   Check 'real messages: the PID re-check sends nothing to a process that is not the app' ($out -match 'R recheck -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
