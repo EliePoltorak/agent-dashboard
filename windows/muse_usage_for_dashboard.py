@@ -55,30 +55,40 @@ def _first_percent(line):
     return float(m.group(1)) if m else None
 
 
+ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
+
+
+def _has_key(line, keys):
+    low = line.lower()
+    return any(k in low for k in keys)
+
+
 def _find_percent(lines, keys):
-    """First percentage on a line mentioning one of `keys`, else on the next line."""
+    """% on the first line naming `keys`; else on the next line only if that line names no window.
+
+    A line naming both windows is ambiguous and is skipped: unknown stays unknown.
+    """
     for i, line in enumerate(lines):
-        low = line.lower()
-        if any(k in low for k in keys):
-            pct = _first_percent(line)
-            if pct is not None:
-                return pct
-            if i + 1 < len(lines):
-                pct = _first_percent(lines[i + 1])
-                if pct is not None:
-                    return pct
+        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]):
+            continue
+        pct = _first_percent(line)
+        if pct is None and i + 1 < len(lines) and not _has_key(lines[i + 1], ALL_KEYS):
+            pct = _first_percent(lines[i + 1])
+        if pct is not None:
+            return pct
     return None
 
 
 def _find_reset(lines, keys):
-    """Text after 'reset' on a line mentioning one of `keys`, else any reset line."""
-    for line in lines:
-        low = line.lower()
-        if "reset" in low and any(k in low for k in keys):
-            return _clean_reset(line)
-    for line in lines:
+    """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
+    for i, line in enumerate(lines):
+        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]):
+            continue
         if "reset" in line.lower():
             return _clean_reset(line)
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if "reset" in nxt.lower() and not _has_key(nxt, ALL_KEYS):
+            return _clean_reset(nxt)
     return None
 
 
@@ -92,18 +102,11 @@ def _clean_reset(line):
 
 
 def _find_tier(lines):
+    # Only an explicit "Plan: X" / "Tier: X" label; a plan name elsewhere in the text is not trusted.
     for line in lines:
-        low = line.lower()
-        if "plan" in low or "tier" in low or "subscription" in low:
-            # "Plan: Power Usage" / "Tier: Maximum" / "Current plan - Power"
-            m = re.search(r"[:\-–—]\s*(.+)$", line)
-            if m and m.group(1).strip():
-                return m.group(1).strip()
-    # Known Muse Code plan names, if they appear anywhere on their own.
-    joined = " ".join(lines)
-    for name in ("Maximum Usage", "Power Usage", "Maximum", "Power"):
-        if name.lower() in joined.lower():
-            return name
+        m = re.match(r"(?:current\s+)?(?:plan|tier|subscription)\s*[:\-\u2013\u2014]\s*(.+)$", line, re.IGNORECASE)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
     return None
 
 
@@ -115,28 +118,11 @@ def parse_usage_text(raw):
     five = _find_percent(lines, FIVE_HOUR_KEYS)
     weekly = _find_percent(lines, WEEKLY_KEYS)
 
-    # Fallback: if neither keyword matched but exactly two percentages
-    # appear, in order, assume 5-hour then weekly -- and say so.
-    if five is None and weekly is None:
-        pcts = []
-        for line in lines:
-            pcts.extend(float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*%", line))
-        if len(pcts) == 2:
-            five, weekly = pcts
-            notes.append("No 5-hour/weekly labels found; assumed first % is 5-hour, second is weekly.")
-        elif pcts:
-            notes.append("Found %d percentage(s) but could not label them 5-hour/weekly." % len(pcts))
+    if five is None and weekly is None and re.search(r"\d\s*%", raw):
+        notes.append("Percentages found but none labeled 5-hour/weekly; left unknown.")
 
     five_reset = _find_reset(lines, FIVE_HOUR_KEYS)
     weekly_reset = _find_reset(lines, WEEKLY_KEYS)
-    # If only one reset line exists, _find_reset returns it for both;
-    # clear the duplicate unless the line mentions that allowance.
-    if five_reset and five_reset == weekly_reset:
-        five_line = next((l for l in lines if "reset" in l.lower()), "")
-        if not any(k in five_line.lower() for k in FIVE_HOUR_KEYS):
-            five_reset = None
-        if not any(k in five_line.lower() for k in WEEKLY_KEYS):
-            weekly_reset = None
 
     if five is None:
         notes.append("5-hour usage % not found in text.")
@@ -197,6 +183,10 @@ def self_test():
             "Usage\n5-hour allowance 45%\nWeekly allowance 70%\n",
             45.0, 70.0, None,
         ),
+        # Unknown stays unknown: none of these may be guessed.
+        ("CPU 10%\ndisk 20%\n", None, None, None),
+        ("powered by the engine\n", None, None, None),
+        ("Current session\nWeekly allowance 70%\n", None, 70.0, None),
     ]
     ok = True
     for raw, want_five, want_weekly, want_tier in samples:
@@ -208,6 +198,14 @@ def self_test():
         )
         print(("PASS" if good else "FAIL"), repr(raw[:40]), "->", got["five_hour_used_percent"], got["weekly_used_percent"], got["tier"])
         ok = ok and good
+    r = parse_usage_text("Account resets tomorrow\nWeekly 5% used, resets Monday\n")
+    good = r["five_hour_resets_at"] is None and r["weekly_resets_at"] == "Monday"
+    print(("PASS" if good else "FAIL"), "unrelated reset line not copied to 5-hour ->", r["five_hour_resets_at"], r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("5-hour usage: 12% used\nResets at 11:00 PM\n")
+    good = r["five_hour_resets_at"] == "11:00 PM" and r["weekly_resets_at"] is None
+    print(("PASS" if good else "FAIL"), "reset on the line after the label ->", r["five_hour_resets_at"])
+    ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
