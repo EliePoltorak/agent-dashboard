@@ -1,0 +1,183 @@
+"""PreToolUse hook on the Agent tool: a desktop-app session may not dispatch working subagents.
+
+The owner's rule 3e (~/.claude/CLAUDE.md): agentic work runs in a terminal session started with
+`py -3 ~/.claude/scripts/launch-session.py`; only sessions that need him run in the app. This hook
+enforces it. In an app session it denies every Agent dispatch except the read-only agent types in
+READ_ONLY and any dispatch with model haiku.
+
+How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
+CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
+app session and "cli" for a terminal one; every transcript line records the same value as
+"entrypoint". launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning,
+so a terminal session started from the app gets its own "cli". A merge-pr review window
+(MERGE_PR_SESSION=1) is exempt as well. Anything that is not "claude-desktop" is not an app session and is allowed.
+
+Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
+is honoured for 30 minutes from its last write, the same contract as ALLOW-HALACHA-EDIT and the
+other ALLOW-* markers. An EXPIRED marker fails hard: the deny says that it expired and when, rather
+than reading as "no override". A session never creates the marker itself.
+Not GUARD-JUSTIFY: that contract exists so a session with no safe alternative is not left frozen.
+Here the safe alternative, launch-session.py, is always open to the session alone. A justified
+"ask" would just route rule-3e exceptions through one-click prompts in the app.
+
+Every deny appends one JSON line to ~/.claude-shared/state/app-subagent-guard/denies.jsonl.
+Fail-closed in an app session: malformed input or an internal error denies. A failed log
+write never turns a deny into an allow. Stdlib only; it runs in milliseconds.
+
+Self-check: python app-subagent-guard.py --selftest
+"""
+import json
+import os
+import sys
+import time
+
+APP_ENTRYPOINT = "claude-desktop"
+READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
+                       "pr-review-readonly", "pr-review-readonly-xhigh", "web-fetch"})
+OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
+OVERRIDE_TTL = 30 * 60
+LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
+REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/scripts/launch-session.py "
+          "(see its --help). Allowed here: read-only agent types (%s) and model haiku."
+          % ", ".join(sorted(READ_ONLY)))
+
+
+def is_app_session(env):
+    return env.get("CLAUDE_CODE_ENTRYPOINT") == APP_ENTRYPOINT and env.get("MERGE_PR_SESSION") != "1"
+
+
+def override_state(now=None):
+    """'active', 'expired' (with its expiry time) or 'absent'."""
+    try:
+        mtime = os.path.getmtime(OVERRIDE_FILE)
+    except OSError:
+        return "absent", None
+    return ("active", None) if (now or time.time()) - mtime < OVERRIDE_TTL else ("expired", mtime + OVERRIDE_TTL)
+
+
+def decide(env, raw, now=None):
+    """(allowed, reason, event-or-None). Pure apart from reading the override marker."""
+    if not is_app_session(env):
+        return True, "not an app session", None
+    try:
+        event = json.loads(raw)
+        tool_input = event["tool_input"]
+        if not isinstance(tool_input, dict):
+            raise TypeError("tool_input is not an object")
+    except (ValueError, KeyError, TypeError) as exc:
+        return False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY), None
+    kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
+    model = str(tool_input.get("model") or "").lower()
+    if kind in READ_ONLY:
+        return True, "read-only agent type", event
+    if model == "haiku" or model.startswith("claude-haiku"):
+        return True, "model haiku", event
+    state, expired_at = override_state(now)
+    if state == "active":
+        return True, "owner override %s is active" % OVERRIDE_FILE, event
+    why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
+    if state == "expired":
+        why = ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
+               "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
+    return False, why, event
+
+
+def log_deny(event, env, now=None):
+    tool_input = (event or {}).get("tool_input") if isinstance(event, dict) else None
+    tool_input = tool_input if isinstance(tool_input, dict) else {}
+    line = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now or time.time())),
+            "session_id": (event or {}).get("session_id") if isinstance(event, dict) else None,
+            "cwd": (event or {}).get("cwd") if isinstance(event, dict) else None,
+            "subagent_type": tool_input.get("subagent_type"), "model": tool_input.get("model"),
+            "entrypoint": env.get("CLAUDE_CODE_ENTRYPOINT")}
+    try:
+        os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
+        with open(LOG_FILE, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(line) + "\n")
+    except OSError:
+        pass
+
+
+def deny(msg):
+    # Bytes, not print(): under `py -I` the console codec can be cp1255, and a failed encode must not become an allow.
+    sys.stderr.buffer.write(("[BLOCKED] APP SUBAGENT GUARD: " + msg + "\n").encode("utf-8", "replace"))
+    sys.stderr.flush()
+    return 2
+
+
+def main():
+    env = os.environ
+    if not is_app_session(env):
+        return 0                       # never read stdin outside the app: nothing here is ours to judge
+    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+    allowed, why, event = decide(env, raw)
+    if allowed:
+        return 0
+    log_deny(event, env)
+    return deny(why)
+
+
+def selftest():
+    import tempfile
+    global OVERRIDE_FILE, LOG_FILE
+    tmp = tempfile.mkdtemp(prefix="app-subagent-guard-")
+    OVERRIDE_FILE, LOG_FILE = os.path.join(tmp, "ALLOW-APP-SUBAGENT"), os.path.join(tmp, "log", "denies.jsonl")
+    app, cli, review = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}, {"CLAUDE_CODE_ENTRYPOINT": "cli"}, \
+        {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "MERGE_PR_SESSION": "1"}
+
+    def ev(**ti):
+        return json.dumps({"session_id": "S1", "cwd": "C:/x", "tool_name": "Agent", "tool_input": dict(prompt="p", **ti)})
+
+    fails = []
+
+    def check(name, got, want):
+        if got != want:
+            fails.append(name)
+        print("%s  %s" % ("ok  " if got == want else "FAIL", name))
+
+    check("app + general-purpose -> deny", decide(app, ev(subagent_type="general-purpose"))[0], False)
+    check("app + no subagent_type (defaults to general-purpose) -> deny", decide(app, ev())[0], False)
+    check("app + implementer -> deny", decide(app, ev(subagent_type="implementer", model="sonnet"))[0], False)
+    check("app + fork -> deny", decide(app, ev(subagent_type="fork"))[0], False)
+    check("app + Explore -> allow", decide(app, ev(subagent_type="Explore"))[0], True)
+    check("app + pr-review-readonly-xhigh -> allow", decide(app, ev(subagent_type="pr-review-readonly-xhigh"))[0], True)
+    check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
+    check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
+    check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
+    check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
+    check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
+    check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
+    check("app + malformed JSON -> deny", decide(app, "{not json")[0], False)
+    check("app + no tool_input -> deny", decide(app, json.dumps({"tool_name": "Agent"}))[0], False)
+    check("app + tool_input not an object -> deny", decide(app, json.dumps({"tool_input": "x"}))[0], False)
+    check("terminal + malformed JSON -> allow (not ours)", decide(cli, "{not json")[0], True)
+    open(OVERRIDE_FILE, "w").close()
+    check("valid override marker -> allow", decide(app, ev(subagent_type="general-purpose"))[0], True)
+    old = time.time() - OVERRIDE_TTL - 60
+    os.utime(OVERRIDE_FILE, (old, old))
+    ok, why, _ = decide(app, ev(subagent_type="general-purpose"))
+    check("expired marker -> deny", ok, False)
+    check("expired marker message says EXPIRED", "EXPIRED" in why and "do not create it yourself" in why, True)
+    os.remove(OVERRIDE_FILE)
+    check("deny message points at launch-session.py --help", "launch-session.py" in why and "--help" in why, True)
+    log_deny(json.loads(ev(subagent_type="general-purpose", model="opus")), app)
+    with open(LOG_FILE, encoding="utf-8") as fh:
+        rec = json.loads(fh.readline())
+    check("deny log line has the fields", (rec["session_id"], rec["cwd"], rec["subagent_type"], rec["model"], bool(rec["time"])),
+          ("S1", "C:/x", "general-purpose", "opus", True))
+    blocker = os.path.join(tmp, "blocker")
+    open(blocker, "w").close()
+    LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
+    log_deny(None, app)                                                  # must not raise
+    check("unwritable log does not raise", True, True)
+    print("%d failed" % len(fails) if fails else "all passed")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        sys.exit(selftest())
+    try:
+        sys.exit(main())
+    except Exception as exc:          # fail closed: reached only in an app session, after is_app_session
+        sys.exit(deny("internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)))
