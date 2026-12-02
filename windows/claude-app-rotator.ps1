@@ -177,8 +177,11 @@ public static class RotatorEndSession {
   [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
   // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is, no more than reading the exe path needs: an open handle holds the PID
   public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
-  // the PIDs the last Send delivered its quit (or cancel) to
-  public static int[] Asked = new int[0];
+  // the PIDs the last Send delivered its quit (or cancel) to, and those it could not deliver the quit to (a window that is still theirs)
+  public static int[] Asked = new int[0]; public static int[] Missed = new int[0];
+  // windows this run already delivered a quit to: a later Send asks only windows created since, so a process asked through one window
+  // (a hidden startup window, say) is asked again through a window it opens later, and a window that agreed is never asked twice
+  static HashSet<IntPtr> told = new HashSet<IntPtr>();
   // how many top-level windows those PIDs own; nothing is sent. A failed enumeration throws (as in Send), so it is never read as none
   public static int Windows(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i); int n = 0;
@@ -188,9 +191,9 @@ public static class RotatorEndSession {
   }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
-    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0];
+    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0];
     // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
-    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
+    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid) && !told.Contains(h)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
     if (hs.Count == 0) return -1;
     bool ok = true; IntPtr r; var q = new List<int>();   // the windows actually queried
@@ -210,13 +213,13 @@ public static class RotatorEndSession {
     if (q.Count == 0) return -1;   // every window listed had closed before its turn: nothing was asked
     // Asked = the processes a quit was actually delivered to: one whose queried windows all closed before the quit reached them,
     // or missed it, can be asked again (through a window it opens later); none delivered on a yes counts as nothing asked (-1)
-    var who = new HashSet<int>(); int lost = 0;
+    var who = new HashSet<int>(); var miss = new HashSet<int>(); int lost = 0;
     foreach (int i in q) {
       if (!Mine(hs[i], owner[i])) continue;
       bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
-      if (took) who.Add((int)owner[i]); else if (Mine(hs[i], owner[i])) lost++;
+      if (took) { who.Add((int)owner[i]); if (ok) told.Add(hs[i]); } else if (Mine(hs[i], owner[i])) { lost++; miss.Add((int)owner[i]); }
     }
-    Asked = new List<int>(who).ToArray();
+    Asked = new List<int>(who).ToArray(); Missed = new List<int>(miss).ToArray();
     if (ok && who.Count == 0) return lost > 0 ? 4 : -1;   // 4: every window agreed, and Windows would not deliver the quit to any
     return lost == 0 ? (ok ? 1 : 0) : (ok ? 2 : 3);
   }
@@ -243,11 +246,18 @@ function Test-AppHelpers([int[]]$Ids) {
   # --type=crashpad-handler does); a main process has none. Unreadable counts as not a helper, so a stuck instance is never reopened over.
   try {
     foreach ($i in $Ids) {
-      $c = (Get-CimInstance Win32_Process -Filter "ProcessId=$i" -OperationTimeoutSec 10 -ErrorAction Stop).CommandLine
-      if (-not $c -or $c -notmatch '(^|\s)--type=') { return $false }
+      $w = Get-CimInstance Win32_Process -Filter "ProcessId=$i" -OperationTimeoutSec 10 -ErrorAction Stop
+      if (-not $w) { continue }     # exited since it was listed: gone, not a stuck instance (the caller looks again)
+      # whole arguments, as Windows splits them (quoted runs kept together), so a --type= inside a quoted path is not the switch
+      $argv = @([regex]::Matches("$($w.CommandLine)", '(?:"[^"]*"?|[^\s"]+)+') | ForEach-Object { $_.Value -replace '"', '' })
+      if (-not @($argv | Where-Object { $_ -like '--type=*' }).Count) { return $false }
     }
     [bool]$Ids.Count
   } catch { $false }
+}
+function Get-MissedAppIds {
+  # the PIDs the last Send-AppEndSession could not deliver its quit to; empty when unknown
+  try { @([RotatorEndSession]::Missed) } catch { @() }
 }
 function Get-AskedAppIds {
   # the PIDs the last Send-AppEndSession delivered its quit to; empty when unknown
@@ -316,10 +326,17 @@ function Close-AppGracefully {
   # A process is known by its PID and start time, so a PID Windows reuses for a new instance during the wait is a new process.
   $key = { param($q) "$($q.Id)@$(try { $q.StartTime.Ticks } catch { '' })" }
   $initial = @($p | ForEach-Object { & $key $_ })
-  $missedKeys = @(if ($missed) { $initial })     # the processes Windows would not deliver a quit to (code 4)
   # the processes a quit reached (unknown: every process asked counts, so none of them is taken for a leftover helper)
-  $tookFrom = { param($procs) $a = @(Get-AskedAppIds); @($procs | Where-Object { -not $a.Count -or $a -contains $_.Id } | ForEach-Object { & $key $_ }) }
-  $asked = @(if ($sent -eq 1 -or $sent -eq 2) { & $tookFrom $p })
+  # $asked: the processes a quit reached; $missedKeys: those Windows would not deliver one to, until a later ask reaches them.
+  # $record runs after an ask of $procs that answered $r (1, 2 or 4). Unknown (no helper lists): a yes counts for every process asked.
+  $asked = @(); $missedKeys = @()
+  $record = {
+    $a = @(Get-AskedAppIds); $m = @(Get-MissedAppIds)
+    $got = @($procs | Where-Object { $r -ne 4 -and (-not $a.Count -or $a -contains $_.Id) } | ForEach-Object { & $key $_ })
+    $lostKeys = @($procs | Where-Object { if ($m.Count) { $m -contains $_.Id } else { $r -eq 4 } } | ForEach-Object { & $key $_ })
+    $asked = @($asked) + $got; $missedKeys = @(@($missedKeys) + $lostKeys | Where-Object { $got -notcontains $_ })
+  }
+  if ($sent -eq 1 -or $sent -eq 2) { $r = $sent; $procs = $p; . $record } elseif ($missed) { $r = 4; $procs = $p; . $record }
   # The wait. For its first CloseAskSec it looks every 5 s for an app instance not yet asked (one still starting had no window to ask)
   # and asks it once a window appears; each yes restarts the full CloseWaitSec for the quit, so the run ends within about CloseAskSec + CloseWaitSec,
   # plus up to 5 s for each window a late ask queries.
@@ -328,7 +345,8 @@ function Close-AppGracefully {
     Start-Sleep -Milliseconds 500
     if ((Get-Date) -lt $askUntil -and (Get-Date) -ge $again) {
       $again = (Get-Date).AddSeconds(5)
-      $now = @(Get-AppProcs); $new = @($now | Where-Object { $asked -notcontains (& $key $_) })
+      # every app process, asked or not: the helper asks only windows not yet told, so one already asked is asked through a new window only
+      $now = @(Get-AppProcs); $new = $now
       if ($new.Count) {
         if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
         $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
@@ -347,10 +365,9 @@ function Close-AppGracefully {
         }
         if ($r -eq 1 -or $r -eq 2) {
           if ($sent -ne 2) { $sent = $r }
-          $asked = @($asked) + @(& $tookFrom $new)
-          $sentKeys = @($new | ForEach-Object { & $key $_ }); $missedKeys = @($missedKeys | Where-Object { $sentKeys -notcontains $_ })     # this ask got through
+          $procs = $new; . $record
           $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
-        } elseif ($r -eq 4) { $missedKeys = @($missedKeys) + @($new | ForEach-Object { & $key $_ })
+        } elseif ($r -eq 4) { $procs = $new; . $record
         } elseif ($r -ne -1) {
           if ($sent -ne 1 -and $sent -ne 2) { . $failed; return $false }
           Write-Host 'Could not look for another app window; still waiting for the quit.' -ForegroundColor DarkYellow     # the app already said yes: its quit goes on
@@ -371,6 +388,7 @@ function Close-AppGracefully {
     if ($script:CloseAppGone) {
       $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseGoneSteps = 'Reopened it on the old login; retry once the PIDs left have exited.'
     }
+    elseif (-not @(Get-AppProcs).Count) { return $true }     # the last of them exited while they were being checked: closed after all
     # a survivor Windows would not deliver the quit to, and that no later ask reached: it was never told, so it is not still closing
     $undelivered = [bool]@($leftKeys | Where-Object { $missedKeys -contains $_ -and $asked -notcontains $_ }).Count
     if ($undelivered) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }

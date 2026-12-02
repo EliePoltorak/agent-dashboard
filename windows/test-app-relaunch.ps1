@@ -93,7 +93,8 @@ try {
   function Send-AppEndSession([int[]]$Ids) { $script:sends += ($Ids -join '+'); if ($script:sends.Count -eq 1) { $script:askedIds = @(107); 1 } else { $script:askedIds = @(108); $script:gone = $true; 1 } }
   function Get-AppProcs { if (-not $script:gone) { (New-FakeProc 107), (New-FakeProc 108) } }
   $script:CloseWaitSec = 30
-  Check 'second instance: asked on its own once it has a window, the first not asked again' ((Close-AppGracefully) -eq $true -and ($script:sends -join ',') -eq '107+108,108') "sends=$($script:sends -join ',')"
+  # (every app process is looked at again: the helper itself asks only windows not yet told, which the Windows section checks)
+  Check 'second instance: asked again once it has a window, and the close goes on' ((Close-AppGracefully) -eq $true -and ($script:sends -join ',') -eq '107+108,107+108') "sends=$($script:sends -join ',')"
   # an instance that appears in another Windows session while the wait looks for windows: stop, asking nothing more
   $script:sends = @(); $script:looks = 0; $here = (Get-Process -Id $PID).SessionId
   function Send-AppEndSession([int[]]$Ids) { $script:sends += ($Ids -join '+'); -1 }
@@ -158,13 +159,16 @@ try {
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
   Check 'Test-SeatName: COM0 and LPT0 are plain names, COM1 and LPT¹ are devices' ((Test-SeatName 'COM0') -and (Test-SeatName 'LPT0') -and -not (Test-SeatName 'COM1') -and -not (Test-SeatName "LPT$([char]0xB9)"))
   # a helper is known by its --type= switch; a main process, a switch inside another argument, or an unreadable command line is not one
-  function Get-CimInstance { if ($script:cl -eq 'throw') { throw 'WMI' }; [pscustomobject]@{ CommandLine = $script:cl } }
+  function Get-CimInstance { if ($script:cl -eq 'throw') { throw 'WMI' }; if ($script:cl -eq 'gone') { return }; [pscustomobject]@{ CommandLine = $script:cl } }
   $script:cl = '"C:\A\claude.exe" --type=crashpad-handler --database=x'; $isHelper = Test-AppHelpers @(1)
   $script:cl = '"C:\A\claude.exe"'; $main = Test-AppHelpers @(1)
   $script:cl = '"C:\A\claude.exe" claude://open?x=--type=y'; $url = Test-AppHelpers @(1)
   $script:cl = 'throw'; $err = Test-AppHelpers @(1)
+  $script:cl = '"C:\A\claude.exe" --user-data-dir="C:\P\Work --type=qa"'; $quoted = Test-AppHelpers @(1)     # a --type= inside a quoted path
+  $script:cl = 'gone'; $gone = Test-AppHelpers @(1)     # exited since it was listed: not a stuck instance
   Remove-Item function:Get-CimInstance     # only this stand-in: the cmdlet is back
-  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err"
+  Check 'Test-AppHelpers: a process that exited meanwhile does not block' $gone
+  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not $quoted -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err quoted=$quoted"
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name
@@ -273,6 +277,7 @@ foreach ($a in 1, 0, 2, 4) {
     $wp = if (Test-Path $log) { (Get-Content $log -Raw).Trim() } else { 'none' }
     if ($a -eq 4) { $wp = "$(@(Get-ChildItem "$log.m*").Count) $((Get-ChildItem "$log.m*" | ForEach-Object { (Get-Content $_.FullName -Raw).Trim() }) -join '|')" }
     if ($a -eq 0) { "R asked $([RotatorEndSession]::Asked -contains $c.Id)" }     # the window owner is recorded as asked
+    if ($a -eq 1) { "R again $([RotatorEndSession]::Send(@($c.Id)))" }     # a window already told the quit is not asked again (-1), even if still there
     "R $a $sent $wp"
   } finally { if ($c -and -not $c.HasExited) { Stop-Process -Id $c.Id } }     # only the PID this test started, even when interrupted
 }
@@ -287,6 +292,7 @@ foreach ($a in 1, 0, 2, 4) {
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
   Check 'real messages: the window count sees the test window, and its PID is recorded as asked' ($out -match 'R count True' -and $out -match 'R asked True') $out
+  Check 'real messages: a window already told the quit is not asked again' ($out -match 'R again -1') $out
   Check 'real messages, two refusing windows: only the first is asked, and only it gets the cancel' ($out -match 'R 4 0 1 11 16') $out
   Check 'real messages: the PID re-check sends nothing to a process that is not the app' ($out -match 'R recheck -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
