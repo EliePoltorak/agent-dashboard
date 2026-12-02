@@ -296,7 +296,8 @@
     if (a === 'sw-app') return confirmDlg('Switch the Claude app to seat ' + l + '?', ['This closes the Claude app and opens it again on seat ' + l + '.', 'Sessions running in the app end.'], () => act({ action: 'claude.app.switch', label: l }), 'Switch');
     if (a === 'sw-codex') return confirmDlg('Switch Codex to seat ' + l + '?', ['This closes the Codex app and opens it again on seat ' + l + '.', 'Anything the Codex app is doing stops.'], () => act({ action: 'codex.switch', label: l }), 'Switch');
     if (a === 'best') {
-      if (p === 'claude') return act({ action: 'best', provider: 'claude' });
+      // Both Claude places move to their own best seat: the CLI first, then the app (one job at a time, so the second starts when the first succeeds).
+      if (p === 'claude') return confirmDlg('Switch Claude to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', 'The Claude CLI switches first. Then, if another app seat has more room, the Claude app closes and reopens on it, and sessions running in the app end.'], () => act({ action: 'claude.cli.best' }, r => { if (r && (r.state === 'ok' || r.outcome === 'ok')) act({ action: 'claude.app.best' }); }), 'Switch');
       return confirmDlg('Switch to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', 'This closes and reopens the Codex app.'], () => act({ action: 'best', provider: p }), 'Switch');
     }
     if (a === 'remove') return confirmDlg('Remove seat ' + l + '?', ['Its login is moved to "Removed seats" on this PC. Nothing is deleted.', 'You can restore it from that list at any time.'], () => act({ action: 'remove', provider: p, label: l }), 'Remove');
