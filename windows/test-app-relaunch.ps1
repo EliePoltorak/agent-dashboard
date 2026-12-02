@@ -85,8 +85,9 @@ try {
   function Test-InsideApp { $false }
   # the real parent walk, on the real process table: this test's own parent is "the app", an unused PID is not
   $mine = (Get-Process -Id $PID).Parent
-  Check 'Test-InsideApp: a parent of this run counts' ($mine -and (& $realInside @($mine.Id))) "parent=$($mine.Id)"
-  Check 'Test-InsideApp: a grandparent counts too' ($mine.Parent -and (& $realInside @($mine.Parent.Id))) "grandparent=$($mine.Parent.Id)"
+  # (a launcher with no readable parent or grandparent, e.g. one that has exited, cannot show these: SKIP, not FAIL)
+  if ($mine) { Check 'Test-InsideApp: a parent of this run counts' (& $realInside @($mine.Id)) "parent=$($mine.Id)" } else { Write-Host '  SKIP  Test-InsideApp parent check: this run has no readable parent' -ForegroundColor DarkYellow }
+  if ($mine.Parent) { Check 'Test-InsideApp: a grandparent counts too' (& $realInside @($mine.Parent.Id)) "grandparent=$($mine.Parent.Id)" } else { Write-Host '  SKIP  Test-InsideApp grandparent check: this run has no readable grandparent' -ForegroundColor DarkYellow }
   Check 'Test-InsideApp: a process that is not a parent does not' (-not (& $realInside @(2147483000)))
   # a process this run cannot open: .Parent is $null and its handle throws; the walk must say it could not check, not answer silently
   if (-not ('RotatorTestShutProc' -as [type])) {
@@ -109,7 +110,9 @@ try {
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
   $script:CloseWaitSec = 1
 
-  # the real window messages, against a hidden test window that answers the quit query with 1 or 0, or (2) only after 8 s
+  # the real window messages, against a hidden test window that answers the quit query with 1 or 0, or (2) only after 8 s; (4) is one
+  # process with two windows that both refuse and record every quit message they get. (A window busy just after agreeing is not tested:
+  # its thread's own hidden windows are asked too, in an order Windows picks, and would time out while it is busy.)
   if ($IsWindows) {   # (the body below is not re-indented: it holds here-strings)
   $qf = Join-Path $root 'qform.ps1'
   @'
@@ -119,29 +122,33 @@ $refs = [System.Windows.Forms.Form], [System.Windows.Forms.Message], [System.Com
 Add-Type -ReferencedAssemblies $refs @"
 using System.Windows.Forms;
 public class QForm : Form {
-  public int Answer; public string Log;
+  public int Answer; public string Log; public string Mark;
   protected override void WndProc(ref Message m) {
+    if (Mark != null && (m.Msg == 0x11 || m.Msg == 0x16)) System.IO.File.AppendAllText(Mark, m.Msg.ToString("x") + " ");
     if (m.Msg == 0x11) { if (Answer == 2) { System.Threading.Thread.Sleep(8000); m.Result = (System.IntPtr)1; } else m.Result = (System.IntPtr)Answer; return; }
     if (m.Msg == 0x16) { System.IO.File.WriteAllText(Log, m.WParam.ToString()); Application.ExitThread(); return; }
     base.WndProc(ref m);
   }
 }
 "@
-$f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handle
+if ($Answer -eq 4) { foreach ($n in 1, 2) { $g = [QForm]::new(); $g.Answer = 0; $g.Log = $Log; $g.Mark = "$Log.m$n"; $null = $g.Handle } }
+else { $f = [QForm]::new(); $f.Answer = $Answer; $f.Log = $Log; $null = $f.Handle }
 Set-Content "$Log.ready" 1
 [System.Windows.Forms.Application]::Run()
 '@ | Set-Content $qf
   $child = @"
 . '$script_'
 [void](Send-AppEndSession @())
-foreach (`$a in 1, 0, 2) {
+foreach (`$a in 1, 0, 2, 4) {
   `$log = Join-Path '$root' "qform`$a.txt"
   `$c = Start-Process pwsh -ArgumentList "-NoProfile -File ""$qf"" `$a ""`$log""" -PassThru -WindowStyle Hidden     # quoted: a temp path can hold spaces
   `$t = Get-Date; while (-not (Test-Path "`$log.ready") -and -not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 120) { Start-Sleep 1 }
   if (-not (Test-Path "`$log.ready")) { "R `$a fixture-not-ready exited=`$(`$c.HasExited)"; if (-not `$c.HasExited) { Stop-Process -Id `$c.Id }; continue }     # a window that never came up is not a message failure
+  if (`$a -eq 1) { "R recheck `$(Send-AppEndSession @(`$c.Id))" }     # the PID re-check: a pwsh test window is not the app, so nothing is sent
   `$sent = [RotatorEndSession]::Send(@(`$c.Id))
   `$t = Get-Date; while (-not `$c.HasExited -and ((Get-Date) - `$t).TotalSeconds -lt 30) { Start-Sleep 1 }
   `$wp = if (Test-Path `$log) { (Get-Content `$log -Raw).Trim() } else { 'none' }
+  if (`$a -eq 4) { `$wp = "`$(@(Get-ChildItem "`$log.m*").Count) `$((Get-ChildItem "`$log.m*" | ForEach-Object { (Get-Content `$_.FullName -Raw).Trim() }) -join '|')" }
   "R `$a `$sent `$wp"
   if (-not `$c.HasExited) { Stop-Process -Id `$c.Id }
 }
@@ -153,6 +160,8 @@ foreach (`$a in 1, 0, 2) {
   Check 'real messages, window answers 0: Send returns 0, WM_ENDSESSION carries 0' ($out -match 'R 0 0 0') $out
   Check 'real messages, window answers only after the 5 s timeout: a refusal, never consent, and the cancel still arrives' ($out -match 'R 2 0 0') $out
   Check 'real messages: no window at all returns -1 (nothing to ask)' ($out -match 'R nowin -1') $out
+  Check 'real messages, two refusing windows: only the first is asked, and only it gets the cancel' ($out -match 'R 4 0 1 11 16') $out
+  Check 'real messages: the PID re-check sends nothing to a process that is not the app' ($out -match 'R recheck -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
 
   # the whole --relaunch path with a stuck app, in a child pwsh: ABORTED, exit 1, nothing switched, nothing launched

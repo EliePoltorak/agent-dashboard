@@ -25,7 +25,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
                                              # close the running app first (gracefully; aborts if it
                                              # is still running 150 s after it was asked to quit, or at once if a window
                                              # refuses or does not answer, if the quit helper fails, or if the app started this run;
-                                             # each app window first gets up to 5 s to answer, 5 s more to take the quit), switch, reopen the app;
+                                             # each app window first gets up to 5 s to answer), switch, reopen the app;
                                              # exit 3 if the switch stood but the app could not be reopened
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
   claude-app-rotator.ps1 --capture <label>   # save the CURRENT login as profile <label>
@@ -138,7 +138,8 @@ function Enter-SeatLock {
   Write-Host "BLOCKED: $p is held (the seat keep-alive is refreshing a seat). Re-run in a minute." -ForegroundColor Red
   exit 1
 }
-$script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6); its crash reporter lingers after
+$script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6), not counting its
+                              # crash reporter, which can outlive it; a reporter still there at 150 s aborts the run naming its PID, and a retry a minute later works
 function Send-AppEndSession([int[]]$Ids) {
   # Asks the app to quit with the end-session messages Windows sends at log-off, flagged ENDSESSION_CLOSEAPP as the Restart Manager
   # sends them to close an app for an installer (not ENDSESSION_LOGOFF): WM_QUERYENDSESSION, then WM_ENDSESSION, to the top-level
@@ -159,6 +160,7 @@ public static class RotatorEndSession {
   [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
   [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
   [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
     var hs = new List<IntPtr>();
@@ -170,9 +172,11 @@ public static class RotatorEndSession {
       if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? IsWindow(h) : r == IntPtr.Zero) { ok = false; break; }
     }
     // WM_ENDSESSION only to the windows queried, and never with SMTO_ABORTIFHUNG, which returns without delivering to a window that looks hung.
-    // The cancel is posted: a query that timed out is still handled once the window is free, and a posted message is handled after it.
-    // The consent is sent with no abort flag: if it times out it stays queued and is still handled.
-    for (int i = 0; i < asked; i++) { if (ok) SendMessageTimeout(hs[i], 0x16, (IntPtr)1, (IntPtr)1, 0, 5000, out r); else PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1); }
+    // A send that times out before the window takes it is withdrawn, never delivered later (so a timed-out query is simply unasked).
+    // The cancel is posted, so it waits behind a query the window is still handling. The consent goes by SendNotifyMessage: a sent
+    // message (as the Restart Manager sends it) that is not waited for and cannot time out, so a window busy after agreeing still gets it;
+    // whether the app then exits is what the caller's process wait checks.
+    for (int i = 0; i < asked; i++) { if (ok) SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1); else PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1); }
     return ok ? 1 : 0;
   }
 }
