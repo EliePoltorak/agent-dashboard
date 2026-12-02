@@ -479,6 +479,27 @@ To add one end-to-end (example below uses `D` = seat6@example.com):
 The `email.txt` you set on the CLI side is reused by the app rotator's display, so both
 tools label the seat with the same address.
 
+## App subagent guard (`app-subagent-guard.py`, 2026-12-02)
+
+A PreToolUse hook on the `Agent` tool that enforces the owner's rule 3e: agentic work runs in a
+terminal session, not the desktop app. In a desktop-app session (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`,
+the same value its transcript records as `entrypoint`) it denies every subagent dispatch except the
+read-only types (`Explore`, `plan-reviewer`, `plan-reviewer-xhigh`, `pr-review-loop`,
+`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and any dispatch with `model: haiku`.
+The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead.
+Terminal sessions (`cli`) and merge-pr review windows (`MERGE_PR_SESSION=1`) are never touched, and
+it does not even read its input there.
+
+- **Off switch, owner only:** create `C:/Dev/Temp/ALLOW-APP-SUBAGENT` (any content). It is honoured for
+  30 minutes from its last write, the same contract as the other `ALLOW-*` markers. An expired marker
+  is reported as expired in the deny, so it never reads as "no override".
+- **Deny log:** one JSON line per deny in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
+  (time, session id, cwd, subagent_type, model, entrypoint).
+- **Fail-closed in the app:** unreadable input or an internal error denies. Stdlib only.
+- **Registration** (in `~\.claude\settings.json`, `hooks.PreToolUse`, next to the other `Agent` guards):
+  `{"matcher": "Agent", "hooks": [{"type": "command", "command": "\"<python.exe>\" -I C:/Dev/Rotators/app-subagent-guard.py", "timeout": 10, "onFailure": "block"}]}`
+- **Test:** `python windows/app-subagent-guard.py --selftest`.
+
 ## Where things live
 
 | Path | Purpose |
