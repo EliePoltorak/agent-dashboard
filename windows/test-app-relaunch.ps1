@@ -117,6 +117,7 @@ try {
   $qf = Join-Path $root 'qform.ps1'
   @'
 param([int]$Answer, [string]$Log)
+$ErrorActionPreference = 'Stop'     # a setup error ends this window before it can say it is ready
 Add-Type -AssemblyName System.Windows.Forms
 $refs = [System.Windows.Forms.Form], [System.Windows.Forms.Message], [System.ComponentModel.Component], [System.Drawing.Size], [object], [System.IO.File], [System.ComponentModel.IComponent] | ForEach-Object { $_.Assembly.Location } | Select-Object -Unique
 Add-Type -ReferencedAssemblies $refs @"
@@ -193,6 +194,16 @@ Invoke-SwitchRelaunch B
   $long = "$abort" -replace 'still ran 1 s', "still ran $realWait s"
   Check 'stuck app: the reason and the retry steps (wait, or quit from the tray) fit in the dashboard''s 200 characters' ($abort -and $long.IndexOf(' PIDs left: ') -le 200 -and $abort -match 'still ran 1 s after it was asked to quit' -and $abort -match 'still closing, wait a minute') $abort
   Check 'stuck app: the PIDs left follow the retry steps on the same line' ($abort -match 'run this again\. PIDs left: 7\.') $abort
+  # a seat that does not exist: refused before the app is asked to quit, so a typo never closes it
+  $child = @"
+. '$script_'
+function Get-AppProcs { [pscustomobject]@{ Id = 7 } }
+function Send-AppEndSession { Write-Host 'ASKED'; 1 }
+function Start-Process { Write-Host 'LAUNCHED' }
+Invoke-SwitchRelaunch NoSuchSeat
+"@
+  $out = & pwsh -NoProfile -Command $child 2>&1 | Out-String
+  Check 'unknown seat: --relaunch exits 1 without asking the app to quit or relaunching it' ($LASTEXITCODE -eq 1 -and $out -match "No captured profile 'NoSuchSeat'" -and $out -cnotmatch 'ASKED|LAUNCHED') "rc=$LASTEXITCODE out=$out"
 
   # an app that closes: returns $true
   $script:closed = @()

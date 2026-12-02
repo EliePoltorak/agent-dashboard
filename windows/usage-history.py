@@ -2351,8 +2351,8 @@ def run_reset(seat, script, popen=subprocess.Popen):
     return res, settled, (codex_seat_from_read(rd.get("rate_limits_before"), math.ceil(time.time())) if isinstance(rd, dict) and rd.get("status") == "checked" else None)
 
 
-SWITCH_TIMEOUT = 120                                     # s: the Codex usage command
-ROTATOR_TIMEOUT = 240                                    # s: an app rotator closes the app (--relaunch waits up to 150 s for its own quit), switches and reopens it
+SWITCH_TIMEOUT = 120                                     # s: the Codex usage command, and every rotator call but a Claude app --relaunch
+ROTATOR_TIMEOUT = 240                                    # s: a Claude app --relaunch closes the app (waiting up to 150 s for its own quit), switches and reopens it
 SWITCH_ROLES = {"claude": ("cli", "app", "best"), "codex": ("both", "best")}     # what /api/switch accepts; Codex's CLI and app share one login
 SEAT_RE = re.compile(r"[A-Za-z]+")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2430,15 +2430,21 @@ def switch_result(p, outs):
     return switch_outcome(p.returncode, out if out.strip() else (outs[1] or b"").decode("utf-8", "replace"))
 
 
+def switch_timeout(argv):
+    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait 150 s for the app to quit), else
+    SWITCH_TIMEOUT, so a stalled Codex or CLI switch hands over to the background waiter as soon as before."""
+    return ROTATOR_TIMEOUT if "--relaunch" in argv else SWITCH_TIMEOUT
+
+
 def run_switch(argv, popen=subprocess.Popen):
-    """Start one rotator call with no window and wait up to ROTATOR_TIMEOUT s -> (switch_result(), None). A rotator still running then is NEVER killed (a kill
+    """Start one rotator call with no window and wait up to switch_timeout(argv) s -> (switch_result(), None). A rotator still running then is NEVER killed (a kill
     mid-switch can leave a login moved aside but not replaced): -> ({"outcome": "running", ...}, the process), and the caller waits for it."""
     try:
         p = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=CHILD_FLAGS)
     except (OSError, subprocess.SubprocessError) as e:
         return {"outcome": "error", "text": "The rotator could not run: %s." % type(e).__name__}, None
     try:
-        return switch_result(p, p.communicate(timeout=ROTATOR_TIMEOUT)), None
+        return switch_result(p, p.communicate(timeout=switch_timeout(argv))), None
     except subprocess.TimeoutExpired:                    # communicate() can be called again without losing output
         return {"outcome": "running", "text": SWITCH_RUNNING}, p
 
@@ -2714,19 +2720,20 @@ class Store:
 
     def switch(self, provider, role, seat, popen=subprocess.Popen, here=None):
         """Run one rotator action (the caller holds `refreshing`), log it, and rebuild, which reads the in-use seats again so the badges move. A rotator still
-        running after ROTATOR_TIMEOUT s is never killed: a background thread takes over `refreshing` (other actions get 409 meanwhile), waits for it with no
+        running after switch_timeout() s is never killed: a background thread takes over `refreshing` (other actions get 409 meanwhile), waits for it with no
         upper bound, logs and rebuilds, then releases the lock. The result's outcome is then "running" and the caller must NOT release the lock."""
         what = "%s %s%s" % (provider, role, " " + seat if seat else "")
-        res, p = run_switch(switch_argv(provider, role, seat, here), popen)
+        argv = switch_argv(provider, role, seat, here)
+        res, p = run_switch(argv, popen)
         if p is None:
             self.switch_done(what, res)
             return res
-        applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, ROTATOR_TIMEOUT, p.pid))
+        applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, switch_timeout(argv), p.pid))
         threading.Thread(target=self.switch_wait, args=(what, p), daemon=True).start()
         return res
 
     def switch_wait(self, what, p):
-        """The waiter for a rotator that outlived ROTATOR_TIMEOUT: its outcome, logged and rebuilt, then `refreshing` back, whatever happens."""
+        """The waiter for a rotator that outlived switch_timeout(): its outcome, logged and rebuilt, then `refreshing` back, whatever happens."""
         try:
             try:
                 res = switch_result(p, p.communicate())
@@ -5632,7 +5639,7 @@ def selftest():
         assert switch_outcome(3, "") == {"outcome": "error", "text": "Failed (exit 3)."} and switch_outcome(0, None)["text"] == "Done."
         assert len(switch_outcome(0, "y " * 300)["text"]) <= 206
         assert switch_outcome(0, "  only indented\n")["text"] == "Done: only indented"
-        # the runner: argv as given, no window, waits ROTATOR_TIMEOUT; stderr when stdout is empty; a missing pwsh is an error, never a raise; a rotator
+        # the runner: argv as given, no window, waits ROTATOR_TIMEOUT for a Claude app --relaunch and SWITCH_TIMEOUT for anything else; stderr when stdout is empty; a missing pwsh is an error, never a raise; a rotator
         # that outlives the wait is handed back still running, never killed
         seen = []
 
@@ -5664,6 +5671,9 @@ def selftest():
         assert seen[0][0] == a_ and ROTATOR_TIMEOUT == 240 and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
         assert seen[0][1]["creationflags"] == (0x08000040 if os.name == "nt" else 0) and "shell" not in seen[0][1] and "timeout" not in seen[0][1]
         assert run_switch(a_, pop(P_(1, b"  \r\n", b"pwsh: boom\r\n"))) == ({"outcome": "error", "text": "Failed (exit 1): pwsh: boom"}, None)
+        for o_ in (switch_argv("codex", "both", "B", here), switch_argv("codex", "best", None, here), switch_argv("claude", "cli", "B", here)):
+            p_ = P_(0, b"ok\r\n")
+            assert run_switch(o_, pop(p_))[0]["outcome"] == "ok" and p_.calls == [("communicate", SWITCH_TIMEOUT)], (o_, p_.calls)
 
         def gone(argv, **kw):
             raise FileNotFoundError("pwsh")

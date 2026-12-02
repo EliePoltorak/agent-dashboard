@@ -173,7 +173,8 @@ public static class RotatorEndSession {
       asked++;
       if (!Mine(hs[i], owner[i])) continue;   // closed meanwhile (its handle may even belong to another window now): nothing to ask
       var h = hs[i];
-      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 2, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) { ok = false; break; }
+      // 0x22 = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: a window whose thread ends mid-query fails the send (then not a refusal, as it is no longer ours)
+      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) { ok = false; break; }
     }
     // WM_ENDSESSION only to the windows queried, and never with SMTO_ABORTIFHUNG, which returns without delivering to a window that looks hung.
     // A send that times out before the window takes it is withdrawn, never delivered later (so a timed-out query is simply unasked).
@@ -275,6 +276,8 @@ function Invoke-SwitchRelaunch([string]$label) {
   # --switch <label> --relaunch. Closing first, then the ordinary switch with every one of its gates; the app is reopened
   # afterwards, on the new login, or on the old one when the switch refused (Invoke-Switch exits, so this runs in finally).
   # Exit 3: switched, but the app could not be reopened.
+  # the switch's own refusals that need no closed app come first: a mistyped or poisoned seat must never close the app
+  if (-not (Test-SwitchTarget $label)) { exit 1 }
   $wasRunning = @(Get-AppProcs).Count -gt 0
   if (-not (Close-AppGracefully)) {
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
@@ -300,11 +303,13 @@ function Invoke-SwitchRelaunch([string]$label) {
 function Copy-Dir($src,$dst){ robocopy $src $dst /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
 function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
 
-function Invoke-Switch([string]$label) {
-  if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; exit 1 }
+function Test-SwitchTarget([string]$label) {
+  # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
+  # Needs no closed app, so --relaunch runs it before asking the app to quit.
+  if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
-  if (-not (Test-Path $src)) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; exit 1 }
+  if (-not (Test-Path $src)) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
   # Integrity gate: never apply a seat whose snapshot holds a different account than the
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
@@ -314,9 +319,15 @@ function Invoke-Switch([string]$label) {
     if ($snapUuid -and $snapUuid -ne $owner) {
       Write-Host "REFUSED: seat '$label' snapshot holds account uuid $snapUuid, but the seat belongs to $owner." -ForegroundColor Red
       Write-Host "The snapshot is corrupted/poisoned. Log into the right account in the app, quit, then re-run --capture $label." -ForegroundColor Yellow
-      exit 1
+      return $false
     }
   }
+  $true
+}
+function Invoke-Switch([string]$label) {
+  if (-not (Test-SwitchTarget $label)) { exit 1 }
+  $label = Resolve-Label $label
+  $src = Join-Path $SeatRoot $label
   Assert-Closed
   $seatLock = Enter-SeatLock
   # Re-capture the login we're LEAVING into its own profile FIRST, so returning to it later
