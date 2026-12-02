@@ -155,7 +155,8 @@ Invoke-SwitchRelaunch B
   $script:procs = @((New-FakeProc 201))
   function Get-AppProcs { $p = $script:procs; $script:procs = @(); $p }     # gone after the first look
   Check 'closing app: returns $true' ((Close-AppGracefully) -eq $true)
-  Check 'not running: returns $true, nothing closed' ((Close-AppGracefully) -eq $true -and $script:closed.Count -eq 1)
+  $script:closed = @()
+  Check 'not running: returns $true, nothing closed' ((Close-AppGracefully) -eq $true -and $script:closed.Count -eq 0)
 
   # success and failure relaunch, in a child pwsh with Invoke-Switch replaced
   foreach ($case in @(@{ name = 'switch ok'; body = "`$script:SwitchDone = `$true"; want = 'Relaunched the Claude app on seat B'; rc = 0 },
