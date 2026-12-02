@@ -32,8 +32,9 @@ import sys
 import time
 
 APP_ENTRYPOINT = "claude-desktop"
+# migration-reviewer: tools Read/Grep/Glob only, and hameishiv's deploy-check requires it on every staged migration.
 READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
-                       "pr-review-readonly", "pr-review-readonly-xhigh", "web-fetch"})
+                       "pr-review-readonly", "pr-review-readonly-xhigh", "web-fetch", "migration-reviewer"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
@@ -140,6 +141,8 @@ def selftest():
     check("app + implementer -> deny", decide(app, ev(subagent_type="implementer", model="sonnet"))[0], False)
     check("app + fork -> deny", decide(app, ev(subagent_type="fork"))[0], False)
     check("app + Explore -> allow", decide(app, ev(subagent_type="Explore"))[0], True)
+    check("app + migration-reviewer -> allow", decide(app, ev(subagent_type="migration-reviewer"))[0], True)
+    check("app + security-reviewer (has Bash) -> deny", decide(app, ev(subagent_type="security-reviewer"))[0], False)
     check("app + pr-review-readonly-xhigh -> allow", decide(app, ev(subagent_type="pr-review-readonly-xhigh"))[0], True)
     check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)

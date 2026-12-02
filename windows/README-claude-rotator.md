@@ -485,7 +485,7 @@ A PreToolUse hook on the `Agent` tool that enforces the owner's rule 3e: agentic
 terminal session, not the desktop app. In a desktop-app session (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`,
 the same value its transcript records as `entrypoint`) it denies every subagent dispatch except the
 read-only types (`Explore`, `plan-reviewer`, `plan-reviewer-xhigh`, `pr-review-loop`,
-`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and any dispatch with `model: haiku`.
+`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`, `migration-reviewer`) and any dispatch with `model: haiku`.
 The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead.
 Terminal sessions (`cli`) and merge-pr review windows (`MERGE_PR_SESSION=1`) are never touched, and
 it does not even read its input there.
