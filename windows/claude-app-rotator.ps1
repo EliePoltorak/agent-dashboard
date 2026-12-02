@@ -312,14 +312,20 @@ function Invoke-SwitchRelaunch([string]$label) {
 function Copy-Dir($src,$dst){ robocopy $src $dst /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
 function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
 
+function Test-SeatName([string]$l) {
+  # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
+  # no wildcard (the copy steps read seat paths as PowerShell wildcards). Checked before --capture writes and before a switch.
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]]')
+}
 function Test-SwitchTarget([string]$label) {
   # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
+  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
-  # a seat is a folder whose name does not start with a dot: never .active (a file) or .swap-backups, which would pass a bare Test-Path
-  if ($label -match '^\.' -or -not (Test-Path -LiteralPath $src -PathType Container)) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
+  # only an existing folder directly under the seat root, matched exactly (Resolve-Label returns the input unchanged when nothing matches)
+  if (-not @(Get-ChildItem -LiteralPath $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ceq $label }).Count) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
   # Integrity gate: never apply a seat whose snapshot holds a different account than the
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
@@ -473,6 +479,7 @@ switch ($mode) {
 
   'capture' {
     if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
+    if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; exit 1 }
     Assert-Closed
     # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
     # that seat under a new name — then "switching" to the new label silently lands on the

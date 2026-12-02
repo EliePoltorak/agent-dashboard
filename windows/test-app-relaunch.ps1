@@ -224,8 +224,11 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
                      @('Invoke-SwitchRelaunch', 'P', 1, "REFUSED: seat 'P' snapshot holds account uuid u-other"),
                      @('Invoke-Switch', 'NoSuchSeat', 1, "No captured profile 'NoSuchSeat'"),
                      @('Invoke-Switch', 'P', 1, "REFUSED: seat 'P' snapshot holds account uuid u-other"),
-                     @('Invoke-SwitchRelaunch', '.active', 1, "No captured profile '.active'"),
-                     @('Invoke-SwitchRelaunch', '.swap-backups', 1, "No captured profile '.swap-backups'"),
+                     @('Invoke-SwitchRelaunch', '.active', 1, "'.active' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', '.swap-backups', 1, "'.swap-backups' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'B\Network', 1, "'B\Network' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'Work[1]', 1, "'Work[1]' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'Work1', 1, "No captured profile 'Work1'"),
                      @('Invoke-Switch', 'B', 9, 'PASSEDGATE'))) {
       $env:RELAUNCH_TEST_CMD = $g[0]; $env:RELAUNCH_TEST_SEAT = $g[1]
       $out = & pwsh -NoProfile -Command $gate 2>&1 | Out-String
@@ -233,6 +236,9 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
       Check "seat gate: $($g[0]) $($g[1]) exits $($g[2]) ($($g[3]))$(if ($g[2] -eq 1) { ', the app never asked to quit and nothing switched' })" ($LASTEXITCODE -eq $g[2] -and $out.Contains($g[3]) -and $clean) "rc=$LASTEXITCODE out=$out"
     }
   } finally { Remove-Item env:RELAUNCH_TEST_SCRIPT, env:RELAUNCH_TEST_CMD, env:RELAUNCH_TEST_SEAT -ErrorAction SilentlyContinue }
+  # --capture refuses a name that is not a seat name before writing anything (a capture into .swap-backups could never be switched to)
+  $out = & pwsh -NoProfile -File $script_ --capture .swap-backups 2>&1 | Out-String
+  Check '--capture .swap-backups: refused, nothing written' ($LASTEXITCODE -eq 1 -and $out -match "'\.swap-backups' is not a seat name" -and -not (Test-Path (Join-Path $root '.claude-app-seats\.swap-backups\config.json'))) "rc=$LASTEXITCODE out=$out"
 
   # an app that closes: returns $true
   $script:closed = @()
