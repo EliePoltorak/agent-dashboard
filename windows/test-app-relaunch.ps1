@@ -41,6 +41,8 @@ try {
   function Stop-Process { $script:killed += 1 }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
   function Start-Process { param($FilePath, $ArgumentList) $script:started += , @($FilePath, @($ArgumentList)) }
+  $realInside = ${function:Test-InsideApp}
+  function Test-InsideApp { $false }
   $script:CloseWaitSec = 1
 
   # an app that ignores the close request: abort, never force-kill
@@ -66,11 +68,34 @@ try {
   $script:CloseWaitSec = 1
   function Get-AppProcs { New-FakeProc 104 }
   Check 'no app window, still running: aborts after the wait, saying no window was asked' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^had no window to ask' -and ($script:CloseLeft -join ',') -eq '104') "why=$script:CloseWhy left=$($script:CloseLeft -join ',')"
-  # a helper that failed and returned nothing is a refusal, never a wait
+  # a helper that failed and returned nothing aborts at once, never waits, and says the app was not asked
   function Send-AppEndSession([int[]]$Ids) { }
   $script:CloseWaitSec = 30; $t0 = Get-Date
-  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^was not asked: the quit helper failed')
+  Check 'helper returned nothing: aborts at once' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match '^was not asked to quit: the quit helper failed' -and $script:CloseSteps -notmatch 'wait a minute')
   $script:CloseWaitSec = 1
+  # run from a session inside the app: abort before anything is sent, with its own advice
+  function Test-InsideApp { $true }
+  $script:closed = @()
+  Check 'inside the app: aborts before asking it to quit' ((Close-AppGracefully) -eq $false -and $script:closed.Count -eq 0 -and $script:CloseSteps -match 'outside the Claude app')
+  function Test-InsideApp { $false }
+  # the real parent walk, over a faked process table: this process <- 500 <- 900
+  $tn = Get-Date
+  function Get-CimInstance { @([pscustomobject]@{ ProcessId = $PID; ParentProcessId = 500; CreationDate = $tn }, [pscustomobject]@{ ProcessId = 500; ParentProcessId = 900; CreationDate = $tn.AddMinutes(-1) }, [pscustomobject]@{ ProcessId = 900; ParentProcessId = 4; CreationDate = $script:t900 }) }
+  $script:t900 = $tn.AddMinutes(-2)
+  Check 'Test-InsideApp: an app process up the parent chain' (& $realInside 900)
+  Check 'Test-InsideApp: no app process up the chain' (-not (& $realInside 77))
+  $script:t900 = $tn.AddMinutes(1)
+  Check 'Test-InsideApp: a parent started after its child is a reused PID, not an ancestor' (-not (& $realInside 900))
+  Remove-Item function:Get-CimInstance
+  # every abort reason, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
+  foreach ($r in @(@('refused to quit, or did not answer', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
+                   @('still ran 150 s after it was asked to quit', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
+                   @('had no window to ask and still ran 150 s', 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'),
+                   @('was not asked to quit: the quit helper failed (see the log)', 'Quit it from its system tray icon, then run this again.'),
+                   @('is running this command, and its quit would end it', 'Run this again from a terminal outside the Claude app.'))) {
+    $line = "ABORTED: the Claude app $($r[0]). Nothing switched or force-closed. $($r[1])"
+    Check "abort line fits in 200 characters: $($r[0])" ($line.Length -le 200) "$($line.Length)"
+  }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
   Check 'Test-AppProc: MSIX app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__abc\app\Claude.exe' }))

@@ -23,7 +23,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   claude-app-rotator.ps1 --switch <label>    # back up current login, load profile <label>
   claude-app-rotator.ps1 --switch <label> --relaunch
                                              # close the running app first (gracefully; aborts if it
-                                             # is still running 150 s after it was asked to quit;
+                                             # is still running 150 s after it was asked to quit, or at once if a window
+                                             # refuses or does not answer, or if this runs inside the app;
                                              # each app window first gets up to 5 s to answer, 5 s more to take the quit), switch, reopen the app;
                                              # exit 3 if the switch stood but the app could not be reopened
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
@@ -181,18 +182,39 @@ public static class RotatorEndSession {
   $Ids = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ } | ForEach-Object Id })
   [RotatorEndSession]::Send($Ids)
 }
+function Test-InsideApp([int[]]$AppIds) {
+  # $true when this script runs under one of those app processes (a CLI session bridged through the app): the app's quit would end
+  # this run too, before it could switch or reopen anything. A parent started after its child is a reused PID, and ends the walk.
+  try {
+    $all = @{}; Get-CimInstance Win32_Process -ErrorAction Stop | ForEach-Object { $all[[int]$_.ProcessId] = $_ }
+    $id = $PID; $seen = @{}
+    while ($all.ContainsKey($id) -and -not $seen.ContainsKey($id)) {
+      $seen[$id] = 1; $me = $all[$id]; $up = [int]$me.ParentProcessId
+      if (-not $all.ContainsKey($up) -or $all[$up].CreationDate -gt $me.CreationDate) { break }
+      if ($AppIds -contains $up) { return $true }
+      $id = $up
+    }
+  } catch {}
+  $false
+}
 function Close-AppGracefully {
   # --relaunch: ask the app to quit (Send-AppEndSession), then wait. Never force-kills: a kill mid-write can tear
   # the login storage this script is about to move aside. Returns $true once no app process is left.
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
+  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
+  if (Test-InsideApp @($p.Id)) {
+    $script:CloseWhy = 'is running this command, and its quit would end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
+  }
   Write-Host "Closing the Claude app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
-  $script:CloseWhy = ''; $script:CloseLeft = @()
   # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. Anything other than
   # 1 or -1 (0, or nothing at all because the helper failed) cancels at once.
-  $sent = Send-AppEndSession @($p.Id)
+  $sent = try { Send-AppEndSession @($p.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
   if ($sent -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
-  if ($sent -ne 1 -and $sent -ne -1) { $script:CloseWhy = 'was not asked: the quit helper failed'; return $false }
+  if ($sent -ne 1 -and $sent -ne -1) {
+    # the cause is on the lines above; the dashboard shows only this last line, so say it is not a refusal and the app was never asked
+    $script:CloseWhy = 'was not asked to quit: the quit helper failed (see the log)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'; return $false
+  }
   $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
@@ -239,7 +261,7 @@ function Invoke-SwitchRelaunch([string]$label) {
   if (-not (Close-AppGracefully)) {
     # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
     $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
-    Write-Host "ABORTED: the Claude app $($script:CloseWhy). Nothing switched or force-closed. If still closing, wait a minute; else quit it from its system tray icon, then run this again.$pids" -ForegroundColor Red
+    Write-Host "ABORTED: the Claude app $($script:CloseWhy). Nothing switched or force-closed. $($script:CloseSteps)$pids" -ForegroundColor Red
     exit 1
   }
   $script:SwitchDone = $false
