@@ -63,6 +63,15 @@ try {
   function Send-AppEndSession([int[]]$Ids) { 0 }
   $script:CloseWaitSec = 30; $t0 = Get-Date
   Check 'refusing app: Close-AppGracefully returns $false without waiting' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10); Keep-AbortLine
+  # a refusal whose cancel Windows would not take for one window: abort at once, saying so
+  function Send-AppEndSession([int[]]$Ids) { 3 }
+  $t0 = Get-Date
+  Check 'cancel not delivered: aborts at once, saying a window was not told' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 10 -and $script:CloseWhy -match 'one window missed the cancel') "why=$script:CloseWhy"; Keep-AbortLine
+  # consent that Windows would not take for one window: wait as at 1 (the others end the app), and the stop line says so
+  function Send-AppEndSession([int[]]$Ids) { 2 }
+  $script:CloseWaitSec = 1
+  Check 'quit not delivered to one window: waits, then says so' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'one window missed the quit') "why=$script:CloseWhy"; Keep-AbortLine
+  $script:CloseWaitSec = 30
   # no app window to ask (a crash reporter still exiting, or the app quit meanwhile) is not a refusal: it waits, and goes on once nothing is left
   function Send-AppEndSession([int[]]$Ids) { -1 }
   $script:CloseWaitSec = 30; $script:looks = 0
@@ -103,7 +112,7 @@ try {
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  Check 'abort lines: one kept per abort case' ($script:abortLines.Count -eq 6) "kept=$($script:abortLines.Count)"
+  Check 'abort lines: one kept per abort case' ($script:abortLines.Count -eq 8) "kept=$($script:abortLines.Count)"
   foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))
@@ -254,6 +263,11 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
   Check "seat root $bn`: --capture refuses before writing" ($capRc -eq 1 -and $capOut -match 'cannot copy to or from' -and -not (Test-Path -LiteralPath (Join-Path $bracket '.claude-app-seats\B\config.json'))) "rc=$capRc out=$capOut"
   Check "seat root $bn`: refused before the app is asked to quit" ($relRc -eq 1 -and $out -match 'cannot copy to or from' -and $out -cnotmatch 'ASKED|LAUNCHED|PASSEDGATE') "rc=$relRc out=$out"
   }
+  # a redirected APPDATA holding a [ under a clean profile: the live app folder is copied the same way, so it is refused too
+  $env:RELAUNCH_TEST_SCRIPT = $script_; $env:RELAUNCH_TEST_CMD = 'Invoke-SwitchRelaunch'; $env:RELAUNCH_TEST_SEAT = 'B'
+  try { $out = & pwsh -NoProfile -Command (("`$env:APPDATA = '{0}'; " -f ((Join-Path $root 'Roam[1]') -replace "'", "''")) + $gate) 2>&1 | Out-String; $relRc = $LASTEXITCODE }
+  finally { Remove-Item env:RELAUNCH_TEST_SCRIPT, env:RELAUNCH_TEST_CMD, env:RELAUNCH_TEST_SEAT -ErrorAction SilentlyContinue }
+  Check 'APPDATA with [ ] in its path: refused before the app is asked to quit' ($relRc -eq 1 -and $out -match 'Roam\[1\]' -and $out -match 'cannot copy to or from' -and $out -cnotmatch 'ASKED|LAUNCHED|PASSEDGATE') "rc=$relRc out=$out"
   # --capture refuses a name that is not a seat name before writing anything (a capture into .swap-backups could never be switched to)
   $out = & pwsh -NoProfile -File $script_ --capture .swap-backups 2>&1 | Out-String
   Check '--capture .swap-backups: refused, nothing written' ($LASTEXITCODE -eq 1 -and $out -match "'\.swap-backups' is not a seat name" -and -not (Test-Path (Join-Path $root '.claude-app-seats\.swap-backups\config.json'))) "rc=$LASTEXITCODE out=$out"

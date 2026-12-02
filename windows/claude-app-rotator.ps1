@@ -152,6 +152,7 @@ function Send-AppEndSession([int[]]$Ids) {
   # last ~30 s (measured 2026-11-27; it never calls cookies.flushStore on quit), so a login refreshed just before can reach the stash as the older copy.
   # -> 1: every window agreed. 0: a window refused or did not answer; like Windows, the query stops there and the quit is cancelled.
   # -> -1: no app window to ask (a crash reporter still exiting, or the app already gone); nothing was sent.
+  # -> 2: every window agreed, but Windows would not take the quit for one of them. 3: a refusal, and Windows would not take the cancel for one.
   if (-not ('RotatorEndSession' -as [type])) {
     Add-Type @'
 using System; using System.Collections.Generic; using System.Runtime.InteropServices;
@@ -188,8 +189,14 @@ public static class RotatorEndSession {
     // message (as the Restart Manager sends it) that is not waited for and cannot time out, so a window busy after agreeing still gets it;
     // whether the app then exits is what the caller's process wait checks.
     // Each handle is re-checked against the process it was listed under, so a handle Windows reused for another window gets nothing.
-    for (int i = 0; i < asked; i++) { if (!Mine(hs[i], owner[i])) continue; if (ok) SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1); else PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1); }
-    return ok ? 1 : 0;
+    // A message Windows will not take (a full message queue) for a window that is still the app's is counted, not ignored.
+    int lost = 0;
+    for (int i = 0; i < asked; i++) {
+      if (!Mine(hs[i], owner[i])) continue;
+      bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
+      if (!took && Mine(hs[i], owner[i])) lost++;
+    }
+    return lost == 0 ? (ok ? 1 : 0) : (ok ? 2 : 3);
   }
   static bool Mine(IntPtr h, uint pid) { uint now; return IsWindow(h) && GetWindowThreadProcessId(h, out now) != 0 && now == pid; }
 }
@@ -250,7 +257,11 @@ function Close-AppGracefully {
   # 1 or -1 (0, or nothing at all because the helper failed) cancels at once.
   $sent = try { Send-AppEndSession @($p.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
   if ($sent -eq 0) { $script:CloseWhy = 'refused to quit, or did not answer'; return $false }
-  if ($sent -ne 1 -and $sent -ne -1) {
+  if ($sent -eq 3) {
+    $script:CloseWhy = 'refused to quit; one window missed the cancel'; $script:CloseSteps = 'If it acts oddly, quit it from its tray icon; then run this again.'; return $false
+  }
+  # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
+  if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) {
     # the cause is on the lines above, which the dashboard drops (it keeps only this last line): say the app was never asked, and where the cause is
     $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'; return $false
   }
@@ -258,7 +269,9 @@ function Close-AppGracefully {
   while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(Get-AppProcs)
   if ($left.Count) {
-    $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" } else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
+    $script:CloseWhy = if ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
+                       elseif ($sent -eq 2) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
+                       else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
     $script:CloseLeft = @($left.Id); return $false
   }
   $true
@@ -332,8 +345,10 @@ function Test-SeatName([string]$l) {
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
   # C:\Users\Sam[1]), or a backtick (read as an escape), would make them skip files and still report success, so both refuse plainly
-  if ($SeatRoot -notmatch '[\[\]*?`]') { return $true }
-  Write-Host "The seat folder $SeatRoot contains [ ] * ? or a backtick, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
+  # the live app folder ($AppDir, under APPDATA, which can be redirected) is copied the same way, so it is checked too
+  $bad = @($SeatRoot, $AppDir) | Where-Object { $_ -match '[\[\]*?`]' } | Select-Object -First 1
+  if (-not $bad) { return $true }
+  Write-Host "The folder $bad contains [ ] * ? or a backtick, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
   $false
 }
 function Test-SwitchTarget([string]$label) {
