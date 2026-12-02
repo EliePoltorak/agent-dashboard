@@ -192,10 +192,13 @@ public static class RotatorEndSession {
 '@
   }
   # Get-AppProcs can take minutes on a loaded machine: drop any PID that has since become something other than the app.
-  # Each kept process's handle stays open until the messages are out, so Windows cannot give its PID to another program meanwhile.
-  $keep = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ } })
-  foreach ($k in $keep) { try { $null = $k.get_Handle() } catch { } }
-  try { [RotatorEndSession]::Send([int[]]@($keep | ForEach-Object Id)) } finally { $keep | ForEach-Object { $_.Dispose() } }
+  # Each process's handle is opened before its exe is checked and stays open until the messages are out, so Windows cannot give its
+  # PID to another program meanwhile. A process whose handle cannot be opened is not asked; the caller's wait then ends the run unswitched.
+  $all = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue })
+  try {
+    $keep = @($all | Where-Object { try { $null = $_.get_Handle(); Test-AppProc $_ } catch { $false } })
+    [RotatorEndSession]::Send([int[]]@($keep | ForEach-Object Id))
+  } finally { $all | ForEach-Object { $_.Dispose() } }
 }
 function Test-InsideApp([int[]]$AppIds) {
   # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:
@@ -323,9 +326,9 @@ function Test-SeatName([string]$l) {
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
-  # C:\Users\Sam[1]) would make them skip files and still report success, so both refuse plainly (main's switch refused it as 'No captured profile')
-  if ($SeatRoot -notmatch '[\[\]*?]') { return $true }
-  Write-Host "The seat folder $SeatRoot contains [ ] * or ?, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
+  # C:\Users\Sam[1]), or a backtick (read as an escape), would make them skip files and still report success, so both refuse plainly
+  if ($SeatRoot -notmatch '[\[\]*?`]') { return $true }
+  Write-Host "The seat folder $SeatRoot contains [ ] * ? or a backtick, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
   $false
 }
 function Test-SwitchTarget([string]$label) {
