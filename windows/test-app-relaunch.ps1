@@ -231,6 +231,7 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
                      @('Invoke-SwitchRelaunch', 'Work1', 1, "No captured profile 'Work1'"),
                      @('Invoke-SwitchRelaunch', 'B.', 1, "'B.' is not a seat name"),
                      @('Invoke-SwitchRelaunch', 'B ', 1, "'B ' is not a seat name"),
+                     @('Invoke-SwitchRelaunch', 'W``x', 1, '''W``x'' is not a seat name'),
                      @('Invoke-Switch', 'B', 9, 'PASSEDGATE'),
                      @('Invoke-Switch', 'b', 9, 'PASSEDGATE'))) {     # a seat name in another case still finds its folder
       $env:RELAUNCH_TEST_CMD = $g[0]; $env:RELAUNCH_TEST_SEAT = $g[1]
@@ -244,12 +245,12 @@ function Assert-Closed { Write-Host 'PASSEDGATE'; exit 9 }
   New-Item -ItemType Directory -Path (Join-Path $bracket '.claude-app-seats\B') -Force | Out-Null
   $env:RELAUNCH_TEST_SCRIPT = $script_; $env:RELAUNCH_TEST_CMD = 'Invoke-SwitchRelaunch'; $env:RELAUNCH_TEST_SEAT = 'B'
   $cmd = ("`$env:USERPROFILE = '{0}'; " -f ($bracket -replace "'", "''")) + $gate
-  try { $out = & pwsh -NoProfile -Command $cmd 2>&1 | Out-String }
+  try { $out = & pwsh -NoProfile -Command $cmd 2>&1 | Out-String; $relRc = $LASTEXITCODE }
   finally { Remove-Item env:RELAUNCH_TEST_SCRIPT, env:RELAUNCH_TEST_CMD, env:RELAUNCH_TEST_SEAT -ErrorAction SilentlyContinue }
   $capOut = & pwsh -NoProfile -Command (("`$env:USERPROFILE = '{0}'; " -f ($bracket -replace "'", "''")) + ("& '{0}' --capture B" -f ($script_ -replace "'", "''"))) 2>&1 | Out-String
   $capRc = $LASTEXITCODE
   Check 'seat root with [ ] in its path: --capture refuses before writing' ($capRc -eq 1 -and $capOut -match 'cannot copy to or from' -and -not (Test-Path -LiteralPath (Join-Path $bracket '.claude-app-seats\B\config.json'))) "rc=$capRc out=$capOut"
-  Check 'seat root with [ ] in its path: refused before the app is asked to quit' ($LASTEXITCODE -eq 1 -and $out -match 'cannot copy to or from' -and $out -cnotmatch 'ASKED|LAUNCHED|PASSEDGATE') "rc=$LASTEXITCODE out=$out"
+  Check 'seat root with [ ] in its path: refused before the app is asked to quit' ($relRc -eq 1 -and $out -match 'cannot copy to or from' -and $out -cnotmatch 'ASKED|LAUNCHED|PASSEDGATE') "rc=$relRc out=$out"
   # --capture refuses a name that is not a seat name before writing anything (a capture into .swap-backups could never be switched to)
   $out = & pwsh -NoProfile -File $script_ --capture .swap-backups 2>&1 | Out-String
   Check '--capture .swap-backups: refused, nothing written' ($LASTEXITCODE -eq 1 -and $out -match "'\.swap-backups' is not a seat name" -and -not (Test-Path (Join-Path $root '.claude-app-seats\.swap-backups\config.json'))) "rc=$LASTEXITCODE out=$out"

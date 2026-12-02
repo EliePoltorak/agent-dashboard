@@ -192,8 +192,10 @@ public static class RotatorEndSession {
 '@
   }
   # Get-AppProcs can take minutes on a loaded machine: drop any PID that has since become something other than the app.
-  $Ids = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ } | ForEach-Object Id })
-  [RotatorEndSession]::Send($Ids)
+  # Each kept process's handle stays open until the messages are out, so Windows cannot give its PID to another program meanwhile.
+  $keep = @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ } })
+  foreach ($k in $keep) { try { $null = $k.get_Handle() } catch { } }
+  try { [RotatorEndSession]::Send([int[]]@($keep | ForEach-Object Id)) } finally { $keep | ForEach-Object { $_.Dispose() } }
 }
 function Test-InsideApp([int[]]$AppIds) {
   # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:
@@ -316,8 +318,8 @@ function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH
 function Test-SeatName([string]$l) {
   # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
   # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
-  # Checked before --capture writes, before a switch, and for --rotate's candidates.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]]' -and $l -notmatch '[. ]$')
+  # No backtick either: PowerShell reads `` in a path as an escape. Checked before --capture writes, before a switch, and for --rotate's candidates.
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$')
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
