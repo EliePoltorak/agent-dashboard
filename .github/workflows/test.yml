@@ -6,10 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer run on the same ref supersedes an older one.
+# A newer PR run supersedes an older one; runs on main are never cancelled, so each merge keeps its own result.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -26,11 +26,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
-      # Both tests are self-contained: a fake upstream on 127.0.0.1 and a temp-dir seat store, no secrets,
-      # no live accounts, no outside network. Nothing is left out. One block inside the PowerShell test
-      # (the "real launcher" checks) needs the owner's ~/.claude merge-pr launcher; it skips itself when
-      # that file is absent, as it is on a runner, so it is not faked here.
-      - name: Proxy end-to-end test (python)
-        run: python -I windows/claude-rotate-proxy-test.py
-      - name: Rotate projection test (pwsh)
-        run: pwsh -NoProfile -File windows/test-rotate-projection.ps1
+      # Every test under windows/ is found by filename, so a new test file is run without editing this list:
+      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node). They are self-contained: fakes,
+      # temp dirs, no secrets, no live accounts, no outside network. A block that needs the owner's ~/.claude
+      # skips itself when that file is absent, as it is on a runner.
+      - name: Run every test under windows/
+        run: |
+          $fail = @()
+          $tests = Get-ChildItem windows -File | Where-Object { $_.Name -match '^test-.*\.(ps1|py)$|-test\.py$|\.test\.js$' } | Sort-Object Name
+          if (-not $tests) { throw 'no tests found under windows/' }
+          foreach ($t in $tests) {
+            Write-Host "::group::$($t.Name)"
+            switch -Regex ($t.Name) {
+              '\.ps1$' { pwsh -NoProfile -File $t.FullName }
+              '\.py$'  { python -I $t.FullName }
+              '\.js$'  { node $t.FullName }
+            }
+            if ($LASTEXITCODE -ne 0) { $fail += $t.Name }
+            Write-Host '::endgroup::'
+          }
+          python -I windows/claude-rotate-proxy.py --self-test
+          if ($LASTEXITCODE -ne 0) { $fail += 'claude-rotate-proxy.py --self-test' }
+          if ($fail) { throw "failed: $($fail -join ', ')" }
