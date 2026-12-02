@@ -214,10 +214,12 @@ public static class RotatorEndSession {
       if (!Mine(hs[i], owner[i])) continue;   // closed meanwhile (its handle may even belong to another window now): nothing to ask
       q.Add(i); var h = hs[i];
       // 0x22 = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: a window whose thread ends mid-query fails the send (then not a refusal, as it is no longer ours)
-      if (SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) == IntPtr.Zero ? Mine(h, owner[i]) : r == IntPtr.Zero) {
-        // a window opened during its quit by a process that already took one is not a refusal: skip it, so the windows after it are still asked
+      bool answered = SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) != IntPtr.Zero;
+      if (answered ? r == IntPtr.Zero : Mine(h, owner[i])) {
+        // a window opened during its quit by a process that already took one, and that did not answer, is not a refusal: skip it, so the
+        // windows after it are still asked. An answered no is a refusal from any window.
         // its query is withdrawn but may still be running: the cancel is posted behind it, so a late yes is not left standing
-        if (Quitting(owner[i])) {
+        if (!answered && Quitting(owner[i])) {
           q.RemoveAt(q.Count - 1);
           if (Mine(h, owner[i]) && !PostMessage(h, 0x16, IntPtr.Zero, (IntPtr)1) && Mine(h, owner[i])) cancelMiss.Add((int)owner[i]);   // reported as a miss
           continue;
@@ -243,7 +245,8 @@ public static class RotatorEndSession {
     }
     Asked = new List<int>(who).ToArray(); Missed = new List<int>(miss).ToArray();
     if (ok && who.Count == 0) return lost > 0 ? 4 : -1;   // 4: every window agreed, and Windows would not deliver the quit to any
-    return lost == 0 ? (ok ? 1 : 0) : (ok ? 2 : 3);
+    bool short_ = lost > 0 || (!ok && cancelMiss.Count > 0);   // after a refusal, a skipped window that missed its cancel counts too
+    return !short_ ? (ok ? 1 : 0) : (ok ? 2 : 3);
   }
   static bool Mine(IntPtr h, uint pid) { uint now; return IsWindow(h) && GetWindowThreadProcessId(h, out now) != 0 && now == pid; }
 }
@@ -295,7 +298,8 @@ function Test-AppHelpers([int[]]$Ids) {
       if (-not $w) { continue }     # exited since it was listed: gone, not a stuck instance (the caller looks again)
       # whole arguments, as Windows splits them (quoted runs kept together), so a --type= inside a quoted path is not the switch
       $argv = Split-CommandLine "$($w.CommandLine)"
-      if (-not @($argv | Where-Object { $_ -like '--type=*' }).Count) { return $false }
+      $sw = @(foreach ($x in $argv) { if ($x -eq '--') { break }; $x })     # switches only: nothing after the -- terminator
+      if (-not @($sw | Where-Object { $_ -like '--type=?*' }).Count) { return $false }     # and a process type that is not empty
       $seen++
     }
     $seen -gt 0     # every one exited meanwhile: nothing confirmed, so no reopen (the caller finds nothing left)
@@ -465,6 +469,8 @@ function Close-AppGracefully {
                        elseif ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
                        elseif ($sent -eq 2 -and ($missUnknown -or @($leftKeys | Where-Object { $missedKeys -contains $_ }).Count)) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
+    # the checks above can take seconds: a run whose last process exited meanwhile is closed after all, and the switch goes on
+    if (-not @(Get-AppProcs).Count) { $script:CloseAppGone = $false; return $true }
     $script:CloseLeft = @($left.Id); return $false
   }
   $true

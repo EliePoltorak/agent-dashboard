@@ -109,7 +109,8 @@ try {
   # the app already said yes and a later look fails: its quit goes on, the wait is not cut short
   $script:asks = 0; $script:looks = 0; $script:askedIds = @(112)
   function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { throw 'EnumWindows failed' } else { 1 } }
-  function Get-AppProcs { $script:looks++; if ($script:looks -le 30) { (New-FakeProc 112), (New-FakeProc 113) } }     # gone after ~10 s, past the first 5 s look
+  $script:t0 = Get-Date
+  function Get-AppProcs { if (((Get-Date) - $script:t0).TotalSeconds -lt 8) { (New-FakeProc 112), (New-FakeProc 113) } }     # gone after 8 s, past the first 5 s look
   Check 'a failed look after a yes: keeps waiting, and goes on once the app quits' ((Close-AppGracefully) -eq $true -and $script:asks -ge 2) "asks=$script:asks why=$script:CloseWhy"
   # an instance that said yes quits, and one asked later refuses: stop, and the caller reopens the app on its old login
   $script:sends = 0; $script:quitAt = $null
@@ -203,6 +204,14 @@ try {
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
   Check 'a process with one window told and one missed: the miss is kept' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'one window missed the quit') "why=$script:CloseWhy"
   Set-Item function:Get-MissedAppIds $realMissed; $script:CloseAskSec = 60
+  # the last process exits during the final checks: the close goes on
+  $script:askedIds = @(140); $script:looks = 0; $script:endAt = $null     # 140 takes the quit and exits; 142 appears late and exits during its check
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { $script:endAt = $true; 1 }     # the final checks run: the process exits then
+  function Get-AppProcs { $script:looks++; if ($script:endAt) { return }; if ($script:looks -le 2) { New-FakeProc 140 } else { New-FakeProc 142 } }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'the last process exits during the final checks: the close goes on' ((Close-AppGracefully) -eq $true) "why=$script:CloseWhy"
+  Set-Item function:Get-AppWindowCount $realCount; $script:CloseAskSec = 60
   # a PID Windows reuses for a new instance during the wait is a new process: it is asked
   $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }
@@ -220,10 +229,12 @@ try {
   $script:cl = 'throw'; $err = Test-AppHelpers @(1)
   $script:cl = '"C:\A\claude.exe" --user-data-dir="C:\P\Work --type=qa"'; $quoted = Test-AppHelpers @(1)     # a --type= inside a quoted path
   $script:cl = '"C:\A\claude.exe" "note\" --type=example"'; $escq = Test-AppHelpers @(1)     # inside a quoted argument after an escaped quote
+  $script:cl = '"C:\A\claude.exe" --type='; $emptyT = Test-AppHelpers @(1)     # an empty process type
+  $script:cl = '"C:\A\claude.exe" -- --type=renderer'; $afterDD = Test-AppHelpers @(1)     # after the -- terminator: an argument, not a switch
   $script:cl = 'gone'; $gone = Test-AppHelpers @(1)     # exited since it was listed: nothing confirmed
   Remove-Item function:Get-CimInstance     # only this stand-in: the cmdlet is back
   Check 'Test-AppHelpers: a process that exited meanwhile is not confirmed as a helper' (-not $gone)
-  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not $quoted -and -not $escq -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err quoted=$quoted escq=$escq"
+  Check 'Test-AppHelpers: the crash reporter is a helper; a main process, an embedded switch, an error or no PID is not' ($isHelper -and -not $main -and -not $url -and -not $err -and -not $quoted -and -not $escq -and -not $emptyT -and -not $afterDD -and -not (Test-AppHelpers @())) "helper=$isHelper main=$main url=$url err=$err quoted=$quoted escq=$escq empty=$emptyT afterDD=$afterDD"
   # command lines split as Windows splits them
   $sp = { param($l) (Split-CommandLine $l) -join '|' }
   Check 'Split-CommandLine: quotes, escaped quotes and backslashes as Windows reads them' (
