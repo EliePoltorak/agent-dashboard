@@ -235,7 +235,7 @@ public static class RotatorEndSession {
     if (q.Count == 0) { Missed = new List<int>(cancelMiss).ToArray(); return cancelMiss.Count > 0 ? 4 : -1; }   // nothing asked (every window closed first, or skipped)
     // Asked = the processes a quit was actually delivered to: one whose queried windows all closed before the quit reached them,
     // or missed it, can be asked again (through a window it opens later); none delivered on a yes counts as nothing asked (-1)
-    var who = new HashSet<int>(); var miss = new HashSet<int>(cancelMiss); int lost = cancelMiss.Count;
+    var who = new HashSet<int>(); var miss = new HashSet<int>(cancelMiss); int lost = 0;   // a missed cancel is listed, but no quit was missed
     foreach (int i in q) {
       if (!Mine(hs[i], owner[i])) continue;
       bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
@@ -265,7 +265,7 @@ function Get-AppWindowCount([int[]]$Ids) {
 }
 function Split-CommandLine([string]$Line) {
   # the arguments as Windows (CommandLineToArgvW) splits them: spaces separate outside quotes; 2n backslashes before a quote give n and the
-  # quote toggles quoting, 2n+1 give n and a literal quote; other backslashes are literal; "" inside quotes is a literal quote
+  # quote toggles quoting, 2n+1 give n and a literal quote; other backslashes are literal; "" inside quotes is a literal quote and ends the quoting
   $out = [System.Collections.Generic.List[string]]::new(); $cur = [System.Text.StringBuilder]::new(); $inQ = $false; $any = $false; $i = 0
   while ($i -lt $Line.Length) {
     $ch = $Line[$i]
@@ -276,7 +276,7 @@ function Split-CommandLine([string]$Line) {
       $any = $true; continue
     }
     if ($ch -eq '"') {
-      if ($inQ -and $i + 1 -lt $Line.Length -and $Line[$i + 1] -eq '"') { [void]$cur.Append('"'); $i += 2; continue }
+      if ($inQ -and $i + 1 -lt $Line.Length -and $Line[$i + 1] -eq '"') { [void]$cur.Append('"'); $inQ = $false; $i += 2; continue }     # "" in quotes: a quote, and the quoted run ends
       $inQ = -not $inQ; $any = $true; $i++; continue
     }
     if (-not $inQ -and ($ch -eq ' ' -or $ch -eq "`t")) { if ($any) { $out.Add($cur.ToString()); [void]$cur.Clear(); $any = $false }; $i++; continue }
@@ -294,7 +294,7 @@ function Test-AppHelpers([int[]]$Ids) {
       $w = Get-CimInstance Win32_Process -Filter "ProcessId=$i" -OperationTimeoutSec 10 -ErrorAction Stop
       if (-not $w) { continue }     # exited since it was listed: gone, not a stuck instance (the caller looks again)
       # whole arguments, as Windows splits them (quoted runs kept together), so a --type= inside a quoted path is not the switch
-      $argv = @(Split-CommandLine "$($w.CommandLine)")
+      $argv = Split-CommandLine "$($w.CommandLine)"
       if (-not @($argv | Where-Object { $_ -like '--type=*' }).Count) { return $false }
       $seen++
     }
@@ -455,7 +455,10 @@ function Close-AppGracefully {
     # a survivor Windows would not deliver the quit to, and that no later ask reached: it was never told, so it is not still closing
     $undelivered = [bool]@($leftKeys | Where-Object { $missedKeys -contains $_ -and $asked -notcontains $_ }).Count
     # survivors none of which a quit reached, at least one started during the wait (after the looks ended): never asked, not still closing
-    $late = -not @($leftKeys | Where-Object { $asked -contains $_ }).Count -and @($leftKeys | Where-Object { $initial -notcontains $_ }).Count
+    # (a helper the app spawned during its quit is not one started again: a late survivor must own a window or not be a helper)
+    $lateIds = @($left | Where-Object { $initial -notcontains (& $key $_) } | ForEach-Object { $_.Id })
+    $late = -not @($leftKeys | Where-Object { $asked -contains $_ }).Count -and $lateIds.Count -and
+            ((Get-AppWindowCount $lateIds) -gt 0 -or -not (Test-AppHelpers $lateIds))
     if ($undelivered -or $late) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }
     $script:CloseWhy = if ($undelivered) { "agreed to quit, but Windows would not deliver it; still ran $($script:CloseWaitSec) s" }
                        elseif ($late -and $sent -ne -1) { "was started again during the wait, too late to be asked to quit" }

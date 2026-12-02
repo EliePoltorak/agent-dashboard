@@ -189,6 +189,11 @@ try {
   function Get-AppProcs { $script:looks++; if ($script:looks -le 2) { New-FakeProc 136 } else { New-FakeProc 137 } }
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
   Check 'only a late instance left: the line says it was started too late to be asked, with the tray steps' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'too late to be asked' -and $script:CloseSteps -match 'tray icon' -and -not $script:CloseAppGone) "why=$script:CloseWhy"; Keep-AbortLine
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $realHelpers = ${function:Test-AppHelpers}; function Test-AppHelpers { $true }
+  $script:looks = 0
+  Check 'only a helper spawned during the quit left: not called started again' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -notmatch 'too late' -and -not $script:CloseAppGone) "why=$script:CloseWhy"
+  Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers
   $script:CloseAskSec = 60
   # one window takes the quit and another of the same process misses it: the miss is kept, and the line says so
   $script:askedIds = @(138)
@@ -223,7 +228,7 @@ try {
   $sp = { param($l) (Split-CommandLine $l) -join '|' }
   Check 'Split-CommandLine: quotes, escaped quotes and backslashes as Windows reads them' (
     (& $sp 'a "b c" d') -eq 'a|b c|d' -and (& $sp '"note\" --type=example"') -eq 'note" --type=example' -and
-    (& $sp 'x\\"y z"') -eq 'x\y z' -and (& $sp 'C:\a\b "C:\p q\"') -eq 'C:\a\b|C:\p q"' -and (& $sp '  ') -eq '' -and (& $sp '""') -eq '') "got: $(& $sp '"note\" --type=example"') / $(& $sp 'x\\"y z"')"
+    (& $sp 'x\\"y z"') -eq 'x\y z' -and (& $sp 'C:\a\b "C:\p q\"') -eq 'C:\a\b|C:\p q"' -and (& $sp '  ') -eq '' -and (& $sp '""') -eq '' -and (& $sp '"a""b c" d') -eq 'a"b|c d') "got: $(& $sp '"note\" --type=example"') / $(& $sp 'x\\"y z"')"
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name
