@@ -67,7 +67,8 @@ function Get-AppProcs {
   # Matching only the MSIX path made this return nothing, so Assert-Closed silently
   # passed and a switch would have swapped Local Storage / Network / IndexedDB out
   # from under a RUNNING app. Keep both patterns so either install is detected.
-  Get-Process -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ }
+  # Both executables are named claude(.exe): filter by name first, so the path (slow to read on a loaded machine) is read only for those.
+  Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ }
 }
 function Get-LiveAccountEmail {
   if (Test-Path $HomeState) {
@@ -115,7 +116,7 @@ function Resolve-Label([string]$l) {
   # switches into the A dir but would record 'a' -- which the case-SENSITIVE IndexOf in
   # rotate then can't find, breaking the cycle. Resolve once at every entry point.
   if (-not $l) { return $l }
-  $hit = Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue |
+  $hit = Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue |     # hidden seat folders too
     Where-Object { $_.Name -notmatch '^\.' -and $_.Name -ieq $l } | Select-Object -First 1
   if ($hit) { $hit.Name } else { $l }
 }
@@ -318,14 +319,19 @@ function Test-SeatName([string]$l) {
   # Checked before --capture writes, before a switch, and for --rotate's candidates.
   [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]]' -and $l -notmatch '[. ]$')
 }
+function Test-SeatRoot {
+  # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
+  # C:\Users\Sam[1]) would make them skip files and still report success, so both refuse plainly (main's switch refused it as 'No captured profile')
+  if ($SeatRoot -notmatch '[\[\]*?]') { return $true }
+  Write-Host "The seat folder $SeatRoot contains [ ] * or ?, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
+  $false
+}
 function Test-SwitchTarget([string]$label) {
   # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
   if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
-  # the switch's copy steps read the seat root as a PowerShell wildcard path: a [ or ] in it (a profile folder like C:\Users\Sam[1])
-  # would make them skip the snapshot and still report success, so refuse plainly (main refused it too, as 'No captured profile')
-  if ($SeatRoot -match '[\[\]*?]') { Write-Host "The seat folder $SeatRoot contains [ ] * or ?, which this script cannot copy from. Nothing switched." -ForegroundColor Red; return $false }
+  if (-not (Test-SeatRoot)) { return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
   # only an existing folder directly under the seat root (hidden ones too), matched exactly (Resolve-Label returns the input unchanged when nothing matches)
@@ -484,6 +490,7 @@ switch ($mode) {
   'capture' {
     if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
     if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; exit 1 }
+    if (-not (Test-SeatRoot)) { exit 1 }
     Assert-Closed
     # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
     # that seat under a new name — then "switching" to the new label silently lands on the
