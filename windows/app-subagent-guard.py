@@ -4,7 +4,7 @@ The owner's rule 3e (~/.claude/CLAUDE.md): agentic work runs in a terminal sessi
 `py -3 ~/.claude/scripts/launch-session.py`; only sessions that need him run in the app. This hook
 enforces it. In an app session it denies every Agent dispatch except the read-only agent types in
 READ_ONLY and a dispatch with model haiku (not for the types in NEVER_ON_HAIKU, and not at all while an environment
-setting makes Claude Code ignore the model parameter; see haiku_ignored).
+setting may make Claude Code run a haiku dispatch on another model; see haiku_ignored).
 
 How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
@@ -39,14 +39,14 @@ into an allow. A row whose input could not be parsed carries only time, entrypoi
 Self-check: python app-subagent-guard.py --selftest
 """
 import os
-import re
 import sys
-# json and time are imported inside the functions that use them: a terminal session never pays for them. Outside the
+# json, re and time are imported inside the functions that use them: a terminal session never pays for them. Outside the
 # app the hook only drains stdin (unless it is a console) and checks (once per new value, writes) its entrypoints-seen
 # marker; neither can raise.
 
 APP_ENTRYPOINTS = frozenset({"claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"})
-# shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes);
+# shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes,
+# and so, where no agent has the exact name, does a plugin agent whose name ends ":<name>", which Claude Code falls back to);
 # upgrade by checking the resolved definition's tools if that ever happens. Deliberately absent: migration-reviewer and
 # the other hameishiv reviewers. deploy-check dispatches them while authoring, and rule 3e puts authoring in the terminal.
 READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
@@ -72,17 +72,28 @@ REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/script
           "is never skipped and never re-dispatched on haiku: hand it to a terminal session, or stop and tell the owner.")
 HAIKU_CLAUSE = ", and model haiku for work that was meant for haiku from the start"
 HAIKU_OFF_NOTE = ("In THIS session the haiku exception does not apply: an environment setting (CLAUDE_CODE_SUBAGENT_MODEL"
-                  "[_FORCE], ANTHROPIC_DEFAULT_HAIKU_MODEL or the coordinator inherit flag) may make Claude Code run a haiku dispatch on another model. ")
+                  "[_FORCE], CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL or the coordinator inherit "
+                  "flag) or auto permission mode may make Claude Code run a haiku dispatch on another model. ")
 
 
-def remedy(env=None):
-    """The way out, without the haiku clause in a session where haiku_ignored() turns the haiku exception off."""
-    return REMEDY % (", ".join(sorted(READ_ONLY)), "" if env is not None and haiku_ignored(env) else HAIKU_CLAUSE)
+def remedy(env=None, event=None):
+    """The way out, without the haiku clause in a session where haiku_ignored() turns the haiku exception off, or
+    where that cannot be worked out (env None, or reading it fails): leaving the clause out is the fail-closed side."""
+    try:
+        clause = "" if env is None or haiku_ignored(env, event) else HAIKU_CLAUSE
+    except Exception:
+        clause = ""
+    return REMEDY % (", ".join(sorted(READ_ONLY)), clause)
 
 
 def is_haiku(name):
-    """True for haiku, claude-haiku-*, claude-3-5-haiku-*: "haiku" as a whole hyphen-, underscore- or space-separated word."""
-    return re.search(r"(^|[-_ .])haiku($|[-_ .@])", str(name or "").strip().lower()) is not None
+    """True for a haiku model id: haiku, claude-haiku-4-5, claude-3-5-haiku-20241022, claude-haiku-4-5@20251001,
+    claude-3-haiku:beta, and those behind a provider prefix ending in "." or "/" (us.anthropic.claude-haiku-...,
+    anthropic/haiku). Anything else, such as sonnet-haiku, haikus or an opaque ARN, is not haiku: for the model a
+    dispatch asks for that denies it, and for an environment setting it turns the haiku exception off (fail-closed)."""
+    import re
+    s = re.sub(r"^.*[./](?=claude-|haiku)", "", str(name or "").strip().lower())
+    return re.match(r"^(claude-(\d+(-\d+)?-)?)?haiku([-@:][a-z0-9.:@-]*)?$", s) is not None
 
 
 def env_on(env, name):
@@ -91,11 +102,19 @@ def env_on(env, name):
     return str(env.get(name) or "").strip().lower() not in ("", "0", "false", "no", "off")
 
 
-def haiku_ignored(env):
-    """True when an environment setting can make Claude Code run a `model: haiku` dispatch on another model.
+def haiku_ignored(env, event=None):
+    """True when an environment setting, or the session's permission mode (from the hook input, when given), can make
+    Claude Code run a `model: haiku` dispatch on another model. Auto mode can: it runs a subagent whose calls it cannot
+    check on the parent's model. A plain
+    non-haiku CLAUDE_CODE_SUBAGENT_MODEL (without _FORCE) counts too, although Claude Code 2.1.335 lets the dispatch's
+    own model win over it: over-denial on purpose, since the Windows build is not pinned.
     Deliberately wider than Claude Code (the coordinator flag counts even outside coordinator mode): it fails closed."""
     forced = str(env.get("CLAUDE_CODE_SUBAGENT_MODEL") or "").strip().lower()
-    return bool(env_on(env, "CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")   # coordinator mode: the parent's model
+    workflow = str(env.get("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL") or "").strip().lower()   # drops the param in a workflow run
+    mode = str((event.get("permission_mode") if isinstance(event, dict) else None) or "").strip().lower()
+    return bool(mode == "auto"
+                or (workflow and workflow != "inherit" and not is_haiku(workflow))
+                or env_on(env, "CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")   # coordinator mode: the parent's model
                 or env_on(env, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")                  # the model param is dropped
                 or (forced and forced != "inherit" and not is_haiku(forced))
                 or bool(str(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "").strip()     # remaps the haiku alias itself
@@ -166,17 +185,17 @@ def decide(env, raw, now=None, marker=None):
             raise TypeError("tool_input is not an object")
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         asked_haiku = is_haiku(tool_input.get("model"))
-        haiku = asked_haiku and not haiku_ignored(env)
+        haiku = asked_haiku and not haiku_ignored(env, event)
         allowed = kind in READ_ONLY or (haiku and not never_on_haiku(kind))
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
-        readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, remedy(env))
+        readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, remedy(None))
     else:
         if allowed:
             return True, "read-only agent type, or model haiku for an agent allowed on haiku", True
         readable = True
-        haiku_was_why = asked_haiku and haiku_ignored(env) and not never_on_haiku(kind)   # the note only where it decided
+        haiku_was_why = asked_haiku and haiku_ignored(env, event) and not never_on_haiku(kind)   # the note only where it decided
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s%s" % (
-            kind, HAIKU_OFF_NOTE if haiku_was_why else "", remedy(env))
+            kind, HAIKU_OFF_NOTE if haiku_was_why else "", remedy(env, event))
     if state in ("expired", "future"):
         why = expired_note(expired_at, why, state)
     return False, why, readable
@@ -306,7 +325,7 @@ def _selftest(tmp):
     check("app + fork -> deny", decide(app, ev(subagent_type="fork"))[0], False)
     check("app + Explore -> allow", decide(app, ev(subagent_type="Explore"))[0], True)
     check("app + migration-reviewer (authoring step, terminal) -> deny", decide(app, ev(subagent_type="migration-reviewer"))[0], False)
-    check("app + security-reviewer (has Bash) -> deny", decide(app, ev(subagent_type="security-reviewer"))[0], False)
+    check("app + security-reviewer (authoring step, terminal) -> deny", decide(app, ev(subagent_type="security-reviewer"))[0], False)
     check("app + pr-review-readonly-xhigh -> allow", decide(app, ev(subagent_type="pr-review-readonly-xhigh"))[0], True)
     check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
@@ -344,8 +363,22 @@ def _selftest(tmp):
         ok, why, _ = decide(env, ev(model="haiku"))
         check("haiku with %s: denied, note, no haiku clause" % sorted(extra.items()),
               (ok, "does not apply" in why, HAIKU_CLAUSE in why), (not ignored, ignored, False))
-    for m in ("claude-3-5-haiku-20241022", "claude-haiku-4-5", "HAIKU"):
+    for m in ("claude-3-5-haiku-20241022", "claude-haiku-4-5", "HAIKU", "claude-3-haiku:beta", "anthropic/haiku",
+              "us.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5@20251001"):
         check("app + model %s -> allow" % m, decide(app, ev(model=m))[0], True)
+    def ev_mode(mode, **kw):
+        e = json.loads(ev(**kw))
+        e["permission_mode"] = mode
+        return json.dumps(e)
+    ok, why, _ = decide(app, ev_mode("auto", model="haiku"))
+    check("auto permission mode: haiku denied, note, no haiku clause", (ok, "auto permission mode" in why, HAIKU_CLAUSE in why),
+          (False, True, False))
+    check("bypassPermissions mode: haiku allowed", decide(app, ev_mode("bypassPermissions", model="haiku"))[0], True)
+    for wf, ok_ in (("opus", False), ("inherit", True), ("claude-haiku-4-5", True), ("", True)):
+        check("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=%r: haiku allowed=%s" % (wf, ok_),
+              decide(dict(app, CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=wf), ev(model="haiku"))[0], ok_)
+    for m in ("sonnet-haiku", "opus-4-haiku", "haikus", "claude-haikuish", "sonnet", "claude-sonnet-4-haiku", "my.haiku-x/y"):
+        check("app + model %s -> deny (not a haiku id)" % m, decide(app, ev(model=m))[0], False)
     forced = dict(app, CLAUDE_CODE_SUBAGENT_MODEL_FORCE="1")
     for sub, model in (("general-purpose", "opus"), ("general-purpose", None), ("implementer", "haiku")):
         ok, why, _ = decide(forced, ev(subagent_type=sub, model=model) if model else ev(subagent_type=sub))
@@ -356,6 +389,7 @@ def _selftest(tmp):
     check("internal error in a forced session: no haiku clause", HAIKU_CLAUSE in on_internal_error(ValueError("x"), env=forced)[1], False)
     check("decide uses the marker state it is given (one read for decision and log)",
           decide(app, ev(), marker=("active", None))[0], True)
+    check("decide names an expired marker it is given", "EXPIRED" in decide(app, ev(), marker=("expired", 0.0))[1], True)
     check("unreadable input in a forced session: no haiku clause", HAIKU_CLAUSE in decide(forced, "{not json")[1], False)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
@@ -492,7 +526,7 @@ def _selftest(tmp):
         os.environ.update(saved_env)
     real_decide = decide
 
-    def boom_decide(env, raw, now=None):
+    def boom_decide(env, raw, now=None, marker=None):
         raise RuntimeError("boom")
     globals()["decide"] = boom_decide
     open(OVERRIDE_FILE, "w").close()
@@ -503,6 +537,47 @@ def _selftest(tmp):
         os.remove(OVERRIDE_FILE)
     check("internal error under a live marker logs what it let through", (code, last_log()["reason"], last_log()["subagent_type"]),
           (0, "allowed by owner override; internal error", "implementer"))
+    globals()["decide"] = boom_decide
+    real_err = sys.stderr
+
+    class Err2:
+        buffer = io.BytesIO()
+
+        def flush(self):
+            pass
+    sys.stderr = Err2()
+    try:
+        boom_code = via_run(app, ev())
+    finally:
+        globals()["decide"] = real_decide
+        sys.stderr = real_err
+    check("internal error from decide itself -> deny naming it", (boom_code, "boom" in Err2.buffer.getvalue().decode()), (2, True))
+
+    reads, real_state = [], override_state
+    globals()["override_state"] = lambda now=None: reads.append(1) or real_state(now)
+    try:
+        via_run(app, ev())
+    finally:
+        globals()["override_state"] = real_state
+    check("main reads the override marker once per dispatch", len(reads), 1)
+
+    class Err:
+        buffer = io.BytesIO()
+
+        def flush(self):
+            pass
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+    real_main, real_oie, real_err = main, on_internal_error, sys.stderr
+    globals()["main"], globals()["on_internal_error"], sys.stderr = boom, boom, Err()
+    try:
+        code = via_run(dict(app, CLAUDE_CODE_SUBAGENT_MODEL_FORCE="1"), ev(model="haiku"))
+        out = Err.buffer.getvalue().decode("utf-8")
+    finally:
+        globals()["main"], globals()["on_internal_error"], sys.stderr = real_main, real_oie, real_err
+    check("run last resort in a forced session: deny without the haiku clause", (code, HAIKU_CLAUSE in out, "boom" in out),
+          (2, False, True))
     note_entrypoint({"CLAUDE_CODE_ENTRYPOINT": "Claude-Desktop"})
     note_entrypoint(review)
     seen = []
@@ -532,7 +607,8 @@ def run(env=None, stdin=None):
         try:
             allowed, why = on_internal_error(exc, env=os.environ if env is None else env)
         except Exception:
-            allowed, why = False, "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, remedy())
+            allowed, why = False, "internal error (%s: %s); the dispatch is refused. %s" % (
+                type(exc).__name__, exc, remedy(os.environ if env is None else env))
         if allowed:
             try:
                 log_deny(parse_event(_LAST_RAW or ""), os.environ if env is None else env,
