@@ -143,6 +143,19 @@ Invoke-SwitchRelaunch B
   Check 'Start-ClaudeApp restores Idle afterwards' ("$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
   Check 'a failed launch returns $false and still restores Idle' ((-not (Start-ClaudeApp 6>$null)) -and "$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
+  # the app must not inherit a Claude session's markers: gone while Start-Process runs, restored after (even when it throws)
+  $env:CLAUDE_CODE_ENTRYPOINT = 'cli'; $env:MERGE_PR_SESSION = '1'; $env:CLAUDECODE = '1'; $env:AI_AGENT = 'x'; $env:KEEP_ME = 'k'
+  function Start-Process { param($FilePath, $ArgumentList)
+    $script:envAtStart = @($env:CLAUDE_CODE_ENTRYPOINT, $env:MERGE_PR_SESSION, $env:CLAUDECODE, $env:AI_AGENT, $env:KEEP_ME) }
+  $script:envAtStart = $null
+  Check 'Start-ClaudeApp: no Claude session markers while Start-Process runs' ((Start-ClaudeApp) -and
+    ($null -eq $script:envAtStart[0]) -and ($null -eq $script:envAtStart[1]) -and ($null -eq $script:envAtStart[2]) -and
+    ($null -eq $script:envAtStart[3]) -and $script:envAtStart[4] -eq 'k') "env=$($script:envAtStart -join ',')"
+  Check 'Start-ClaudeApp restores the markers afterwards' ($env:CLAUDE_CODE_ENTRYPOINT -eq 'cli' -and $env:MERGE_PR_SESSION -eq '1' -and
+    $env:CLAUDECODE -eq '1' -and $env:AI_AGENT -eq 'x')
+  function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
+  Check 'a failed launch still restores the markers' ((-not (Start-ClaudeApp 6>$null)) -and $env:CLAUDE_CODE_ENTRYPOINT -eq 'cli' -and $env:MERGE_PR_SESSION -eq '1')
+  foreach ($v in 'CLAUDE_CODE_ENTRYPOINT', 'MERGE_PR_SESSION', 'CLAUDECODE', 'AI_AGENT', 'KEEP_ME') { Remove-Item "Env:\$v" -ErrorAction SilentlyContinue }
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
 } finally {

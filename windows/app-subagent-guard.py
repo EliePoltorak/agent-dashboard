@@ -15,8 +15,8 @@ terminal session they start gets its own "cli"; a `claude` started from an app s
 app's value and is treated (fail-closed) as an app session. There is no merge-pr exemption: a review window the
 launcher starts already gets "cli", and an exemption variable would be inherited by an app the rotator relaunches
 from such a window, switching the guard off there. Anything else is allowed. The entrypoint is inherited too, so
-this also depends on the desktop app itself not being started from a session's process tree that carries a
-terminal value (the app relaunch in claude-app-rotator.ps1 passes its caller's environment on).
+this also depends on the desktop app itself not being started with a terminal value in its environment;
+Start-ClaudeApp in claude-app-rotator.ps1 removes the Claude session variables before it relaunches the app.
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
 is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,

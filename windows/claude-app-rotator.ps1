@@ -167,11 +167,22 @@ function Start-ClaudeApp {
   try {
     # The app is a user-facing program: it must not inherit this shell's class. The dashboard server runs this script at Idle (or BelowNormal), and a
     # child starts at its parent's class, so the shell goes to Normal for the launch and back after: the reverse of Get-CliVersion (claude-cli-account.ps1).
+    # Nor may it inherit a Claude session's markers: a relaunch run from a terminal session (or a review window) would
+    # otherwise hand the app CLAUDE_CODE_ENTRYPOINT=cli, MERGE_PR_SESSION and the like, and app-subagent-guard.py tells an
+    # app session apart by that entrypoint. They are removed for the launch and put back after.
     $me = Get-Process -Id $PID; $was = $me.PriorityClass
+    $stash = @{}
+    foreach ($e in @(Get-ChildItem Env: | Where-Object { $_.Name -like 'CLAUDE_CODE_*' -or $_.Name -like 'MERGE_PR_*' -or
+                                                        $_.Name -in 'CLAUDECODE', 'PR_REVIEW_CHILD', 'AI_AGENT' })) {
+      $stash[$e.Name] = $e.Value; Remove-Item -LiteralPath "Env:\$($e.Name)" -ErrorAction SilentlyContinue
+    }
     try {
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }
       if ($l.args.Count) { Start-Process -FilePath $l.file -ArgumentList $l.args } else { Start-Process -FilePath $l.file }
-    } finally { try { $me.PriorityClass = $was } catch {} }
+    } finally {
+      try { $me.PriorityClass = $was } catch {}
+      foreach ($k in $stash.Keys) { Set-Item -LiteralPath "Env:\$k" -Value $stash[$k] }
+    }
     return $true
   } catch { Write-Host "Could not reopen the Claude app: $($_.Exception.Message)" -ForegroundColor DarkYellow; return $false }
 }
