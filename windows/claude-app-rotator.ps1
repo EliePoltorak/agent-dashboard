@@ -189,8 +189,10 @@ function Test-RotateProxyUrl([string]$value) {
   # last '@') with an explicit port equal to CLAUDE_ROTATE_PROXY_PORT (default 18484), any scheme, path, query or fragment. Port 18484
   # always counts too: rotator-functions.ps1 writes that URL whatever the variable says. Read as text, not through [Uri], which fills
   # in a scheme's default port and canonicalises hosts such as 127.1 that via_proxy() does not accept.
-  $m = [regex]::Match(([string]$value).Trim(),
-         '^(?:[a-z][a-z0-9+.\-]*:)?//(?:[^/?#]*@)?(?:\[::1\]|127\.0\.0\.1|localhost):([0-9]+)(?:[/?#].*)?$', 'IgnoreCase')
+  # Tabs, CR and LF are deleted first, as urlsplit does (Python 3.9.5+). Case is spelled out in the classes, not IgnoreCase,
+  # which would also fold non-ASCII letters such as the Kelvin sign into k.
+  $m = [regex]::Match((([string]$value) -replace '[\t\r\n]', '').Trim(),
+         '^(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//(?:[^/?#]*@)?(?:\[::1\]|127\.0\.0\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]):([0-9]+)(?:[/?#].*)?$')
   if (-not $m.Success) { return $false }
   $port = 18484
   if ($env:CLAUDE_ROTATE_PROXY_PORT) { if (-not [int]::TryParse($env:CLAUDE_ROTATE_PROXY_PORT, [ref]$port)) { $port = 18484 } }
