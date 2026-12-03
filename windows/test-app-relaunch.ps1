@@ -17,13 +17,16 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 
 $script_ = Join-Path $PSScriptRoot 'claude-app-rotator.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("app-relaunch-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $root -Force | Out-Null
-$keep = @{ USERPROFILE = $env:USERPROFILE; APPDATA = $env:APPDATA; LOCALAPPDATA = $env:LOCALAPPDATA }
-$env:USERPROFILE = $root
-$env:APPDATA = Join-Path $root 'AppData'
-$env:LOCALAPPDATA = Join-Path $root 'Local'
-New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA -Force | Out-Null
+# The whole environment is restored in finally, so a run in an existing shell (or one that throws part-way) leaves it as it was.
+# Hidden per-drive names such as =C: are skipped: nothing here changes them, and they cannot be set by name.
+$envSnap = @{}; Get-ChildItem Env: | Where-Object { -not $_.Name.StartsWith('=') } | ForEach-Object { $envSnap[$_.Name] = $_.Value }
 try {
+  Remove-Item Env:\CLAUDE_ROTATE_PROXY_PORT -ErrorAction SilentlyContinue   # every proxy URL below assumes the default port
+  New-Item -ItemType Directory -Path $root -Force | Out-Null
+  $env:USERPROFILE = $root
+  $env:APPDATA = Join-Path $root 'AppData'
+  $env:LOCALAPPDATA = Join-Path $root 'Local'
+  New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA -Force | Out-Null
   # --- arg parse, in a child process (exits before touching anything) ---
   $out = & pwsh -NoProfile -File $script_ --status --relaunch 2>&1 | Out-String
   Check '--relaunch without --switch exits 2' ($LASTEXITCODE -eq 2 -and $out -match 'with --switch') "rc=$LASTEXITCODE out=$out"
@@ -143,11 +146,103 @@ Invoke-SwitchRelaunch B
   Check 'Start-ClaudeApp restores Idle afterwards' ("$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
   Check 'a failed launch returns $false and still restores Idle' ((-not (Start-ClaudeApp 6>$null)) -and "$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
+  # the app must not inherit a Claude session's environment: each session name gets what a Start-menu launch would
+  # (user scope, else machine scope, else nothing) while Start-Process runs, and this process's values come back after
+  # (even when it throws). The scope reads are mocked: UV = user scope, MV = machine scope.
+  $script:UV = @{ CLAUDE_CODE_GIT_BASH_PATH = 'user-gb'; CLAUDE_CODE_OAUTH_TOKEN = 'user-tok'; CLAUDE_CODE_ENTRYPOINT = 'cli'
+                  CLAUDE_CODE_ONLY_AT_USER = 'user-only' }
+  $script:MV = @{ CLAUDE_CODE_GIT_BASH_PATH = 'machine-gb'; CLAUDE_CODE_USE_BEDROCK = 'machine-1' }
+  function Get-ScopeEnv([string]$name) { if ($script:UV[$name]) { $script:UV[$name] } elseif ($script:MV[$name]) { $script:MV[$name] } else { $null } }
+  function Get-ScopeEnvNames { @($script:UV.Keys) + @($script:MV.Keys) }
+  $gone = [ordered]@{ CLAUDECODE = '1'; AI_AGENT = 'x'; CLAUDE_PID = '9'; CLAUDE_EFFORT = 'high'; TRACEPARENT = 't'; TRACESTATE = 'ts'
+    CLAUDE_PLUGIN_DATA = 'p'; CLAUDE_CONFIG_DIR = 'd'; PR_REVIEW_CHILD = '1'; ORCHESTRATOR_SESSION = '1'; SHELL = '/usr/bin/bash'
+    GIT_EDITOR = 'true'; TMPDIR = 'tmp'; TMPPREFIX = 'tp'
+    MERGE_PR_SESSION = '1'; MERGE_PR_LOCK = 'l'; CODEX_COMPANION_SESSION = 'c'; ANTHROPIC_BASE_URL = 'http://127.0.0.1:18484' }
+  foreach ($n in 'ENTRYPOINT', 'SESSION_ID', 'CHILD_SESSION', 'SSE_PORT', 'EXECPATH', 'USE_POWERSHELL_TOOL', 'DISABLE_AUTO_MEMORY',
+                 'SESSION_ATTENDED', 'LAUNCHED_BY_SESSION_IDS', 'CHILD_NOTES_DIR', 'MESSAGING_SOCKET', 'MESSAGING_TOKEN',
+                 'STARTER_MAY_HOLD_CONNECTOR_FILE', 'BRIDGE_SESSION_ID', 'BRIDGE_CHILD_HELD_TO_AUTO', 'HOST_WORKTREE',
+                 'HOST_WORKTREE_FENCE') { $gone["CLAUDE_CODE_$n"] = "v-$n" }
+  # session value -> the value the launch must see
+  $swapped = [ordered]@{ CLAUDE_CODE_GIT_BASH_PATH = @('session-gb', 'user-gb'); CLAUDE_CODE_OAUTH_TOKEN = @('session-tok', 'user-tok')
+                         CLAUDE_CODE_USE_BEDROCK = @('session-0', 'machine-1') }
+  $added = [ordered]@{ CLAUDE_CODE_ONLY_AT_USER = 'user-only' }      # not set in this process: set for the launch, removed after
+  $kept = [ordered]@{ KEEP_ME = 'k'; ANTHROPIC_DEFAULT_HAIKU_MODEL = 'h' }
+  $all = @($gone.Keys) + @($swapped.Keys) + @($added.Keys) + @($kept.Keys)
+  function Set-All { foreach ($k in $gone.Keys) { Set-Item "Env:\$k" $gone[$k] }; foreach ($k in $swapped.Keys) { Set-Item "Env:\$k" $swapped[$k][0] }
+                     foreach ($k in $kept.Keys) { Set-Item "Env:\$k" $kept[$k] }; foreach ($k in $added.Keys) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue } }
+  function Get-Wrong {   # names whose current value is not this process's own
+    @($all | Where-Object { $want = if ($gone.Contains($_)) { $gone[$_] } elseif ($swapped.Contains($_)) { $swapped[$_][0] }
+                                    elseif ($kept.Contains($_)) { $kept[$_] } else { $null }
+                            [Environment]::GetEnvironmentVariable($_) -ne $want }) }
+  Set-All
+  function Start-Process { param($FilePath, $ArgumentList)
+    $script:envAtStart = @{}; foreach ($k in $all) { $script:envAtStart[$k] = [Environment]::GetEnvironmentVariable($k) } }
+  $script:envAtStart = $null
+  $ok = Start-ClaudeApp
+  $leaked = @($gone.Keys | Where-Object { $null -ne $script:envAtStart[$_] })
+  $notScope = @($swapped.Keys | Where-Object { $script:envAtStart[$_] -ne $swapped[$_][1] })
+  $notAdded = @($added.Keys | Where-Object { $script:envAtStart[$_] -ne $added[$_] })
+  $lost = @($kept.Keys | Where-Object { $script:envAtStart[$_] -ne $kept[$_] })
+  Check 'Start-ClaudeApp: no session-only variables while Start-Process runs (the entrypoint even with a user-scope value)' ($ok -and -not $leaked.Count) "leaked=$($leaked -join ',')"
+  Check 'Start-ClaudeApp: a session name launches with its user-scope, else machine-scope, value' (-not $notScope.Count) "wrong=$($notScope -join ',')"
+  Check 'Start-ClaudeApp: a user-scope name this process lacks is set for the launch' (-not $notAdded.Count) "wrong=$($notAdded -join ',')"
+  Check 'Start-ClaudeApp: other settings pass through' (-not $lost.Count) "lost=$($lost -join ',')"
+  $wrong = Get-Wrong
+  Check 'Start-ClaudeApp restores this process''s values afterwards' (-not $wrong.Count) "wrong=$($wrong -join ',')"
+  $env:ANTHROPIC_BASE_URL = 'https://gateway.example'
+  Start-ClaudeApp | Out-Null
+  Check 'an ANTHROPIC_BASE_URL that is not the rotate proxy passes through' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'https://gateway.example')
+  $proxyYes = @('http://127.0.0.1:18484', 'http://localhost:18484/v1', 'http://[::1]:18484/', 'HTTP://LOCALHOST:18484',
+                'http://u:p@127.0.0.1:18484/x', 'http://a@b@127.0.0.1:18484', '//127.0.0.1:18484', 'http://127.0.0.1:18484?x', ' http://127.0.0.1:18484 ', "http://127.0.0.1:18484/`nfoo", "http://127.0.0.1`t:18484")
+  $proxyNo = @('https://gateway.example', 'http://127.0.0.1:8080', 'http://127.0.0.1', 'http://127.0.0.1:18484.evil.example', 'not a url', '',
+               '127.0.0.1:18484', 'http://127.1:18484', 'http://2130706433:18484', 'http://[0:0:0:0:0:0:0:1]:18484', 'http://127.0.0.1:18484@evil.example/', "`u{212A}ttp://localhost:18484")
+  $bad = @($proxyYes | Where-Object { -not (Test-RotateProxyUrl $_) }) + @($proxyNo | Where-Object { Test-RotateProxyUrl $_ })
+  Check 'Test-RotateProxyUrl follows via_proxy()''s URL rule: loopback host at the proxy port, any path' (-not $bad.Count) "wrong=$($bad -join ', ')"
+  $env:CLAUDE_ROTATE_PROXY_PORT = '19000'
+  Check 'Test-RotateProxyUrl honours CLAUDE_ROTATE_PROXY_PORT, and still knows the 18484 URL the rotator writes' ((Test-RotateProxyUrl 'http://127.0.0.1:19000') -and (Test-RotateProxyUrl 'http://127.0.0.1:18484') -and -not (Test-RotateProxyUrl 'http://127.0.0.1:19001'))
+  Remove-Item Env:\CLAUDE_ROTATE_PROXY_PORT
+  $script:UV['CLAUDE_ROTATE_PROXY_PORT'] = '19500'
+  Check 'Test-RotateProxyUrl also honours a CLAUDE_ROTATE_PROXY_PORT persisted at user scope' (Test-RotateProxyUrl 'http://127.0.0.1:19500')
+  $script:UV.Remove('CLAUDE_ROTATE_PROXY_PORT')
+  Remove-Item Env:\ANTHROPIC_BASE_URL; $script:UV['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:18484'
+  Start-ClaudeApp | Out-Null
+  Check 'a proxy ANTHROPIC_BASE_URL set only at user scope is given to the app' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'http://127.0.0.1:18484')
+  Check '... and removed again after' ($null -eq $env:ANTHROPIC_BASE_URL)
+  $env:ANTHROPIC_BASE_URL = 'https://gateway.example'
+  Start-ClaudeApp | Out-Null
+  Check 'a process gateway URL gives way to a user-scope proxy URL, as on a Start-menu launch' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'http://127.0.0.1:18484')
+  Check '... and the gateway URL comes back after' ($env:ANTHROPIC_BASE_URL -eq 'https://gateway.example')
+  $script:UV.Remove('ANTHROPIC_BASE_URL')
+  Set-All
+  function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
+  $failed = -not (Start-ClaudeApp 6>$null); $wrong = Get-Wrong
+  Check 'a failed launch still restores this process''s values' ($failed -and -not $wrong.Count) "wrong=$($wrong -join ',')"
+  Remove-Item Function:\Get-ScopeEnv, Function:\Get-ScopeEnvNames; . $script_   # back to the real ones
+  Check 'the real Get-ScopeEnv returns $null for an unset name' ($null -eq (Get-ScopeEnv 'APP_RELAUNCH_TEST_NO_SUCH_VAR'))
+  $threw = $false; try { $sn = @(Get-ScopeEnvNames) } catch { $threw = $true }
+  Check 'the real Get-ScopeEnvNames returns a list without throwing' (-not $threw -and $sn -is [array])
+  if ($env:OS -eq 'Windows_NT') {   # off Windows .NET has no user or machine scope, so the list is empty there
+    Check 'the real Get-ScopeEnvNames finds Path at machine scope' ($sn -contains 'Path')
+  }
+  foreach ($k in $all) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
 } finally {
-  foreach ($k in $keep.Keys) { Set-Item "env:$k" $keep[$k] }
-  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+  try {
+    # One variable that will not restore must not stop the rest, but it is reported and fails the run.
+    $unrestored = @()
+    foreach ($k in @(Get-ChildItem Env: | ForEach-Object Name)) {
+      if (-not $k.StartsWith('=') -and -not $envSnap.ContainsKey($k)) {
+        try { Remove-Item -LiteralPath "Env:\$k" -ErrorAction Stop } catch { $unrestored += $k }
+      }
+    }
+    foreach ($k in $envSnap.Keys) {
+      try { Set-Item -LiteralPath "Env:\$k" -Value $envSnap[$k] -ErrorAction Stop } catch { $unrestored += $k }
+    }
+    if ($unrestored.Count) { $fail++; Write-Host "  FAIL  environment not restored: $($unrestored -join ', ')" -ForegroundColor Red }
+  } finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'test-app-relaunch: all passed' -ForegroundColor Green
