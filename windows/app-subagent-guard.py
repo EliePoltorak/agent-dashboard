@@ -11,11 +11,14 @@ app session and "cli" for a terminal one; every transcript line records the same
 "entrypoint". launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning,
 so a terminal session started from the app gets its own "cli". A merge-pr review window
 (MERGE_PR_SESSION=1) is exempt as well. Anything that is not "claude-desktop" is not an app session and is allowed.
+Both variables are inherited, so this also depends on the desktop app itself not being started from a session's
+process tree that carries them (the app relaunch in claude-app-rotator.ps1 passes its caller's environment on).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
 is honoured for 30 minutes from its last write, the same contract as ALLOW-HALACHA-EDIT. An EXPIRED
 marker fails hard: the deny says that it expired and when, rather than reading as "no override". A
-session never creates the marker itself. Every dispatch a live marker lets through is logged (the trail).
+session never creates the marker itself. Every dispatch a live marker lets through is logged (the trail),
+unless the state directory cannot be written.
 Not GUARD-JUSTIFY: that contract exists so a session with no safe alternative is not left frozen.
 Here the safe alternative, launch-session.py, is normally open to the session alone; when it cannot
 start one (at its cap, say), the deny tells the session to stop and tell the owner. A justified
@@ -25,8 +28,9 @@ Every deny, and every dispatch a live owner marker allows, appends one JSON line
 ~/.claude-shared/state/app-subagent-guard/denies.jsonl. Every distinct CLAUDE_CODE_ENTRYPOINT value the
 hook sees is recorded once under entrypoints-seen/, so a renamed app value (which would switch the
 guard off) leaves a trace.
-Fail-closed in an app session: malformed input or an internal error denies. A failed log
-write never turns a deny into an allow. Stdlib only; it runs in milliseconds.
+Fail-closed in an app session: malformed input or an internal error denies, unless a live owner marker
+allows it (logged as "allowed by owner override; internal error"). A failed log write never turns a deny
+into an allow. A row whose input could not be parsed carries only time, entrypoint and reason. Stdlib only; it runs in milliseconds.
 
 Self-check: python app-subagent-guard.py --selftest
 """
@@ -46,7 +50,8 @@ READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-re
 REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge-function-reviewer", "i18n-checker"})
 # Denied on haiku too: implementer is pinned to sonnet and is the implementation agent itself, and a fork ignores a
 # model override (it runs on the parent's model, with its whole context), so "fork on haiku" is not a haiku dispatch.
-# Matched like Claude Code matches subagent_type: case-insensitively, with spaces and underscores read as hyphens.
+# Matched by norm_kind: case-insensitively, spaces and underscores read as hyphens, and a name with colons is denied
+# if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
 NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
@@ -61,8 +66,13 @@ REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/script
 
 
 def norm_kind(kind):
-    """Lower-case, spaces and underscores as hyphens, and a plugin prefix ("plugin:name") dropped."""
-    return str(kind).strip().lower().rsplit(":", 1)[-1].strip().replace(" ", "-").replace("_", "-")
+    """Lower-case, spaces and underscores as hyphens."""
+    return str(kind).strip().lower().replace(" ", "-").replace("_", "-")
+
+
+def never_on_haiku(kind):
+    """True when the name, or any colon-separated part of it ("plugin:name"), is in NEVER_ON_HAIKU."""
+    return any(norm_kind(part) in NEVER_ON_HAIKU for part in [kind] + str(kind).split(":"))
 
 
 def is_app_session(env):
@@ -76,7 +86,10 @@ def override_state(now=None):
         mtime = os.path.getmtime(OVERRIDE_FILE)
     except OSError:
         return "absent", None
-    return ("active", None) if (now or time.time()) - mtime < OVERRIDE_TTL else ("expired", mtime + OVERRIDE_TTL)
+    now = now or time.time()
+    if -60 <= now - mtime < OVERRIDE_TTL:  # a timestamp more than a minute in the future never counts as live
+        return "active", None
+    return "expired", min(mtime + OVERRIDE_TTL, now)
 
 
 def expired_note(expired_at, why):
@@ -111,7 +124,7 @@ def decide(env, raw, now=None):
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         model = str(tool_input.get("model") or "").lower()
         haiku = model == "haiku" or model.startswith("claude-haiku")
-        allowed = kind in READ_ONLY or (haiku and norm_kind(kind) not in NEVER_ON_HAIKU)
+        allowed = kind in READ_ONLY or (haiku and not never_on_haiku(kind))
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
     else:
@@ -154,8 +167,12 @@ def log_deny(event, env, now=None, reason=None):
 def note_entrypoint(env):
     """Record each distinct CLAUDE_CODE_ENTRYPOINT once. Never raises: it must not turn an allow into a deny."""
     try:
+        import hashlib
         value = env.get("CLAUDE_CODE_ENTRYPOINT") or "(unset)"
-        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value)[:64] or "_"
+        # The readable part is lower-cased and cut short; the hash of the EXACT value keeps a case-only or punctuation-only
+        # rename distinct on a case-insensitive filesystem. The file's content is the exact value.
+        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value.lower())[:40] + "-" + \
+            hashlib.sha1(value.encode("utf-8", "replace")).hexdigest()[:12]
         path = os.path.join(SEEN_DIR, name)
         if os.path.exists(path):
             return
@@ -173,12 +190,23 @@ def deny(msg):
     return 2
 
 
+_LAST_RAW = None                       # the input main() read, so run() can log what an internal error let through
+
+
 def main(env=None, stdin=None):
+    global _LAST_RAW
     env = os.environ if env is None else env
     note_entrypoint(env)
     if not is_app_session(env):
-        return 0                       # never read stdin outside the app: nothing here is ours to judge
-    raw = (sys.stdin.buffer if stdin is None else stdin).read().decode("utf-8", "replace")
+        # Not ours to judge, so never parsed; but drained, because Claude Code writes the whole input to the pipe and a
+        # hook that exits before a large input (over ~64 KB) is fully written makes the write fail with EPIPE, which
+        # onFailure "block" would turn into a blocked dispatch in a terminal session.
+        try:
+            (sys.stdin.buffer if stdin is None else stdin).read()
+        except Exception:
+            pass
+        return 0
+    raw = _LAST_RAW = (sys.stdin.buffer if stdin is None else stdin).read().decode("utf-8", "replace")
     allowed, why, readable = decide(env, raw)
     if allowed:
         if why.startswith("owner override"):
@@ -231,7 +259,7 @@ def _selftest(tmp):
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
     check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
     for r in sorted(NEVER_ON_HAIKU) + ["Migration-Reviewer ", "security reviewer", "Edge_Function_Reviewer", "Implementer",
-                                       "hameishiv:migration-reviewer"]:
+                                       "hameishiv:migration-reviewer", "migration-reviewer:", "implementer:x", "a:b:fork"]:
         check("app + %s on haiku -> deny (no downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
@@ -243,6 +271,9 @@ def _selftest(tmp):
     open(OVERRIDE_FILE, "w").close()
     check("valid override marker -> allow", decide(app, ev(subagent_type="general-purpose"))[0], True)
     check("valid override marker + malformed input -> allow (owner's switch)", decide(app, "{not json")[0], True)
+    future = time.time() + 3600
+    os.utime(OVERRIDE_FILE, (future, future))
+    check("marker dated an hour in the future -> not live, deny", decide(app, ev(subagent_type="general-purpose"))[0], False)
     old = time.time() - OVERRIDE_TTL - 60
     os.utime(OVERRIDE_FILE, (old, old))
     check("expired marker + malformed input -> deny, says EXPIRED", (lambda r: (r[0], "EXPIRED" in r[1]))(decide(app, "x")), (False, True))
@@ -294,13 +325,20 @@ def _selftest(tmp):
     check("run(): internal error exits 2 / 0 / 2 for no / active / expired marker", codes, [2, 0, 2])
     check("run(): internal error under a live marker is still logged", active_reason, "allowed by owner override; internal error")
     # The real entry point, end to end: main() through run(), with an injected env and stdin.
-    class NoRead(object):
+    class Drain(object):
+        """Stands in for stdin outside the app: records that it was drained; a raising one must still allow."""
+        def __init__(self, fail=False):
+            self.fail, self.drained = fail, False
+
         def read(self):
-            raise AssertionError("stdin read outside the app")
+            self.drained = True
+            if self.fail:
+                raise OSError("broken pipe")
+            return b"{not json, and never parsed"
 
     def via_run(env, payload):
         try:
-            run(env, NoRead() if payload is None else io.BytesIO(payload.encode("utf-8")))
+            run(env, payload if isinstance(payload, Drain) else io.BytesIO(payload.encode("utf-8")))
         except SystemExit as e:
             return e.code
         return None
@@ -312,8 +350,10 @@ def _selftest(tmp):
     check("main: deny logged with reason denied and the session id", (last_log()["reason"], last_log()["session_id"]), ("denied", "S1"))
     check("main: app + Explore -> exit 0", via_run(app, ev(subagent_type="Explore")), 0)
     check("main: app + implementer on haiku -> exit 2", via_run(app, ev(subagent_type="implementer", model="haiku")), 2)
-    check("main: cli -> exit 0, stdin never read", via_run(cli, None), 0)
-    check("main: merge-pr window -> exit 0, stdin never read", via_run(review, None), 0)
+    for label, env_ in (("cli", cli), ("merge-pr window", review)):
+        d = Drain()
+        check("main: %s -> exit 0, stdin drained but not parsed" % label, (via_run(env_, d), d.drained), (0, True))
+    check("main: cli + stdin read fails -> exit 0", via_run(cli, Drain(fail=True)), 0)
     check("main: app + malformed JSON -> exit 2", via_run(app, "{not json"), 2)
     check("main: malformed input logged as unreadable input", last_log()["reason"], "unreadable input")
     bad_shape = json.dumps({"session_id": "S2", "cwd": "C:/y", "tool_input": "x"})
@@ -332,7 +372,34 @@ def _selftest(tmp):
           (via_run(app, deep), last_log()["reason"]), (2, "unreadable input; override expired"))
     check("main: expired override -> exit 2, logged as expired", (via_run(app, ev()), last_log()["reason"]), (2, "denied; override expired"))
     os.remove(OVERRIDE_FILE)
-    check("entrypoint values recorded once each", sorted(os.listdir(SEEN_DIR)), ["claude-desktop", "cli"])
+    saved_env = dict(os.environ)
+    os.environ.clear()
+    os.environ.update(app)
+    try:
+        check("run(None, stdin) uses os.environ and the given stdin -> exit 2", via_run(None, ev(subagent_type="implementer")), 2)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+    real_decide = decide
+
+    def boom_decide(env, raw, now=None):
+        raise RuntimeError("boom")
+    globals()["decide"] = boom_decide
+    open(OVERRIDE_FILE, "w").close()
+    try:
+        code = via_run(app, ev(subagent_type="implementer", model="opus"))
+    finally:
+        globals()["decide"] = real_decide
+        os.remove(OVERRIDE_FILE)
+    check("internal error under a live marker logs what it let through", (code, last_log()["reason"], last_log()["subagent_type"]),
+          (0, "allowed by owner override; internal error", "implementer"))
+    note_entrypoint({"CLAUDE_CODE_ENTRYPOINT": "Claude-Desktop"})
+    seen = []
+    for f in os.listdir(SEEN_DIR):
+        with open(os.path.join(SEEN_DIR, f), encoding="utf-8") as fh:
+            seen.append(fh.read().strip())
+    check("entrypoint values recorded once each, a case-only rename separately", sorted(seen),
+          ["Claude-Desktop", "claude-desktop", "cli"])
     blocker = os.path.join(tmp, "blocker")
     open(blocker, "w").close()
     LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
@@ -340,7 +407,7 @@ def _selftest(tmp):
     log_deny(None, app)                                                  # must not raise
     note_entrypoint({"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})               # must not raise
     check("unwritable log does not raise", True, True)
-    check("main: cli with an unwritable state dir -> exit 0", via_run(cli, None), 0)
+    check("main: cli with an unwritable state dir -> exit 0", via_run(cli, Drain()), 0)
     print("%d failed" % len(fails) if fails else "all passed")
     return 1 if fails else 0
 
@@ -355,12 +422,13 @@ def run(env=None, stdin=None):
             allowed, why = False, "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)
         if allowed:
             try:
-                log_deny(None, os.environ if env is None else env, reason="allowed by owner override; internal error")
+                log_deny(parse_event(_LAST_RAW or ""), os.environ if env is None else env,
+                         reason="allowed by owner override; internal error")
             except Exception:
                 pass
             sys.exit(0)
         try:
-            log_deny(None, os.environ if env is None else env, reason="internal error")
+            log_deny(parse_event(_LAST_RAW or ""), os.environ if env is None else env, reason="internal error")
         except Exception:
             pass
         sys.exit(deny(why))
