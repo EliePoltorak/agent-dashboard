@@ -36,6 +36,51 @@ try {
   $realWait = $script:CloseWaitSec     # the rotator's real wait, before the tests shorten it
   Check 'dot-source parsed no --relaunch' (-not $Relaunch)
 
+  # Run the real Send logic with deterministic Windows API results. A full message queue is not practical to arrange in the real-window fixture.
+  $endSessionSource = ${function:Send-AppEndSession}.Ast.Find({
+    param($node)
+    $node -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $node.Value.Contains('public static class RotatorEndSession {')
+  }, $true).Value
+  $endSessionStub = @'
+  public static int[] Handles;
+  public static bool Timeout;
+  public static List<int> Queries = new List<int>();
+  public static List<int> Cancels = new List<int>();
+  public static List<int> Quits = new List<int>();
+  static bool EnumWindows(EnumProc cb, IntPtr l) { foreach (int h in Handles) cb((IntPtr)h, l); return true; }
+  static uint GetWindowThreadProcessId(IntPtr h, out uint pid) { pid = h.ToInt32() == 3 ? 20u : 10u; return 1; }
+  static bool IsWindow(IntPtr h) { return Array.IndexOf(Handles, h.ToInt32()) >= 0; }
+  static IntPtr OpenProcess(uint access, bool inherit, int pid) { return (IntPtr)pid; }
+  static bool CloseHandle(IntPtr h) { return true; }
+  static bool GetProcessTimes(IntPtr h, out long c, out long e, out long k, out long u) { c = h.ToInt64(); e = k = u = 0; return true; }
+  static IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r) {
+    int n = h.ToInt32(); Queries.Add(n); r = n == 1 || (n == 3 && !Timeout) ? (IntPtr)1 : IntPtr.Zero;
+    return n == 2 && Timeout ? IntPtr.Zero : (IntPtr)1;
+  }
+  static bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l) { int n = h.ToInt32(); Cancels.Add(n); return n != 2 || !Timeout; }
+  static bool SendNotifyMessage(IntPtr h, uint m, IntPtr w, IntPtr l) { Quits.Add(h.ToInt32()); return true; }
+'@
+  $endSessionSource = ($endSessionSource -replace '(?m)^ +\[DllImport\(.*\r?$', '') -replace 'public static class RotatorEndSession \{', "public static class RotatorTestEndSession {`n$endSessionStub"
+  Add-Type -TypeDefinition $endSessionSource
+  $ids = [int[]]@(10, 20)
+  foreach ($timeout in $false, $true) {
+    [RotatorTestEndSession]::Reset()
+    [RotatorTestEndSession]::Handles = @(1)
+    [RotatorTestEndSession]::Timeout = $timeout
+    $first = [RotatorTestEndSession]::Send($ids)
+    [RotatorTestEndSession]::Queries.Clear(); [RotatorTestEndSession]::Cancels.Clear(); [RotatorTestEndSession]::Quits.Clear()
+    [RotatorTestEndSession]::Handles = @(1, 2, 3)    # 2 is a new window of the previously consenting PID; 3 belongs to a different PID
+    $retry = [RotatorTestEndSession]::Send($ids)
+    $queries = [RotatorTestEndSession]::Queries -join ','; $cancels = [RotatorTestEndSession]::Cancels -join ','
+    $missed = [RotatorTestEndSession]::Missed -join ','; $noQuit = [RotatorTestEndSession]::Quits.Count -eq 0
+    $detail = "first=$first retry=$retry queried=$queries cancel=$cancels missed=$missed noQuit=$noQuit"
+    if ($timeout) {
+      Check 'retry: a skipped timeout that misses its cancel is reported when a later window refuses' ($first -eq 1 -and $retry -eq 3 -and $queries -eq '2,3' -and $cancels -eq '2,3' -and $missed -eq '10' -and $noQuit) $detail
+    } else {
+      Check 'retry: an explicit refusal from the already-quitting PID stops the pass' ($first -eq 1 -and $retry -eq 0 -and $queries -eq '2' -and $cancels -eq '2' -and $noQuit) $detail
+    }
+  }
+
   # --- injected processes ---
   $script:closed = @(); $script:killed = @(); $script:started = @()
   function New-FakeProc([int]$id) { [pscustomobject]@{ Id = $id } }
@@ -225,14 +270,15 @@ try {
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
   Check 'a process with one window told and one missed: the miss is kept' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match 'one window missed the quit') "why=$script:CloseWhy"
   Set-Item function:Get-MissedAppIds $realMissed; $script:CloseAskSec = 60
-  # the last process exits during the final checks: the close goes on
-  $script:askedIds = @(140); $script:looks = 0; $script:endAt = $null     # 140 takes the quit and exits; 142 appears late and exits during its check
+  # the last process (a helper spawned during shutdown) exits during its final lookup: the close goes on
+  $script:askedIds = @(140); $script:looks = 0; $script:endAt = $false
   function Send-AppEndSession([int[]]$Ids) { 1 }
-  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { $script:endAt = $true; 1 }     # the final checks run: the process exits then
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $realHelpers = ${function:Test-AppHelpers}; function Test-AppHelpers([int[]]$Ids) { $script:endAt = ($Ids -join ',') -eq '142'; $true }
   function Get-AppProcs { $script:looks++; if ($script:endAt) { return }; if ($script:looks -le 2) { New-FakeProc 140 } else { New-FakeProc 142 } }
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
-  Check 'the last process exits during the final checks: the close goes on' ((Close-AppGracefully) -eq $true) "why=$script:CloseWhy"
-  Set-Item function:Get-AppWindowCount $realCount; $script:CloseAskSec = 60
+  Check 'the last process exits during the helper lookup: the close goes on' ((Close-AppGracefully) -eq $true -and $script:endAt -and -not $script:CloseAppGone -and -not $script:CloseLeft.Count) "why=$script:CloseWhy left=$script:CloseLeft"
+  Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
   # a PID Windows reuses for a new instance during the wait is a new process: it is asked
   $t1 = (Get-Date).AddMinutes(-5); $t2 = Get-Date; $script:looks = 0; $script:sends = 0; $script:askedIds = @(122)
   function Send-AppEndSession([int[]]$Ids) { $script:sends++; 1 }
