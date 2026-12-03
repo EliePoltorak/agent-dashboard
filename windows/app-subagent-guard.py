@@ -145,7 +145,7 @@ def haiku_ignored(env, event=None):
 
 
 def norm_kind(kind):
-    """As Claude Code 2.1.335 compares agent types (its PM(): NFKC, then lower-case, then [\p{White_Space}\p{Pd}_]
+    r"""As Claude Code 2.1.335 compares agent types (its PM(): NFKC, then lower-case, then [\p{White_Space}\p{Pd}_]
     removed). The result depends on this Python's Unicode tables, which can be older than Claude Code's ICU; that is why
     never_on_haiku treats any non-ASCII name as matching rather than relying on this for one."""
     import unicodedata
@@ -156,13 +156,12 @@ def norm_kind(kind):
 def never_on_haiku(kind):
     """True when the name, or any colon-separated part of it ("plugin:name"), is in NEVER_ON_HAIKU, and for any name
     that is not ASCII (fail closed: a character this Python's Unicode data does not know may still fold, in Claude
-    Code, onto a blocked name). The colon split runs after NFKC, so a fullwidth colon splits too."""
-    import unicodedata
+    Code, onto a blocked name; a fullwidth colon is caught here too). Past that check the name is ASCII."""
     name = str(kind)
     if not name.isascii():
         return True
     banned = {norm_kind(k) for k in NEVER_ON_HAIKU}
-    return any(norm_kind(part) in banned for part in [name] + unicodedata.normalize("NFKC", name).split(":"))
+    return any(norm_kind(part) in banned for part in [name] + name.split(":"))
 
 
 def is_app_session(env):
@@ -375,6 +374,16 @@ def _selftest(tmp):
             fails.append(name)
         print("%s  %s%s" % ("ok  " if got == want else "FAIL", name, "" if got == want else " got=%r" % (got,)))
 
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        try:
+            with open(__file__, encoding="utf-8") as fh:
+                compile(fh.read(), __file__, "exec")
+            compiled = True
+        except SyntaxError:
+            compiled = False
+    check("the script compiles with warnings as errors (a stray escape would print before every deny)", compiled, True)
     check("app + general-purpose -> deny", decide(app, ev(subagent_type="general-purpose"))[0], False)
     check("app + no subagent_type (defaults to general-purpose) -> deny", decide(app, ev())[0], False)
     check("app + implementer -> deny", decide(app, ev(subagent_type="implementer", model="sonnet"))[0], False)
