@@ -76,7 +76,11 @@ REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/script
 HAIKU_CLAUSE = ", and model haiku for work that was meant for haiku from the start"
 HAIKU_OFF_NOTE = ("In THIS session the haiku exception does not apply: an environment setting (CLAUDE_CODE_SUBAGENT_MODEL"
                   "[_FORCE], CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL or the coordinator inherit "
-                  "flag) or auto permission mode may make Claude Code run a haiku dispatch on another model. ")
+                  "flag), or a permission mode that is auto or that the hook does not recognise (none given, say), may "
+                  "make Claude Code run a haiku dispatch on another model. ")
+# Permission modes known not to move a subagent off its model. Anything else, auto, a missing value and a mode a later
+# Claude Code adds included, counts as possibly auto: an allowlist, so a new mode fails closed.
+KNOWN_MODES = frozenset({"default", "acceptedits", "plan", "dontask", "bypasspermissions"})
 
 
 def remedy(env=None, event=None):
@@ -118,22 +122,23 @@ def env_on(env, name):
 
 
 def haiku_ignored(env, event=None):
-    """True when an environment setting, or the session's permission mode (from the hook input, when given), can make
+    """True when an environment setting, or the session's permission mode in the parsed hook input (event), can make
     Claude Code run a `model: haiku` dispatch on another model. Auto mode can: it runs a subagent whose calls it cannot
-    check on the parent's model. A plain non-haiku CLAUDE_CODE_SUBAGENT_MODEL (without _FORCE) counts too, although Claude Code 2.1.335 lets the dispatch's
-    own model win over it: over-denial on purpose, since the Windows build is not pinned.
-    Deliberately wider than Claude Code (the coordinator flag counts even outside coordinator mode): it fails closed."""
-    forced = str(env.get("CLAUDE_CODE_SUBAGENT_MODEL") or "").strip().lower()
-    workflow = str(env.get("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL") or "").strip().lower()   # drops the param in a workflow run
-    raw_mode = event.get("permission_mode") if isinstance(event, dict) else ""
-    mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else None    # missing or not a string: may be auto
-    return bool(mode in ("auto", None, "")
-                or (workflow and not is_haiku(workflow))      # inherit too: the parent's model, on a build where it wins
+    check on the parent's model. A mode outside KNOWN_MODES, or no event at all, counts as possibly auto, so without a
+    parsed input this is always True. A plain non-haiku CLAUDE_CODE_SUBAGENT_MODEL (without _FORCE) counts too,
+    although Claude Code 2.1.335 lets the dispatch's own model win over it: over-denial on purpose, since the Windows
+    build is not pinned. Deliberately wider than Claude Code (the coordinator flag counts even outside coordinator
+    mode): it fails closed. The model variables go to is_haiku() raw, so padding or a look-alike is not haiku."""
+    def set_model(name):                 # set to anything but a haiku id (inherit included)
+        raw = env.get(name)
+        return bool(str(raw or "").strip(" \t")) and not is_haiku(raw)
+    mode = event.get("permission_mode") if isinstance(event, dict) else None
+    return bool(not (isinstance(mode, str) and mode.strip(" \t").lower() in KNOWN_MODES)
+                or set_model("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL")             # drops the param in a workflow run
                 or env_on(env, "CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")   # coordinator mode: the parent's model
                 or env_on(env, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")                  # the model param is dropped
-                or (forced and not is_haiku(forced))
-                or bool(str(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "").strip()     # remaps the haiku alias itself
-                        and not is_haiku(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL"))))
+                or set_model("CLAUDE_CODE_SUBAGENT_MODEL")
+                or set_model("ANTHROPIC_DEFAULT_HAIKU_MODEL"))                  # remaps the haiku alias itself
 
 
 def norm_kind(kind):
@@ -242,8 +247,8 @@ def on_internal_error(exc, now=None):
 
 
 def capped(value, limit=200):
-    """A logged field, cut to `limit` characters so a hostile 100 KB name cannot bloat or tear a log row."""
-    if value is None or isinstance(value, (bool, int, float)):
+    """A logged field, cut to `limit` characters so a hostile 100 KB value cannot bloat or tear a log row."""
+    if value is None or isinstance(value, (bool, float)):
         return value
     text = value if isinstance(value, str) else repr(value)
     return text if len(text) <= limit else text[:limit] + "..."
@@ -255,7 +260,7 @@ def log_deny(event, env, now=None, reason=None):
     tool_input = (event or {}).get("tool_input") if isinstance(event, dict) else None
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     line = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now or time.time())),
-            "session_id": (event or {}).get("session_id") if isinstance(event, dict) else None,
+            "session_id": capped((event or {}).get("session_id")) if isinstance(event, dict) else None,
             "cwd": capped((event or {}).get("cwd")) if isinstance(event, dict) else None,
             "subagent_type": capped(tool_input.get("subagent_type")), "model": capped(tool_input.get("model")),
             "entrypoint": env.get("CLAUDE_CODE_ENTRYPOINT"), "reason": reason}
@@ -417,9 +422,9 @@ def _selftest(tmp):
         e["permission_mode"] = mode
         return json.dumps(e)
     ok, why, _ = decide(app, ev_mode("auto", model="haiku"))
-    check("auto permission mode: haiku denied, note, no haiku clause", (ok, "auto permission mode" in why, HAIKU_CLAUSE in why),
+    check("auto permission mode: haiku denied, note, no haiku clause", (ok, "permission mode that is auto" in why, HAIKU_CLAUSE in why),
           (False, True, False))
-    for mode in (None, 1, ""):
+    for mode in (None, 1, "", "  ", "newmode"):
         e = json.loads(ev(model="haiku"))
         if mode is None:
             del e["permission_mode"]
@@ -456,7 +461,15 @@ def _selftest(tmp):
     check("is_haiku is linear on a 100 KB hostile input", _tt.time() - t0 < 5.0, True)
     for m in ("\u00a0haiku", "haiku\u3000", "\x1fhaiku", "haiku\n"):
         check("is_haiku(%r) -> False (only ASCII blanks are trimmed)" % m, is_haiku(m), False)
-    check("logged fields are capped", (len(capped("x" * 100000)), capped(None), capped(["a"])), (203, None, "['a']"))
+    check("logged fields are capped", (len(capped("x" * 100000)), capped(None), capped(["a"]), capped(7)), (203, None, "['a']", "7"))
+    for mode in ("default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"):
+        e = json.loads(ev(model="haiku"))
+        e["permission_mode"] = mode
+        check("permission_mode %s: haiku allowed" % mode, decide(app, json.dumps(e))[0], True)
+    for var in ("CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL"):
+        for v in ("\u00a0haiku", "haiku\n", "\x1fhaiku", "haiku\u3000", "HAI\u212aU"):
+            check("%s=%r: not haiku, exception off" % (var, v), decide(dict(app, **{var: v}), ev(model="haiku"))[0], False)
+        check("%s=' haiku ': haiku, exception on" % var, decide(dict(app, **{var: " haiku "}), ev(model="haiku"))[0], True)
     check("fmt_time falls back on an unformattable time", (fmt_time(float("inf")).startswith("epoch"),
                                                            fmt_time(float("nan")).startswith("epoch")), (True, True))
     check("unreadable input in a plain app session: no haiku clause", HAIKU_CLAUSE in decide(app, "{not json")[1], False)
