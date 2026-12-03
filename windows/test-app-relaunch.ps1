@@ -375,7 +375,7 @@ param([int]$Answer, [string]$Log)
 $ErrorActionPreference = 'Stop'     # a setup error ends this window before it can say it is ready
 Add-Type -AssemblyName System.Windows.Forms
 $refs = [System.Windows.Forms.Form], [System.Windows.Forms.Message], [System.ComponentModel.Component], [System.Drawing.Size], [object], [System.IO.File], [System.ComponentModel.IComponent] | ForEach-Object { $_.Assembly.Location } | Select-Object -Unique
-Add-Type -ReferencedAssemblies $refs @"
+Add-Type -ReferencedAssemblies ($refs + 'System.Threading.Thread.dll') @"
 using System.Windows.Forms;
 public class QForm : Form {
   public int Answer; public string Log; public string Mark;
