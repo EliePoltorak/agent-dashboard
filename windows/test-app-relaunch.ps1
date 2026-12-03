@@ -120,6 +120,12 @@ try {
   Check 'a later instance refuses after a yes: stops, and once the first has quit marks the app for reopening' ((Close-AppGracefully) -eq $false -and $script:CloseAppGone -and $script:CloseGoneWhy -match 'another instance refused' -and $script:CloseWhy -match '^refused to quit') "gone=$script:CloseAppGone why=$script:CloseWhy"
   # every reopen line (reason + steps, the wait shown as the real one) fits in the dashboard's 200 characters
   $script:abortLines += Format-AbortLine $script:CloseGoneWhy $script:CloseGoneSteps
+  # the same, but the refusal also misses a cancel (3): the reopen line keeps the missed-cancel warning
+  $script:sends = 0; $script:quitAt = $null
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { $script:askedIds = @(118); $script:quitAt = Get-Date; 1 } else { 3 } }
+  function Get-AppProcs { if (-not $script:quitAt -or ((Get-Date) - $script:quitAt).TotalSeconds -lt 7) { New-FakeProc 118 }; New-FakeProc 119 }
+  Check 'a later instance refuses and misses a cancel after a yes: the reopen line keeps the missed-cancel warning' ((Close-AppGracefully) -eq $false -and $script:CloseAppGone -and $script:CloseGoneWhy -match 'missed the cancel' -and $script:CloseGoneSteps -match 'tray icon') "gone=$script:CloseAppGone gwhy=$script:CloseGoneWhy"
+  $script:abortLines += Format-AbortLine $script:CloseGoneWhy $script:CloseGoneSteps
   foreach ($w in $script:CloseGoneWhy, "quit, but a helper of it still ran $realWait s") { $script:abortLines += Format-AbortLine $w 'Could not reopen it; it is on the old login: open it from the Start menu.' }
   $script:abortLines += Format-AbortLine "quit, but a helper of it still ran $realWait s" 'Reopened it on the old login; retry once the PIDs left have exited.'
   # a survivor in another Windows session at the end of the wait is no helper: never reopened over it
@@ -182,10 +188,19 @@ try {
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
   Check 'a new instance starts during the helper check: not reopened, its PID named' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and ($script:CloseLeft -join ',') -eq '134') "gone=$script:CloseAppGone left=$($script:CloseLeft -join ',')"
   Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
+  # a new instance appears only at the very last look, after the helper checks: not reopened over, and the PIDs named are the last ones seen
+  $script:askedIds = @(150); $script:looks = 0; $script:checked = $false; $script:post = 0
+  function Send-AppEndSession([int[]]$Ids) { 1 }
+  function Get-AppProcs { $script:looks++; if ($script:checked) { $script:post++; New-FakeProc 151; if ($script:post -ge 2) { New-FakeProc 152 }; return }; if ($script:looks -le 2) { New-FakeProc 150 }; New-FakeProc 151 }
+  $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
+  $realHelpers = ${function:Test-AppHelpers}; function Test-AppHelpers { $script:checked = $true; $true }
+  $script:CloseAskSec = 0; $script:CloseWaitSec = 1
+  Check 'a new instance at the last look: not reopened, the PIDs named are the ones seen last' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and ($script:CloseLeft -join ',') -eq '151,152') "gone=$script:CloseAppGone left=$($script:CloseLeft -join ',')"
+  Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
   # a window misses the quit (2), a later look delivers it: the stop line no longer says a window missed it
   $script:sends = 0; $script:askedIds = @(135)
   $realMissed = ${function:Get-MissedAppIds}; function Get-MissedAppIds { if ($script:sends -eq 1) { 135 } }
-  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { 2 } else { 1 } }
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { 2 } elseif ($script:sends -eq 2) { 1 } else { -1 } }     # -1 once every window was told: no deadline renewal
   function Get-AppProcs { New-FakeProc 135 }
   $script:CloseWaitSec = 7
   Check 'a missed quit delivered on a later look: the stop line does not say a window missed it' ((Close-AppGracefully) -eq $false -and $script:sends -ge 2 -and $script:CloseWhy -match 'after it was asked to quit') "sends=$script:sends why=$script:CloseWhy"
@@ -292,7 +307,7 @@ try {
   Remove-Item function:Get-Process
   Check 'Test-InsideApp: an unreadable process in the chain is reported, and is not a match' ((@($said)[-1] -eq $false) -and ("$said" -match 'Could not check past shut 4242')) "said=$said"
   # every abort reason the rotator printed above, with its retry steps, fits in the dashboard's 200 characters (PIDs aside)
-  Check 'abort lines: one kept per abort case, and the four reopen lines' ($script:abortLines.Count -eq 14) "kept=$($script:abortLines.Count)"
+  Check 'abort lines: one kept per abort case, and the five reopen lines' ($script:abortLines.Count -eq 15) "kept=$($script:abortLines.Count)"
   foreach ($line in $script:abortLines) { Check "abort line fits in 200 characters: $line" ($line.Length -le 200) "$($line.Length)" }
   # the PID re-check matches the app's exe, never the CLI's claude.exe
   Check 'Test-AppProc: Squirrel app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe' }))

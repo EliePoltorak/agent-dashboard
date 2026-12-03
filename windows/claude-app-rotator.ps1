@@ -427,6 +427,9 @@ function Close-AppGracefully {
             if (-not @($rest | Where-Object { $asked -contains (& $key $_) }).Count) {
               $script:CloseAppGone = $true; $script:CloseGoneWhy = 'quit, but another instance refused or did not answer'
               $script:CloseGoneSteps = 'Reopened it on the old login; quit the other one from its tray icon, then retry.'
+              if ($r -eq 3) {     # the refuser's window that missed the cancel may still be handling the quit: keep that warning
+                $script:CloseGoneWhy = 'quit, but another refused; a window missed the cancel'     # the steps above already say to quit it from its tray icon
+              }
             }
           }
           $sent = $r; . $refused; return $false
@@ -477,8 +480,12 @@ function Close-AppGracefully {
                        elseif ($sent -eq 2 -and ($missUnknown -or @($leftKeys | Where-Object { $missedKeys -contains $_ }).Count)) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
                        else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
     # the checks above can take seconds: a run whose last process exited meanwhile is closed after all, and the switch goes on
-    if (-not @(Get-AppProcs).Count) { $script:CloseAppGone = $false; return $true }
-    $script:CloseLeft = @($left.Id); return $false
+    # what is there now decides: a new instance among it is not reopened over, and the PIDs named are the ones seen last
+    $final = @(Get-AppProcs)
+    if (-not $final.Count) { $script:CloseAppGone = $false; return $true }
+    if (& $awayIn $final) { $script:CloseAppGone = $false; return $false }
+    if (@($final | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) { $script:CloseAppGone = $false }
+    $script:CloseLeft = @($final.Id); return $false
   }
   $true
 }
