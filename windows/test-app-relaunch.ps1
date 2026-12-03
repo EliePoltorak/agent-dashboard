@@ -19,7 +19,8 @@ $script_ = Join-Path $PSScriptRoot 'claude-app-rotator.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("app-relaunch-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 # The whole environment is restored in finally, so a run in an existing shell (or one that throws part-way) leaves it as it was.
-$envSnap = @{}; Get-ChildItem Env: | ForEach-Object { $envSnap[$_.Name] = $_.Value }
+# Hidden per-drive names such as =C: are skipped: nothing here changes them, and they cannot be set by name.
+$envSnap = @{}; Get-ChildItem Env: | Where-Object { -not $_.Name.StartsWith('=') } | ForEach-Object { $envSnap[$_.Name] = $_.Value }
 $env:USERPROFILE = $root
 $env:APPDATA = Join-Path $root 'AppData'
 $env:LOCALAPPDATA = Join-Path $root 'Local'
@@ -211,9 +212,15 @@ Invoke-SwitchRelaunch B
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
 } finally {
-  foreach ($k in @(Get-ChildItem Env: | ForEach-Object Name)) { if (-not $envSnap.ContainsKey($k)) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue } }
-  foreach ($k in $envSnap.Keys) { Set-Item -LiteralPath "Env:\$k" -Value $envSnap[$k] }
-  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+  try {
+    # One variable that will not restore must not stop the rest.
+    foreach ($k in @(Get-ChildItem Env: | ForEach-Object Name)) {
+      if (-not $k.StartsWith('=') -and -not $envSnap.ContainsKey($k)) { Remove-Item -LiteralPath "Env:\$k" -ErrorAction SilentlyContinue }
+    }
+    foreach ($k in $envSnap.Keys) { Set-Item -LiteralPath "Env:\$k" -Value $envSnap[$k] -ErrorAction SilentlyContinue }
+  } finally {
+    Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
 if ($fail) { Write-Host "$fail FAILED" -ForegroundColor Red; exit 1 }
 Write-Host 'test-app-relaunch: all passed' -ForegroundColor Green
