@@ -483,7 +483,8 @@ tools label the seat with the same address.
 
 A PreToolUse hook on the `Agent` tool that enforces the owner's rule 3e: agentic work runs in a
 terminal session, not the desktop app. In a desktop-app session (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`,
-the same value its transcript records as `entrypoint`) it denies every subagent dispatch except the
+the same value its transcript records as `entrypoint`; also `claude-desktop-3p` and `local-agent`, which Claude Code treats as
+desktop-hosted) it denies every `Agent`-tool dispatch (a skill that forks a subagent is not an `Agent` call and is not seen) except the
 read-only types (`Explore`, `plan-reviewer`, `plan-reviewer-xhigh`, `pr-review-loop`,
 `pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and a dispatch with `model: haiku` (except the types below that are denied on haiku too).
 The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead,
@@ -493,16 +494,16 @@ Terminal sessions (`cli`) and merge-pr review windows (`MERGE_PR_SESSION=1`) are
 the hook does not parse its input there (it only drains it, so a large input cannot fail the write with EPIPE).
 
 - **Off switch, owner only:** create `C:/Dev/Temp/ALLOW-APP-SUBAGENT` (any content). It is honoured for
-  30 minutes from its last write, the same contract as `ALLOW-HALACHA-EDIT`. An expired marker
-  is reported as expired in the deny, so it never reads as "no override"; a marker dated more than a minute in the future does not count as live. Every dispatch a live marker lets through is logged, unless the state directory cannot be written.
+  30 minutes from its last write, the same TTL and mtime rule as `ALLOW-HALACHA-EDIT`. An expired marker
+  is reported as expired in the deny, so it never reads as "no override"; a marker dated more than a minute in the future does not count as live, and the deny says it is future-dated and when it would become live. Every dispatch a live marker lets through is logged, unless the state directory cannot be written.
 - **Deny log:** one JSON line per deny, and per dispatch a live owner marker allowed, in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
-  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input`, `internal error` or `allowed by owner override` (or `allowed by owner override; internal error`), with `; override expired` added to a `denied` or `unreadable input` deny when an expired marker was present). A row whose input could not be parsed carries only time, entrypoint and reason. Logging is best effort: a row is lost if the state directory cannot be written, and two hooks appending at the same instant on Windows can collide.
-- **Entrypoints seen:** each distinct `CLAUDE_CODE_ENTRYPOINT` value the hook meets, in any session, gets one file (named with a hash of the exact value, which is its content) in
+  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input`, `internal error` or `allowed by owner override` (or `allowed by owner override; internal error`), with `; override expired` (or `; override future-dated`) added to a `denied` or `unreadable input` deny when an expired marker was present). A row whose input could not be parsed carries only time, entrypoint and reason. Logging is best effort: a row is lost if the state directory cannot be written, and two hooks appending at the same instant on Windows can collide.
+- **Entrypoints seen:** each distinct `CLAUDE_CODE_ENTRYPOINT` value the hook meets, in any session, gets one file (named with a checksum of the exact value, which is its content) in
   `~/.claude-shared/state/app-subagent-guard/entrypoints-seen/`. If an app update renames `claude-desktop`, the guard stops
-  enforcing, and the new name shows up there.
+  enforcing, and the new name shows up there; an app session exempted by `MERGE_PR_SESSION=1` shows up as its own entry.
 - **Fail-closed in the app:** unreadable input or an internal error denies; a live owner marker still allows. Both are logged. Stdlib only.
 - **Denied in the app on purpose:** hameishiv's authoring reviewers (`migration-reviewer`, `security-reviewer`,
-  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, as are `implementer` (pinned to sonnet) and `fork` (which ignores a model override), so a dispatch naming one of these types is denied on haiku. For this list, names are matched case-insensitively, with spaces and underscores read as hyphens, and a name with colons (`plugin:name`) is denied if any part matches. The read-only list is matched exactly, so a variant spelling there is denied. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
+  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, as are `implementer` (the implementation agent itself) and `fork` (which ignores a model override); and no dispatch counts as haiku while `CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL` is set, so a dispatch naming one of these types is denied on haiku. For this list, names are matched case-insensitively, with spaces and underscores read as hyphens, and a name with colons (`plugin:name`) is denied if any part matches. The read-only list is matched exactly, so a variant spelling there is denied. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
 - **Registration** (in `~\.claude\settings.json`, `hooks.PreToolUse`, next to the other `Agent` guards):
   `{"matcher": "Agent", "hooks": [{"type": "command", "command": "\"<python.exe>\" -I C:/Dev/Rotators/app-subagent-guard.py", "timeout": 15, "onFailure": "block"}]}`
   Register it only AFTER this file is in `C:/Dev/Rotators` (merged, then `rotator-sync --pull`): a missing script exits 2, and

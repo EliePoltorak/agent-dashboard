@@ -8,15 +8,18 @@ READ_ONLY and a dispatch with model haiku (not for the types in NEVER_ON_HAIKU).
 How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
 app session and "cli" for a terminal one; every transcript line records the same value as
-"entrypoint". launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning,
-so a terminal session started from the app gets its own "cli". A merge-pr review window
-(MERGE_PR_SESSION=1) is exempt as well. Anything that is not "claude-desktop" is not an app session and is allowed.
+"entrypoint". Claude Code itself treats "claude-desktop-3p" and "local-agent" as desktop-hosted too, so all of
+APP_ENTRYPOINTS count. launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning, so a
+terminal session they start gets its own "cli"; a `claude` started from an app session any other way keeps the
+app's value and is treated (fail-closed) as an app session. A merge-pr review window (MERGE_PR_SESSION=1) is
+exempt as well; that exemption on an app entrypoint is recorded in entrypoints-seen/. Anything else is allowed.
 Both variables are inherited, so this also depends on the desktop app itself not being started from a session's
 process tree that carries them (the app relaunch in claude-app-rotator.ps1 passes its caller's environment on).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
-is honoured for 30 minutes from its last write, the same contract as ALLOW-HALACHA-EDIT. An EXPIRED
-marker fails hard: the deny says that it expired and when, rather than reading as "no override". A
+is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,
+a marker dated more than a minute in the future is not live (that is a clock problem, not an override). An
+EXPIRED (or future-dated) marker fails hard: the deny says so, and when, rather than reading as "no override". A
 session never creates the marker itself. Every dispatch a live marker lets through is logged (the trail),
 unless the state directory cannot be written.
 Not GUARD-JUSTIFY: that contract exists so a session with no safe alternative is not left frozen.
@@ -37,9 +40,9 @@ Self-check: python app-subagent-guard.py --selftest
 import os
 import sys
 # json and time are imported inside the functions that use them: a terminal session never pays for them. Outside the
-# app the hook only checks (once per new value, writes) its entrypoints-seen marker, in a function that never raises.
+# app the hook only drains stdin and checks (once per new value, writes) its entrypoints-seen marker; neither can raise.
 
-APP_ENTRYPOINT = "claude-desktop"
+APP_ENTRYPOINTS = frozenset({"claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"})
 # shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes);
 # upgrade by checking the resolved definition's tools if that ever happens. Deliberately absent: migration-reviewer and
 # the other hameishiv reviewers. deploy-check dispatches them while authoring, and rule 3e puts authoring in the terminal.
@@ -48,8 +51,10 @@ READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-re
 # Required reviews: denied in the app even on haiku, so the haiku exception cannot quietly downgrade one.
 # A hand-kept copy of hameishiv's reviewer roster: a NEW required reviewer must be added here.
 REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge-function-reviewer", "i18n-checker"})
-# Denied on haiku too: implementer is pinned to sonnet and is the implementation agent itself, and a fork ignores a
-# model override (it runs on the parent's model, with its whole context), so "fork on haiku" is not a haiku dispatch.
+# Denied on haiku too: implementer is the implementation agent itself (rule 3e's core case, whatever model it runs on),
+# and a fork ignores a model override (it runs on the parent's model, with its whole context), so "fork on haiku" is
+# not a haiku dispatch. For the same reason no dispatch counts as haiku while CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL
+# is set: Claude Code then ignores the model parameter.
 # Matched by norm_kind: case-insensitively, spaces and underscores read as hyphens, and a name with colons is denied
 # if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
 NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
@@ -76,24 +81,29 @@ def never_on_haiku(kind):
 
 
 def is_app_session(env):
-    return env.get("CLAUDE_CODE_ENTRYPOINT") == APP_ENTRYPOINT and env.get("MERGE_PR_SESSION") != "1"
+    return env.get("CLAUDE_CODE_ENTRYPOINT") in APP_ENTRYPOINTS and env.get("MERGE_PR_SESSION") != "1"
 
 
 def override_state(now=None):
-    """'active', 'expired' (with its expiry time) or 'absent'."""
+    """('active', None), ('expired', its expiry time), ('future', its mtime) or ('absent', None)."""
     import time
     try:
         mtime = os.path.getmtime(OVERRIDE_FILE)
     except OSError:
         return "absent", None
     now = now or time.time()
-    if -60 <= now - mtime < OVERRIDE_TTL:  # a timestamp more than a minute in the future never counts as live
-        return "active", None
-    return "expired", min(mtime + OVERRIDE_TTL, now)
+    if now - mtime < -60:              # more than a minute in the future: never live
+        return "future", mtime
+    return ("active", None) if now - mtime < OVERRIDE_TTL else ("expired", mtime + OVERRIDE_TTL)
 
 
-def expired_note(expired_at, why):
+def expired_note(expired_at, why, state="expired"):
     import time
+    if state == "future":
+        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t))
+        return ("The owner's override %s is dated %s, in the future (a clock problem), so it is not honoured now. Unless "
+                "it is removed or rewritten, it WILL count as live from %s to %s. Only the owner can fix it; do not touch "
+                "it yourself. %s" % (OVERRIDE_FILE, fmt(expired_at), fmt(expired_at - 60), fmt(expired_at + OVERRIDE_TTL), why))
     return ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
             "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
 
@@ -123,7 +133,7 @@ def decide(env, raw, now=None):
             raise TypeError("tool_input is not an object")
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         model = str(tool_input.get("model") or "").lower()
-        haiku = model == "haiku" or model.startswith("claude-haiku")
+        haiku = (model == "haiku" or model.startswith("claude-haiku")) and not env.get("CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")
         allowed = kind in READ_ONLY or (haiku and not never_on_haiku(kind))
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
@@ -132,8 +142,8 @@ def decide(env, raw, now=None):
             return True, "read-only agent type, or model haiku for an agent allowed on haiku", True
         readable = True
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
-    if state == "expired":
-        why = expired_note(expired_at, why)
+    if state in ("expired", "future"):
+        why = expired_note(expired_at, why, state)
     return False, why, readable
 
 
@@ -143,7 +153,7 @@ def on_internal_error(exc, now=None):
     if state == "active":
         return True, None
     why = "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)
-    return False, expired_note(expired_at, why) if state == "expired" else why
+    return False, expired_note(expired_at, why, state) if state in ("expired", "future") else why
 
 
 def log_deny(event, env, now=None, reason=None):
@@ -167,12 +177,14 @@ def log_deny(event, env, now=None, reason=None):
 def note_entrypoint(env):
     """Record each distinct CLAUDE_CODE_ENTRYPOINT once. Never raises: it must not turn an allow into a deny."""
     try:
-        import hashlib
+        import zlib                        # built in: no import cost worth measuring
         value = env.get("CLAUDE_CODE_ENTRYPOINT") or "(unset)"
-        # The readable part is lower-cased and cut short; the hash of the EXACT value keeps a case-only or punctuation-only
-        # rename distinct on a case-insensitive filesystem. The file's content is the exact value.
-        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value.lower())[:40] + "-" + \
-            hashlib.sha1(value.encode("utf-8", "replace")).hexdigest()[:12]
+        if env.get("MERGE_PR_SESSION") == "1" and value in APP_ENTRYPOINTS:
+            value += " (exempt: MERGE_PR_SESSION=1)"   # the one combination that turns the guard off: make it visible
+        # The readable part is lower-cased and cut short; a checksum of the EXACT value keeps a case-only or
+        # punctuation-only rename distinct on a case-insensitive filesystem. The file's content is the exact value.
+        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value.lower())[:40] + "-%08x" % \
+            zlib.crc32(value.encode("utf-8", "replace"))
         path = os.path.join(SEEN_DIR, name)
         if os.path.exists(path):
             return
@@ -195,6 +207,7 @@ _LAST_RAW = None                       # the input main() read, so run() can log
 
 def main(env=None, stdin=None):
     global _LAST_RAW
+    _LAST_RAW = None
     env = os.environ if env is None else env
     note_entrypoint(env)
     if not is_app_session(env):
@@ -202,7 +215,9 @@ def main(env=None, stdin=None):
         # hook that exits before a large input (over ~64 KB) is fully written makes the write fail with EPIPE, which
         # onFailure "block" would turn into a blocked dispatch in a terminal session.
         try:
-            (sys.stdin.buffer if stdin is None else stdin).read()
+            src = sys.stdin if stdin is None else stdin
+            if not (hasattr(src, "isatty") and src.isatty()):     # a hand run at a console: nothing to drain
+                (src.buffer if stdin is None else src).read()
         except Exception:
             pass
         return 0
@@ -213,7 +228,8 @@ def main(env=None, stdin=None):
             log_deny(parse_event(raw), env, reason="allowed by owner override")
         return 0
     reason = "denied" if readable else "unreadable input"
-    log_deny(parse_event(raw), env, reason=reason + ("; override expired" if override_state()[0] == "expired" else ""))
+    marker = override_state()[0]
+    log_deny(parse_event(raw), env, reason=reason + ({"expired": "; override expired", "future": "; override future-dated"}.get(marker, "")))
     return deny(why)
 
 
@@ -262,6 +278,10 @@ def _selftest(tmp):
                                        "hameishiv:migration-reviewer", "migration-reviewer:", "implementer:x", "a:b:fork"]:
         check("app + %s on haiku -> deny (no downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
+    for ep in ("claude-desktop-3p", "local-agent", "local_agent"):
+        check("app entrypoint %s + general-purpose -> deny" % ep, decide({"CLAUDE_CODE_ENTRYPOINT": ep}, ev())[0], False)
+    inherit = dict(app, CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL="1")
+    check("app + haiku while the model param is ignored -> deny", decide(inherit, ev(model="haiku"))[0], False)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
     check("app + malformed JSON -> deny", decide(app, "{not json")[0], False)
@@ -273,7 +293,9 @@ def _selftest(tmp):
     check("valid override marker + malformed input -> allow (owner's switch)", decide(app, "{not json")[0], True)
     future = time.time() + 3600
     os.utime(OVERRIDE_FILE, (future, future))
-    check("marker dated an hour in the future -> not live, deny", decide(app, ev(subagent_type="general-purpose"))[0], False)
+    ok, why, _ = decide(app, ev(subagent_type="general-purpose"))
+    check("marker dated an hour in the future -> not live, deny, says when it would go live",
+          (ok, "in the future" in why and "WILL count as live" in why), (False, True))
     old = time.time() - OVERRIDE_TTL - 60
     os.utime(OVERRIDE_FILE, (old, old))
     check("expired marker + malformed input -> deny, says EXPIRED", (lambda r: (r[0], "EXPIRED" in r[1]))(decide(app, "x")), (False, True))
@@ -394,12 +416,15 @@ def _selftest(tmp):
     check("internal error under a live marker logs what it let through", (code, last_log()["reason"], last_log()["subagent_type"]),
           (0, "allowed by owner override; internal error", "implementer"))
     note_entrypoint({"CLAUDE_CODE_ENTRYPOINT": "Claude-Desktop"})
+    note_entrypoint(review)
     seen = []
     for f in os.listdir(SEEN_DIR):
         with open(os.path.join(SEEN_DIR, f), encoding="utf-8") as fh:
             seen.append(fh.read().strip())
     check("entrypoint values recorded once each, a case-only rename separately", sorted(seen),
-          ["Claude-Desktop", "claude-desktop", "cli"])
+          ["Claude-Desktop", "claude-desktop", "claude-desktop (exempt: MERGE_PR_SESSION=1)", "cli"])
+    names = [f.lower() for f in os.listdir(SEEN_DIR)]
+    check("seen-file names stay distinct on a case-insensitive filesystem", len(set(names)), 4)
     blocker = os.path.join(tmp, "blocker")
     open(blocker, "w").close()
     LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
