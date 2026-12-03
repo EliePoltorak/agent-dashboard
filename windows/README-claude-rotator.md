@@ -487,14 +487,14 @@ the same value its transcript records as `entrypoint`; also `claude-desktop-3p` 
 desktop-hosted) it denies every `Agent`-tool dispatch (a skill that forks a subagent, or a workflow's agents, are not `Agent` calls and are not seen) except the
 read-only types (`Explore`, `plan-reviewer`, `plan-reviewer-xhigh`, `pr-review-loop`,
 `pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and a dispatch with `model: haiku` (except the types below that are denied on haiku too, and except while an environment setting may make Claude Code run a haiku dispatch on another model, below).
-The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead (a merge review with `merge_pr_launcher.py`),
+The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead (a merge review with `merge_pr_launcher.py --repo <owner/repo> --pr <N>`),
 and never to re-dispatch denied work on haiku or under another type to get past the guard. That last part is
 an instruction in the deny, not something the code can check: it matches agent type names, not prompts.
 Every session whose entrypoint is none of `claude-desktop`, `claude-desktop-3p`, `local-agent` or `local_agent` is allowed (the CLI, SDK, VS Code, an unset entrypoint and so on).
 There is no merge-pr exemption: `merge_pr_launcher.py` already starts review windows with the `cli` entrypoint, and an exemption variable would be inherited by anything started from such a window (the rotator's relaunch gives the app only a user- or machine-scope value, normally none, but other ways of starting the app need not). The hook does not parse its input in an allowed session (it only drains a piped input, so a large one cannot fail the write with EPIPE).
 
 - **Off switch, owner only:** create `C:/Dev/Temp/ALLOW-APP-SUBAGENT` (any content). It is honoured for
-  30 minutes from its last write, the same TTL and mtime rule as `ALLOW-HALACHA-EDIT`. An expired marker
+  30 minutes from its last write, the same TTL as `ALLOW-HALACHA-EDIT`. It must be a regular file: a folder at that path is named in the deny as not a file, never honoured. An expired marker
   is reported as expired in the deny, so it never reads as "no override"; a marker dated more than a minute in the future does not count as live, and the deny says it is future-dated and when it would become live. Every dispatch a live marker lets through that would otherwise have been denied is logged, unless the state directory cannot be written.
 - **Deny log:** one JSON line per deny, and per dispatch a live owner marker allowed that would otherwise have been denied, in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
   (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input`, `internal error` or `allowed by owner override` (or `allowed by owner override; internal error`), with `; override expired` (or `; override future-dated`) added to a `denied` or `unreadable input` deny when an expired (or future-dated) marker was present). A row whose input could not be parsed carries only time, entrypoint and reason. Logging is best effort: a row is lost if the state directory cannot be written, and two hooks appending at the same instant on Windows can collide.
@@ -514,6 +514,10 @@ There is no merge-pr exemption: `merge_pr_launcher.py` already starts review win
   session, terminal included. `onFailure: "block"` adds the other failures to that: a missing or moved `python.exe` (re-check
   the interpreter path after a Python upgrade), and a run that passes the 15 s timeout (a cold start on a badly loaded machine),
   which would also block a terminal dispatch.
+  The exec form needs a Claude Code whose hooks take `args` (2.1.332 and 2.1.335 do). An older one may ignore `args` and start
+  bare `python.exe` with the hook input on stdin, which lets every dispatch through and logs nothing. So after registering,
+  check it: in an app session, dispatch a `general-purpose` subagent and expect a `[BLOCKED] APP SUBAGENT GUARD` deny and a new
+  row in `denies.jsonl`.
 - **Test** (PowerShell, at Idle priority): `(Get-Process -Id $PID).PriorityClass = 'Idle'; python windows/app-subagent-guard.py --selftest`.
 
 ## Where things live

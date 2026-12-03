@@ -23,7 +23,8 @@ Start-menu launch would (the Squirrel launchers inherit that environment; an MSI
 carry it either way).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
-is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,
+is honoured for 30 minutes from its last write, the same TTL as ALLOW-HALACHA-EDIT; it must be a regular file (a
+folder there is named in the deny, not honoured); in addition,
 a marker dated more than a minute in the future is not live (that is a clock problem, not an override). An
 EXPIRED (or future-dated) marker fails hard: the deny says so, and when, rather than reading as "no override". A
 session never creates the marker itself. Every dispatch a live marker lets through that would otherwise have been
@@ -76,7 +77,8 @@ OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
 SEEN_DIR = os.path.join(os.path.dirname(LOG_FILE), "entrypoints-seen")
 REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/scripts/launch-session.py "
-          "(see its --help), or for a merge review py -3 ~/.claude/skills/merge-pr/scripts/merge_pr_launcher.py; "
+          "(see its --help), or for a merge review py -3 ~/.claude/skills/merge-pr/scripts/merge_pr_launcher.py "
+          "--repo <owner/repo> --pr <N> (see its --help; --repo defaults to Hameishiv); "
           "if it cannot start one, stop and tell the owner. Allowed here: read-only agent types (%s)%s. "
           "A denied dispatch is never re-dispatched on "
           "haiku, or under another agent type, to get past this guard, and a REQUIRED review (migration-reviewer, for one) "
@@ -174,7 +176,7 @@ def is_app_session(env):
 
 
 def override_state(now=None):
-    """('active', None), ('expired', its expiry time), ('future', its mtime) or ('absent', None)."""
+    """('active', None), ('expired', its expiry time), ('future', its mtime), ('notfile', None) or ('absent', None)."""
     import time
     if not os.path.isabs(OVERRIDE_FILE):   # C:/... is relative off Windows: a file at that path inside a project is no override
         return "absent", None
@@ -184,12 +186,15 @@ def override_state(now=None):
     except OSError:
         return "absent", None
     if not stat.S_ISREG(st.st_mode):   # a directory's mtime moves whenever a child changes: only a file is the owner's marker
-        return "absent", None
+        return "notfile", None         # reported in the deny, never read as "no override" (rule 10c)
     mtime = st.st_mtime
     now = now or time.time()
     if now - mtime < -60:              # more than a minute in the future: never live
         return "future", mtime
     return ("active", None) if now - mtime < OVERRIDE_TTL else ("expired", mtime + OVERRIDE_TTL)
+
+
+MARKER_NOTED = ("expired", "future", "notfile")   # marker states a deny names, so they never read as "no override"
 
 
 def fmt_time(t):
@@ -204,6 +209,9 @@ def fmt_time(t):
 
 def expired_note(expired_at, why, state="expired"):
     fmt = fmt_time
+    if state == "notfile":
+        return ("The owner's override %s exists but is not a file (a folder, perhaps), so it is not honoured. Only the owner "
+                "can replace it with a file; do not touch it yourself. %s" % (OVERRIDE_FILE, why))
     if state == "future":
         return ("The owner's override %s is dated %s, in the future (a clock problem), so it is not honoured now. Unless "
                 "it is removed or rewritten, it WILL count as live from %s to %s. Only the owner can fix it; do not touch "
@@ -256,7 +264,7 @@ def decide(env, raw, now=None, marker=None):
         shown = kind if len(str(kind)) <= 200 else str(kind)[:200] + "..."      # a hostile 100 KB name is not echoed whole
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s%s" % (
             shown, HAIKU_OFF_NOTE if haiku_was_why else "", remedy(None) if never_on_haiku(kind) else remedy(env, event))
-    if state in ("expired", "future"):
+    if state in MARKER_NOTED:
         why = expired_note(expired_at, why, state)
     return False, why, readable
 
@@ -267,7 +275,7 @@ def on_internal_error(exc, now=None):
     if state == "active":
         return True, None
     why = "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, remedy(None))
-    return False, expired_note(expired_at, why, state) if state in ("expired", "future") else why
+    return False, expired_note(expired_at, why, state) if state in MARKER_NOTED else why
 
 
 def capped(value, limit=200):
@@ -357,7 +365,7 @@ def main(env=None, stdin=None):
         return 0
     reason = "denied" if readable else "unreadable input"
     log_deny(parse_event(raw), env,
-             reason=reason + ({"expired": "; override expired", "future": "; override future-dated"}.get(marker[0], "")))
+             reason=reason + ({"expired": "; override expired", "future": "; override future-dated", "notfile": "; override not a file"}.get(marker[0], "")))
     return deny(why)
 
 
@@ -793,7 +801,8 @@ def _selftest(tmp):
         os.remove(OVERRIDE_FILE)
         OVERRIDE_FILE = os.path.join(tmp, "marker-as-dir")
         os.mkdir(OVERRIDE_FILE)
-        check("a directory at the override path is never live", override_state()[0], "absent")
+        check("a directory at the override path is never live, and is reported", override_state()[0], "notfile")
+        check("decide names a marker that is not a file", "not a file" in decide(app, ev())[1], True)
         os.rmdir(OVERRIDE_FILE)
     finally:
         OVERRIDE_FILE = saved

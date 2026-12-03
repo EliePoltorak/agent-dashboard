@@ -185,9 +185,10 @@ function Test-SessionEnvName([string]$name, [string]$value) {
           ($name -eq 'ANTHROPIC_BASE_URL' -and (Test-RotateProxyUrl $value)))
 }
 function Test-RotateProxyUrl([string]$value) {
-  # The rule stopfailure-rotate.py's via_proxy() uses (urlsplit): a literal loopback host (127.0.0.1, localhost or [::1], after the
-  # last '@') with an explicit port equal to CLAUDE_ROTATE_PROXY_PORT (in this process, else at user or machine scope; default 18484), any scheme, path, query or fragment. Port 18484
-  # always counts too: rotator-functions.ps1 writes that URL whatever the variable says. Read as text, not through [Uri], which fills
+  # The URL rule of stopfailure-rotate.py's via_proxy() (urlsplit): a literal loopback host (127.0.0.1, localhost or [::1], after the
+  # last '@') with an explicit port, any scheme, path, query or fragment. The port rule is wider than via_proxy()'s on purpose: any of
+  # CLAUDE_ROTATE_PROXY_PORT in this process, CLAUDE_ROTATE_PROXY_PORT at user or machine scope, and 18484 (which
+  # rotator-functions.ps1 writes whatever the variable says) counts. Read as text, not through [Uri], which fills
   # in a scheme's default port and canonicalises hosts such as 127.1 that via_proxy() does not accept.
   # Tabs, CR and LF are deleted first, as urlsplit does (Python 3.9.5+). Case is spelled out in the classes, not IgnoreCase,
   # which would also fold non-ASCII letters such as the Kelvin sign into k.
