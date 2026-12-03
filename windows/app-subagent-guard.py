@@ -26,10 +26,9 @@ write never turns a deny into an allow. Stdlib only; it runs in milliseconds.
 
 Self-check: python app-subagent-guard.py --selftest
 """
-import json
 import os
 import sys
-import time
+# json and time are imported inside the functions that use them: a terminal session never pays for them.
 
 APP_ENTRYPOINT = "claude-desktop"
 # shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes);
@@ -41,8 +40,9 @@ OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
 REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/scripts/launch-session.py "
-          "(see its --help). Allowed here: read-only agent types (%s) and model haiku."
-          % ", ".join(sorted(READ_ONLY)))
+          "(see its --help). Allowed here: read-only agent types (%s) and model haiku. A REQUIRED review "
+          "(migration-reviewer, for one) is never skipped and never re-dispatched on haiku to get past this guard: "
+          "hand it to a terminal session, or stop and tell the owner." % ", ".join(sorted(READ_ONLY)))
 
 
 def is_app_session(env):
@@ -51,6 +51,7 @@ def is_app_session(env):
 
 def override_state(now=None):
     """'active', 'expired' (with its expiry time) or 'absent'."""
+    import time
     try:
         mtime = os.path.getmtime(OVERRIDE_FILE)
     except OSError:
@@ -60,25 +61,27 @@ def override_state(now=None):
 
 def decide(env, raw, now=None):
     """(allowed, reason, event-or-None). Pure apart from reading the override marker."""
+    import json
+    import time
     if not is_app_session(env):
         return True, "not an app session", None
+    state, expired_at = override_state(now)
+    if state == "active":              # checked before the input is parsed: the owner's switch works even on a payload change
+        return True, "owner override %s is active" % OVERRIDE_FILE, None
     try:
         event = json.loads(raw)
         tool_input = event["tool_input"]
         if not isinstance(tool_input, dict):
             raise TypeError("tool_input is not an object")
+        kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
+        model = str(tool_input.get("model") or "").lower()
+        allowed = kind in READ_ONLY or model == "haiku" or model.startswith("claude-haiku")
     except (ValueError, KeyError, TypeError) as exc:
-        return False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY), None
-    kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
-    model = str(tool_input.get("model") or "").lower()
-    if kind in READ_ONLY:
-        return True, "read-only agent type", event
-    if model == "haiku" or model.startswith("claude-haiku"):
-        return True, "model haiku", event
-    state, expired_at = override_state(now)
-    if state == "active":
-        return True, "owner override %s is active" % OVERRIDE_FILE, event
-    why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
+        event, why = None, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
+    else:
+        if allowed:
+            return True, "read-only agent type or model haiku", event
+        why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
     if state == "expired":
         why = ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
                "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
@@ -86,6 +89,8 @@ def decide(env, raw, now=None):
 
 
 def log_deny(event, env, now=None):
+    import json
+    import time
     tool_input = (event or {}).get("tool_input") if isinstance(event, dict) else None
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     line = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now or time.time())),
@@ -121,7 +126,9 @@ def main():
 
 
 def selftest():
+    import json
     import tempfile
+    import time
     global OVERRIDE_FILE, LOG_FILE
     tmp = tempfile.mkdtemp(prefix="app-subagent-guard-")
     OVERRIDE_FILE, LOG_FILE = os.path.join(tmp, "ALLOW-APP-SUBAGENT"), os.path.join(tmp, "log", "denies.jsonl")
@@ -158,13 +165,16 @@ def selftest():
     check("terminal + malformed JSON -> allow (not ours)", decide(cli, "{not json")[0], True)
     open(OVERRIDE_FILE, "w").close()
     check("valid override marker -> allow", decide(app, ev(subagent_type="general-purpose"))[0], True)
+    check("valid override marker + malformed input -> allow (owner's switch)", decide(app, "{not json")[0], True)
     old = time.time() - OVERRIDE_TTL - 60
     os.utime(OVERRIDE_FILE, (old, old))
+    check("expired marker + malformed input -> deny, says EXPIRED", (lambda r: (r[0], "EXPIRED" in r[1]))(decide(app, "x")), (False, True))
     ok, why, _ = decide(app, ev(subagent_type="general-purpose"))
     check("expired marker -> deny", ok, False)
     check("expired marker message says EXPIRED", "EXPIRED" in why and "do not create it yourself" in why, True)
     os.remove(OVERRIDE_FILE)
     check("deny message points at launch-session.py --help", "launch-session.py" in why and "--help" in why, True)
+    check("deny message forbids a haiku downgrade of a required review", "never re-dispatched on haiku" in why, True)
     log_deny(json.loads(ev(subagent_type="general-purpose", model="opus")), app)
     with open(LOG_FILE, encoding="utf-8") as fh:
         rec = json.loads(fh.readline())
@@ -185,4 +195,10 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:          # fail closed: reached only in an app session, after is_app_session
+        try:
+            if override_state()[0] == "active":
+                sys.exit(0)
+            log_deny(None, os.environ)
+        except Exception:
+            pass
         sys.exit(deny("internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)))
