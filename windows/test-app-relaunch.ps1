@@ -17,15 +17,15 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 
 $script_ = Join-Path $PSScriptRoot 'claude-app-rotator.ps1'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("app-relaunch-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $root -Force | Out-Null
 # The whole environment is restored in finally, so a run in an existing shell (or one that throws part-way) leaves it as it was.
 # Hidden per-drive names such as =C: are skipped: nothing here changes them, and they cannot be set by name.
 $envSnap = @{}; Get-ChildItem Env: | Where-Object { -not $_.Name.StartsWith('=') } | ForEach-Object { $envSnap[$_.Name] = $_.Value }
-$env:USERPROFILE = $root
-$env:APPDATA = Join-Path $root 'AppData'
-$env:LOCALAPPDATA = Join-Path $root 'Local'
-New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA -Force | Out-Null
 try {
+  New-Item -ItemType Directory -Path $root -Force | Out-Null
+  $env:USERPROFILE = $root
+  $env:APPDATA = Join-Path $root 'AppData'
+  $env:LOCALAPPDATA = Join-Path $root 'Local'
+  New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA -Force | Out-Null
   # --- arg parse, in a child process (exits before touching anything) ---
   $out = & pwsh -NoProfile -File $script_ --status --relaunch 2>&1 | Out-String
   Check '--relaunch without --switch exits 2' ($LASTEXITCODE -eq 2 -and $out -match 'with --switch') "rc=$LASTEXITCODE out=$out"
@@ -213,11 +213,17 @@ Invoke-SwitchRelaunch B
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
 } finally {
   try {
-    # One variable that will not restore must not stop the rest.
+    # One variable that will not restore must not stop the rest, but it is reported and fails the run.
+    $unrestored = @()
     foreach ($k in @(Get-ChildItem Env: | ForEach-Object Name)) {
-      if (-not $k.StartsWith('=') -and -not $envSnap.ContainsKey($k)) { Remove-Item -LiteralPath "Env:\$k" -ErrorAction SilentlyContinue }
+      if (-not $k.StartsWith('=') -and -not $envSnap.ContainsKey($k)) {
+        try { Remove-Item -LiteralPath "Env:\$k" -ErrorAction Stop } catch { $unrestored += $k }
+      }
     }
-    foreach ($k in $envSnap.Keys) { Set-Item -LiteralPath "Env:\$k" -Value $envSnap[$k] -ErrorAction SilentlyContinue }
+    foreach ($k in $envSnap.Keys) {
+      try { Set-Item -LiteralPath "Env:\$k" -Value $envSnap[$k] -ErrorAction Stop } catch { $unrestored += $k }
+    }
+    if ($unrestored.Count) { $fail++; Write-Host "  FAIL  environment not restored: $($unrestored -join ', ')" -ForegroundColor Red }
   } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
   }
