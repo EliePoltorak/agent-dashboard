@@ -62,10 +62,15 @@ def override_state(now=None):
     return ("active", None) if (now or time.time()) - mtime < OVERRIDE_TTL else ("expired", mtime + OVERRIDE_TTL)
 
 
+def expired_note(expired_at, why):
+    import time
+    return ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
+            "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
+
+
 def decide(env, raw, now=None):
     """(allowed, reason, event-or-None). Pure apart from reading the override marker."""
     import json
-    import time
     if not is_app_session(env):
         return True, "not an app session", None
     state, expired_at = override_state(now)
@@ -87,12 +92,20 @@ def decide(env, raw, now=None):
             return True, "read-only agent type, or model haiku for a non-required agent", event
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
     if state == "expired":
-        why = ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
-               "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
+        why = expired_note(expired_at, why)
     return False, why, event
 
 
-def log_deny(event, env, now=None):
+def on_internal_error(exc, now=None):
+    """(allowed, message) after an uncaught error in an app session: the owner's switch still applies, and an expired one is named."""
+    state, expired_at = override_state(now)
+    if state == "active":
+        return True, None
+    why = "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)
+    return False, expired_note(expired_at, why) if state == "expired" else why
+
+
+def log_deny(event, env, now=None, reason=None):
     import json
     import time
     tool_input = (event or {}).get("tool_input") if isinstance(event, dict) else None
@@ -101,7 +114,7 @@ def log_deny(event, env, now=None):
             "session_id": (event or {}).get("session_id") if isinstance(event, dict) else None,
             "cwd": (event or {}).get("cwd") if isinstance(event, dict) else None,
             "subagent_type": tool_input.get("subagent_type"), "model": tool_input.get("model"),
-            "entrypoint": env.get("CLAUDE_CODE_ENTRYPOINT")}
+            "entrypoint": env.get("CLAUDE_CODE_ENTRYPOINT"), "reason": reason}
     try:
         os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
         with open(LOG_FILE, "a", encoding="utf-8") as fh:
@@ -125,7 +138,7 @@ def main():
     allowed, why, event = decide(env, raw)
     if allowed:
         return 0
-    log_deny(event, env)
+    log_deny(event, env, reason="denied" if event is not None else "unreadable input")
     return deny(why)
 
 
@@ -186,6 +199,18 @@ def selftest():
         rec = json.loads(fh.readline())
     check("deny log line has the fields", (rec["session_id"], rec["cwd"], rec["subagent_type"], rec["model"], bool(rec["time"])),
           ("S1", "C:/x", "general-purpose", "opus", True))
+    boom = RuntimeError("boom")
+    check("internal error, no marker -> deny", on_internal_error(boom)[0], False)
+    open(OVERRIDE_FILE, "w").close()
+    check("internal error, active marker -> allow", on_internal_error(boom)[0], True)
+    os.utime(OVERRIDE_FILE, (old, old))
+    ok, why = on_internal_error(boom)
+    check("internal error, expired marker -> deny, says EXPIRED", (ok, "EXPIRED" in why and "internal error" in why), (False, True))
+    os.remove(OVERRIDE_FILE)
+    log_deny(None, app, reason="internal error")
+    with open(LOG_FILE, encoding="utf-8") as fh:
+        rec = fh.readlines()[-1]
+    check("internal-error deny logs its reason", json.loads(rec)["reason"], "internal error")
     blocker = os.path.join(tmp, "blocker")
     open(blocker, "w").close()
     LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
@@ -202,9 +227,13 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as exc:          # fail closed: reached only in an app session, after is_app_session
         try:
-            if override_state()[0] == "active":
-                sys.exit(0)
-            log_deny(None, os.environ)
+            allowed, why = on_internal_error(exc)
+        except Exception:
+            allowed, why = False, "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)
+        if allowed:
+            sys.exit(0)
+        try:
+            log_deny(None, os.environ, reason="internal error")
         except Exception:
             pass
-        sys.exit(deny("internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)))
+        sys.exit(deny(why))
