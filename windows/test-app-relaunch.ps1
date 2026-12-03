@@ -189,12 +189,19 @@ Invoke-SwitchRelaunch B
   $env:ANTHROPIC_BASE_URL = 'https://gateway.example'
   Start-ClaudeApp | Out-Null
   Check 'an ANTHROPIC_BASE_URL that is not the rotate proxy passes through' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'https://gateway.example')
+  Remove-Item Env:\ANTHROPIC_BASE_URL; $script:UV['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:18484'
+  Start-ClaudeApp | Out-Null
+  Check 'a proxy ANTHROPIC_BASE_URL set only at user scope is given to the app' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'http://127.0.0.1:18484')
+  Check '... and removed again after' ($null -eq $env:ANTHROPIC_BASE_URL)
+  $script:UV.Remove('ANTHROPIC_BASE_URL')
   Set-All
   function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
   $failed = -not (Start-ClaudeApp 6>$null); $wrong = Get-Wrong
   Check 'a failed launch still restores this process''s values' ($failed -and -not $wrong.Count) "wrong=$($wrong -join ',')"
   Remove-Item Function:\Get-ScopeEnv, Function:\Get-ScopeEnvNames; . $script_   # back to the real ones
   Check 'the real Get-ScopeEnv returns $null for an unset name' ($null -eq (Get-ScopeEnv 'APP_RELAUNCH_TEST_NO_SUCH_VAR'))
+  $threw = $false; try { $sn = @(Get-ScopeEnvNames) } catch { $threw = $true }
+  Check 'the real Get-ScopeEnvNames returns a list without throwing' (-not $threw -and $sn -is [array])
   foreach ($k in $all) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
