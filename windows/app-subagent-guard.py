@@ -376,7 +376,9 @@ def _selftest(tmp):
     def check(name, got, want):
         if got != want:
             fails.append(name)
-        print("%s  %s%s" % ("ok  " if got == want else "FAIL", name, "" if got == want else " got=%r" % (got,)))
+        # Escaped to ASCII: a Windows pipe or file may use a legacy code page that cannot encode the Unicode fixtures.
+        name = name.encode("ascii", "backslashreplace").decode("ascii")
+        print("%s  %s%s" % ("ok  " if got == want else "FAIL", name, "" if got == want else " got=%a" % (got,)))
 
     import warnings
     with warnings.catch_warnings():
