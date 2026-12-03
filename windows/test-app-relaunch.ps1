@@ -195,7 +195,7 @@ try {
   $realCount = ${function:Get-AppWindowCount}; function Get-AppWindowCount { 0 }
   $realHelpers = ${function:Test-AppHelpers}; function Test-AppHelpers { $script:checked = $true; $true }
   $script:CloseAskSec = 0; $script:CloseWaitSec = 1
-  Check 'a new instance at the last look: not reopened, the PIDs named are the ones seen last' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and ($script:CloseLeft -join ',') -eq '151,152') "gone=$script:CloseAppGone left=$($script:CloseLeft -join ',')"
+  Check 'a new instance at the last look: not reopened, the PIDs named are the ones seen last' ((Close-AppGracefully) -eq $false -and -not $script:CloseAppGone -and ($script:CloseLeft -join ',') -eq '151,152' -and $script:CloseWhy -match 'too late to be asked') "gone=$script:CloseAppGone left=$($script:CloseLeft -join ',')"
   Set-Item function:Get-AppWindowCount $realCount; Set-Item function:Test-AppHelpers $realHelpers; $script:CloseAskSec = 60
   # a window misses the quit (2), a later look delivers it: the stop line no longer says a window missed it
   $script:sends = 0; $script:askedIds = @(135)

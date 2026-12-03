@@ -484,7 +484,10 @@ function Close-AppGracefully {
     $final = @(Get-AppProcs)
     if (-not $final.Count) { $script:CloseAppGone = $false; return $true }
     if (& $awayIn $final) { $script:CloseAppGone = $false; return $false }
-    if (@($final | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) { $script:CloseAppGone = $false }
+    if (@($final | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) {     # never asked: the reason and steps say so
+      $script:CloseAppGone = $false; $script:CloseWhy = 'was started again during the wait, too late to be asked to quit'
+      $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'
+    }
     $script:CloseLeft = @($final.Id); return $false
   }
   $true
