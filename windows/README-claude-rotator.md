@@ -497,7 +497,7 @@ it does not even read its input there.
   (time, session id, cwd, subagent_type, model, entrypoint).
 - **Fail-closed in the app:** unreadable input or an internal error denies (and is logged); a live owner marker still allows. Stdlib only.
 - **Denied in the app on purpose:** hameishiv's authoring reviewers (`migration-reviewer`, `security-reviewer`,
-  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal.
+  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, so the haiku exception cannot downgrade a required review.
 - **Registration** (in `~\.claude\settings.json`, `hooks.PreToolUse`, next to the other `Agent` guards):
   `{"matcher": "Agent", "hooks": [{"type": "command", "command": "\"<python.exe>\" -I C:/Dev/Rotators/app-subagent-guard.py", "timeout": 15, "onFailure": "block"}]}`
   Register it only AFTER this file is in `C:/Dev/Rotators` (merged, then `rotator-sync --pull`): a missing script exits 2, and

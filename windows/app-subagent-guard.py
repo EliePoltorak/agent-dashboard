@@ -36,6 +36,9 @@ APP_ENTRYPOINT = "claude-desktop"
 # the other hameishiv reviewers. deploy-check dispatches them while authoring, and rule 3e puts authoring in the terminal.
 READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
                        "pr-review-readonly", "pr-review-readonly-xhigh", "web-fetch"})
+# Required reviews: denied in the app even on haiku, so the haiku exception cannot quietly downgrade one.
+# A name-based DENY is safe to trust (a spoofed name can only cause a deny).
+REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge-function-reviewer", "i18n-checker"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
@@ -75,7 +78,8 @@ def decide(env, raw, now=None):
             raise TypeError("tool_input is not an object")
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         model = str(tool_input.get("model") or "").lower()
-        allowed = kind in READ_ONLY or model == "haiku" or model.startswith("claude-haiku")
+        haiku = model == "haiku" or model.startswith("claude-haiku")
+        allowed = kind in READ_ONLY or (haiku and kind not in REQUIRED_REVIEWERS)
     except (ValueError, KeyError, TypeError) as exc:
         event, why = None, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
     else:
@@ -156,6 +160,7 @@ def selftest():
     check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
     check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
+    check("app + migration-reviewer on haiku -> deny (no review downgrade)", decide(app, ev(subagent_type="migration-reviewer", model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
