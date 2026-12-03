@@ -317,7 +317,10 @@ def deny(msg):
         sys.stderr.buffer.write(("[BLOCKED] APP SUBAGENT GUARD: " + msg + "\n").encode("utf-8", "replace"))
         sys.stderr.flush()
     except Exception:
-        pass
+        try:                           # else the unflushed buffer fails again at exit and Python exits 120, not 2
+            sys.stderr = open(os.devnull, "w")
+        except Exception:
+            pass
     return 2
 
 
@@ -755,6 +758,25 @@ def _selftest(tmp):
     finally:
         sys.stderr = real_err
     check("deny with an unwritable stderr still returns 2", got, 2)
+
+    # The whole process, with stderr a pipe whose reader has gone: the exit status must still be 2.
+    import subprocess
+    real_marker = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
+    if os.path.isabs(real_marker) and os.path.exists(real_marker):
+        print("skip  process exit with a broken stderr pipe (the real owner marker exists)")
+    else:
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        child_env = dict(os.environ, CLAUDE_CODE_ENTRYPOINT="claude-desktop", HOME=tmp, USERPROFILE=tmp)
+        child_env.pop("MERGE_PR_SESSION", None)
+        try:
+            proc = subprocess.run([sys.executable, "-I", os.path.abspath(__file__)], cwd=tmp, env=child_env, stderr=w_fd,
+                                  stdout=subprocess.DEVNULL, timeout=60,
+                                  input=json.dumps({"tool_input": {"subagent_type": "general-purpose"}}).encode())
+            rc = proc.returncode
+        finally:
+            os.close(w_fd)
+        check("process exit with a broken stderr pipe -> 2", rc, 2)
 
     saved, cwd = OVERRIDE_FILE, os.getcwd()
     try:
