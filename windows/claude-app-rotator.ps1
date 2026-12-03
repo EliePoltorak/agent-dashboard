@@ -161,29 +161,36 @@ function Find-AppLauncher {
   } catch {}
   return $null
 }
+function Get-UserEnv([string]$name) {
+  # The user-scope value of $name (what a Start-menu launch would see), or $null. A failed read counts as none.
+  try { return [Environment]::GetEnvironmentVariable($name, 'User') } catch { return $null }
+}
+function Test-SessionEnvName([string]$name, [string]$value) {
+  # True for a variable a Claude session (or a review/orchestrator window) puts in its children's environment.
+  # Every CLAUDE_CODE_* name counts, settings included: Start-ClaudeApp gives each its user-scope value back, so an
+  # owner setting persisted there survives, while a value a session injected (an entrypoint, a seat token) does not.
+  return ($name -like 'CLAUDE_CODE_*' -or $name -like 'MERGE_PR_*' -or $name -like 'CODEX_COMPANION_*' -or
+          $name -in 'CLAUDECODE', 'AI_AGENT', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'TRACEPARENT', 'CLAUDE_PLUGIN_DATA',
+                    'CLAUDE_CONFIG_DIR', 'PR_REVIEW_CHILD', 'ORCHESTRATOR_SESSION' -or
+          ($name -eq 'ANTHROPIC_BASE_URL' -and $value -match '^https?://(127\.0\.0\.1|localhost):18484/?$'))
+}
 function Start-ClaudeApp {
   $l = Find-AppLauncher
   if (-not $l) { Write-Host "Could not find the installed Claude app to reopen; open it from the Start menu." -ForegroundColor DarkYellow; return $false }
   try {
     # The app is a user-facing program: it must not inherit this shell's class. The dashboard server runs this script at Idle (or BelowNormal), and a
     # child starts at its parent's class, so the shell goes to Normal for the launch and back after: the reverse of Get-CliVersion (claude-cli-account.ps1).
-    # Nor may it inherit a Claude session's markers. A relaunch run from a terminal session, a review window or a shell that
-    # once ran the orchestrator would otherwise hand the app CLAUDE_CODE_ENTRYPOINT=cli (app-subagent-guard.py tells an app
-    # session apart by that entrypoint), MERGE_PR_SESSION, ORCHESTRATOR_SESSION (which hooks read to exempt a session), a
-    # CLAUDE_CONFIG_DIR, or the rotate proxy's ANTHROPIC_BASE_URL. The names below (session markers only, never the owner's
-    # settings such as CLAUDE_CODE_OAUTH_TOKEN) are removed for the launch and put back after; a name that also has a
-    # user-scope value gets that value instead, as a Start-menu launch would.
+    # Nor may it inherit a Claude session's environment. A relaunch run from a terminal session, a review window or a shell
+    # that once ran the orchestrator would otherwise hand the app CLAUDE_CODE_ENTRYPOINT=cli (app-subagent-guard.py tells
+    # an app session apart by that entrypoint), MERGE_PR_SESSION, ORCHESTRATOR_SESSION, a session's seat token, its
+    # session ids, or the rotate proxy's ANTHROPIC_BASE_URL. For every name Test-SessionEnvName matches, the app gets what a
+    # Start-menu launch would: the user-scope value, or nothing. The session's values are put back after.
     $me = Get-Process -Id $PID; $was = $me.PriorityClass
     $stash = @{}
     try {
-      $markers = 'CLAUDECODE', 'AI_AGENT', 'CLAUDE_PLUGIN_DATA', 'CLAUDE_CONFIG_DIR', 'PR_REVIEW_CHILD', 'ORCHESTRATOR_SESSION',
-                 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SSE_PORT',
-                 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_USE_POWERSHELL_TOOL', 'CLAUDE_CODE_DISABLE_AUTO_MEMORY'
-      foreach ($e in @(Get-ChildItem Env: | Where-Object { $_.Name -in $markers -or $_.Name -like 'MERGE_PR_*' -or
-                                                          $_.Name -like 'CODEX_COMPANION_*' -or
-                                                          ($_.Name -eq 'ANTHROPIC_BASE_URL' -and $_.Value -match '^https?://(127\.0\.0\.1|localhost):18484/?$') })) {
+      foreach ($e in @(Get-ChildItem Env: | Where-Object { Test-SessionEnvName $_.Name $_.Value })) {
         $stash[$e.Name] = $e.Value
-        $user = [Environment]::GetEnvironmentVariable($e.Name, 'User')
+        $user = Get-UserEnv $e.Name
         if ($user) { Set-Item -LiteralPath "Env:\$($e.Name)" -Value $user } else { Remove-Item -LiteralPath "Env:\$($e.Name)" -ErrorAction SilentlyContinue }
       }
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }

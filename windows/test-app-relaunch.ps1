@@ -143,30 +143,48 @@ Invoke-SwitchRelaunch B
   Check 'Start-ClaudeApp restores Idle afterwards' ("$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
   Check 'a failed launch returns $false and still restores Idle' ((-not (Start-ClaudeApp 6>$null)) -and "$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
-  # the app must not inherit a Claude session's markers: gone while Start-Process runs, restored after (even when it throws)
-  $gone = [ordered]@{ CLAUDE_CODE_ENTRYPOINT = 'cli'; CLAUDE_CODE_SESSION_ID = 's'; MERGE_PR_SESSION = '1'; MERGE_PR_LOCK = 'l'
-    CLAUDECODE = '1'; AI_AGENT = 'x'; PR_REVIEW_CHILD = '1'; ORCHESTRATOR_SESSION = '1'; CODEX_COMPANION_SESSION = 'c'
-    CLAUDE_PLUGIN_DATA = 'p'; CLAUDE_CONFIG_DIR = 'd'; ANTHROPIC_BASE_URL = 'http://127.0.0.1:18484' }
-  $kept = [ordered]@{ CLAUDE_CODE_OAUTH_TOKEN = 'tok'; CLAUDE_CODE_GIT_BASH_PATH = 'gb'; KEEP_ME = 'k' }
-  foreach ($k in $gone.Keys + $kept.Keys) { Set-Item "Env:\$k" $(if ($gone.Contains($k)) { $gone[$k] } else { $kept[$k] }) }
+  # the app must not inherit a Claude session's environment: for each session name, the user-scope value or nothing while
+  # Start-Process runs; the session's values restored after (even when it throws). Get-UserEnv is mocked: GU = user scope.
+  $script:GU = @{ CLAUDE_CODE_GIT_BASH_PATH = 'user-gb'; CLAUDE_CODE_OAUTH_TOKEN = 'user-tok' }
+  function Get-UserEnv([string]$name) { $script:GU[$name] }
+  $gone = [ordered]@{ CLAUDECODE = '1'; AI_AGENT = 'x'; CLAUDE_PID = '9'; CLAUDE_EFFORT = 'high'; TRACEPARENT = 't'
+    CLAUDE_PLUGIN_DATA = 'p'; CLAUDE_CONFIG_DIR = 'd'; PR_REVIEW_CHILD = '1'; ORCHESTRATOR_SESSION = '1'
+    MERGE_PR_SESSION = '1'; MERGE_PR_LOCK = 'l'; CODEX_COMPANION_SESSION = 'c'; ANTHROPIC_BASE_URL = 'http://127.0.0.1:18484' }
+  foreach ($n in 'ENTRYPOINT', 'SESSION_ID', 'CHILD_SESSION', 'SSE_PORT', 'EXECPATH', 'USE_POWERSHELL_TOOL', 'DISABLE_AUTO_MEMORY',
+                 'SESSION_ATTENDED', 'LAUNCHED_BY_SESSION_IDS', 'CHILD_NOTES_DIR', 'MESSAGING_SOCKET', 'MESSAGING_TOKEN',
+                 'STARTER_MAY_HOLD_CONNECTOR_FILE', 'BRIDGE_SESSION_ID', 'BRIDGE_CHILD_HELD_TO_AUTO', 'HOST_WORKTREE',
+                 'HOST_WORKTREE_FENCE') { $gone["CLAUDE_CODE_$n"] = "v-$n" }
+  $userWins = [ordered]@{ CLAUDE_CODE_GIT_BASH_PATH = 'session-gb'; CLAUDE_CODE_OAUTH_TOKEN = 'session-tok' }
+  $kept = [ordered]@{ KEEP_ME = 'k'; ANTHROPIC_DEFAULT_HAIKU_MODEL = 'h' }
+  $all = @($gone.Keys) + @($userWins.Keys) + @($kept.Keys)
+  function Set-All { foreach ($k in $gone.Keys) { Set-Item "Env:\$k" $gone[$k] }; foreach ($k in $userWins.Keys) { Set-Item "Env:\$k" $userWins[$k] }
+                     foreach ($k in $kept.Keys) { Set-Item "Env:\$k" $kept[$k] } }
+  function Get-Wrong {   # names whose current value is not the session value
+    @($all | Where-Object { $want = if ($gone.Contains($_)) { $gone[$_] } elseif ($userWins.Contains($_)) { $userWins[$_] } else { $kept[$_] }
+                            [Environment]::GetEnvironmentVariable($_) -ne $want }) }
+  Set-All
   function Start-Process { param($FilePath, $ArgumentList)
-    $script:envAtStart = @{}; foreach ($k in $gone.Keys + $kept.Keys) { $script:envAtStart[$k] = [Environment]::GetEnvironmentVariable($k) } }
+    $script:envAtStart = @{}; foreach ($k in $all) { $script:envAtStart[$k] = [Environment]::GetEnvironmentVariable($k) } }
   $script:envAtStart = $null
   $ok = Start-ClaudeApp
   $leaked = @($gone.Keys | Where-Object { $null -ne $script:envAtStart[$_] })
+  $notUser = @($userWins.Keys | Where-Object { $script:envAtStart[$_] -ne $script:GU[$_] })
   $lost = @($kept.Keys | Where-Object { $script:envAtStart[$_] -ne $kept[$_] })
-  Check 'Start-ClaudeApp: no Claude session markers while Start-Process runs' ($ok -and -not $leaked.Count) "leaked=$($leaked -join ',')"
-  Check 'Start-ClaudeApp: the owner''s settings pass through' (-not $lost.Count) "lost=$($lost -join ',')"
-  $notBack = @($gone.Keys | Where-Object { [Environment]::GetEnvironmentVariable($_) -ne $gone[$_] })
-  Check 'Start-ClaudeApp restores the markers afterwards' (-not $notBack.Count) "missing=$($notBack -join ',')"
+  Check 'Start-ClaudeApp: no Claude session variables while Start-Process runs' ($ok -and -not $leaked.Count) "leaked=$($leaked -join ',')"
+  Check 'Start-ClaudeApp: a session name with a user-scope value launches with that value' (-not $notUser.Count) "wrong=$($notUser -join ',')"
+  Check 'Start-ClaudeApp: other settings pass through' (-not $lost.Count) "lost=$($lost -join ',')"
+  $wrong = Get-Wrong
+  Check 'Start-ClaudeApp restores the session values afterwards' (-not $wrong.Count) "wrong=$($wrong -join ',')"
   $env:ANTHROPIC_BASE_URL = 'https://gateway.example'
   Start-ClaudeApp | Out-Null
   Check 'an ANTHROPIC_BASE_URL that is not the rotate proxy passes through' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'https://gateway.example')
-  $env:ANTHROPIC_BASE_URL = 'http://127.0.0.1:18484'
+  Set-All
   function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }
-  Check 'a failed launch still restores the markers' ((-not (Start-ClaudeApp 6>$null)) -and
-    -not @($gone.Keys | Where-Object { [Environment]::GetEnvironmentVariable($_) -ne $gone[$_] }).Count)
-  foreach ($k in $gone.Keys + $kept.Keys) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
+  $failed = -not (Start-ClaudeApp 6>$null); $wrong = Get-Wrong
+  Check 'a failed launch still restores the session values' ($failed -and -not $wrong.Count) "wrong=$($wrong -join ',')"
+  Remove-Item Function:\Get-UserEnv; . $script_   # back to the real Get-UserEnv (its own try/catch turns a failed read into none)
+  Check 'the real Get-UserEnv returns $null for an unset name' ($null -eq (Get-UserEnv 'APP_RELAUNCH_TEST_NO_SUCH_VAR'))
+  foreach ($k in $all) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
 } finally {

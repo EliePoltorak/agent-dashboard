@@ -17,7 +17,7 @@ app's value and is treated (fail-closed) as an app session. There is no merge-pr
 launcher starts already gets "cli", and an exemption variable would be inherited by anything started from such a
 window (Start-ClaudeApp strips it, but other ways of starting the app need not). Anything else is allowed. The entrypoint is inherited too, so
 this also depends on the desktop app itself not being started with a terminal value in its environment;
-Start-ClaudeApp in claude-app-rotator.ps1 removes the Claude session markers before it relaunches the app (the
+Start-ClaudeApp in claude-app-rotator.ps1 relaunches the app with only the user-scope values of the Claude session variables (the
 Squirrel launchers inherit that environment; an MSIX activation is brokered and would not carry it either way).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
