@@ -10,7 +10,7 @@ How an app session is told apart (measured 2026-12-02, not guessed): Claude Code
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
 app session and "cli" for a terminal one; every transcript line records the same value as
 "entrypoint". Claude Code itself treats "claude-desktop-3p" and "local-agent" (also spelled "local_agent") as
-desktop-hosted too, so all of APP_ENTRYPOINTS count. launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning, so a
+desktop-hosted too, so all of APP_ENTRYPOINTS count. launch-session.py, merge_pr_launcher.py and the rotator's `claude` PowerShell function strip CLAUDE_CODE_* before spawning, so a
 terminal session they start gets its own "cli"; a `claude` started from an app session any other way keeps the
 app's value and is treated (fail-closed) as an app session. There is no merge-pr exemption: a review window the
 launcher starts already gets "cli", and an exemption variable would be inherited by an app the rotator relaunches
@@ -48,7 +48,8 @@ import sys
 
 APP_ENTRYPOINTS = frozenset({"claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"})
 # shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes,
-# and so, where no agent has the exact name, does a plugin agent whose name ends ":<name>", which Claude Code falls back to);
+# and so, where no agent has the exact name, does any single agent Claude Code falls back to: one whose name normalises
+# to the same string, as norm_kind does, or a plugin agent whose name ends ":<name>");
 # upgrade by checking the resolved definition's tools if that ever happens. Deliberately absent: migration-reviewer and
 # the other hameishiv reviewers. deploy-check dispatches them while authoring, and rule 3e puts authoring in the terminal.
 READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
@@ -62,9 +63,9 @@ REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge
 # on another model. Not covered (the hook reads no settings files or agent definitions): an availableModels setting
 # without haiku, a modelOverrides entry or managed deniedModels that redirects haiku, and an agent definition whose
 # permissionMode frontmatter puts the subagent in auto mode; see the README.
-# Matched by norm_kind the way Claude Code 2.1.335 matches a requested type (case-insensitively, with whitespace, dashes
-# and underscores removed, so "migrationreviewer" matches), and a name with colons is denied
-# if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
+# Matched by norm_kind the way Claude Code 2.1.335 matches a requested type (NFKC, lower-cased, with whitespace, dashes
+# and underscores removed, so "migrationreviewer" matches); any name that is not ASCII is treated as matching, and a
+# name with colons is denied if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
 NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
@@ -144,17 +145,24 @@ def haiku_ignored(env, event=None):
 
 
 def norm_kind(kind):
-    """As Claude Code 2.1.335 compares agent types: lower-cased, with whitespace, every Unicode dash and underscores
-    removed. NFKC-folded first, which can only make more names match (the safe direction here)."""
+    """As Claude Code 2.1.335 compares agent types (its PM(): NFKC, then lower-case, then [\p{White_Space}\p{Pd}_]
+    removed). The result depends on this Python's Unicode tables, which can be older than Claude Code's ICU; that is why
+    never_on_haiku treats any non-ASCII name as matching rather than relying on this for one."""
     import unicodedata
     s = unicodedata.normalize("NFKC", str(kind)).lower()
     return "".join(c for c in s if not (c.isspace() or c == "_" or unicodedata.category(c) == "Pd"))
 
 
 def never_on_haiku(kind):
-    """True when the name, or any colon-separated part of it ("plugin:name"), is in NEVER_ON_HAIKU."""
+    """True when the name, or any colon-separated part of it ("plugin:name"), is in NEVER_ON_HAIKU, and for any name
+    that is not ASCII (fail closed: a character this Python's Unicode data does not know may still fold, in Claude
+    Code, onto a blocked name). The colon split runs after NFKC, so a fullwidth colon splits too."""
+    import unicodedata
+    name = str(kind)
+    if not name.isascii():
+        return True
     banned = {norm_kind(k) for k in NEVER_ON_HAIKU}
-    return any(norm_kind(part) in banned for part in [kind] + str(kind).split(":"))
+    return any(norm_kind(part) in banned for part in [name] + unicodedata.normalize("NFKC", name).split(":"))
 
 
 def is_app_session(env):
@@ -381,7 +389,8 @@ def _selftest(tmp):
     for r in sorted(NEVER_ON_HAIKU) + ["Migration-Reviewer ", "security reviewer", "Edge_Function_Reviewer", "Implementer",
                                        "hameishiv:migration-reviewer", "migration-reviewer:", "implementer:x", "a:b:fork",
                                        "migrationreviewer", "Security\u2014Reviewer", "edge - function_reviewer",
-                                       "i18nchecker", "x:securityreviewer", "\uff49mplementer"]:
+                                       "i18nchecker", "x:securityreviewer", "\uff49mplementer", "\U0001CCDEmplementer",
+                                       "migration\U00010D6Ereviewer", "hameishiv\uff1amigration-reviewer", "caf\u00e9"]:
         check("app + %s on haiku -> deny (no downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     for ep in ("claude-desktop-3p", "local-agent", "local_agent"):
