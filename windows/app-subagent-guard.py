@@ -57,7 +57,9 @@ REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge
 # Denied on haiku too: implementer is the implementation agent itself (rule 3e's core case, whatever model it runs on),
 # and a fork ignores a model override (it runs on the parent's model, with its whole context), so "fork on haiku" is
 # not a haiku dispatch. For the same reason no dispatch counts as haiku while haiku_ignored() says Claude Code may run it
-# on another model. Not covered: an availableModels setting without haiku (Claude Code then substitutes a model).
+# on another model. Not covered (the hook reads no settings files or agent definitions): an availableModels setting
+# without haiku, a modelOverrides entry or managed deniedModels that redirects haiku, and an agent definition whose
+# permissionMode frontmatter puts the subagent in auto mode; see the README.
 # Matched by norm_kind: case-insensitively, spaces and underscores read as hyphens, and a name with colons is denied
 # if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
 NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
@@ -77,9 +79,10 @@ HAIKU_OFF_NOTE = ("In THIS session the haiku exception does not apply: an enviro
 
 
 def remedy(env=None, event=None):
-    """The way out. It offers haiku only when the parsed hook input (event) and env both show the haiku exception
-    applies; with no event (unreadable input, an internal error) or no env, or if that check fails, the clause is left
-    out, which is the fail-closed side: auto mode, for one, is visible only in the event."""
+    """The way out. It offers haiku only when the parsed hook input (event) and env show no setting that turns the
+    haiku exception off; decide() also leaves it out for a type that is denied on haiku. With no event (unreadable
+    input, an internal error) or no env, or if that check fails, the clause is left out, which is the fail-closed side:
+    auto mode, for one, is visible only in the event."""
     try:
         clause = HAIKU_CLAUSE if env is not None and isinstance(event, dict) and not haiku_ignored(env, event) else ""
     except Exception:
@@ -87,21 +90,24 @@ def remedy(env=None, event=None):
     return REMEDY % (", ".join(sorted(READ_ONLY)), clause)
 
 
-HAIKU_ID = (r"(?:arn:aws[a-z-]*:bedrock:[a-z0-9-]*:\d*:(?:inference-profile|foundation-model)/)?"   # a Bedrock ARN
+HAIKU_ID = (r"haiku"                                                                           # the alias, bare only
+            r"|(?:arn:aws[a-z-]*:bedrock:[a-z0-9-]*:[0-9]*:(?:inference-profile|foundation-model)/)?"   # a Bedrock ARN
             r"(?:(?:us|eu|apac|au|jp|global|us-gov)\.)?(?:anthropic[./])?"                       # a provider prefix
-            r"(?:claude[-_ ]?(?:\d+(?:[.-]\d+)?[-_ ])?)?haiku"                                    # claude-3-5-haiku, claude-haiku
-            r"(?:[-_ .@](?:\d+|latest|v\d+:\d+))*(?::beta)?")                                    # versions, dates, -v1:0, @date
+            r"claude-(?:[0-9]+(?:[.-][0-9]+)?-)?haiku"                                           # claude-3-5-haiku, claude-haiku
+            r"(?:-[0-9]+(?:\.[0-9]+)?|-latest|-v[0-9]+:[0-9]+)*(?:@[0-9]{8})?(?::beta)?")       # -4-5, -4.5, -date, -v1:0, @date
 
 
 def is_haiku(name):
     """True for a haiku model id, the whole value matching HAIKU_ID: haiku, claude-haiku-4-5, claude-3-5-haiku-20241022,
     claude-3.5-haiku, claude-haiku-4-5@20251001, claude-3-haiku:beta, us.anthropic.claude-haiku-4-5-20251001-v1:0,
-    anthropic/claude-3.5-haiku, and a Bedrock ARN ending in one of those. Only the known provider prefixes are
-    accepted, and the tail must be version numbers or a date: litellm/haiku, opus/haiku, haiku:opus, x/haiku-opus,
-    haiku-sonnet-4-5, an opaque ARN and the like are not haiku. For the model a dispatch asks for that denies it; for an
+    anthropic/claude-haiku-4.5, and a Bedrock ARN ending in one of those. ASCII only; a prefix needs the claude- stem
+    after it, and the tail must be hyphenated version numbers, a date, -latest, -vN:N, @date or :beta: litellm/haiku,
+    anthropic/haiku, us.haiku, opus/haiku, haiku:opus, x/haiku-opus, haiku 4.5, haiku-sonnet-4-5, an opaque ARN and
+    the like are not haiku. For the model a dispatch asks for that denies it; for an
     environment setting it turns the haiku exception off. Both fail closed."""
     import re
-    return re.fullmatch(HAIKU_ID, str(name or "").strip().lower()) is not None
+    s = str(name or "").strip()
+    return s.isascii() and re.fullmatch(HAIKU_ID, s.lower()) is not None
 
 
 def env_on(env, name):
@@ -192,7 +198,13 @@ def decide(env, raw, now=None, marker=None):
     if not is_app_session(env):
         return True, "not an app session", True
     state, expired_at = override_state(now) if marker is None else marker
-    if state == "active":              # checked before the input is parsed: the owner's switch works even on a payload change
+    if state == "active":              # the owner's switch works even on a payload change or an unreadable input
+        try:
+            plain = decide(env, raw, now, marker=("absent", None))
+            if plain[0]:
+                return plain       # allowed without the switch: not logged as an override, so the trail shows only real uses
+        except Exception:
+            pass
         return True, "owner override %s is active" % OVERRIDE_FILE, True
     try:
         event = json.loads(raw)
@@ -210,19 +222,20 @@ def decide(env, raw, now=None, marker=None):
             return True, "read-only agent type, or model haiku for an agent allowed on haiku", True
         readable = True
         haiku_was_why = asked_haiku and haiku_ignored(env, event) and not never_on_haiku(kind)   # the note only where it decided
+        shown = kind if len(str(kind)) <= 200 else str(kind)[:200] + "..."      # a hostile 100 KB name is not echoed whole
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s%s" % (
-            kind, HAIKU_OFF_NOTE if haiku_was_why else "", remedy(env, event))
+            shown, HAIKU_OFF_NOTE if haiku_was_why else "", remedy(None) if never_on_haiku(kind) else remedy(env, event))
     if state in ("expired", "future"):
         why = expired_note(expired_at, why, state)
     return False, why, readable
 
 
-def on_internal_error(exc, now=None, env=None):
+def on_internal_error(exc, now=None):
     """(allowed, message) after an uncaught error in an app session: the owner's switch still applies, and an expired one is named."""
     state, expired_at = override_state(now)
     if state == "active":
         return True, None
-    why = "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, remedy(env))
+    why = "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, remedy(None))
     return False, expired_note(expired_at, why, state) if state in ("expired", "future") else why
 
 
@@ -379,9 +392,13 @@ def _selftest(tmp):
         ok, why, _ = decide(env, ev(model="haiku"))
         check("haiku with %s: denied, note, no haiku clause" % sorted(extra.items()),
               (ok, "does not apply" in why, HAIKU_CLAUSE in why), (not ignored, ignored, False))
-    for m in ("claude-3-5-haiku-20241022", "claude-haiku-4-5", "HAIKU", "claude-3-haiku:beta", "anthropic/haiku",
+    for m in ("claude-3-5-haiku-20241022", "claude-haiku-4-5", "HAIKU", "claude-3-haiku:beta", " haiku ",
               "us.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5@20251001", "claude-3.5-haiku",
-              "anthropic/claude-3.5-haiku", "claude_haiku_4_5", "haiku 4.5", "claude-haiku-4-5-latest",
+              "anthropic/claude-3.5-haiku", "anthropic/claude-haiku-4.5", "claude-haiku-4-5-latest",
+              "apac.anthropic.claude-haiku-4-5-20251001-v1:0", "jp.anthropic.claude-haiku-4-5-20251001-v1:0",
+              "us-gov.anthropic.claude-haiku-4-5-20251001-v1:0", "global.anthropic.claude-haiku-4-5-20251001-v1:0",
+              "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0",
+              "ARN:AWS:BEDROCK:US-EAST-1:123456789012:INFERENCE-PROFILE/US.ANTHROPIC.CLAUDE-HAIKU-4-5-20251001-V1:0",
               "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0"):
         check("app + model %s -> allow" % m, decide(app, ev(model=m))[0], True)
     def ev_mode(mode, **kw):
@@ -397,7 +414,9 @@ def _selftest(tmp):
               decide(dict(app, CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=wf), ev(model="haiku"))[0], ok_)
     for m in ("sonnet-haiku", "opus-4-haiku", "haikus", "claude-haikuish", "sonnet", "claude-sonnet-4-haiku", "my.haiku-x/y",
               "opus/haiku", "litellm/haiku", "claude-opus-4-1/haiku", "x/haiku-opus", "haiku:opus", "haiku:",
-              "haiku-sonnet-4-5", "claude-haiku-opus-4", "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc123"):
+              "haiku-sonnet-4-5", "claude-haiku-opus-4", "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc123",
+              "anthropic/haiku", "us.haiku", "haiku 5", "haiku.5", "claude haiku", "claude_haiku_4_5", "haiku 4.5",
+              "haiku-\u0664", "hai\u212au", "claude-\u0663-haiku", "claude-haiku-\uff14\uff15"):
         check("app + model %s -> deny (not a haiku id)" % m, decide(app, ev(model=m))[0], False)
     forced = dict(app, CLAUDE_CODE_SUBAGENT_MODEL_FORCE="1")
     for sub, model in (("general-purpose", "opus"), ("general-purpose", None), ("implementer", "haiku")):
@@ -406,9 +425,18 @@ def _selftest(tmp):
               (ok, "does not apply" in why, HAIKU_CLAUSE in why), (False, False, False))
     ok, why, _ = decide(app, ev(subagent_type="general-purpose"))
     check("no flag: deny names the haiku clause, no note", (ok, "does not apply" in why, HAIKU_CLAUSE in why), (False, False, True))
-    check("internal error in a forced session: no haiku clause", HAIKU_CLAUSE in on_internal_error(ValueError("x"), env=forced)[1], False)
-    check("internal error in a plain app session: no haiku clause (auto mode cannot be seen)",
-          HAIKU_CLAUSE in on_internal_error(ValueError("x"), env=app)[1], False)
+    check("internal error: never offers haiku (auto mode cannot be seen)", HAIKU_CLAUSE in on_internal_error(ValueError("x"))[1], False)
+    ok, why, _ = decide(app, ev(subagent_type="implementer"))
+    check("deny for a type denied on haiku: no haiku clause", (ok, HAIKU_CLAUSE in why), (False, False))
+    ok, why, _ = decide(app, ev(subagent_type="x" * 100000))
+    check("a huge subagent_type is not echoed whole", (ok, len(why) < 5000), (False, True))
+    import time as _tt
+    t0 = _tt.time()
+    is_haiku("claude-haiku" + "-1" * 50000 + "x")
+    is_haiku("arn:aws" + "-a" * 50000)
+    check("is_haiku is linear on a 100 KB hostile input", _tt.time() - t0 < 1.0, True)
+    check("fmt_time falls back on an unformattable time", (fmt_time(float("inf")).startswith("epoch"),
+                                                           fmt_time(float("nan")).startswith("epoch")), (True, True))
     check("unreadable input in a plain app session: no haiku clause", HAIKU_CLAUSE in decide(app, "{not json")[1], False)
     for extra in ({"ANTHROPIC_DEFAULT_HAIKU_MODEL": "litellm/haiku"}, {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-opus-4-1/haiku"},
                   {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku:opus"}):
@@ -429,7 +457,7 @@ def _selftest(tmp):
     check("an unformattable marker time still names the future-dated marker", (ok, "in the future" in why, "epoch" in why),
           (False, True, True))
     check("decide names an expired marker it is given", "EXPIRED" in decide(app, ev(), marker=("expired", 0.0))[1], True)
-    check("unreadable input in a forced session: no haiku clause", HAIKU_CLAUSE in decide(forced, "{not json")[1], False)
+    check("unreadable input: never offers haiku", HAIKU_CLAUSE in decide(forced, "{not json")[1], False)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
     check("app + malformed JSON -> deny", decide(app, "{not json")[0], False)
@@ -546,6 +574,12 @@ def _selftest(tmp):
     deep = '{"tool_input": ' + "[" * 100000 + "]" * 100000 + "}"
     check("main: live override + absurdly deep input -> exit 0, still logged",
           (via_run(app, deep), last_log()["reason"]), (0, "allowed by owner override"))
+    with open(LOG_FILE, encoding="utf-8") as fh:
+        before = len(fh.readlines())
+    code = via_run(app, ev(subagent_type="Explore"))
+    with open(LOG_FILE, encoding="utf-8") as fh:
+        after = len(fh.readlines())
+    check("main: live override + a dispatch allowed anyway -> exit 0, not logged as an override", (code, after - before), (0, 0))
     future = time.time() + 3600
     os.utime(OVERRIDE_FILE, (future, future))
     check("main: future-dated override -> exit 2, logged as future-dated", (via_run(app, ev()), last_log()["reason"]),
@@ -644,10 +678,10 @@ def run(env=None, stdin=None):
         sys.exit(main(env, stdin))
     except Exception as exc:          # fail closed: reached only in an app session (note_entrypoint never raises, is_app_session cannot)
         try:
-            allowed, why = on_internal_error(exc, env=os.environ if env is None else env)
+            allowed, why = on_internal_error(exc)
         except Exception:
             allowed, why = False, "internal error (%s: %s); the dispatch is refused. %s" % (
-                type(exc).__name__, exc, remedy(os.environ if env is None else env))
+                type(exc).__name__, exc, remedy(None))
         if allowed:
             try:
                 log_deny(parse_event(_LAST_RAW or ""), os.environ if env is None else env,
