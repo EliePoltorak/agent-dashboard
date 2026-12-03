@@ -494,7 +494,7 @@ it does not even read its input there.
   30 minutes from its last write, the same contract as the other `ALLOW-*` markers. An expired marker
   is reported as expired in the deny, so it never reads as "no override".
 - **Deny log:** one JSON line per deny in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
-  (time, session id, cwd, subagent_type, model, entrypoint).
+  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input` or `internal error`, with `; override expired` added when an expired marker was present).
 - **Fail-closed in the app:** unreadable input or an internal error denies (and is logged); a live owner marker still allows. Stdlib only.
 - **Denied in the app on purpose:** hameishiv's authoring reviewers (`migration-reviewer`, `security-reviewer`,
   `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, so the haiku exception cannot downgrade a required review. A new required reviewer must be added to `REQUIRED_REVIEWERS`.

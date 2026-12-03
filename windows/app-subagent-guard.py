@@ -138,7 +138,8 @@ def main():
     allowed, why, event = decide(env, raw)
     if allowed:
         return 0
-    log_deny(event, env, reason="denied" if event is not None else "unreadable input")
+    reason = "unreadable input" if event is None else "denied"
+    log_deny(event, env, reason=reason + ("; override expired" if override_state()[0] == "expired" else ""))
     return deny(why)
 
 
@@ -211,6 +212,25 @@ def selftest():
     with open(LOG_FILE, encoding="utf-8") as fh:
         rec = fh.readlines()[-1]
     check("internal-error deny logs its reason", json.loads(rec)["reason"], "internal error")
+    global main
+    real_main, codes = main, []
+
+    def boom_main():
+        raise RuntimeError("boom")
+    main = boom_main
+    for marker in ("none", "active", "expired"):
+        if marker != "none":
+            open(OVERRIDE_FILE, "w").close()
+        if marker == "expired":
+            os.utime(OVERRIDE_FILE, (old, old))
+        try:
+            run()
+        except SystemExit as e:
+            codes.append(e.code)
+        if marker != "none":
+            os.remove(OVERRIDE_FILE)
+    main = real_main
+    check("run(): internal error exits 2 / 0 / 2 for no / active / expired marker", codes, [2, 0, 2])
     blocker = os.path.join(tmp, "blocker")
     open(blocker, "w").close()
     LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
@@ -220,9 +240,7 @@ def selftest():
     return 1 if fails else 0
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--selftest"]:
-        sys.exit(selftest())
+def run():
     try:
         sys.exit(main())
     except Exception as exc:          # fail closed: reached only in an app session, after is_app_session
@@ -237,3 +255,9 @@ if __name__ == "__main__":
         except Exception:
             pass
         sys.exit(deny(why))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        sys.exit(selftest())
+    run()
