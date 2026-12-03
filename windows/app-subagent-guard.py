@@ -3,7 +3,8 @@
 The owner's rule 3e (~/.claude/CLAUDE.md): agentic work runs in a terminal session started with
 `py -3 ~/.claude/scripts/launch-session.py`; only sessions that need him run in the app. This hook
 enforces it. In an app session it denies every Agent dispatch except the read-only agent types in
-READ_ONLY and a dispatch with model haiku (not for the types in NEVER_ON_HAIKU).
+READ_ONLY and a dispatch with model haiku (not for the types in NEVER_ON_HAIKU, and not at all while an environment
+setting makes Claude Code ignore the model parameter; see haiku_ignored).
 
 How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
@@ -40,7 +41,8 @@ Self-check: python app-subagent-guard.py --selftest
 import os
 import sys
 # json and time are imported inside the functions that use them: a terminal session never pays for them. Outside the
-# app the hook only drains stdin and checks (once per new value, writes) its entrypoints-seen marker; neither can raise.
+# app the hook only drains stdin (unless it is a console) and checks (once per new value, writes) its entrypoints-seen
+# marker; neither can raise.
 
 APP_ENTRYPOINTS = frozenset({"claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"})
 # shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes);
@@ -53,8 +55,8 @@ READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-re
 REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge-function-reviewer", "i18n-checker"})
 # Denied on haiku too: implementer is the implementation agent itself (rule 3e's core case, whatever model it runs on),
 # and a fork ignores a model override (it runs on the parent's model, with its whole context), so "fork on haiku" is
-# not a haiku dispatch. For the same reason no dispatch counts as haiku while CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL
-# is set: Claude Code then ignores the model parameter.
+# not a haiku dispatch. For the same reason no dispatch counts as haiku while haiku_ignored() says Claude Code may run it
+# on another model. Not covered: an availableModels setting without haiku (Claude Code then substitutes a model).
 # Matched by norm_kind: case-insensitively, spaces and underscores read as hyphens, and a name with colons is denied
 # if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
 NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
@@ -68,6 +70,20 @@ REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/script
           "haiku, or under another agent type, to get past this guard, and a REQUIRED review (migration-reviewer, for one) "
           "is never skipped and never re-dispatched on haiku: hand it to a terminal session, or stop and tell the owner."
           % ", ".join(sorted(READ_ONLY)))
+
+
+def env_on(env, name):
+    """An environment flag read the way Claude Code reads one: "0", "false", "no", "off" and empty are off."""
+    return str(env.get(name) or "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
+def haiku_ignored(env):
+    """True when an environment setting can make Claude Code run a `model: haiku` dispatch on another model.
+    Deliberately wider than Claude Code (the coordinator flag counts even outside coordinator mode): it fails closed."""
+    forced = str(env.get("CLAUDE_CODE_SUBAGENT_MODEL") or "").strip().lower()
+    return bool(env_on(env, "CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")   # coordinator mode: the parent's model
+                or env_on(env, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")                  # the model param is dropped
+                or (forced and forced not in ("haiku", "inherit") and not forced.startswith("claude-haiku")))
 
 
 def norm_kind(kind):
@@ -133,7 +149,7 @@ def decide(env, raw, now=None):
             raise TypeError("tool_input is not an object")
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         model = str(tool_input.get("model") or "").lower()
-        haiku = (model == "haiku" or model.startswith("claude-haiku")) and not env.get("CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")
+        haiku = (model == "haiku" or model.startswith("claude-haiku")) and not haiku_ignored(env)
         allowed = kind in READ_ONLY or (haiku and not never_on_haiku(kind))
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
@@ -141,7 +157,10 @@ def decide(env, raw, now=None):
         if allowed:
             return True, "read-only agent type, or model haiku for an agent allowed on haiku", True
         readable = True
-        why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
+        why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s%s" % (
+            kind, "" if not haiku_ignored(env) else "In THIS session the haiku exception does not apply: an environment setting "
+            "(CLAUDE_CODE_SUBAGENT_MODEL[_FORCE] or the coordinator inherit flag) makes Claude Code ignore the model parameter. ",
+            REMEDY)
     if state in ("expired", "future"):
         why = expired_note(expired_at, why, state)
     return False, why, readable
@@ -182,7 +201,8 @@ def note_entrypoint(env):
         if env.get("MERGE_PR_SESSION") == "1" and value in APP_ENTRYPOINTS:
             value += " (exempt: MERGE_PR_SESSION=1)"   # the one combination that turns the guard off: make it visible
         # The readable part is lower-cased and cut short; a checksum of the EXACT value keeps a case-only or
-        # punctuation-only rename distinct on a case-insensitive filesystem. The file's content is the exact value.
+        # punctuation-only rename distinct on a case-insensitive filesystem. The file's content is the exact recorded value
+        # (the entrypoint, plus an exemption tag when MERGE_PR_SESSION exempts an app entrypoint).
         name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value.lower())[:40] + "-%08x" % \
             zlib.crc32(value.encode("utf-8", "replace"))
         path = os.path.join(SEEN_DIR, name)
@@ -281,7 +301,14 @@ def _selftest(tmp):
     for ep in ("claude-desktop-3p", "local-agent", "local_agent"):
         check("app entrypoint %s + general-purpose -> deny" % ep, decide({"CLAUDE_CODE_ENTRYPOINT": ep}, ev())[0], False)
     inherit = dict(app, CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL="1")
-    check("app + haiku while the model param is ignored -> deny", decide(inherit, ev(model="haiku"))[0], False)
+    ok, why, _ = decide(inherit, ev(model="haiku"))
+    check("app + haiku while the model param is ignored -> deny, says why", (ok, "does not apply" in why), (False, True))
+    check("app + haiku with the inherit flag set to 0 -> allow",
+          decide(dict(app, CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL="0"), ev(model="haiku"))[0], True)
+    for extra in ({"CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "1"}, {"CLAUDE_CODE_SUBAGENT_MODEL": "opus"}):
+        check("app + haiku with %s -> deny" % sorted(extra), decide(dict(app, **extra), ev(model="haiku"))[0], False)
+    check("app + haiku with CLAUDE_CODE_SUBAGENT_MODEL=haiku -> allow",
+          decide(dict(app, CLAUDE_CODE_SUBAGENT_MODEL="haiku"), ev(model="haiku"))[0], True)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
     check("app + malformed JSON -> deny", decide(app, "{not json")[0], False)
@@ -376,6 +403,15 @@ def _selftest(tmp):
         d = Drain()
         check("main: %s -> exit 0, stdin drained but not parsed" % label, (via_run(env_, d), d.drained), (0, True))
     check("main: cli + stdin read fails -> exit 0", via_run(cli, Drain(fail=True)), 0)
+
+    class Console(Drain):
+        def isatty(self):
+            return True
+    c = Console(fail=True)
+    check("main: cli at a console -> exit 0, stdin not read", (via_run(cli, c), c.drained), (0, False))
+    via_run(app, ev(subagent_type="implementer"))
+    via_run(cli, Drain())
+    check("main: _LAST_RAW is reset on every call", _LAST_RAW, None)
     check("main: app + malformed JSON -> exit 2", via_run(app, "{not json"), 2)
     check("main: malformed input logged as unreadable input", last_log()["reason"], "unreadable input")
     bad_shape = json.dumps({"session_id": "S2", "cwd": "C:/y", "tool_input": "x"})
@@ -389,6 +425,10 @@ def _selftest(tmp):
     deep = '{"tool_input": ' + "[" * 100000 + "]" * 100000 + "}"
     check("main: live override + absurdly deep input -> exit 0, still logged",
           (via_run(app, deep), last_log()["reason"]), (0, "allowed by owner override"))
+    future = time.time() + 3600
+    os.utime(OVERRIDE_FILE, (future, future))
+    check("main: future-dated override -> exit 2, logged as future-dated", (via_run(app, ev()), last_log()["reason"]),
+          (2, "denied; override future-dated"))
     os.utime(OVERRIDE_FILE, (old, old))
     check("main: expired override + absurdly deep input -> exit 2, unreadable",
           (via_run(app, deep), last_log()["reason"]), (2, "unreadable input; override expired"))
