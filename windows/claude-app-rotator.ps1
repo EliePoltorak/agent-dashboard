@@ -161,17 +161,27 @@ function Find-AppLauncher {
   } catch {}
   return $null
 }
-function Get-UserEnv([string]$name) {
-  # The user-scope value of $name (what a Start-menu launch would see), or $null. A failed read counts as none.
-  try { return [Environment]::GetEnvironmentVariable($name, 'User') } catch { return $null }
+function Get-ScopeEnv([string]$name) {
+  # What a Start-menu launch would see for $name: the user-scope value, else the machine-scope one, else $null.
+  # A failed read counts as none.
+  foreach ($scope in 'User', 'Machine') {
+    try { $v = [Environment]::GetEnvironmentVariable($name, $scope); if ($v) { return $v } } catch {}
+  }
+  return $null
+}
+function Get-ScopeEnvNames {
+  # The names set at user or machine scope (a failed read gives none).
+  $names = @()
+  foreach ($scope in 'User', 'Machine') { try { $names += @([Environment]::GetEnvironmentVariables($scope).Keys) } catch {} }
+  return $names
 }
 function Test-SessionEnvName([string]$name, [string]$value) {
-  # True for a variable a Claude session (or a review/orchestrator window) puts in its children's environment.
-  # Every CLAUDE_CODE_* name counts, settings included: Start-ClaudeApp gives each its user-scope value back, so an
-  # owner setting persisted there survives, while a value a session injected (an entrypoint, a seat token) does not.
+  # True for a variable a Claude session (or a review/orchestrator window) may put in its children's environment.
+  # Every CLAUDE_CODE_* name counts, settings included: Start-ClaudeApp gives each the value a Start-menu launch would,
+  # so a setting persisted at user or machine scope survives and a value only a session set does not.
   return ($name -like 'CLAUDE_CODE_*' -or $name -like 'MERGE_PR_*' -or $name -like 'CODEX_COMPANION_*' -or
-          $name -in 'CLAUDECODE', 'AI_AGENT', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'TRACEPARENT', 'CLAUDE_PLUGIN_DATA',
-                    'CLAUDE_CONFIG_DIR', 'PR_REVIEW_CHILD', 'ORCHESTRATOR_SESSION' -or
+          $name -in 'CLAUDECODE', 'AI_AGENT', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'TRACEPARENT', 'TRACESTATE', 'CLAUDE_PLUGIN_DATA',
+                    'CLAUDE_CONFIG_DIR', 'PR_REVIEW_CHILD', 'ORCHESTRATOR_SESSION', 'SHELL', 'GIT_EDITOR', 'TMPDIR', 'TMPPREFIX' -or
           ($name -eq 'ANTHROPIC_BASE_URL' -and $value -match '^https?://(127\.0\.0\.1|localhost):18484/?$'))
 }
 function Start-ClaudeApp {
@@ -182,22 +192,27 @@ function Start-ClaudeApp {
     # child starts at its parent's class, so the shell goes to Normal for the launch and back after: the reverse of Get-CliVersion (claude-cli-account.ps1).
     # Nor may it inherit a Claude session's environment. A relaunch run from a terminal session, a review window or a shell
     # that once ran the orchestrator would otherwise hand the app CLAUDE_CODE_ENTRYPOINT=cli (app-subagent-guard.py tells
-    # an app session apart by that entrypoint), MERGE_PR_SESSION, ORCHESTRATOR_SESSION, a session's seat token, its
-    # session ids, or the rotate proxy's ANTHROPIC_BASE_URL. For every name Test-SessionEnvName matches, the app gets what a
-    # Start-menu launch would: the user-scope value, or nothing. The session's values are put back after.
+    # an app session apart by that entrypoint), MERGE_PR_SESSION, ORCHESTRATOR_SESSION, session ids, or the rotate proxy's
+    # ANTHROPIC_BASE_URL. For every name Test-SessionEnvName matches, in this process or at user or machine scope, the app
+    # gets what a Start-menu launch would (Get-ScopeEnv); CLAUDE_CODE_ENTRYPOINT is always dropped, whatever its scope.
+    # This process's own values are put back after.
     $me = Get-Process -Id $PID; $was = $me.PriorityClass
     $stash = @{}
     try {
-      foreach ($e in @(Get-ChildItem Env: | Where-Object { Test-SessionEnvName $_.Name $_.Value })) {
-        $stash[$e.Name] = $e.Value
-        $user = Get-UserEnv $e.Name
-        if ($user) { Set-Item -LiteralPath "Env:\$($e.Name)" -Value $user } else { Remove-Item -LiteralPath "Env:\$($e.Name)" -ErrorAction SilentlyContinue }
+      $names = @(@(Get-ChildItem Env: | ForEach-Object Name) + @(Get-ScopeEnvNames) | Sort-Object -Unique |
+                 Where-Object { Test-SessionEnvName $_ ([Environment]::GetEnvironmentVariable($_)) })
+      foreach ($n in $names) {
+        $stash[$n] = [Environment]::GetEnvironmentVariable($n)      # $null: not set here, so removed again after
+        $v = if ($n -eq 'CLAUDE_CODE_ENTRYPOINT') { $null } else { Get-ScopeEnv $n }
+        if ($v) { Set-Item -LiteralPath "Env:\$n" -Value $v } else { Remove-Item -LiteralPath "Env:\$n" -ErrorAction SilentlyContinue }
       }
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }
       if ($l.args.Count) { Start-Process -FilePath $l.file -ArgumentList $l.args } else { Start-Process -FilePath $l.file }
     } finally {
       try { $me.PriorityClass = $was } catch {}
-      foreach ($k in $stash.Keys) { try { Set-Item -LiteralPath "Env:\$k" -Value $stash[$k] } catch {} }
+      foreach ($k in $stash.Keys) {
+        try { if ($null -eq $stash[$k]) { Remove-Item -LiteralPath "Env:\$k" -ErrorAction SilentlyContinue } else { Set-Item -LiteralPath "Env:\$k" -Value $stash[$k] } } catch {}
+      }
     }
     return $true
   } catch { Write-Host "Could not reopen the Claude app: $($_.Exception.Message)" -ForegroundColor DarkYellow; return $false }

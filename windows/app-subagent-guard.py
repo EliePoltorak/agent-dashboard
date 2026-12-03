@@ -15,10 +15,12 @@ removes CLAUDE_CODE_ENTRYPOINT with the other session markers, before spawning, 
 terminal session they start gets its own "cli"; a `claude` started from an app session any other way keeps the
 app's value and is treated (fail-closed) as an app session. There is no merge-pr exemption: a review window the
 launcher starts already gets "cli", and an exemption variable would be inherited by anything started from such a
-window (Start-ClaudeApp strips it, but other ways of starting the app need not). Anything else is allowed. The entrypoint is inherited too, so
-this also depends on the desktop app itself not being started with a terminal value in its environment;
-Start-ClaudeApp in claude-app-rotator.ps1 relaunches the app with only the user-scope values of the Claude session variables (the
-Squirrel launchers inherit that environment; an MSIX activation is brokered and would not carry it either way).
+window (Start-ClaudeApp gives the app only a user- or machine-scope value, normally none, but other ways of starting
+the app need not). Anything else is allowed. The entrypoint is inherited too, so this also depends on the desktop app
+itself not being started with a terminal value in its environment; Start-ClaudeApp in claude-app-rotator.ps1 always
+drops CLAUDE_CODE_ENTRYPOINT when it relaunches the app, and gives the other Claude session variables only what a
+Start-menu launch would (the Squirrel launchers inherit that environment; an MSIX activation is brokered and would not
+carry it either way).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
 is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,
