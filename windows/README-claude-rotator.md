@@ -485,7 +485,7 @@ A PreToolUse hook on the `Agent` tool that enforces the owner's rule 3e: agentic
 terminal session, not the desktop app. In a desktop-app session (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`,
 the same value its transcript records as `entrypoint`) it denies every subagent dispatch except the
 read-only types (`Explore`, `plan-reviewer`, `plan-reviewer-xhigh`, `pr-review-loop`,
-`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and any dispatch with `model: haiku`.
+`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and a dispatch with `model: haiku` (except a required reviewer, below).
 The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead.
 Terminal sessions (`cli`) and merge-pr review windows (`MERGE_PR_SESSION=1`) are never touched, and
 it does not even read its input there.
@@ -497,7 +497,7 @@ it does not even read its input there.
   (time, session id, cwd, subagent_type, model, entrypoint).
 - **Fail-closed in the app:** unreadable input or an internal error denies (and is logged); a live owner marker still allows. Stdlib only.
 - **Denied in the app on purpose:** hameishiv's authoring reviewers (`migration-reviewer`, `security-reviewer`,
-  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, so the haiku exception cannot downgrade a required review.
+  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, so the haiku exception cannot downgrade a required review. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
 - **Registration** (in `~\.claude\settings.json`, `hooks.PreToolUse`, next to the other `Agent` guards):
   `{"matcher": "Agent", "hooks": [{"type": "command", "command": "\"<python.exe>\" -I C:/Dev/Rotators/app-subagent-guard.py", "timeout": 15, "onFailure": "block"}]}`
   Register it only AFTER this file is in `C:/Dev/Rotators` (merged, then `rotator-sync --pull`): a missing script exits 2, and

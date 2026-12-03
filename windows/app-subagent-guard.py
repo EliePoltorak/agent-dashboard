@@ -3,7 +3,7 @@
 The owner's rule 3e (~/.claude/CLAUDE.md): agentic work runs in a terminal session started with
 `py -3 ~/.claude/scripts/launch-session.py`; only sessions that need him run in the app. This hook
 enforces it. In an app session it denies every Agent dispatch except the read-only agent types in
-READ_ONLY and any dispatch with model haiku.
+READ_ONLY and a dispatch with model haiku (not for a required reviewer, see REQUIRED_REVIEWERS).
 
 How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
@@ -37,13 +37,13 @@ APP_ENTRYPOINT = "claude-desktop"
 READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
                        "pr-review-readonly", "pr-review-readonly-xhigh", "web-fetch"})
 # Required reviews: denied in the app even on haiku, so the haiku exception cannot quietly downgrade one.
-# A name-based DENY is safe to trust (a spoofed name can only cause a deny).
+# A hand-kept copy of hameishiv's reviewer roster: a NEW required reviewer must be added here. Matched case-insensitively.
 REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge-function-reviewer", "i18n-checker"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
 REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/scripts/launch-session.py "
-          "(see its --help). Allowed here: read-only agent types (%s) and model haiku. A REQUIRED review "
+          "(see its --help). Allowed here: read-only agent types (%s) and model haiku (except a required reviewer). A REQUIRED review "
           "(migration-reviewer, for one) is never skipped and never re-dispatched on haiku to get past this guard: "
           "hand it to a terminal session, or stop and tell the owner." % ", ".join(sorted(READ_ONLY)))
 
@@ -79,12 +79,12 @@ def decide(env, raw, now=None):
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         model = str(tool_input.get("model") or "").lower()
         haiku = model == "haiku" or model.startswith("claude-haiku")
-        allowed = kind in READ_ONLY or (haiku and kind not in REQUIRED_REVIEWERS)
+        allowed = kind in READ_ONLY or (haiku and str(kind).strip().lower() not in REQUIRED_REVIEWERS)
     except (ValueError, KeyError, TypeError) as exc:
         event, why = None, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
     else:
         if allowed:
-            return True, "read-only agent type or model haiku", event
+            return True, "read-only agent type, or model haiku for a non-required agent", event
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
     if state == "expired":
         why = ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
@@ -160,7 +160,8 @@ def selftest():
     check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
     check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
-    check("app + migration-reviewer on haiku -> deny (no review downgrade)", decide(app, ev(subagent_type="migration-reviewer", model="haiku"))[0], False)
+    for r in sorted(REQUIRED_REVIEWERS) + ["Migration-Reviewer "]:
+        check("app + %s on haiku -> deny (no review downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
