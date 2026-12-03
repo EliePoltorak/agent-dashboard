@@ -485,19 +485,24 @@ A PreToolUse hook on the `Agent` tool that enforces the owner's rule 3e: agentic
 terminal session, not the desktop app. In a desktop-app session (`CLAUDE_CODE_ENTRYPOINT=claude-desktop`,
 the same value its transcript records as `entrypoint`) it denies every subagent dispatch except the
 read-only types (`Explore`, `plan-reviewer`, `plan-reviewer-xhigh`, `pr-review-loop`,
-`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and a dispatch with `model: haiku` (except a required reviewer, below).
-The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead.
-Terminal sessions (`cli`) and merge-pr review windows (`MERGE_PR_SESSION=1`) are never touched, and
-it does not even read its input there.
+`pr-review-readonly`, `pr-review-readonly-xhigh`, `web-fetch`) and a dispatch with `model: haiku` (except the types below that are denied on haiku too).
+The deny tells the session to start the work with `py -3 ~/.claude/scripts/launch-session.py` instead,
+and never to re-dispatch denied work on haiku or under another type to get past the guard. That last part is
+an instruction in the deny, not something the code can check: it matches agent type names, not prompts.
+Terminal sessions (`cli`) and merge-pr review windows (`MERGE_PR_SESSION=1`) are always allowed, and
+the hook does not read its input there.
 
 - **Off switch, owner only:** create `C:/Dev/Temp/ALLOW-APP-SUBAGENT` (any content). It is honoured for
-  30 minutes from its last write, the same contract as the other `ALLOW-*` markers. An expired marker
-  is reported as expired in the deny, so it never reads as "no override".
-- **Deny log:** one JSON line per deny in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
-  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input` or `internal error`, with `; override expired` added to a `denied` or `unreadable input` deny when an expired marker was present).
+  30 minutes from its last write, the same contract as `ALLOW-HALACHA-EDIT`. An expired marker
+  is reported as expired in the deny, so it never reads as "no override". Every dispatch a live marker lets through is logged.
+- **Deny log:** one JSON line per deny, and per dispatch a live owner marker allowed, in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
+  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input`, `internal error` or `allowed by owner override`, with `; override expired` added to a `denied` or `unreadable input` deny when an expired marker was present).
+- **Entrypoints seen:** each distinct `CLAUDE_CODE_ENTRYPOINT` value the hook meets, in any session, gets one file in
+  `~/.claude-shared/state/app-subagent-guard/entrypoints-seen/`. If an app update renames `claude-desktop`, the guard stops
+  enforcing, and the new name shows up there.
 - **Fail-closed in the app:** unreadable input or an internal error denies (and is logged); a live owner marker still allows. Stdlib only.
 - **Denied in the app on purpose:** hameishiv's authoring reviewers (`migration-reviewer`, `security-reviewer`,
-  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, so the haiku exception cannot downgrade a required review. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
+  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, as are `implementer` (pinned to sonnet) and `fork` (which ignores a model override), so a dispatch of one of these TYPES cannot pass on haiku. Names are matched the way Claude Code matches them: case-insensitively, spaces and underscores read as hyphens. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
 - **Registration** (in `~\.claude\settings.json`, `hooks.PreToolUse`, next to the other `Agent` guards):
   `{"matcher": "Agent", "hooks": [{"type": "command", "command": "\"<python.exe>\" -I C:/Dev/Rotators/app-subagent-guard.py", "timeout": 15, "onFailure": "block"}]}`
   Register it only AFTER this file is in `C:/Dev/Rotators` (merged, then `rotator-sync --pull`): a missing script exits 2, and

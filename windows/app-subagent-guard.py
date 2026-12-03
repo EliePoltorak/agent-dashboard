@@ -3,7 +3,7 @@
 The owner's rule 3e (~/.claude/CLAUDE.md): agentic work runs in a terminal session started with
 `py -3 ~/.claude/scripts/launch-session.py`; only sessions that need him run in the app. This hook
 enforces it. In an app session it denies every Agent dispatch except the read-only agent types in
-READ_ONLY and a dispatch with model haiku (not for a required reviewer, see REQUIRED_REVIEWERS).
+READ_ONLY and a dispatch with model haiku (not for the types in NEVER_ON_HAIKU).
 
 How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
@@ -13,14 +13,18 @@ so a terminal session started from the app gets its own "cli". A merge-pr review
 (MERGE_PR_SESSION=1) is exempt as well. Anything that is not "claude-desktop" is not an app session and is allowed.
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
-is honoured for 30 minutes from its last write, the same contract as ALLOW-HALACHA-EDIT and the
-other ALLOW-* markers. An EXPIRED marker fails hard: the deny says that it expired and when, rather
-than reading as "no override". A session never creates the marker itself.
+is honoured for 30 minutes from its last write, the same contract as ALLOW-HALACHA-EDIT. An EXPIRED
+marker fails hard: the deny says that it expired and when, rather than reading as "no override". A
+session never creates the marker itself. Every dispatch a live marker lets through is logged (the trail).
 Not GUARD-JUSTIFY: that contract exists so a session with no safe alternative is not left frozen.
-Here the safe alternative, launch-session.py, is always open to the session alone. A justified
+Here the safe alternative, launch-session.py, is normally open to the session alone; when it cannot
+start one (at its cap, say), the deny tells the session to stop and tell the owner. A justified
 "ask" would just route rule-3e exceptions through one-click prompts in the app.
 
-Every deny appends one JSON line to ~/.claude-shared/state/app-subagent-guard/denies.jsonl.
+Every deny, and every dispatch a live owner marker allows, appends one JSON line to
+~/.claude-shared/state/app-subagent-guard/denies.jsonl. Every distinct CLAUDE_CODE_ENTRYPOINT value the
+hook sees is recorded once under entrypoints-seen/, so a renamed app value (which would switch the
+guard off) leaves a trace.
 Fail-closed in an app session: malformed input or an internal error denies. A failed log
 write never turns a deny into an allow. Stdlib only; it runs in milliseconds.
 
@@ -37,15 +41,26 @@ APP_ENTRYPOINT = "claude-desktop"
 READ_ONLY = frozenset({"Explore", "plan-reviewer", "plan-reviewer-xhigh", "pr-review-loop",
                        "pr-review-readonly", "pr-review-readonly-xhigh", "web-fetch"})
 # Required reviews: denied in the app even on haiku, so the haiku exception cannot quietly downgrade one.
-# A hand-kept copy of hameishiv's reviewer roster: a NEW required reviewer must be added here. Matched case-insensitively.
+# A hand-kept copy of hameishiv's reviewer roster: a NEW required reviewer must be added here.
 REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge-function-reviewer", "i18n-checker"})
+# Denied on haiku too: implementer is pinned to sonnet and is the implementation agent itself, and a fork ignores a
+# model override (it runs on the parent's model, with its whole context), so "fork on haiku" is not a haiku dispatch.
+# Matched like Claude Code matches subagent_type: case-insensitively, with spaces and underscores read as hyphens.
+NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
 OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
+SEEN_DIR = os.path.join(os.path.dirname(LOG_FILE), "entrypoints-seen")
 REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/scripts/launch-session.py "
-          "(see its --help). Allowed here: read-only agent types (%s) and model haiku (except a required reviewer). A REQUIRED review "
-          "(migration-reviewer, for one) is never skipped and never re-dispatched on haiku to get past this guard: "
-          "hand it to a terminal session, or stop and tell the owner." % ", ".join(sorted(READ_ONLY)))
+          "(see its --help); if it cannot start one, stop and tell the owner. Allowed here: read-only agent types (%s), "
+          "and model haiku for work that was meant for haiku from the start. A denied dispatch is never re-dispatched on "
+          "haiku, or under another agent type, to get past this guard, and a REQUIRED review (migration-reviewer, for one) "
+          "is never skipped and never re-dispatched on haiku: hand it to a terminal session, or stop and tell the owner."
+          % ", ".join(sorted(READ_ONLY)))
+
+
+def norm_kind(kind):
+    return str(kind).strip().lower().replace(" ", "-").replace("_", "-")
 
 
 def is_app_session(env):
@@ -68,14 +83,24 @@ def expired_note(expired_at, why):
             "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
 
 
+def parse_event(raw):
+    """The parsed hook input when it is a JSON object, else None (for the log only, never for the decision)."""
+    import json
+    try:
+        event = json.loads(raw)
+    except ValueError:
+        return None
+    return event if isinstance(event, dict) else None
+
+
 def decide(env, raw, now=None):
-    """(allowed, reason, event-or-None). Pure apart from reading the override marker."""
+    """(allowed, reason, readable). Pure apart from reading the override marker."""
     import json
     if not is_app_session(env):
-        return True, "not an app session", None
+        return True, "not an app session", True
     state, expired_at = override_state(now)
     if state == "active":              # checked before the input is parsed: the owner's switch works even on a payload change
-        return True, "owner override %s is active" % OVERRIDE_FILE, None
+        return True, "owner override %s is active" % OVERRIDE_FILE, True
     try:
         event = json.loads(raw)
         tool_input = event["tool_input"]
@@ -84,16 +109,17 @@ def decide(env, raw, now=None):
         kind = tool_input.get("subagent_type") or "general-purpose"   # the Agent tool's own default
         model = str(tool_input.get("model") or "").lower()
         haiku = model == "haiku" or model.startswith("claude-haiku")
-        allowed = kind in READ_ONLY or (haiku and str(kind).strip().lower() not in REQUIRED_REVIEWERS)
+        allowed = kind in READ_ONLY or (haiku and norm_kind(kind) not in NEVER_ON_HAIKU)
     except (ValueError, KeyError, TypeError) as exc:
-        event, why = None, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
+        readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
     else:
         if allowed:
-            return True, "read-only agent type, or model haiku for a non-required agent", event
+            return True, "read-only agent type, or model haiku for an agent allowed on haiku", True
+        readable = True
         why = "This desktop-app session may not dispatch a %r subagent (rule 3e: agentic work runs in the terminal). %s" % (kind, REMEDY)
     if state == "expired":
         why = expired_note(expired_at, why)
-    return False, why, event
+    return False, why, readable
 
 
 def on_internal_error(exc, now=None):
@@ -123,6 +149,21 @@ def log_deny(event, env, now=None, reason=None):
         pass
 
 
+def note_entrypoint(env):
+    """Record each distinct CLAUDE_CODE_ENTRYPOINT once. Never raises: it must not turn an allow into a deny."""
+    try:
+        value = env.get("CLAUDE_CODE_ENTRYPOINT") or "(unset)"
+        name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value)[:64] or "_"
+        path = os.path.join(SEEN_DIR, name)
+        if os.path.exists(path):
+            return
+        os.makedirs(SEEN_DIR, exist_ok=True)
+        with open(path, "x", encoding="utf-8") as fh:
+            fh.write(value + "\n")
+    except Exception:
+        pass
+
+
 def deny(msg):
     # Bytes, not print(): under `py -I` the console codec can be cp1255, and a failed encode must not become an allow.
     sys.stderr.buffer.write(("[BLOCKED] APP SUBAGENT GUARD: " + msg + "\n").encode("utf-8", "replace"))
@@ -130,26 +171,39 @@ def deny(msg):
     return 2
 
 
-def main():
-    env = os.environ
+def main(env=None, stdin=None):
+    env = os.environ if env is None else env
+    note_entrypoint(env)
     if not is_app_session(env):
         return 0                       # never read stdin outside the app: nothing here is ours to judge
-    raw = sys.stdin.buffer.read().decode("utf-8", "replace")
-    allowed, why, event = decide(env, raw)
+    raw = (sys.stdin.buffer if stdin is None else stdin).read().decode("utf-8", "replace")
+    allowed, why, readable = decide(env, raw)
     if allowed:
+        if why.startswith("owner override"):
+            log_deny(parse_event(raw), env, reason="allowed by owner override")
         return 0
-    reason = "unreadable input" if event is None else "denied"
-    log_deny(event, env, reason=reason + ("; override expired" if override_state()[0] == "expired" else ""))
+    reason = "denied" if readable else "unreadable input"
+    log_deny(parse_event(raw), env, reason=reason + ("; override expired" if override_state()[0] == "expired" else ""))
     return deny(why)
 
 
 def selftest():
-    import json
+    import shutil
     import tempfile
-    import time
-    global OVERRIDE_FILE, LOG_FILE
     tmp = tempfile.mkdtemp(prefix="app-subagent-guard-")
+    try:
+        return _selftest(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _selftest(tmp):
+    import io
+    import json
+    import time
+    global OVERRIDE_FILE, LOG_FILE, SEEN_DIR
     OVERRIDE_FILE, LOG_FILE = os.path.join(tmp, "ALLOW-APP-SUBAGENT"), os.path.join(tmp, "log", "denies.jsonl")
+    SEEN_DIR = os.path.join(tmp, "log", "entrypoints-seen")
     app, cli, review = {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop"}, {"CLAUDE_CODE_ENTRYPOINT": "cli"}, \
         {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "MERGE_PR_SESSION": "1"}
 
@@ -174,8 +228,8 @@ def selftest():
     check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
     check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
-    for r in sorted(REQUIRED_REVIEWERS) + ["Migration-Reviewer "]:
-        check("app + %s on haiku -> deny (no review downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
+    for r in sorted(NEVER_ON_HAIKU) + ["Migration-Reviewer ", "security reviewer", "Edge_Function_Reviewer", "Implementer"]:
+        check("app + %s on haiku -> deny (no downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
     check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
@@ -195,6 +249,7 @@ def selftest():
     os.remove(OVERRIDE_FILE)
     check("deny message points at launch-session.py --help", "launch-session.py" in why and "--help" in why, True)
     check("deny message forbids a haiku downgrade of a required review", "never re-dispatched on haiku" in why, True)
+    check("deny message forbids re-dispatching a denied dispatch on haiku", "never re-dispatched on" in why and "get past this guard" in why, True)
     log_deny(json.loads(ev(subagent_type="general-purpose", model="opus")), app)
     with open(LOG_FILE, encoding="utf-8") as fh:
         rec = json.loads(fh.readline())
@@ -231,18 +286,56 @@ def selftest():
             os.remove(OVERRIDE_FILE)
     main = real_main
     check("run(): internal error exits 2 / 0 / 2 for no / active / expired marker", codes, [2, 0, 2])
+    # The real entry point, end to end: main() through run(), with an injected env and stdin.
+    class NoRead(object):
+        def read(self):
+            raise AssertionError("stdin read outside the app")
+
+    def via_run(env, payload):
+        try:
+            run(env, NoRead() if payload is None else io.BytesIO(payload.encode("utf-8")))
+        except SystemExit as e:
+            return e.code
+        return None
+
+    def last_log():
+        with open(LOG_FILE, encoding="utf-8") as fh:
+            return json.loads(fh.readlines()[-1])
+    check("main: app + general-purpose -> exit 2", via_run(app, ev(subagent_type="general-purpose")), 2)
+    check("main: deny logged with reason denied and the session id", (last_log()["reason"], last_log()["session_id"]), ("denied", "S1"))
+    check("main: app + Explore -> exit 0", via_run(app, ev(subagent_type="Explore")), 0)
+    check("main: app + implementer on haiku -> exit 2", via_run(app, ev(subagent_type="implementer", model="haiku")), 2)
+    check("main: cli -> exit 0, stdin never read", via_run(cli, None), 0)
+    check("main: merge-pr window -> exit 0, stdin never read", via_run(review, None), 0)
+    check("main: app + malformed JSON -> exit 2", via_run(app, "{not json"), 2)
+    check("main: malformed input logged as unreadable input", last_log()["reason"], "unreadable input")
+    bad_shape = json.dumps({"session_id": "S2", "cwd": "C:/y", "tool_input": "x"})
+    check("main: app + tool_input not an object -> exit 2", via_run(app, bad_shape), 2)
+    check("main: bad-shape deny keeps session id and cwd", (last_log()["reason"], last_log()["session_id"], last_log()["cwd"]),
+          ("unreadable input", "S2", "C:/y"))
+    open(OVERRIDE_FILE, "w").close()
+    check("main: live override -> exit 0", via_run(app, ev(subagent_type="implementer")), 0)
+    check("main: override allow is logged (the trail)", (last_log()["reason"], last_log()["subagent_type"]),
+          ("allowed by owner override", "implementer"))
+    os.utime(OVERRIDE_FILE, (old, old))
+    check("main: expired override -> exit 2, logged as expired", (via_run(app, ev()), last_log()["reason"]), (2, "denied; override expired"))
+    os.remove(OVERRIDE_FILE)
+    check("entrypoint values recorded once each", sorted(os.listdir(SEEN_DIR)), ["claude-desktop", "cli"])
     blocker = os.path.join(tmp, "blocker")
     open(blocker, "w").close()
     LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
+    SEEN_DIR = os.path.join(blocker, "nope", "entrypoints-seen")
     log_deny(None, app)                                                  # must not raise
+    note_entrypoint({"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})               # must not raise
     check("unwritable log does not raise", True, True)
+    check("main: cli with an unwritable state dir -> exit 0", via_run(cli, None), 0)
     print("%d failed" % len(fails) if fails else "all passed")
     return 1 if fails else 0
 
 
-def run():
+def run(env=None, stdin=None):
     try:
-        sys.exit(main())
+        sys.exit(main() if env is None else main(env, stdin))
     except Exception as exc:          # fail closed: reached only in an app session, after is_app_session
         try:
             allowed, why = on_internal_error(exc)
@@ -251,7 +344,7 @@ def run():
         if allowed:
             sys.exit(0)
         try:
-            log_deny(None, os.environ, reason="internal error")
+            log_deny(None, os.environ if env is None else env, reason="internal error")
         except Exception:
             pass
         sys.exit(deny(why))
