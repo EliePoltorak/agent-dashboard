@@ -496,17 +496,18 @@ the hook does not read its input there.
   30 minutes from its last write, the same contract as `ALLOW-HALACHA-EDIT`. An expired marker
   is reported as expired in the deny, so it never reads as "no override". Every dispatch a live marker lets through is logged.
 - **Deny log:** one JSON line per deny, and per dispatch a live owner marker allowed, in `~/.claude-shared/state/app-subagent-guard/denies.jsonl`
-  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input`, `internal error` or `allowed by owner override`, with `; override expired` added to a `denied` or `unreadable input` deny when an expired marker was present).
+  (time, session id, cwd, subagent_type, model, entrypoint, reason: `denied`, `unreadable input`, `internal error` or `allowed by owner override` (or `allowed by owner override; internal error`), with `; override expired` added to a `denied` or `unreadable input` deny when an expired marker was present). An `internal error` row carries only time, entrypoint and reason. A row is lost only if the state directory cannot be written.
 - **Entrypoints seen:** each distinct `CLAUDE_CODE_ENTRYPOINT` value the hook meets, in any session, gets one file in
   `~/.claude-shared/state/app-subagent-guard/entrypoints-seen/`. If an app update renames `claude-desktop`, the guard stops
   enforcing, and the new name shows up there.
 - **Fail-closed in the app:** unreadable input or an internal error denies (and is logged); a live owner marker still allows. Stdlib only.
 - **Denied in the app on purpose:** hameishiv's authoring reviewers (`migration-reviewer`, `security-reviewer`,
-  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, as are `implementer` (pinned to sonnet) and `fork` (which ignores a model override), so a dispatch of one of these TYPES cannot pass on haiku. Names are matched the way Claude Code matches them: case-insensitively, spaces and underscores read as hyphens. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
+  `edge-function-reviewer`, `i18n-checker`). They run during authoring, which rule 3e puts in the terminal. They are denied on haiku too, as are `implementer` (pinned to sonnet) and `fork` (which ignores a model override), so a dispatch of one of these TYPES cannot pass on haiku. For this list, names are matched case-insensitively, with spaces and underscores read as hyphens and a `plugin:` prefix dropped. The read-only list is matched exactly, so a variant spelling there is denied. A new required reviewer must be added to `REQUIRED_REVIEWERS`.
 - **Registration** (in `~\.claude\settings.json`, `hooks.PreToolUse`, next to the other `Agent` guards):
   `{"matcher": "Agent", "hooks": [{"type": "command", "command": "\"<python.exe>\" -I C:/Dev/Rotators/app-subagent-guard.py", "timeout": 15, "onFailure": "block"}]}`
   Register it only AFTER this file is in `C:/Dev/Rotators` (merged, then `rotator-sync --pull`): a missing script exits 2, and
-  with `onFailure: "block"` that blocks every Agent dispatch in every session, terminal included.
+  with `onFailure: "block"` that blocks every Agent dispatch in every session, terminal included. A missing or moved
+  `python.exe` (a Python upgrade) does the same, so re-check the interpreter path after one.
 - **Test:** `python windows/app-subagent-guard.py --selftest`.
 
 ## Where things live

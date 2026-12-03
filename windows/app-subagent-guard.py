@@ -32,7 +32,8 @@ Self-check: python app-subagent-guard.py --selftest
 """
 import os
 import sys
-# json and time are imported inside the functions that use them: a terminal session never pays for them.
+# json and time are imported inside the functions that use them: a terminal session never pays for them. Outside the
+# app the hook only checks (once per new value, writes) its entrypoints-seen marker, in a function that never raises.
 
 APP_ENTRYPOINT = "claude-desktop"
 # shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes);
@@ -60,7 +61,8 @@ REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/script
 
 
 def norm_kind(kind):
-    return str(kind).strip().lower().replace(" ", "-").replace("_", "-")
+    """Lower-case, spaces and underscores as hyphens, and a plugin prefix ("plugin:name") dropped."""
+    return str(kind).strip().lower().rsplit(":", 1)[-1].strip().replace(" ", "-").replace("_", "-")
 
 
 def is_app_session(env):
@@ -88,7 +90,7 @@ def parse_event(raw):
     import json
     try:
         event = json.loads(raw)
-    except ValueError:
+    except Exception:                  # ValueError, and RecursionError on absurdly deep input: logging must not fail
         return None
     return event if isinstance(event, dict) else None
 
@@ -110,7 +112,7 @@ def decide(env, raw, now=None):
         model = str(tool_input.get("model") or "").lower()
         haiku = model == "haiku" or model.startswith("claude-haiku")
         allowed = kind in READ_ONLY or (haiku and norm_kind(kind) not in NEVER_ON_HAIKU)
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
         readable, why = False, "the hook input could not be read (%s), so the dispatch is refused. %s" % (exc, REMEDY)
     else:
         if allowed:
@@ -215,7 +217,7 @@ def _selftest(tmp):
     def check(name, got, want):
         if got != want:
             fails.append(name)
-        print("%s  %s" % ("ok  " if got == want else "FAIL", name))
+        print("%s  %s%s" % ("ok  " if got == want else "FAIL", name, "" if got == want else " got=%r" % (got,)))
 
     check("app + general-purpose -> deny", decide(app, ev(subagent_type="general-purpose"))[0], False)
     check("app + no subagent_type (defaults to general-purpose) -> deny", decide(app, ev())[0], False)
@@ -228,7 +230,8 @@ def _selftest(tmp):
     check("app + explore (wrong case) -> deny", decide(app, ev(subagent_type="explore"))[0], False)
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
     check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
-    for r in sorted(NEVER_ON_HAIKU) + ["Migration-Reviewer ", "security reviewer", "Edge_Function_Reviewer", "Implementer"]:
+    for r in sorted(NEVER_ON_HAIKU) + ["Migration-Reviewer ", "security reviewer", "Edge_Function_Reviewer", "Implementer",
+                                       "hameishiv:migration-reviewer"]:
         check("app + %s on haiku -> deny (no downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
@@ -270,7 +273,7 @@ def _selftest(tmp):
     global main
     real_main, codes = main, []
 
-    def boom_main():
+    def boom_main(env=None, stdin=None):
         raise RuntimeError("boom")
     main = boom_main
     for marker in ("none", "active", "expired"):
@@ -284,8 +287,12 @@ def _selftest(tmp):
             codes.append(e.code)
         if marker != "none":
             os.remove(OVERRIDE_FILE)
+        if marker == "active":
+            with open(LOG_FILE, encoding="utf-8") as fh:
+                active_reason = json.loads(fh.readlines()[-1])["reason"]
     main = real_main
     check("run(): internal error exits 2 / 0 / 2 for no / active / expired marker", codes, [2, 0, 2])
+    check("run(): internal error under a live marker is still logged", active_reason, "allowed by owner override; internal error")
     # The real entry point, end to end: main() through run(), with an injected env and stdin.
     class NoRead(object):
         def read(self):
@@ -317,7 +324,12 @@ def _selftest(tmp):
     check("main: live override -> exit 0", via_run(app, ev(subagent_type="implementer")), 0)
     check("main: override allow is logged (the trail)", (last_log()["reason"], last_log()["subagent_type"]),
           ("allowed by owner override", "implementer"))
+    deep = '{"tool_input": ' + "[" * 100000 + "]" * 100000 + "}"
+    check("main: live override + absurdly deep input -> exit 0, still logged",
+          (via_run(app, deep), last_log()["reason"]), (0, "allowed by owner override"))
     os.utime(OVERRIDE_FILE, (old, old))
+    check("main: expired override + absurdly deep input -> exit 2, unreadable",
+          (via_run(app, deep), last_log()["reason"]), (2, "unreadable input; override expired"))
     check("main: expired override -> exit 2, logged as expired", (via_run(app, ev()), last_log()["reason"]), (2, "denied; override expired"))
     os.remove(OVERRIDE_FILE)
     check("entrypoint values recorded once each", sorted(os.listdir(SEEN_DIR)), ["claude-desktop", "cli"])
@@ -335,13 +347,17 @@ def _selftest(tmp):
 
 def run(env=None, stdin=None):
     try:
-        sys.exit(main() if env is None else main(env, stdin))
-    except Exception as exc:          # fail closed: reached only in an app session, after is_app_session
+        sys.exit(main(env, stdin))
+    except Exception as exc:          # fail closed: reached only in an app session (note_entrypoint never raises, is_app_session cannot)
         try:
             allowed, why = on_internal_error(exc)
         except Exception:
             allowed, why = False, "internal error (%s: %s); the dispatch is refused. %s" % (type(exc).__name__, exc, REMEDY)
         if allowed:
+            try:
+                log_deny(None, os.environ if env is None else env, reason="allowed by owner override; internal error")
+            except Exception:
+                pass
             sys.exit(0)
         try:
             log_deny(None, os.environ if env is None else env, reason="internal error")
