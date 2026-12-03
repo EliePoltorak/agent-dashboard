@@ -12,10 +12,11 @@ app session and "cli" for a terminal one; every transcript line records the same
 "entrypoint". Claude Code itself treats "claude-desktop-3p" and "local-agent" (also spelled "local_agent") as
 desktop-hosted too, so all of APP_ENTRYPOINTS count. launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning, so a
 terminal session they start gets its own "cli"; a `claude` started from an app session any other way keeps the
-app's value and is treated (fail-closed) as an app session. A merge-pr review window (MERGE_PR_SESSION=1) is
-exempt as well; that exemption on an app entrypoint is recorded in entrypoints-seen/. Anything else is allowed.
-Both variables are inherited, so this also depends on the desktop app itself not being started from a session's
-process tree that carries them (the app relaunch in claude-app-rotator.ps1 passes its caller's environment on).
+app's value and is treated (fail-closed) as an app session. There is no merge-pr exemption: a review window the
+launcher starts already gets "cli", and an exemption variable would be inherited by an app the rotator relaunches
+from such a window, switching the guard off there. Anything else is allowed. The entrypoint is inherited too, so
+this also depends on the desktop app itself not being started from a session's process tree that carries a
+terminal value (the app relaunch in claude-app-rotator.ps1 passes its caller's environment on).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
 is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,
@@ -61,7 +62,8 @@ REQUIRED_REVIEWERS = frozenset({"migration-reviewer", "security-reviewer", "edge
 # on another model. Not covered (the hook reads no settings files or agent definitions): an availableModels setting
 # without haiku, a modelOverrides entry or managed deniedModels that redirects haiku, and an agent definition whose
 # permissionMode frontmatter puts the subagent in auto mode; see the README.
-# Matched by norm_kind: case-insensitively, spaces and underscores read as hyphens, and a name with colons is denied
+# Matched by norm_kind the way Claude Code 2.1.335 matches a requested type (case-insensitively, with whitespace, dashes
+# and underscores removed, so "migrationreviewer" matches), and a name with colons is denied
 # if ANY of its colon-separated parts matches. READ_ONLY, by contrast, is matched exactly (a variant spelling is denied).
 NEVER_ON_HAIKU = REQUIRED_REVIEWERS | frozenset({"implementer", "fork"})
 OVERRIDE_FILE = "C:/Dev/Temp/ALLOW-APP-SUBAGENT"
@@ -142,17 +144,21 @@ def haiku_ignored(env, event=None):
 
 
 def norm_kind(kind):
-    """Lower-case, spaces and underscores as hyphens."""
-    return str(kind).strip().lower().replace(" ", "-").replace("_", "-")
+    """As Claude Code 2.1.335 compares agent types: lower-cased, with whitespace, every Unicode dash and underscores
+    removed. NFKC-folded first, which can only make more names match (the safe direction here)."""
+    import unicodedata
+    s = unicodedata.normalize("NFKC", str(kind)).lower()
+    return "".join(c for c in s if not (c.isspace() or c == "_" or unicodedata.category(c) == "Pd"))
 
 
 def never_on_haiku(kind):
     """True when the name, or any colon-separated part of it ("plugin:name"), is in NEVER_ON_HAIKU."""
-    return any(norm_kind(part) in NEVER_ON_HAIKU for part in [kind] + str(kind).split(":"))
+    banned = {norm_kind(k) for k in NEVER_ON_HAIKU}
+    return any(norm_kind(part) in banned for part in [kind] + str(kind).split(":"))
 
 
 def is_app_session(env):
-    return env.get("CLAUDE_CODE_ENTRYPOINT") in APP_ENTRYPOINTS and env.get("MERGE_PR_SESSION") != "1"
+    return env.get("CLAUDE_CODE_ENTRYPOINT") in APP_ENTRYPOINTS
 
 
 def override_state(now=None):
@@ -277,11 +283,8 @@ def note_entrypoint(env):
     try:
         import zlib                        # built in: no import cost worth measuring
         value = env.get("CLAUDE_CODE_ENTRYPOINT") or "(unset)"
-        if env.get("MERGE_PR_SESSION") == "1" and value in APP_ENTRYPOINTS:
-            value += " (exempt: MERGE_PR_SESSION=1)"   # the one combination that turns the guard off: make it visible
         # The readable part is lower-cased and cut short; a checksum of the EXACT value keeps a case-only or
-        # punctuation-only rename distinct on a case-insensitive filesystem. The file's content is the exact recorded value
-        # (the entrypoint, plus an exemption tag when MERGE_PR_SESSION exempts an app entrypoint).
+        # punctuation-only rename distinct on a case-insensitive filesystem. The file's content is the exact value.
         name = "".join(c if c.isalnum() or c in "-_" else "_" for c in value.lower())[:40] + "-%08x" % \
             zlib.crc32(value.encode("utf-8", "replace"))
         path = os.path.join(SEEN_DIR, name)
@@ -376,7 +379,9 @@ def _selftest(tmp):
     check("app + model haiku -> allow", decide(app, ev(subagent_type="general-purpose", model="haiku"))[0], True)
     check("app + model Haiku (case) -> allow", decide(app, ev(model="Haiku"))[0], True)
     for r in sorted(NEVER_ON_HAIKU) + ["Migration-Reviewer ", "security reviewer", "Edge_Function_Reviewer", "Implementer",
-                                       "hameishiv:migration-reviewer", "migration-reviewer:", "implementer:x", "a:b:fork"]:
+                                       "hameishiv:migration-reviewer", "migration-reviewer:", "implementer:x", "a:b:fork",
+                                       "migrationreviewer", "Security\u2014Reviewer", "edge - function_reviewer",
+                                       "i18nchecker", "x:securityreviewer", "\uff49mplementer"]:
         check("app + %s on haiku -> deny (no downgrade)" % r, decide(app, ev(subagent_type=r, model="haiku"))[0], False)
     check("terminal (cli) -> allow", decide(cli, ev(subagent_type="general-purpose"))[0], True)
     for ep in ("claude-desktop-3p", "local-agent", "local_agent"):
@@ -494,7 +499,8 @@ def _selftest(tmp):
     check("decide names an expired marker it is given", "EXPIRED" in decide(app, ev(), marker=("expired", 0.0))[1], True)
     check("unreadable input: never offers haiku", HAIKU_CLAUSE in decide(forced, "{not json")[1], False)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
-    check("merge-pr window -> allow", decide(review, ev(subagent_type="general-purpose"))[0], True)
+    check("app + MERGE_PR_SESSION=1 -> deny (no exemption)", decide(review, ev(subagent_type="general-purpose"))[0], False)
+    check("app + migrationreviewer (no haiku) -> deny", decide(app, ev(subagent_type="migrationreviewer"))[0], False)
     check("app + malformed JSON -> deny", decide(app, "{not json")[0], False)
     check("app + no tool_input -> deny", decide(app, json.dumps({"tool_name": "Agent"}))[0], False)
     check("app + tool_input not an object -> deny", decide(app, json.dumps({"tool_input": "x"}))[0], False)
@@ -583,9 +589,9 @@ def _selftest(tmp):
     check("main: deny logged with reason denied and the session id", (last_log()["reason"], last_log()["session_id"]), ("denied", "S1"))
     check("main: app + Explore -> exit 0", via_run(app, ev(subagent_type="Explore")), 0)
     check("main: app + implementer on haiku -> exit 2", via_run(app, ev(subagent_type="implementer", model="haiku")), 2)
-    for label, env_ in (("cli", cli), ("merge-pr window", review)):
-        d = Drain()
-        check("main: %s -> exit 0, stdin drained but not parsed" % label, (via_run(env_, d), d.drained), (0, True))
+    d = Drain()
+    check("main: cli -> exit 0, stdin drained but not parsed", (via_run(cli, d), d.drained), (0, True))
+    check("main: app + MERGE_PR_SESSION=1 -> exit 2", via_run(review, ev(subagent_type="general-purpose")), 2)
     check("main: cli + stdin read fails -> exit 0", via_run(cli, Drain(fail=True)), 0)
 
     class Console(Drain):
@@ -693,9 +699,9 @@ def _selftest(tmp):
         with open(os.path.join(SEEN_DIR, f), encoding="utf-8") as fh:
             seen.append(fh.read().strip())
     check("entrypoint values recorded once each, a case-only rename separately", sorted(seen),
-          ["Claude-Desktop", "claude-desktop", "claude-desktop (exempt: MERGE_PR_SESSION=1)", "cli"])
+          ["Claude-Desktop", "claude-desktop", "cli"])
     names = [f.lower() for f in os.listdir(SEEN_DIR)]
-    check("seen-file names stay distinct on a case-insensitive filesystem", len(set(names)), 4)
+    check("seen-file names stay distinct on a case-insensitive filesystem", len(set(names)), 3)
     blocker = os.path.join(tmp, "blocker")
     open(blocker, "w").close()
     LOG_FILE = os.path.join(blocker, "nope", "denies.jsonl")             # unwritable: a directory under a regular file
