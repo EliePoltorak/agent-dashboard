@@ -192,6 +192,9 @@ function Get-LastExchange([string]$sessionId) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
+      # A background task finishing after a limit stop appends an unanswered <task-notification> user entry;
+      # it is not a real exchange, so look past it (matar stalled on this 2026-12-03 07:33 UTC).
+      if ($e.type -eq 'user' -and $e.message.content -is [string] -and $e.message.content.TrimStart().StartsWith('<task-notification>')) { continue }
       return $e
     }
   } catch {}
