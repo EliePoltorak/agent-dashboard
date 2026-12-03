@@ -108,9 +108,9 @@ try {
   Check 'helper fails on a later look: stops at once, saying the helper failed' ((Close-AppGracefully) -eq $false -and ((Get-Date) - $t0).TotalSeconds -lt 15 -and $script:CloseWhy -match '^was not asked to quit: the quit helper failed') "why=$script:CloseWhy"
   # the app already said yes and a later look fails: its quit goes on, the wait is not cut short
   $script:asks = 0; $script:looks = 0; $script:askedIds = @(112)
-  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { throw 'EnumWindows failed' } else { 1 } }
-  $script:t0 = Get-Date
-  function Get-AppProcs { if (((Get-Date) - $script:t0).TotalSeconds -lt 8) { (New-FakeProc 112), (New-FakeProc 113) } }     # gone after 8 s, past the first 5 s look
+  $script:second = $null
+  function Send-AppEndSession([int[]]$Ids) { $script:asks++; if ($script:asks -ge 2) { $script:second = Get-Date; throw 'EnumWindows failed' } else { 1 } }
+  function Get-AppProcs { if (-not $script:second -or ((Get-Date) - $script:second).TotalSeconds -lt 1) { (New-FakeProc 112), (New-FakeProc 113) } }     # gone 1 s after the failed second look
   Check 'a failed look after a yes: keeps waiting, and goes on once the app quits' ((Close-AppGracefully) -eq $true -and $script:asks -ge 2) "asks=$script:asks why=$script:CloseWhy"
   # an instance that said yes quits, and one asked later refuses: stop, and the caller reopens the app on its old login
   $script:sends = 0; $script:quitAt = $null
@@ -151,12 +151,18 @@ try {
   $script:CloseWaitSec = 7
   Check 'the quit reached no window of the instance left: the stop line says so, with the tray steps' ((Close-AppGracefully) -eq $false -and $script:sends -ge 2 -and $script:CloseWhy -match '^agreed to quit, but Windows would not deliver it' -and $script:CloseSteps -match 'tray icon') "sends=$script:sends why=$script:CloseWhy"
   # a process that took the quit opens a window during its quit that does not answer: not a refusal, the close goes on
-  $script:askedIds = @(128); $script:sends = 0; $script:t0 = Get-Date
-  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { 1 } else { 0 } }
+  $script:askedIds = @(128); $script:sends = 0; $script:second = $null
+  function Send-AppEndSession([int[]]$Ids) { $script:sends++; if ($script:sends -eq 1) { 1 } else { $script:second = Get-Date; 0 } }
   $realRefuser = ${function:Get-RefuserAppId}; function Get-RefuserAppId { 128 }
-  function Get-AppProcs { if (((Get-Date) - $script:t0).TotalSeconds -lt 8) { New-FakeProc 128 } }
+  function Get-AppProcs { if (-not $script:second -or ((Get-Date) - $script:second).TotalSeconds -lt 1) { New-FakeProc 128 } }     # quits 1 s after the second look
   $script:CloseWaitSec = 30
   Check 'a window opened during the quit does not answer: not a refusal, the close goes on' ((Close-AppGracefully) -eq $true -and $script:sends -ge 2) "sends=$script:sends why=$script:CloseWhy"
+  # the same, but the new window answers no: the process changed its mind, so the close stops at once with the refusal line
+  $script:sends = 0; $script:second = $null; $t0 = Get-Date
+  $realAnswered = ${function:Test-RefuserAnswered}; function Test-RefuserAnswered { $true }
+  function Get-AppProcs { New-FakeProc 128 }
+  Check 'a process that took the quit then answers no: stops at once with the refusal line, no reopen' ((Close-AppGracefully) -eq $false -and $script:CloseWhy -match '^refused to quit' -and -not $script:CloseAppGone -and ((Get-Date) - $t0).TotalSeconds -lt 20) "why=$script:CloseWhy gone=$script:CloseAppGone"
+  Set-Item function:Test-RefuserAnswered $realAnswered
   Set-Item function:Get-RefuserAppId $realRefuser     # back to the rotator's own
   # the last helper exits while the helper check runs, after it was confirmed: the close goes on, nothing is reopened
   $script:askedIds = @(130); $script:looks = 0; $script:allGone = $false

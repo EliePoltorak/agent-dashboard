@@ -180,6 +180,7 @@ public static class RotatorEndSession {
   // the PIDs the last Send delivered its quit (or cancel) to, and those it could not deliver the quit to (a window that is still theirs)
   public static int[] Asked = new int[0]; public static int[] Missed = new int[0];
   public static int Refuser = 0;   // the PID whose window refused or did not answer in the last Send (0: none)
+  public static bool RefuserAnswered = false;   // that window answered no (rather than not answering)
   // windows this run already delivered a quit to: a later Send asks only windows created since, so a process asked through one window
   // (a hidden startup window, say) is asked again through a window it opens later, and a window that agreed is never asked twice
   // the processes those windows belong to, by PID and creation time, so a PID Windows reuses for a new instance is not one of them
@@ -203,7 +204,7 @@ public static class RotatorEndSession {
   }
   public static int Send(int[] ids) {
     var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
-    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0]; Refuser = 0;
+    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0]; Refuser = 0; RefuserAnswered = false;
     // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
     if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid) && !Told(h, pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
       throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
@@ -224,7 +225,7 @@ public static class RotatorEndSession {
           if (Mine(h, owner[i]) && !PostMessage(h, 0x16, IntPtr.Zero, (IntPtr)1) && Mine(h, owner[i])) cancelMiss.Add((int)owner[i]);   // reported as a miss
           continue;
         }
-        ok = false; Refuser = (int)owner[i]; break;
+        ok = false; Refuser = (int)owner[i]; RefuserAnswered = answered; break;
       }
     }
     // WM_ENDSESSION only to the windows queried, and never with SMTO_ABORTIFHUNG, which returns without delivering to a window that looks hung.
@@ -308,6 +309,10 @@ function Test-AppHelpers([int[]]$Ids) {
 function Get-RefuserAppId {
   # the PID whose window refused or did not answer in the last Send-AppEndSession; 0 when unknown
   try { [RotatorEndSession]::Refuser } catch { 0 }
+}
+function Test-RefuserAnswered {
+  # $true when the refusing window of the last Send-AppEndSession answered no (rather than not answering); $false when unknown
+  try { [RotatorEndSession]::RefuserAnswered } catch { $false }
 }
 function Get-MissedAppIds {
   # the PIDs the last Send-AppEndSession could not deliver its quit to; empty when unknown
@@ -407,12 +412,14 @@ function Close-AppGracefully {
         if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
         $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
         $no = if ($r -eq 0 -or $r -eq 3) { Get-RefuserAppId } else { 0 }
-        if ($no -and @($new | Where-Object { $_.Id -eq $no -and $asked -contains (& $key $_) }).Count) {
+        $selfNo = $no -and @($new | Where-Object { $_.Id -eq $no -and $asked -contains (& $key $_) }).Count     # the refuser had taken the quit
+        $saidNo = $selfNo -and (Test-RefuserAnswered)     # and now answers no: it changed its mind, so the quit is refused
+        if ($selfNo -and -not $saidNo) {
           # a process that already took the quit, asked again through a window it opened since, did not say yes: it is quitting, not refusing
           Write-Host "A window of PID $no, which is already quitting, did not answer; still waiting for the quit." -ForegroundColor DarkGray
           $r = -1     # nothing more to note for this look
         } elseif ($r -eq 0 -or $r -eq 3) {
-          if ($sent -eq 1 -or $sent -eq 2) {
+          if (($sent -eq 1 -or $sent -eq 2) -and -not $saidNo) {     # (a process that said no is not waited for: it is not quitting)
             # an instance that said yes is already quitting: let it finish (nothing is switched), so the caller can reopen the app on its old login
             while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains (& $key $_) }).Count) { Start-Sleep -Milliseconds 500 }
             $rest = @(Get-AppProcs)
