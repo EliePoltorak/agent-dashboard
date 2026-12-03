@@ -42,7 +42,7 @@ allows it (logged as "allowed by owner override" for malformed input, "allowed b
 for an internal error). A failed log write never turns a deny
 into an allow. A row whose input could not be parsed carries only time, entrypoint and reason. Stdlib only; it runs in milliseconds.
 
-Self-check: python app-subagent-guard.py --selftest
+Self-check: python app-subagent-guard.py --selftest, at Idle priority (the README's Test line has the PowerShell recipe).
 """
 import os
 import sys
@@ -76,7 +76,8 @@ OVERRIDE_TTL = 30 * 60
 LOG_FILE = os.path.join(os.path.expanduser("~"), ".claude-shared", "state", "app-subagent-guard", "denies.jsonl")
 SEEN_DIR = os.path.join(os.path.dirname(LOG_FILE), "entrypoints-seen")
 REMEDY = ("Start this work in a terminal session instead: py -3 ~/.claude/scripts/launch-session.py "
-          "(see its --help); if it cannot start one, stop and tell the owner. Allowed here: read-only agent types (%s)%s. "
+          "(see its --help), or for a merge review py -3 ~/.claude/skills/merge-pr/scripts/merge_pr_launcher.py; "
+          "if it cannot start one, stop and tell the owner. Allowed here: read-only agent types (%s)%s. "
           "A denied dispatch is never re-dispatched on "
           "haiku, or under another agent type, to get past this guard, and a REQUIRED review (migration-reviewer, for one) "
           "is never skipped and never re-dispatched on haiku: hand it to a terminal session, or stop and tell the owner.")
@@ -177,10 +178,14 @@ def override_state(now=None):
     import time
     if not os.path.isabs(OVERRIDE_FILE):   # C:/... is relative off Windows: a file at that path inside a project is no override
         return "absent", None
+    import stat
     try:
-        mtime = os.path.getmtime(OVERRIDE_FILE)
+        st = os.stat(OVERRIDE_FILE)
     except OSError:
         return "absent", None
+    if not stat.S_ISREG(st.st_mode):   # a directory's mtime moves whenever a child changes: only a file is the owner's marker
+        return "absent", None
+    mtime = st.st_mtime
     now = now or time.time()
     if now - mtime < -60:              # more than a minute in the future: never live
         return "future", mtime
@@ -554,6 +559,7 @@ def _selftest(tmp):
     check("expired marker message says EXPIRED", "EXPIRED" in why and "do not create it yourself" in why, True)
     os.remove(OVERRIDE_FILE)
     check("deny message points at launch-session.py --help", "launch-session.py" in why and "--help" in why, True)
+    check("deny message routes a merge review to merge_pr_launcher.py", "merge_pr_launcher.py" in why, True)
     check("deny message forbids a haiku downgrade of a required review", "never re-dispatched on haiku" in why, True)
     check("deny message forbids re-dispatching a denied dispatch on haiku", "never re-dispatched on" in why and "get past this guard" in why, True)
     log_deny(json.loads(ev(subagent_type="general-purpose", model="opus")), app)
@@ -785,6 +791,10 @@ def _selftest(tmp):
         open(OVERRIDE_FILE, "w").close()
         check("a relative override path is never live", override_state()[0], "absent")
         os.remove(OVERRIDE_FILE)
+        OVERRIDE_FILE = os.path.join(tmp, "marker-as-dir")
+        os.mkdir(OVERRIDE_FILE)
+        check("a directory at the override path is never live", override_state()[0], "absent")
+        os.rmdir(OVERRIDE_FILE)
     finally:
         OVERRIDE_FILE = saved
         os.chdir(cwd)

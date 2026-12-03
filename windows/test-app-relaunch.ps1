@@ -201,6 +201,9 @@ Invoke-SwitchRelaunch B
   $env:CLAUDE_ROTATE_PROXY_PORT = '19000'
   Check 'Test-RotateProxyUrl honours CLAUDE_ROTATE_PROXY_PORT, and still knows the 18484 URL the rotator writes' ((Test-RotateProxyUrl 'http://127.0.0.1:19000') -and (Test-RotateProxyUrl 'http://127.0.0.1:18484') -and -not (Test-RotateProxyUrl 'http://127.0.0.1:19001'))
   Remove-Item Env:\CLAUDE_ROTATE_PROXY_PORT
+  $script:UV['CLAUDE_ROTATE_PROXY_PORT'] = '19500'
+  Check 'Test-RotateProxyUrl also honours a CLAUDE_ROTATE_PROXY_PORT persisted at user scope' (Test-RotateProxyUrl 'http://127.0.0.1:19500')
+  $script:UV.Remove('CLAUDE_ROTATE_PROXY_PORT')
   Remove-Item Env:\ANTHROPIC_BASE_URL; $script:UV['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:18484'
   Start-ClaudeApp | Out-Null
   Check 'a proxy ANTHROPIC_BASE_URL set only at user scope is given to the app' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'http://127.0.0.1:18484')
@@ -218,6 +221,9 @@ Invoke-SwitchRelaunch B
   Check 'the real Get-ScopeEnv returns $null for an unset name' ($null -eq (Get-ScopeEnv 'APP_RELAUNCH_TEST_NO_SUCH_VAR'))
   $threw = $false; try { $sn = @(Get-ScopeEnvNames) } catch { $threw = $true }
   Check 'the real Get-ScopeEnvNames returns a list without throwing' (-not $threw -and $sn -is [array])
+  if ($env:OS -eq 'Windows_NT') {   # off Windows .NET has no user or machine scope, so the list is empty there
+    Check 'the real Get-ScopeEnvNames finds Path at machine scope' ($sn -contains 'Path')
+  }
   foreach ($k in $all) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
   # (a real launched child is not started here: it would run at Normal, and every test process stays at Idle. The mocked Start-Process above
   # already proves Start-Process runs while this shell is at Normal, which is the class a child inherits.)
