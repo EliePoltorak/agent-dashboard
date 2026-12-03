@@ -10,13 +10,15 @@ How an app session is told apart (measured 2026-12-02, not guessed): Claude Code
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
 app session and "cli" for a terminal one; every transcript line records the same value as
 "entrypoint". Claude Code itself treats "claude-desktop-3p" and "local-agent" (also spelled "local_agent") as
-desktop-hosted too, so all of APP_ENTRYPOINTS count. launch-session.py, merge_pr_launcher.py and the rotator's `claude` PowerShell function strip CLAUDE_CODE_* before spawning, so a
+desktop-hosted too, so all of APP_ENTRYPOINTS count. launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_*, and the rotator's `claude` PowerShell function
+removes CLAUDE_CODE_ENTRYPOINT with the other session markers, before spawning, so a
 terminal session they start gets its own "cli"; a `claude` started from an app session any other way keeps the
 app's value and is treated (fail-closed) as an app session. There is no merge-pr exemption: a review window the
-launcher starts already gets "cli", and an exemption variable would be inherited by an app the rotator relaunches
-from such a window, switching the guard off there. Anything else is allowed. The entrypoint is inherited too, so
+launcher starts already gets "cli", and an exemption variable would be inherited by anything started from such a
+window (Start-ClaudeApp strips it, but other ways of starting the app need not). Anything else is allowed. The entrypoint is inherited too, so
 this also depends on the desktop app itself not being started with a terminal value in its environment;
-Start-ClaudeApp in claude-app-rotator.ps1 removes the Claude session variables before it relaunches the app.
+Start-ClaudeApp in claude-app-rotator.ps1 removes the Claude session markers before it relaunches the app (the
+Squirrel launchers inherit that environment; an MSIX activation is brokered and would not carry it either way).
 
 Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (any content). It
 is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,
