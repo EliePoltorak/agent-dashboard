@@ -193,6 +193,10 @@ Invoke-SwitchRelaunch B
   Start-ClaudeApp | Out-Null
   Check 'a proxy ANTHROPIC_BASE_URL set only at user scope is given to the app' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'http://127.0.0.1:18484')
   Check '... and removed again after' ($null -eq $env:ANTHROPIC_BASE_URL)
+  $env:ANTHROPIC_BASE_URL = 'https://gateway.example'
+  Start-ClaudeApp | Out-Null
+  Check 'a process gateway URL gives way to a user-scope proxy URL, as on a Start-menu launch' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'http://127.0.0.1:18484')
+  Check '... and the gateway URL comes back after' ($env:ANTHROPIC_BASE_URL -eq 'https://gateway.example')
   $script:UV.Remove('ANTHROPIC_BASE_URL')
   Set-All
   function Start-Process { param($FilePath, $ArgumentList) throw 'no such launcher' }

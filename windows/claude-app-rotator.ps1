@@ -200,7 +200,8 @@ function Start-ClaudeApp {
     $stash = @{}
     try {
       $names = @(@(Get-ChildItem Env: | ForEach-Object Name) + @(Get-ScopeEnvNames) | Sort-Object -Unique |
-                 Where-Object { (Test-SessionEnvName $_ ([Environment]::GetEnvironmentVariable($_))) -or (Test-SessionEnvName $_ (Get-ScopeEnv $_)) })
+                 Where-Object { (Test-SessionEnvName $_ ([Environment]::GetEnvironmentVariable($_))) -or
+                                ($_ -eq 'ANTHROPIC_BASE_URL' -and (Test-SessionEnvName $_ (Get-ScopeEnv $_))) })   # only that name's match depends on its value
       foreach ($n in $names) {
         $stash[$n] = [Environment]::GetEnvironmentVariable($n)      # $null: not set here, so removed again after
         $v = if ($n -eq 'CLAUDE_CODE_ENTRYPOINT') { $null } else { Get-ScopeEnv $n }
