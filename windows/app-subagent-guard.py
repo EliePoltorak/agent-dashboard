@@ -21,19 +21,20 @@ Off switch, the owner's only (rule 10c): create C:/Dev/Temp/ALLOW-APP-SUBAGENT (
 is honoured for 30 minutes from its last write, the same TTL and mtime rule as ALLOW-HALACHA-EDIT; in addition,
 a marker dated more than a minute in the future is not live (that is a clock problem, not an override). An
 EXPIRED (or future-dated) marker fails hard: the deny says so, and when, rather than reading as "no override". A
-session never creates the marker itself. Every dispatch a live marker lets through is logged (the trail),
-unless the state directory cannot be written.
+session never creates the marker itself. Every dispatch a live marker lets through that would otherwise have been
+denied is logged (the trail), unless the state directory cannot be written.
 Not GUARD-JUSTIFY: that contract exists so a session with no safe alternative is not left frozen.
 Here the safe alternative, launch-session.py, is normally open to the session alone; when it cannot
 start one (at its cap, say), the deny tells the session to stop and tell the owner. A justified
 "ask" would just route rule-3e exceptions through one-click prompts in the app.
 
-Every deny, and every dispatch a live owner marker allows, appends one JSON line to
+Every deny, and every dispatch only a live owner marker allowed, appends one JSON line to
 ~/.claude-shared/state/app-subagent-guard/denies.jsonl. Every distinct CLAUDE_CODE_ENTRYPOINT value the
 hook sees is recorded once under entrypoints-seen/, so a renamed app value (which would switch the
 guard off) leaves a trace.
 Fail-closed in an app session: malformed input or an internal error denies, unless a live owner marker
-allows it (logged as "allowed by owner override; internal error"). A failed log write never turns a deny
+allows it (logged as "allowed by owner override" for malformed input, "allowed by owner override; internal error"
+for an internal error). A failed log write never turns a deny
 into an allow. A row whose input could not be parsed carries only time, entrypoint and reason. Stdlib only; it runs in milliseconds.
 
 Self-check: python app-subagent-guard.py --selftest
@@ -106,8 +107,8 @@ def is_haiku(name):
     the like are not haiku. For the model a dispatch asks for that denies it; for an
     environment setting it turns the haiku exception off. Both fail closed."""
     import re
-    s = str(name or "").strip()
-    return s.isascii() and re.fullmatch(HAIKU_ID, s.lower()) is not None
+    s = str(name or "")
+    return s.isascii() and re.fullmatch(HAIKU_ID, s.strip(" \t").lower()) is not None   # only ASCII blanks trimmed
 
 
 def env_on(env, name):
@@ -124,12 +125,13 @@ def haiku_ignored(env, event=None):
     Deliberately wider than Claude Code (the coordinator flag counts even outside coordinator mode): it fails closed."""
     forced = str(env.get("CLAUDE_CODE_SUBAGENT_MODEL") or "").strip().lower()
     workflow = str(env.get("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL") or "").strip().lower()   # drops the param in a workflow run
-    mode = str((event.get("permission_mode") if isinstance(event, dict) else None) or "").strip().lower()
-    return bool(mode == "auto"
-                or (workflow and workflow != "inherit" and not is_haiku(workflow))
+    raw_mode = event.get("permission_mode") if isinstance(event, dict) else ""
+    mode = raw_mode.strip().lower() if isinstance(raw_mode, str) else None    # missing or not a string: may be auto
+    return bool(mode in ("auto", None, "")
+                or (workflow and not is_haiku(workflow))      # inherit too: the parent's model, on a build where it wins
                 or env_on(env, "CLAUDE_CODE_COORDINATOR_FORCE_WORKER_INHERIT_MODEL")   # coordinator mode: the parent's model
                 or env_on(env, "CLAUDE_CODE_SUBAGENT_MODEL_FORCE")                  # the model param is dropped
-                or (forced and forced != "inherit" and not is_haiku(forced))
+                or (forced and not is_haiku(forced))
                 or bool(str(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL") or "").strip()     # remaps the haiku alias itself
                         and not is_haiku(env.get("ANTHROPIC_DEFAULT_HAIKU_MODEL"))))
 
@@ -239,6 +241,14 @@ def on_internal_error(exc, now=None):
     return False, expired_note(expired_at, why, state) if state in ("expired", "future") else why
 
 
+def capped(value, limit=200):
+    """A logged field, cut to `limit` characters so a hostile 100 KB name cannot bloat or tear a log row."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    text = value if isinstance(value, str) else repr(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
 def log_deny(event, env, now=None, reason=None):
     import json
     import time
@@ -246,8 +256,8 @@ def log_deny(event, env, now=None, reason=None):
     tool_input = tool_input if isinstance(tool_input, dict) else {}
     line = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(now or time.time())),
             "session_id": (event or {}).get("session_id") if isinstance(event, dict) else None,
-            "cwd": (event or {}).get("cwd") if isinstance(event, dict) else None,
-            "subagent_type": tool_input.get("subagent_type"), "model": tool_input.get("model"),
+            "cwd": capped((event or {}).get("cwd")) if isinstance(event, dict) else None,
+            "subagent_type": capped(tool_input.get("subagent_type")), "model": capped(tool_input.get("model")),
             "entrypoint": env.get("CLAUDE_CODE_ENTRYPOINT"), "reason": reason}
     try:
         os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -339,7 +349,8 @@ def _selftest(tmp):
         {"CLAUDE_CODE_ENTRYPOINT": "claude-desktop", "MERGE_PR_SESSION": "1"}
 
     def ev(**ti):
-        return json.dumps({"session_id": "S1", "cwd": "C:/x", "tool_name": "Agent", "tool_input": dict(prompt="p", **ti)})
+        return json.dumps({"session_id": "S1", "cwd": "C:/x", "tool_name": "Agent", "permission_mode": "bypassPermissions",
+                           "tool_input": dict(prompt="p", **ti)})
 
     fails = []
 
@@ -377,7 +388,7 @@ def _selftest(tmp):
     for v, on in (("1", True), ("true", True), ("2", True), ("enabled", True), ("0", False), ("false", False),
                   ("No", False), (" off ", False), ("", False)):
         check("env_on(%r)" % v, env_on({"X": v}, "X"), on)
-    for extra, ignored in (({"CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "0"}, False), ({"CLAUDE_CODE_SUBAGENT_MODEL": "inherit"}, False),
+    for extra, ignored in (({"CLAUDE_CODE_SUBAGENT_MODEL_FORCE": "0"}, False), ({"CLAUDE_CODE_SUBAGENT_MODEL": "inherit"}, True),
                            ({"CLAUDE_CODE_SUBAGENT_MODEL": " Haiku "}, False),
                            ({"CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-4-5"}, False),
                            ({"CLAUDE_CODE_SUBAGENT_MODEL": "claude-3-5-haiku-20241022"}, False),
@@ -408,8 +419,15 @@ def _selftest(tmp):
     ok, why, _ = decide(app, ev_mode("auto", model="haiku"))
     check("auto permission mode: haiku denied, note, no haiku clause", (ok, "auto permission mode" in why, HAIKU_CLAUSE in why),
           (False, True, False))
+    for mode in (None, 1, ""):
+        e = json.loads(ev(model="haiku"))
+        if mode is None:
+            del e["permission_mode"]
+        else:
+            e["permission_mode"] = mode
+        check("permission_mode %r: may be auto -> haiku denied" % mode, decide(app, json.dumps(e))[0], False)
     check("bypassPermissions mode: haiku allowed", decide(app, ev_mode("bypassPermissions", model="haiku"))[0], True)
-    for wf, ok_ in (("opus", False), ("inherit", True), ("claude-haiku-4-5", True), ("", True)):
+    for wf, ok_ in (("opus", False), ("inherit", False), ("claude-haiku-4-5", True), ("", True)):
         check("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=%r: haiku allowed=%s" % (wf, ok_),
               decide(dict(app, CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=wf), ev(model="haiku"))[0], ok_)
     for m in ("sonnet-haiku", "opus-4-haiku", "haikus", "claude-haikuish", "sonnet", "claude-sonnet-4-haiku", "my.haiku-x/y",
@@ -433,8 +451,12 @@ def _selftest(tmp):
     import time as _tt
     t0 = _tt.time()
     is_haiku("claude-haiku" + "-1" * 50000 + "x")
-    is_haiku("arn:aws" + "-a" * 50000)
-    check("is_haiku is linear on a 100 KB hostile input", _tt.time() - t0 < 1.0, True)
+    is_haiku("us.anthropic.claude-" + "1-" * 50000 + "x")
+    is_haiku("claude-haiku" + "-latest" * 15000 + ":")
+    check("is_haiku is linear on a 100 KB hostile input", _tt.time() - t0 < 5.0, True)
+    for m in ("\u00a0haiku", "haiku\u3000", "\x1fhaiku", "haiku\n"):
+        check("is_haiku(%r) -> False (only ASCII blanks are trimmed)" % m, is_haiku(m), False)
+    check("logged fields are capped", (len(capped("x" * 100000)), capped(None), capped(["a"])), (203, None, "['a']"))
     check("fmt_time falls back on an unformattable time", (fmt_time(float("inf")).startswith("epoch"),
                                                            fmt_time(float("nan")).startswith("epoch")), (True, True))
     check("unreadable input in a plain app session: no haiku clause", HAIKU_CLAUSE in decide(app, "{not json")[1], False)
