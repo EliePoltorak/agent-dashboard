@@ -378,7 +378,7 @@ def _selftest(tmp):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         try:
-            with open(__file__, encoding="utf-8") as fh:
+            with open(__file__, "rb") as fh:             # bytes: honours a BOM or coding cookie as Python does
                 compile(fh.read(), __file__, "exec")
             compiled = True
         except SyntaxError:
