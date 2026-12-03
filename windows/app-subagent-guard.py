@@ -9,8 +9,8 @@ setting may make Claude Code run a haiku dispatch on another model; see haiku_ig
 How an app session is told apart (measured 2026-12-02, not guessed): Claude Code sets
 CLAUDE_CODE_ENTRYPOINT in the session's environment, which its hooks inherit. It is "claude-desktop" for an
 app session and "cli" for a terminal one; every transcript line records the same value as
-"entrypoint". Claude Code itself treats "claude-desktop-3p" and "local-agent" as desktop-hosted too, so all of
-APP_ENTRYPOINTS count. launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning, so a
+"entrypoint". Claude Code itself treats "claude-desktop-3p" and "local-agent" (also spelled "local_agent") as
+desktop-hosted too, so all of APP_ENTRYPOINTS count. launch-session.py and merge_pr_launcher.py strip CLAUDE_CODE_* before spawning, so a
 terminal session they start gets its own "cli"; a `claude` started from an app session any other way keeps the
 app's value and is treated (fail-closed) as an app session. A merge-pr review window (MERGE_PR_SESSION=1) is
 exempt as well; that exemption on an app entrypoint is recorded in entrypoints-seen/. Anything else is allowed.
@@ -77,23 +77,31 @@ HAIKU_OFF_NOTE = ("In THIS session the haiku exception does not apply: an enviro
 
 
 def remedy(env=None, event=None):
-    """The way out, without the haiku clause in a session where haiku_ignored() turns the haiku exception off, or
-    where that cannot be worked out (env None, or reading it fails): leaving the clause out is the fail-closed side."""
+    """The way out. It offers haiku only when the parsed hook input (event) and env both show the haiku exception
+    applies; with no event (unreadable input, an internal error) or no env, or if that check fails, the clause is left
+    out, which is the fail-closed side: auto mode, for one, is visible only in the event."""
     try:
-        clause = "" if env is None or haiku_ignored(env, event) else HAIKU_CLAUSE
+        clause = HAIKU_CLAUSE if env is not None and isinstance(event, dict) and not haiku_ignored(env, event) else ""
     except Exception:
         clause = ""
     return REMEDY % (", ".join(sorted(READ_ONLY)), clause)
 
 
+HAIKU_ID = (r"(?:arn:aws[a-z-]*:bedrock:[a-z0-9-]*:\d*:(?:inference-profile|foundation-model)/)?"   # a Bedrock ARN
+            r"(?:(?:us|eu|apac|au|jp|global|us-gov)\.)?(?:anthropic[./])?"                       # a provider prefix
+            r"(?:claude[-_ ]?(?:\d+(?:[.-]\d+)?[-_ ])?)?haiku"                                    # claude-3-5-haiku, claude-haiku
+            r"(?:[-_ .@](?:\d+|latest|v\d+:\d+))*(?::beta)?")                                    # versions, dates, -v1:0, @date
+
+
 def is_haiku(name):
-    """True for a haiku model id: haiku, claude-haiku-4-5, claude-3-5-haiku-20241022, claude-haiku-4-5@20251001,
-    claude-3-haiku:beta, and those behind a provider prefix ending in "." or "/" (us.anthropic.claude-haiku-...,
-    anthropic/haiku). Anything else, such as sonnet-haiku, haikus or an opaque ARN, is not haiku: for the model a
-    dispatch asks for that denies it, and for an environment setting it turns the haiku exception off (fail-closed)."""
+    """True for a haiku model id, the whole value matching HAIKU_ID: haiku, claude-haiku-4-5, claude-3-5-haiku-20241022,
+    claude-3.5-haiku, claude-haiku-4-5@20251001, claude-3-haiku:beta, us.anthropic.claude-haiku-4-5-20251001-v1:0,
+    anthropic/claude-3.5-haiku, and a Bedrock ARN ending in one of those. Only the known provider prefixes are
+    accepted, and the tail must be version numbers or a date: litellm/haiku, opus/haiku, haiku:opus, x/haiku-opus,
+    haiku-sonnet-4-5, an opaque ARN and the like are not haiku. For the model a dispatch asks for that denies it; for an
+    environment setting it turns the haiku exception off. Both fail closed."""
     import re
-    s = re.sub(r"^.*[./](?=claude-|haiku)", "", str(name or "").strip().lower())
-    return re.match(r"^(claude-(\d+(-\d+)?-)?)?haiku([-@:][a-z0-9.:@-]*)?$", s) is not None
+    return re.fullmatch(HAIKU_ID, str(name or "").strip().lower()) is not None
 
 
 def env_on(env, name):
@@ -105,8 +113,7 @@ def env_on(env, name):
 def haiku_ignored(env, event=None):
     """True when an environment setting, or the session's permission mode (from the hook input, when given), can make
     Claude Code run a `model: haiku` dispatch on another model. Auto mode can: it runs a subagent whose calls it cannot
-    check on the parent's model. A plain
-    non-haiku CLAUDE_CODE_SUBAGENT_MODEL (without _FORCE) counts too, although Claude Code 2.1.335 lets the dispatch's
+    check on the parent's model. A plain non-haiku CLAUDE_CODE_SUBAGENT_MODEL (without _FORCE) counts too, although Claude Code 2.1.335 lets the dispatch's
     own model win over it: over-denial on purpose, since the Windows build is not pinned.
     Deliberately wider than Claude Code (the coordinator flag counts even outside coordinator mode): it fails closed."""
     forced = str(env.get("CLAUDE_CODE_SUBAGENT_MODEL") or "").strip().lower()
@@ -148,15 +155,24 @@ def override_state(now=None):
     return ("active", None) if now - mtime < OVERRIDE_TTL else ("expired", mtime + OVERRIDE_TTL)
 
 
-def expired_note(expired_at, why, state="expired"):
+def fmt_time(t):
+    """Local time for a message; the raw epoch when the platform cannot format it (Windows localtime refuses dates far
+    in the future or before 1970), so a message about the marker never turns into an internal error."""
     import time
+    try:
+        return time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t))
+    except (OSError, OverflowError, ValueError):
+        return "epoch %s" % t
+
+
+def expired_note(expired_at, why, state="expired"):
+    fmt = fmt_time
     if state == "future":
-        fmt = lambda t: time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(t))
         return ("The owner's override %s is dated %s, in the future (a clock problem), so it is not honoured now. Unless "
                 "it is removed or rewritten, it WILL count as live from %s to %s. Only the owner can fix it; do not touch "
                 "it yourself. %s" % (OVERRIDE_FILE, fmt(expired_at), fmt(expired_at - 60), fmt(expired_at + OVERRIDE_TTL), why))
     return ("The owner's override %s EXPIRED at %s and is no longer honoured. Only the owner can create it again; "
-            "do not create it yourself. %s" % (OVERRIDE_FILE, time.strftime("%Y-%m-%d %H:%M %Z", time.localtime(expired_at)), why))
+            "do not create it yourself. %s" % (OVERRIDE_FILE, fmt(expired_at), why))
 
 
 def parse_event(raw):
@@ -364,7 +380,9 @@ def _selftest(tmp):
         check("haiku with %s: denied, note, no haiku clause" % sorted(extra.items()),
               (ok, "does not apply" in why, HAIKU_CLAUSE in why), (not ignored, ignored, False))
     for m in ("claude-3-5-haiku-20241022", "claude-haiku-4-5", "HAIKU", "claude-3-haiku:beta", "anthropic/haiku",
-              "us.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5@20251001"):
+              "us.anthropic.claude-haiku-4-5-20251001-v1:0", "claude-haiku-4-5@20251001", "claude-3.5-haiku",
+              "anthropic/claude-3.5-haiku", "claude_haiku_4_5", "haiku 4.5", "claude-haiku-4-5-latest",
+              "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0"):
         check("app + model %s -> allow" % m, decide(app, ev(model=m))[0], True)
     def ev_mode(mode, **kw):
         e = json.loads(ev(**kw))
@@ -377,7 +395,9 @@ def _selftest(tmp):
     for wf, ok_ in (("opus", False), ("inherit", True), ("claude-haiku-4-5", True), ("", True)):
         check("CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=%r: haiku allowed=%s" % (wf, ok_),
               decide(dict(app, CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL=wf), ev(model="haiku"))[0], ok_)
-    for m in ("sonnet-haiku", "opus-4-haiku", "haikus", "claude-haikuish", "sonnet", "claude-sonnet-4-haiku", "my.haiku-x/y"):
+    for m in ("sonnet-haiku", "opus-4-haiku", "haikus", "claude-haikuish", "sonnet", "claude-sonnet-4-haiku", "my.haiku-x/y",
+              "opus/haiku", "litellm/haiku", "claude-opus-4-1/haiku", "x/haiku-opus", "haiku:opus", "haiku:",
+              "haiku-sonnet-4-5", "claude-haiku-opus-4", "arn:aws:bedrock:us-east-1:1:application-inference-profile/abc123"):
         check("app + model %s -> deny (not a haiku id)" % m, decide(app, ev(model=m))[0], False)
     forced = dict(app, CLAUDE_CODE_SUBAGENT_MODEL_FORCE="1")
     for sub, model in (("general-purpose", "opus"), ("general-purpose", None), ("implementer", "haiku")):
@@ -387,8 +407,27 @@ def _selftest(tmp):
     ok, why, _ = decide(app, ev(subagent_type="general-purpose"))
     check("no flag: deny names the haiku clause, no note", (ok, "does not apply" in why, HAIKU_CLAUSE in why), (False, False, True))
     check("internal error in a forced session: no haiku clause", HAIKU_CLAUSE in on_internal_error(ValueError("x"), env=forced)[1], False)
+    check("internal error in a plain app session: no haiku clause (auto mode cannot be seen)",
+          HAIKU_CLAUSE in on_internal_error(ValueError("x"), env=app)[1], False)
+    check("unreadable input in a plain app session: no haiku clause", HAIKU_CLAUSE in decide(app, "{not json")[1], False)
+    for extra in ({"ANTHROPIC_DEFAULT_HAIKU_MODEL": "litellm/haiku"}, {"CLAUDE_CODE_SUBAGENT_MODEL": "claude-opus-4-1/haiku"},
+                  {"CLAUDE_CODE_SUBAGENT_MODEL": "haiku:opus"}):
+        check("haiku with %s -> deny (alias is not a haiku id)" % sorted(extra.items()),
+              decide(dict(app, **extra), ev(model="haiku"))[0], False)
     check("decide uses the marker state it is given (one read for decision and log)",
           decide(app, ev(), marker=("active", None))[0], True)
+    import time as _t
+    real_lt = _t.localtime
+
+    def bad_localtime(t=None):
+        raise OSError(22, "Invalid argument")
+    _t.localtime = bad_localtime
+    try:
+        ok, why, _ = decide(app, ev(), marker=("future", 1e15))
+    finally:
+        _t.localtime = real_lt
+    check("an unformattable marker time still names the future-dated marker", (ok, "in the future" in why, "epoch" in why),
+          (False, True, True))
     check("decide names an expired marker it is given", "EXPIRED" in decide(app, ev(), marker=("expired", 0.0))[1], True)
     check("unreadable input in a forced session: no haiku clause", HAIKU_CLAUSE in decide(forced, "{not json")[1], False)
     check("no entrypoint at all -> allow", decide({}, ev(subagent_type="general-purpose"))[0], True)
