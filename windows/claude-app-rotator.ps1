@@ -185,16 +185,17 @@ function Test-SessionEnvName([string]$name, [string]$value) {
           ($name -eq 'ANTHROPIC_BASE_URL' -and (Test-RotateProxyUrl $value)))
 }
 function Test-RotateProxyUrl([string]$value) {
-  # The rule stopfailure-rotate.py's via_proxy() uses (urlsplit): a literal loopback host (127.0.0.1, localhost or [::1]) with an
-  # explicit port equal to CLAUDE_ROTATE_PROXY_PORT (default 18484), any scheme, userinfo, path, query or fragment. Read as text, not
-  # through [Uri], which fills in a scheme's default port and canonicalises hosts such as 127.1 that via_proxy() does not accept.
+  # The rule stopfailure-rotate.py's via_proxy() uses (urlsplit): a literal loopback host (127.0.0.1, localhost or [::1], after the
+  # last '@') with an explicit port equal to CLAUDE_ROTATE_PROXY_PORT (default 18484), any scheme, path, query or fragment. Port 18484
+  # always counts too: rotator-functions.ps1 writes that URL whatever the variable says. Read as text, not through [Uri], which fills
+  # in a scheme's default port and canonicalises hosts such as 127.1 that via_proxy() does not accept.
   $m = [regex]::Match(([string]$value).Trim(),
-         '^(?:[a-z][a-z0-9+.\-]*:)?//(?:[^/?#@]*@)?(?:\[::1\]|127\.0\.0\.1|localhost):([0-9]+)(?:[/?#].*)?$', 'IgnoreCase')
+         '^(?:[a-z][a-z0-9+.\-]*:)?//(?:[^/?#]*@)?(?:\[::1\]|127\.0\.0\.1|localhost):([0-9]+)(?:[/?#].*)?$', 'IgnoreCase')
   if (-not $m.Success) { return $false }
   $port = 18484
-  if ($env:CLAUDE_ROTATE_PROXY_PORT) { if (-not [int]::TryParse($env:CLAUDE_ROTATE_PROXY_PORT, [ref]$port)) { return $false } }
+  if ($env:CLAUDE_ROTATE_PROXY_PORT) { if (-not [int]::TryParse($env:CLAUDE_ROTATE_PROXY_PORT, [ref]$port)) { $port = 18484 } }
   $got = 0
-  return [int]::TryParse($m.Groups[1].Value, [ref]$got) -and $got -eq $port
+  return [int]::TryParse($m.Groups[1].Value, [ref]$got) -and ($got -eq $port -or $got -eq 18484)
 }
 function Start-ClaudeApp {
   $l = Find-AppLauncher

@@ -193,13 +193,13 @@ Invoke-SwitchRelaunch B
   Start-ClaudeApp | Out-Null
   Check 'an ANTHROPIC_BASE_URL that is not the rotate proxy passes through' ($script:envAtStart['ANTHROPIC_BASE_URL'] -eq 'https://gateway.example')
   $proxyYes = @('http://127.0.0.1:18484', 'http://localhost:18484/v1', 'http://[::1]:18484/', 'HTTP://LOCALHOST:18484',
-                'http://u:p@127.0.0.1:18484/x', '//127.0.0.1:18484', 'http://127.0.0.1:18484?x', ' http://127.0.0.1:18484 ')
+                'http://u:p@127.0.0.1:18484/x', 'http://a@b@127.0.0.1:18484', '//127.0.0.1:18484', 'http://127.0.0.1:18484?x', ' http://127.0.0.1:18484 ')
   $proxyNo = @('https://gateway.example', 'http://127.0.0.1:8080', 'http://127.0.0.1', 'http://127.0.0.1:18484.evil.example', 'not a url', '',
                '127.0.0.1:18484', 'http://127.1:18484', 'http://2130706433:18484', 'http://[0:0:0:0:0:0:0:1]:18484', 'http://127.0.0.1:18484@evil.example/')
   $bad = @($proxyYes | Where-Object { -not (Test-RotateProxyUrl $_) }) + @($proxyNo | Where-Object { Test-RotateProxyUrl $_ })
   Check 'Test-RotateProxyUrl matches via_proxy(): loopback host at the proxy port, any path' (-not $bad.Count) "wrong=$($bad -join ', ')"
   $env:CLAUDE_ROTATE_PROXY_PORT = '19000'
-  Check 'Test-RotateProxyUrl honours CLAUDE_ROTATE_PROXY_PORT' ((Test-RotateProxyUrl 'http://127.0.0.1:19000') -and -not (Test-RotateProxyUrl 'http://127.0.0.1:18484'))
+  Check 'Test-RotateProxyUrl honours CLAUDE_ROTATE_PROXY_PORT, and still knows the 18484 URL the rotator writes' ((Test-RotateProxyUrl 'http://127.0.0.1:19000') -and (Test-RotateProxyUrl 'http://127.0.0.1:18484') -and -not (Test-RotateProxyUrl 'http://127.0.0.1:19001'))
   Remove-Item Env:\CLAUDE_ROTATE_PROXY_PORT
   Remove-Item Env:\ANTHROPIC_BASE_URL; $script:UV['ANTHROPIC_BASE_URL'] = 'http://127.0.0.1:18484'
   Start-ClaudeApp | Out-Null
