@@ -175,6 +175,8 @@ def is_app_session(env):
 def override_state(now=None):
     """('active', None), ('expired', its expiry time), ('future', its mtime) or ('absent', None)."""
     import time
+    if not os.path.isabs(OVERRIDE_FILE):   # C:/... is relative off Windows: a file at that path inside a project is no override
+        return "absent", None
     try:
         mtime = os.path.getmtime(OVERRIDE_FILE)
     except OSError:
@@ -310,8 +312,12 @@ def note_entrypoint(env):
 
 def deny(msg):
     # Bytes, not print(): under `py -I` the console codec can be cp1255, and a failed encode must not become an allow.
-    sys.stderr.buffer.write(("[BLOCKED] APP SUBAGENT GUARD: " + msg + "\n").encode("utf-8", "replace"))
-    sys.stderr.flush()
+    # A stderr that cannot be written (closed, broken) still denies: exit 2 must not depend on the message reaching anyone.
+    try:
+        sys.stderr.buffer.write(("[BLOCKED] APP SUBAGENT GUARD: " + msg + "\n").encode("utf-8", "replace"))
+        sys.stderr.flush()
+    except Exception:
+        pass
     return 2
 
 
@@ -734,6 +740,32 @@ def _selftest(tmp):
     note_entrypoint({"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})               # must not raise
     check("unwritable log does not raise", True, True)
     check("main: cli with an unwritable state dir -> exit 0", via_run(cli, Drain()), 0)
+
+    class BrokenErr:                                                     # a closed or broken stderr
+        class buffer:
+            @staticmethod
+            def write(_):
+                raise OSError("stderr closed")
+        @staticmethod
+        def flush():
+            raise OSError("stderr closed")
+    real_err, sys.stderr = sys.stderr, BrokenErr()
+    try:
+        got = deny("x")
+    finally:
+        sys.stderr = real_err
+    check("deny with an unwritable stderr still returns 2", got, 2)
+
+    saved, cwd = OVERRIDE_FILE, os.getcwd()
+    try:
+        os.chdir(tmp)
+        OVERRIDE_FILE = "rel-ALLOW-APP-SUBAGENT"                          # what C:/... is off Windows
+        open(OVERRIDE_FILE, "w").close()
+        check("a relative override path is never live", override_state()[0], "absent")
+        os.remove(OVERRIDE_FILE)
+    finally:
+        OVERRIDE_FILE = saved
+        os.chdir(cwd)
     print("%d failed" % len(fails) if fails else "all passed")
     return 1 if fails else 0
 

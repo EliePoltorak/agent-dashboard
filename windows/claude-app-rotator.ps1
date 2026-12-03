@@ -182,7 +182,16 @@ function Test-SessionEnvName([string]$name, [string]$value) {
   return ($name -like 'CLAUDE_CODE_*' -or $name -like 'MERGE_PR_*' -or $name -like 'CODEX_COMPANION_*' -or
           $name -in 'CLAUDECODE', 'AI_AGENT', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'TRACEPARENT', 'TRACESTATE', 'CLAUDE_PLUGIN_DATA',
                     'CLAUDE_CONFIG_DIR', 'PR_REVIEW_CHILD', 'ORCHESTRATOR_SESSION', 'SHELL', 'GIT_EDITOR', 'TMPDIR', 'TMPPREFIX' -or
-          ($name -eq 'ANTHROPIC_BASE_URL' -and $value -match '^https?://(127\.0\.0\.1|localhost):18484/?$'))
+          ($name -eq 'ANTHROPIC_BASE_URL' -and (Test-RotateProxyUrl $value)))
+}
+function Test-RotateProxyUrl([string]$value) {
+  # The rule stopfailure-rotate.py's via_proxy() uses: a loopback host (127.0.0.1, localhost or ::1) at the rotate proxy's port
+  # (CLAUDE_ROTATE_PROXY_PORT, default 18484), whatever the path. Anything else (a gateway, a corporate proxy) is not a session value.
+  $u = $null
+  if (-not [Uri]::TryCreate(([string]$value).Trim(), [UriKind]::Absolute, [ref]$u)) { return $false }
+  $port = 18484
+  if ($env:CLAUDE_ROTATE_PROXY_PORT) { if (-not [int]::TryParse($env:CLAUDE_ROTATE_PROXY_PORT, [ref]$port)) { return $false } }
+  return ($u.DnsSafeHost -in '127.0.0.1', 'localhost', '::1') -and $u.Port -eq $port
 }
 function Start-ClaudeApp {
   $l = Find-AppLauncher
