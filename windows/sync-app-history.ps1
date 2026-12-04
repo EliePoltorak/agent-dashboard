@@ -436,7 +436,7 @@ function Write-Record([string]$subDir, $file) {
 # fabricated by an earlier run for a session that ran only in the terminal: it does not make that session the app's.
 function Test-Fabricated($j) {
   $j.permissionMode -eq 'default' -and [string]$j.completedTurns -eq '1' -and -not $j.lastAssistantUuid -and
-    $null -ne $j.spawnSeed -and @($j.spawnSeed.PSObject.Properties).Count -eq 0
+    $null -ne $j.spawnSeed -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId   # Write-Record never links a parent
 }
 
 # ---- classify every transcript once ------------------------------------------
