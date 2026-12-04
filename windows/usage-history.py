@@ -3879,8 +3879,10 @@ def selftest():
     assert build([], 5, {}, False, {"drift": {"ref": "r", "differing": ["a"]}})["drift"]["checked"] is None
     # B: CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself to Idle in main(), and --serve raises it and CHILD_FLAGS to Below Normal
     with open(__file__, encoding="utf-8") as fh:
-        flags = re.findall("creation" + r"flags=([^,)\n]+)", fh.read())
+        own_src = fh.read()
+    flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
+    assert "def serve(port):\n    raise_priority()\n" in own_src      # --serve raises itself first; raise_priority is asserted below
     if os.name == "nt":
         k = _kernel32()
         me, was = k.GetCurrentProcess(), k.GetPriorityClass(k.GetCurrentProcess())
