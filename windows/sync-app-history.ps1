@@ -455,6 +455,7 @@ function Test-Fabricated($j) {
   if (-not ($j.permissionMode -is [string] -and 'default' -ceq $j.permissionMode -and ($j.completedTurns -is [long] -or $j.completedTurns -is [int]) -and $j.completedTurns -eq 1 -and
     -not $j.lastAssistantUuid -and $j.effort -is [string] -and 'xhigh' -ceq $j.effort -and $j.titleSource -is [string] -and 'auto' -ceq $j.titleSource -and
     $j.chromePermissionMode -is [string] -and 'skip_all_permission_checks' -ceq $j.chromePermissionMode -and
+    $j.cwd -is [string] -and $j.cwd -ceq $j.originCwd -and   # Write-Record writes one path to both; an app worktree record differs
     $j.classifierSummaryEnabled -is [bool] -and $j.classifierSummaryEnabled -and
     $j.spawnSeed -is [System.Management.Automation.PSCustomObject] -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
     (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and

@@ -723,8 +723,8 @@ pwsh -NoProfile -Command {
 
 Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If an app
 session that meets the copy rules above is missing from a seat, the preview should plan a clone (or an
-addition when no seat holds a usable record). A session run only in the terminal is never added: the run
-counts it as left out. Zero is expected when every eligible session is already present or none qualify. If the
+addition when no seat holds a usable record). A session run only in the terminal is never added: when it
+otherwise qualifies (recent, a keep category) and some seat of a recognised workspace lacks it, the run counts it as left out. Zero is expected when every eligible session is already present or none qualify. If the
 preview says `no transcripts`, check the path and that the workspace has CLI transcripts for this user.
 If it says `no app record on any seat has workspace`, the app has not recorded this path (letter case
 aside: new records take the spelling the app already uses on that seat, or the shared one where the

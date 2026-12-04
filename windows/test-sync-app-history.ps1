@@ -496,6 +496,7 @@ foreach ($nm in @(
     @{ n = 'another-case effort'; x = @{ effort = 'XHIGH' } },
     @{ n = 'a boolean effort'; x = @{ effort = $true } },
     @{ n = 'a fractional turn count'; x = @{ completedTurns = 1.0 } },
+    @{ n = 'a worktree cwd'; x = @{ cwd = (Join-Path $workspace '.claude\worktrees\wt-x') } },
     @{ n = 'an array effort'; x = @{ effort = @('xhigh') } },
     @{ n = 'an array permission mode'; x = @{ permissionMode = @('default') } },
     @{ n = 'a string classifier flag'; x = @{ classifierSummaryEnabled = 'true' } },
