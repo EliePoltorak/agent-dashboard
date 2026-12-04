@@ -846,8 +846,9 @@ Consequently all five match **both** app paths, so they keep working with either
   cloud sessions and cowork agent-mode sessions (no local transcript), and plain chat (non-Code)
   conversations. The desktop app's history GUI is the opposite: it only lists sessions it has a
   pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so a session
-  run only in the terminal never appears there: `claude-sync-history` (automatic on every
-  `claude-account` switch, or run it manually) only copies the app's own records to the seats that lack them.
+  run only in the terminal is not added there: `claude-sync-history` (automatic on every
+  `claude-account` switch, or run it manually) only copies the app's own records to the seats that lack them. Records
+  that earlier versions of the sync fabricated for terminal sessions stay until you delete them in the app.
 - **Desktop-app login is separate.** `claude-account` (`claude-app-rotator.ps1`) swaps the
   Electron app's own login under `%APPDATA%\Claude`; this CLI rotator does not touch it.
 
