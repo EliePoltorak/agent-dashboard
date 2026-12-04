@@ -71,8 +71,9 @@ BUCKET = 900                # hist is thinned to one point per 15 minutes
 DRIFT_EVERY = 6 * 3600      # rotator-sync --check runs at most this often
 CARRY_MAX = 3600            # a failed read keeps a seat's last good reading in the graph, burn and profile only this long after it was read (carry_good)
 PY = ["py", "-3"]
-BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # above the Idle test and build runs agents start, below the desktop
-CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Below Normal CPU priority
+IDLE_PRIORITY_CLASS = 0x40
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # --serve only: above the Idle test and build runs agents start, still below the desktop
+CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority
 BOUND_GRACE = 1.0           # run_bounded: how long output still held by a grandchild's copy of the pipe is waited for once the child itself is done
 
 
@@ -147,10 +148,10 @@ def _kernel32():
 
 
 def lower_priority():
-    """This process at Below Normal CPU priority on Windows, whoever started it (the logon task, a one-shot run): it never competes with the desktop."""
+    """This process at Idle CPU priority on Windows, whoever started it (the logon task, a one-shot run): it never competes with the desktop."""
     if os.name == "nt":
         k = _kernel32()
-        k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        k.SetPriorityClass(k.GetCurrentProcess(), IDLE_PRIORITY_CLASS)
 BUCKET5 = 300               # imported history keeps one point per 5 minutes
 GROK_EVERY, SAMPLE_EVERY = 900, 300
 
@@ -2252,7 +2253,7 @@ def codex_usage_argv(cfg=None):
 
 
 def run_codex_usage(argv, popen=subprocess.Popen):
-    """Start the Codex usage command with no window at Below Normal and wait up to SWITCH_TIMEOUT s -> (error text or None, the process if still running).
+    """Start the Codex usage command with no window at Idle and wait up to SWITCH_TIMEOUT s -> (error text or None, the process if still running).
     A non-zero exit is an error too: the command did not update the caches, so Refresh must not report Codex as updated.
     It is never killed: one still running is handed back, and the caller waits for it."""
     try:
@@ -3097,6 +3098,11 @@ def make_handler(store, port):
 
 
 def serve(port):
+    global CHILD_FLAGS
+    if os.name == "nt":   # at Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes); one-shot runs stay Idle
+        k = _kernel32()
+        k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
     from http.server import ThreadingHTTPServer
     store = Store()
     H = make_handler(store, port)
@@ -3864,7 +3870,7 @@ def selftest():
     assert "drift" not in build([], 5, {}, False, {"drift": None}) and "drift" not in build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": []}})
     assert build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": ["a.ps1", "b.py"]}})["drift"] == {"n": 2, "names": ["a.ps1", "b.py"], "checked": 1}
     assert build([], 5, {}, False, {"drift": {"ref": "r", "differing": ["a"]}})["drift"]["checked"] is None
-    # B: Below Normal CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself in main()
+    # B: Idle CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself in main()
     with open(__file__, encoding="utf-8") as fh:
         flags = re.findall("creation" + r"flags=([^,)\n]+)", fh.read())
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
@@ -3872,14 +3878,14 @@ def selftest():
         k = _kernel32()
         me, was = k.GetCurrentProcess(), k.GetPriorityClass(k.GetCurrentProcess())
         try:
-            assert k.SetPriorityClass(me, 0x20)                     # Normal first, so Below Normal below is this code's doing, not inherited
+            assert k.SetPriorityClass(me, 0x20)                     # Normal first, so Idle below is this code's doing, not inherited
             lower_priority()
-            assert k.GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS
+            assert k.GetPriorityClass(me) == IDLE_PRIORITY_CLASS
             assert k.SetPriorityClass(me, 0x20)
             r = subprocess.run([sys.executable, "-c", "import ctypes as c; k = c.WinDLL('kernel32'); k.GetCurrentProcess.restype = c.c_void_p; "
                                 "k.GetPriorityClass.argtypes = (c.c_void_p,); print(k.GetPriorityClass(k.GetCurrentProcess()))"],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=CHILD_FLAGS)
-            assert int(r.stdout) == BELOW_NORMAL_PRIORITY_CLASS, r
+            assert int(r.stdout) == IDLE_PRIORITY_CLASS, r
         finally:
             k.SetPriorityClass(me, was)
     with tempfile.TemporaryDirectory() as td:
@@ -4050,7 +4056,7 @@ def selftest():
     assert dict(new, ts=0) == dict(cs, ts=0) and new["ts"] > t0                     # the reading's time is after the read, not before the reset
     assert calls[0][0] == PY + ["/x/redeem.py", "--account", "A", "--confirm"] and calls[1][0] == PY + ["/x/redeem.py", "--account", "A"]
     assert all(k["stdin"] == subprocess.DEVNULL and k["stdout"] == subprocess.PIPE and "timeout" not in k for _, k in calls)
-    assert all(k["creationflags"] == (0x08004000 if os.name == "nt" else 0) for _, k in calls)
+    assert all(k["creationflags"] == (0x08000040 if os.name == "nt" else 0) for _, k in calls)
     assert len(comm) == 2 and all(c == ((), {}) for c in comm)                       # never a timeout: the script is never killed
     def boom(argv, **kw):
         raise OSError("no python")
@@ -5661,7 +5667,7 @@ def selftest():
         p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n")
         assert run_switch(a_, pop(p_)) == ({"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, None) and p_.calls == [("communicate", SWITCH_TIMEOUT)]
         assert seen[0][0] == a_ and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
-        assert seen[0][1]["creationflags"] == (0x08004000 if os.name == "nt" else 0) and "shell" not in seen[0][1] and "timeout" not in seen[0][1]
+        assert seen[0][1]["creationflags"] == (0x08000040 if os.name == "nt" else 0) and "shell" not in seen[0][1] and "timeout" not in seen[0][1]
         assert run_switch(a_, pop(P_(1, b"  \r\n", b"pwsh: boom\r\n"))) == ({"outcome": "error", "text": "Failed (exit 1): pwsh: boom"}, None)
 
         def gone(argv, **kw):

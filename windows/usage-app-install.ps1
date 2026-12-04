@@ -5,7 +5,7 @@
     usage-app-install.ps1 -Uninstall   remove the task and the shortcut
   A QUOTA_STATE_DIR set when this runs is resolved once (against the current folder) and passed to the task as --state-dir,
   since a scheduled task does not inherit this shell's environment.
-  PowerShell 7. The task runs at Below Normal CPU priority (Task Scheduler priority 7); usage-history.py also sets itself to Below Normal
+  PowerShell 7. The task runs at Below Normal CPU priority (Task Scheduler priority 7); usage-history.py --serve also sets itself to Below Normal
   and starts every child at Below Normal, whatever launched it.
 #>
 param([switch]$Uninstall, [int]$Port = 8787)
