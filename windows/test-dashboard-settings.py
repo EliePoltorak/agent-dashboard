@@ -5,6 +5,7 @@ Everything runs on temp folders with a fake command runner and a fake process li
 seat stores, the real credentials, the live install or the real scheduled tasks.
 """
 import base64
+import glob
 import http.client
 import importlib.util
 import json
@@ -276,16 +277,29 @@ class TestRemoveRestore(Base):
         code, r = self.do(action="codex.add", label="N")
         self.assertEqual(code, 200)
         argv, kw = self.pop.calls[-1]
-        self.assertEqual((argv, kw["env"]["CODEX_HOME"]), (["cmd.exe", "/k", "codex login"], os.path.join(self.homes, "N")))
+        pend = os.path.join(self.homes, ".pending", "N")
+        self.assertEqual((argv, kw["env"]["CODEX_HOME"]), (["cmd.exe", "/k", "codex login"], pend))     # signed in under .pending, never in a live seat folder
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "N")))
+        self.assertEqual(self.do(action="codex.add", label="N")[0], 400)                        # a pending sign-in is not logged over either
         self.assertEqual(self.do(action="codex.check", label="N")[0], 409)                      # not signed in yet
-        put(os.path.join(self.homes, "N", "auth.json"), json.dumps({"tokens": {"id_token": jwt("ONE@x.example")}}))
-        code, r = self.do(action="codex.check", label="N")                                      # the same account as A
+        put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": jwt("two@x.example")}}))
+        self.assertNotIn("N", self.s.codex_labels())                                            # a pending login is no seat until Check moves it in
+        self.assertEqual([p["label"] for p in self.s.state()["providers"][1]["seats"]], ["A"])
+        self.assertEqual(self.do(action="codex.check", label="N")[0], 200)                      # a fresh account moves in
+        self.assertFalse(os.path.exists(pend))
+        self.assertTrue(os.path.isfile(os.path.join(self.homes, "N", "auth.json")))
+        self.assertEqual(self.do(action="remove", provider="codex", label="N")[0], 200)
+        self.assertEqual(self.do(action="restore", provider="codex", id=self.provider("codex")["removed"][0]["id"])[0], 200)
+        shutil.rmtree(os.path.join(self.homes, ".removed"))
+        self.assertEqual(self.do(action="codex.add", label="M")[0], 200)
+        put(os.path.join(self.homes, ".pending", "M", "auth.json"), json.dumps({"tokens": {"id_token": jwt("ONE@x.example")}}))
+        code, r = self.do(action="codex.check", label="M")                                      # the same account as A
         self.assertEqual(code, 400)
         self.assertIn("seat A", r["text"])
-        self.assertFalse(os.path.exists(os.path.join(self.homes, "N")))
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "M")))
+        self.assertFalse(os.path.exists(os.path.join(self.homes, ".pending", "M")))
         self.assertEqual(len(self.provider("codex")["removed"]), 1)
-        self.codex_seat("N", "two@x.example")
-        self.assertEqual(self.do(action="codex.check", label="N")[0], 200)
+        self.assertTrue(glob.glob(os.path.join(self.homes, ".removed", "M-*", "auth.json")))    # the pending copy was moved aside, not deleted
         self.assertEqual(self.do(action="remove", provider="codex", label="A")[0], 400)         # in use
         code, r = self.do(action="remove", provider="codex", label="N")
         self.assertEqual(code, 200)

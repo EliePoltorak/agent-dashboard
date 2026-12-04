@@ -497,8 +497,8 @@ class Settings:
     # --- Codex
     def do_codex_add(self, b):
         l = self.label(b)
-        d = os.path.join(self.homes, l)
-        if os.path.exists(d):
+        d = os.path.join(self.homes, ".pending", l)          # signed in here, and moved into homes/<label> only once Check has validated it: the review tools take any homes\<n>\auth.json as a live seat
+        if os.path.exists(os.path.join(self.homes, l)) or os.path.exists(d):
             raise Bad("Codex seat %s already exists. Pick a new name (logging in over an existing seat overwrites its login)." % l)
         os.makedirs(d)
         self.console(["cmd.exe", "/k", "codex login"], dict(os.environ, CODEX_HOME=d))
@@ -506,14 +506,21 @@ class Settings:
 
     def do_codex_check(self, b):
         l = self.label(b)
-        auth = os.path.join(self.homes, l, "auth.json")
+        pend, live = os.path.join(self.homes, ".pending", l), os.path.join(self.homes, l)
+        auth = os.path.join(pend, "auth.json")
         if not os.path.isfile(auth):
             raise Bad("No login was saved for %s yet. Finish the sign-in in the window first." % l, 409)
         em = jwt_email(((read_json(auth) or {}).get("tokens") or {}).get("id_token") or "")
-        other = next((o for o in self.codex_labels() if o != l and em and jwt_email(((read_json(os.path.join(self.homes, o, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "").lower() == em.lower()), None)
+        other = next((o for o in self.codex_labels() if em and jwt_email(((read_json(os.path.join(self.homes, o, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "").lower() == em.lower()), None)
         if other:
-            self.move_out([(self.homes, l)])
+            self.move_out([(self.homes, l)], ".pending")
             raise Bad("That account is already seat %s. The new copy was moved to Removed seats (a second login can sign the first out); use seat %s." % (other, other))
+        if os.path.exists(live):
+            raise Bad("Codex seat %s already exists. Pick a new name." % l, 409)
+        try:
+            shutil.move(pend, live)
+        except OSError as e:
+            raise Bad("Could not save the login (%s); is the sign-in window still using it? Nothing was changed." % type(e).__name__, 500)
         return {"outcome": "ok", "text": "Codex seat %s is ready." % l}
 
     def do_codex_switch(self, b):
@@ -594,12 +601,12 @@ class Settings:
             return {"outcome": "ok", "text": "Seat %s now counts as %s regular seat(s). The dashboard picks it up on its next update." % (l, "1" if w is None else "%g" % w)}
         return self.sync(go)
 
-    def move_out(self, pairs):
-        """[(store folder, label)] -> moved to <store>\\.removed\\<label>-<stamp>; undone if one move fails. Never deletes."""
+    def move_out(self, pairs, sub=""):
+        """[(store folder, label)] -> moved to <store>\\.removed\\<label>-<stamp>; undone if one move fails. Never deletes. `sub`: the seat's folder is <store>/<sub>/<label> (a sign-in not saved as a seat yet)."""
         done, ts = [], stamp(self.now())
         try:
             for store, l in pairs:
-                src = os.path.join(store, l)
+                src = os.path.join(store, sub, l)
                 if os.path.isdir(src):
                     dst = os.path.join(store, ".removed", "%s-%s" % (l, ts))
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
