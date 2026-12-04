@@ -878,7 +878,7 @@ which runs `usage-history.py --serve` on `127.0.0.1:8787` at Below Normal CPU pr
 `QUOTA_STATE_DIR` is set at install, since a scheduled task does not inherit the installing shell's environment), and adds the Start-menu shortcut
 `Agent Dashboard` that opens the page as an app window (install and `-Uninstall` also remove the shortcuts of the
 app's earlier names, `Quota Management` and `Quota`). The task keeps the settings it was registered with, so after a pull that changes `usage-app-install.ps1`
-re-run it, with the same `-Port` and the same absolute `QUOTA_STATE_DIR` (the folder after `--state-dir` in the task's arguments). `rotator-sync` says so on later pulls;
+re-run it from the rotator folder, with the same `-Port` and the same absolute `QUOTA_STATE_DIR` (the folder after `--state-dir` in the task's arguments; none there: leave it unset). `rotator-sync` says so on later pulls;
 the pull that brings the move to priority 6 runs the old `rotator-sync`, so re-run the installer once by hand after it. Until a re-run, the server still lifts its CPU class
 and its main thread, but disk and memory priority stay as the task was registered. Every 5 minutes the dashboard reads each
 seat's `usage-cache[-fable].json` (it never probes), appends a line to
