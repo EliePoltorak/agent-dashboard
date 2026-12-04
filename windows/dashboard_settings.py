@@ -417,9 +417,14 @@ class Settings:
                     j["text"] = ("Done" if rc == 0 else "Failed (exit %s)" % rc) + (": " + last[:200] if last else ".")
                     j["state"] = "ok" if rc == 0 else "error"
                     j["ended"] = int(self.now())
-                    self.log("settings: %s -> %s" % (title, j["text"]))
                     self.rebuild()
-                    release()
+                    try:
+                        release()
+                    finally:
+                        try:
+                            self.log("settings: %s -> %s" % (title, j["text"]))   # after the lock is let go: a failing log call cannot hold it
+                        except Exception:
+                            pass
         threading.Thread(target=run, daemon=True).start()
         return {"outcome": "running", "text": "%s started." % title, "job": j["id"]}
 
