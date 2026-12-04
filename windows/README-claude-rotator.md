@@ -588,7 +588,8 @@ earlier versions of the sync fabricated for them stay until you delete them in t
 
 `claude-sync-history` copies pointer records of the app's sessions worth keeping and **never removes a record**
 (pruning was removed 2026-11-16). A session is copied to the seats that lack it only if some seat already has an
-**app record** of it (not one this script fabricated on an earlier run) or it is pinned, and only if it is **recent**
+**app record** of it (not one this script fabricated on an earlier run), a real record names it as its parent or chain
+root, or it is pinned, and only if it is **recent**
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
 machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
