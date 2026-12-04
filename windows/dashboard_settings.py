@@ -72,12 +72,15 @@ def stamp(now):
 
 
 def jwt_email(tok):
-    """The email claim of a JWT (never anything else), or ''."""
+    """The email of a JWT (never anything else), or ''. The same two claims as Decode-Email in codex-cli-account.ps1: `email`, else the profile claim's `email`."""
     try:
         p = tok.split(".")[1]
         c = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
-        e = c.get("email")
-        return e if isinstance(e, str) else ""
+        prof = c.get("https://api.openai.com/profile")
+        for e in (c.get("email"), prof.get("email") if isinstance(prof, dict) else None):
+            if isinstance(e, str) and e:
+                return e
+        return ""
     except (AttributeError, IndexError, ValueError):
         return ""
 
@@ -555,6 +558,8 @@ class Settings:
         if not os.path.isfile(auth):
             raise Bad("No login was saved for %s yet. Finish the sign-in in the window first." % l, 409)
         em = self.codex_email(pend)
+        if not em:
+            raise Bad("Could not read which account that login is for, so it was not added (it could be a second login of an account that is already a seat). Nothing was changed; sign in again, then press Check login.", 409)
         other = next((o for o in self.codex_labels() if em and self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
         if other:
             self.move_out([(self.homes, l)], ".pending")
@@ -704,6 +709,8 @@ class Settings:
             raise Bad("There is already a seat %s. Remove or rename it first, then restore." % l, 409)
         if pid == "codex":                                      # the same account check as Check login: a rejected duplicate must not re-enter the review pool this way
             em = self.codex_email(os.path.join(self.homes, ".removed", rid))
+            if not em:
+                raise Bad("Could not read which account that login is for, so it was not restored (it could be a second login of an account that is already a seat). Nothing was changed.", 409)
             other = next((o for o in self.codex_labels() if em and self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
             if other:
                 raise Bad("That login is the same account as seat %s, so it was not restored (a second login can sign the first out)." % other, 409)

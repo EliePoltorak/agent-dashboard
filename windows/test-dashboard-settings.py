@@ -357,6 +357,26 @@ class TestRemoveRestore(Base):
         self.assertEqual(self.do(action="restore", provider="codex", id=r["id"])[0], 200)
         self.assertTrue(os.path.isfile(os.path.join(self.homes, "N", "auth.json")))
 
+    def test_codex_login_with_an_unreadable_account_is_refused_by_check_and_restore(self):
+        self.codex_seat("A", "one@x.example")
+        self.assertEqual(self.do(action="codex.add", label="N")[0], 200)
+        pend = os.path.join(self.homes, ".pending", "N")
+        put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": "no.claims.here"}}))
+        code, r = self.do(action="codex.check", label="N")
+        self.assertEqual(code, 409)
+        self.assertIn("which account", r["text"])
+        self.assertTrue(os.path.isfile(os.path.join(pend, "auth.json")))                         # nothing moved or deleted
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "N")))
+        put(os.path.join(self.homes, ".removed", "M-20260101T000000Z", "auth.json"), json.dumps({"tokens": {"id_token": "no.claims.here"}}))
+        code, r = self.do(action="restore", provider="codex", id="M-20260101T000000Z")
+        self.assertEqual(code, 409)
+        self.assertIn("which account", r["text"])
+        self.assertTrue(os.path.isdir(os.path.join(self.homes, ".removed", "M-20260101T000000Z")))
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "M")))
+        enc = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")      # a login that carries its email only in the profile claim is readable
+        put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": "h.%s.s" % enc({"https://api.openai.com/profile": {"email": "two@x.example"}})}}))
+        self.assertEqual(self.do(action="codex.check", label="N")[0], 200)
+
     def test_codex_switch_argv(self):
         self.codex_seat("B", "b@x.example")
         self.codex_seat("A", "a@x.example")
@@ -742,6 +762,13 @@ class TestHelpers(unittest.TestCase):
 
     def test_jwt_email(self):
         self.assertEqual(ds.jwt_email(jwt("a@b.example")), "a@b.example")
+        enc = lambda o: base64.urlsafe_b64encode(json.dumps(o).encode()).decode().rstrip("=")
+        tok = lambda claims: "h.%s.s" % enc(claims)
+        prof = "https://api.openai.com/profile"
+        self.assertEqual(ds.jwt_email(tok({prof: {"email": "p@b.example"}})), "p@b.example")       # the profile claim, as Decode-Email reads it
+        self.assertEqual(ds.jwt_email(tok({"email": "a@b.example", prof: {"email": "p@b.example"}})), "a@b.example")   # `email` first
+        self.assertEqual(ds.jwt_email(tok({"email": "", prof: {"email": "p@b.example"}})), "p@b.example")             # an empty claim is no claim
+        self.assertEqual(ds.jwt_email(tok({prof: "not an object"})) + ds.jwt_email(tok({"email": 5})) + ds.jwt_email(tok([1])), "")
         self.assertEqual(ds.jwt_email("garbage"), "")
         self.assertEqual(ds.jwt_email(None), "")
 
