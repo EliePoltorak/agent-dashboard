@@ -55,6 +55,11 @@ foreach ($seat in 'A','B','C') {
 $X = [guid]::NewGuid().ToString()
 $asst = 1..7 | ForEach-Object { '{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok ' + $_ + '"}]}}' }
 Set-Content -LiteralPath "$proj\$X.jsonl" (@('{"type":"user","message":{"role":"user","content":"please help me with the flag sync test"}}') + $asst)
+# It was started in the app: seat A holds its record, which pass 2 copies to B and C (a transcript with no record on any seat
+# ran only in the terminal and is never added; checked below).
+$xid = "local_$([guid]::NewGuid())"
+@{ sessionId = $xid; cliSessionId = $X; cwd = $workspace; originCwd = $workspace; title = 'Synthetic session'; isArchived = $false } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$xid.json") -NoNewline
 "sandbox: $sb"
 $statePath = "$sb\home\.claude-app-seats\.flag-state.json"
 $workspaceFile = "$sb\home\.claude\history-sync-workspace.txt"
@@ -144,7 +149,7 @@ foreach ($invalidWorkspace in $invalidWorkspaces) {
 }
 $overrideWorkspace = $workspace.Replace('\', '/') + '/ignored/.././'
 run @{ Cwd = $overrideWorkspace; DryRun = $true }
-check 'an explicit workspace overrides an invalid setting and plans additions on all three seats' ($rc -eq 0 -and ($out -match '^WOULD: added 3,') -and (recHash) -eq $initialIndex)
+check 'an explicit workspace overrides an invalid setting and plans copies to the two seats that lack the session' ($rc -eq 0 -and ($out -match '^WOULD: added 0, cloned 2,') -and (recHash) -eq $initialIndex)
 run @{ Cwd = '\\history-sync-fixture.invalid\share\PROJEC~1'; DryRun = $true }
 check 'a valid UNC workspace with no local transcripts can be previewed' ($rc -eq 0 -and ($out -match '^no transcripts') -and (recHash) -eq $initialIndex)
 # Transcripts but no app record for that exact path: the preview says why nothing is planned.
@@ -183,7 +188,7 @@ check 'run 1 exits 0' ($rc -eq 0)
 check 'state file written' (Test-Path -LiteralPath $statePath)
 check 'every record of a session with any archived record is archived' ((mixed $R 'arch') -eq 0)
 check 'every record of a session with any starred record is starred' ((mixed $R 'star') -eq 0)
-check "synthetic session got records ($(@($R | Where-Object cli -eq $X).Count))" (@($R | Where-Object cli -eq $X).Count -ge 2)
+check "synthetic session got records ($(@($R | Where-Object cli -eq $X).Count))" (@($R | Where-Object cli -eq $X).Count -ge 3)   # seat A's own record plus copies on B and C
 
 "--- run 2 (idle)"; $h = recHash; run
 check 'idle run changes no record file' ((recHash) -eq $h)
@@ -407,6 +412,180 @@ if ($RX.Count -ge 2) {
   check 'new record is in the saved baseline with its flags' ($new.Count -eq 1 -and $st['isArchived'][(key $new[0].f)] -eq $true -and $st['isStarred'][(key $new[0].f)] -eq $true)
 } else { "SKIP clone scenario: fewer than 2 records of the synthetic session" }
 
+"--- a terminal-only session (a transcript no seat has an app record of) is never added to the app"
+$T = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$T.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session run only in the terminal"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$T.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+run
+check 'terminal-only session: no record on any seat' ((ofSession $T).Count -eq 0)
+check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+Remove-Item -LiteralPath "$proj\$T.jsonl"
+"--- a record this script fabricated on an earlier run does not make a terminal session the app's"
+$F = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$F.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session the sync once fabricated"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$F.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+# Write-Record's exact field set (sync-app-history.ps1), as an earlier run wrote it
+function fabRec($id, $cli, [hashtable]$extra = @{}) {
+  $r = [ordered]@{ sessionId = $id; cliSessionId = $cli; cwd = $workspace; originCwd = $workspace; lastFocusedAt = 1; createdAt = 1; lastActivityAt = 1
+    model = 'claude-opus-4-8'; effort = 'xhigh'; isArchived = $false; title = 'An old terminal session'; titleSource = 'auto'; permissionMode = 'default'
+    remoteMcpServersConfig = @(); chromePermissionMode = 'skip_all_permission_checks'; completedTurns = 1; bridgeSessionIds = @(); alwaysAllowedReasons = @()
+    sessionPermissionUpdates = @(); classifierSummaryEnabled = $true; spawnSeed = @{} }
+  foreach ($k in $extra.Keys) { if ($extra[$k] -is [string] -and $extra[$k] -eq '<absent>') { $r.Remove($k) } else { $r[$k] = $extra[$k] } }
+  $r | ConvertTo-Json -Compress -Depth 5
+}
+$fid = "local_$([guid]::NewGuid())"
+$fabPath = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid.json"
+fabRec $fid $F | Set-Content -LiteralPath $fabPath -NoNewline
+run
+check 'old fabricated record: not copied to the other seats' ((ofSession $F).Count -eq 1)
+check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+Remove-Item -LiteralPath "$proj\$F.jsonl", $fabPath
+"--- a fabricated record carrying an unpinned flag (isStarred false, as a spread unpin writes) is still fabricated"
+$F2 = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$F2.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session whose fabricated record was unpinned"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$F2.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fid2 = "local_$([guid]::NewGuid())"
+$fabPath2 = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid2.json"
+fabRec $fid2 $F2 @{ isStarred = $false } | Set-Content -LiteralPath $fabPath2 -NoNewline
+run
+check 'unpinned fabricated record: not copied to the other seats' ((ofSession $F2).Count -eq 1)
+check 'unpinned fabricated record: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+Remove-Item -LiteralPath "$proj\$F2.jsonl", $fabPath2
+"--- a fabricated record the app marked autoArchiveExempt (an un-archive in the app, no turn run) is still fabricated"
+$F3 = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$F3.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session whose fabricated record was un-archived in the app"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$F3.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fid3 = "local_$([guid]::NewGuid())"
+$fabPath3 = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid3.json"
+fabRec $fid3 $F3 @{ autoArchiveExempt = $true } | Set-Content -LiteralPath $fabPath3 -NoNewline
+run
+check 'autoArchiveExempt fabricated record: not copied to the other seats' ((ofSession $F3).Count -eq 1)
+check 'autoArchiveExempt fabricated record: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+Remove-Item -LiteralPath "$proj\$F3.jsonl", $fabPath3
+"--- a session whose only evidence is a pin waits for a run that resolves the pin (with the app open it may be a stale spread pin)"
+$FP = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$FP.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session whose fabricated record carries a pin"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$FP.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fpid = "local_$([guid]::NewGuid())"
+fabRec $fpid $FP @{ isStarred = $true } | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fpid.json") -NoNewline
+run @{ AssumeAppRunning = $true }
+check 'pin-only session, app open: not copied yet' ((ofSession $FP).Count -eq 1)
+check 'pin-only session, app open: reported, with the wait hint' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them.*the pinned ones among them wait for a run that syncs flags'))
+run
+check 'pin-only session, app closed: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $FP).Count -eq 3)
+foreach ($r in (ofSession $FP)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$FP.jsonl"
+"--- a record that is not exactly Write-Record's output, or is pinned (via the resolved pin), is the app's, and is copied"
+foreach ($nm in @(
+    @{ n = 'a last reply'; x = @{ lastAssistantUuid = [guid]::NewGuid().ToString() } },
+    @{ n = 'a pin'; x = @{ isStarred = $true } },
+    @{ n = 'another effort'; x = @{ effort = 'high' } },
+    @{ n = 'an app-set title source'; x = @{ titleSource = 'user' } },
+    @{ n = 'another permission mode'; x = @{ permissionMode = 'acceptEdits' } },
+    @{ n = 'more turns'; x = @{ completedTurns = 3 } },
+    @{ n = 'another Chrome permission mode'; x = @{ chromePermissionMode = 'ask' } },
+    @{ n = 'a spawn seed'; x = @{ spawnSeed = @{ x = 1 } } },
+    @{ n = 'no spawn seed'; x = @{ spawnSeed = $null } },
+    @{ n = 'a permission granted in the app'; x = @{ alwaysAllowedReasons = @('Bash(git status)') } },
+    @{ n = 'app turn state'; x = @{ postTurnSummary = 'did a thing' } },
+    @{ n = 'classifier summary off'; x = @{ classifierSummaryEnabled = $false } },
+    @{ n = 'a missing key'; x = @{ model = '<absent>' } },
+    @{ n = 'a permission update'; x = @{ sessionPermissionUpdates = @('x') } },
+    @{ n = 'a bridge session'; x = @{ bridgeSessionIds = @('b') } },
+    @{ n = 'a remote MCP server'; x = @{ remoteMcpServersConfig = @(@{ name = 'm' }) } },
+    @{ n = 'a null list'; x = @{ bridgeSessionIds = $null } },
+    @{ n = 'another-case effort'; x = @{ effort = 'XHIGH' } },
+    @{ n = 'a boolean effort'; x = @{ effort = $true } },
+    @{ n = 'a fractional turn count'; x = @{ completedTurns = 1.0 } },
+    @{ n = 'a worktree cwd'; x = @{ cwd = (Join-Path $workspace '.claude\worktrees\wt-x') } },
+    @{ n = 'an array effort'; x = @{ effort = @('xhigh') } },
+    @{ n = 'an array permission mode'; x = @{ permissionMode = @('default') } },
+    @{ n = 'a string classifier flag'; x = @{ classifierSummaryEnabled = 'true' } },
+    @{ n = 'a numeric classifier flag'; x = @{ classifierSummaryEnabled = 1 } },
+    @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
+  $N = [guid]::NewGuid().ToString()
+  Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
+  (Get-Item -LiteralPath "$proj\$N.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+  $nid = "local_$([guid]::NewGuid())"
+  fabRec $nid $N $nm.x | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$nid.json") -NoNewline
+  run
+  check "fabricated shape plus $($nm.n): copied to the seats that lack it" ($rc -eq 0 -and (ofSession $N).Count -eq 3)
+  foreach ($r in (ofSession $N)) { Remove-Item -LiteralPath $r.f }
+  Remove-Item -LiteralPath "$proj\$N.jsonl"
+}
+"--- a session the app started a side session from is the app's, though its own record is fabricated-shape"
+$P = [guid]::NewGuid().ToString(); $C = [guid]::NewGuid().ToString()
+foreach ($s in $P, $C) {
+  Set-Content -LiteralPath "$proj\$s.jsonl" (@('{"type":"user","message":{"role":"user","content":"a parent or its side session"}}') + $asst)
+  (Get-Item -LiteralPath "$proj\$s.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+}
+$pid2 = "local_$([guid]::NewGuid())"; $cid = "local_$([guid]::NewGuid())"
+$wsA = Join-Path (Join-Path $ccs 'A') 'fixture-workspace'
+fabRec $pid2 $P | Set-Content -LiteralPath (Join-Path $wsA "$pid2.json") -NoNewline
+@{ sessionId = $cid; cliSessionId = $C; cwd = $workspace; originCwd = $workspace; title = 'A side session'; isArchived = $false; spawnedFrom = @{ sessionId = $pid2 } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$cid.json") -NoNewline
+run
+check 'side session''s parent: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $P).Count -eq 3)
+check 'side session: copied to the seats that lack it' ((ofSession $C).Count -eq 3)
+foreach ($s in $P, $C) { foreach ($r in (ofSession $s)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$s.jsonl" }
+"--- a parent named only by a real record of another workspace is the app's (families link across workspaces)"
+$PX = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$PX.jsonl" (@('{"type":"user","message":{"role":"user","content":"a parent whose side session runs in another workspace"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$PX.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$pxid = "local_$([guid]::NewGuid())"; $cxid = "local_$([guid]::NewGuid())"
+fabRec $pxid $PX | Set-Content -LiteralPath (Join-Path $wsA "$pxid.json") -NoNewline
+$otherWs = Join-Path $sb 'another-workspace'
+@{ sessionId = $cxid; cliSessionId = [guid]::NewGuid().ToString(); cwd = $otherWs; originCwd = $otherWs; title = 'A side session elsewhere'; isArchived = $false; spawnedFrom = @{ sessionId = $pxid } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$cxid.json") -NoNewline
+run
+check 'parent named by another workspace''s record: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $PX).Count -eq 3)
+foreach ($r in (ofSession $PX)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$PX.jsonl", (Join-Path $wsA "$cxid.json")
+"--- a parent named by a real record with no cliSessionId of its own is the app's"
+$PN = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$PN.jsonl" (@('{"type":"user","message":{"role":"user","content":"a parent named by a record without a session id"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$PN.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$pnid = "local_$([guid]::NewGuid())"; $cnid = "local_$([guid]::NewGuid())"
+fabRec $pnid $PN | Set-Content -LiteralPath (Join-Path $wsA "$pnid.json") -NoNewline
+@{ sessionId = $cnid; cwd = $workspace; originCwd = $workspace; title = 'A side session with no CLI id'; isArchived = $false; spawnedFrom = @{ sessionId = $pnid } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$cnid.json") -NoNewline
+run
+check 'parent named by a record with no cliSessionId: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $PN).Count -eq 3)
+foreach ($r in (ofSession $PN)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$PN.jsonl", (Join-Path $wsA "$cnid.json")
+"--- a session a real record names as its chain root is the app's, though its own record is fabricated-shape"
+$G = [guid]::NewGuid().ToString(); $C2 = [guid]::NewGuid().ToString()
+foreach ($s in $G, $C2) {
+  Set-Content -LiteralPath "$proj\$s.jsonl" (@('{"type":"user","message":{"role":"user","content":"a chain root or a session in its chain"}}') + $asst)
+  (Get-Item -LiteralPath "$proj\$s.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+}
+$gid = "local_$([guid]::NewGuid())"; $c2id = "local_$([guid]::NewGuid())"
+fabRec $gid $G | Set-Content -LiteralPath (Join-Path $wsA "$gid.json") -NoNewline
+@{ sessionId = $c2id; cliSessionId = $C2; cwd = $workspace; originCwd = $workspace; title = 'Later in the chain'; isArchived = $false; startChain = @{ firstSessionId = $gid } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$c2id.json") -NoNewline
+run
+check 'chain root: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $G).Count -eq 3)
+foreach ($s in $G, $C2) { foreach ($r in (ofSession $s)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$s.jsonl" }
+"--- a seat holding the session under other letter case is not given a second record"
+$K = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$K.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session whose record spells its id in capitals"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$K.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$kid = "local_$([guid]::NewGuid())"
+@{ sessionId = $kid; cliSessionId = $K.ToUpperInvariant(); cwd = $workspace; originCwd = $workspace; title = 'Titled by the app'; isArchived = $false } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$kid.json") -NoNewline
+run
+$kA = @(ofSession $K | Where-Object { (key $_.f).Split('\')[0] -eq 'A' })
+check 'case-mismatched record: copied to the other seats, not duplicated on its own' ($rc -eq 0 -and $kA.Count -eq 1 -and (ofSession $K).Count -eq 3)
+foreach ($r in (ofSession $K)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$K.jsonl"
+"--- the app's own record is cloned in preference to a fabricated one of the same title rank (issue #53)"
+$M = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$M.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session fabricated on one seat and opened in the app on another"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$M.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$mfab = "local_$([guid]::NewGuid())"; $mreal = "local_$([guid]::NewGuid())"
+fabRec $mfab $M | Set-Content -LiteralPath (Join-Path $wsA "$mfab.json") -NoNewline   # seat A is read first
+@{ sessionId = $mreal; cliSessionId = $M; cwd = $workspace; originCwd = $workspace; title = 'Titled by the app'; isArchived = $false; completedTurns = 7; permissionMode = 'acceptEdits' } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'B') 'fixture-workspace') "$mreal.json") -NoNewline
+run
+$onC = @(ofSession $M | Where-Object { (key $_.f).Split('\')[0] -eq 'C' } | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })
+check 'mixed real and fabricated records: the seat that lacked it gets the app''s record' ($rc -eq 0 -and $onC.Count -eq 1 -and $onC[0].title -eq 'Titled by the app' -and $onC[0].permissionMode -eq 'acceptEdits')
+foreach ($r in (ofSession $M)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$M.jsonl"
 "--- a record the script fabricates from the transcript carries the flags"
 $RX = ofSession $X
 if ($RX.Count -ge 1) {
@@ -605,9 +784,17 @@ $seedId = "local_$([guid]::NewGuid())"
   ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$seedId.json") -NoNewline
 $uncSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $uncProj "$uncSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test a share root"}}') + $asst)
+# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records (terminal-only sessions are never added)
+$uncRec = "local_$([guid]::NewGuid())"
+@{ sessionId = $uncRec; cliSessionId = $uncSession; cwd = $uncWorkspace; originCwd = $uncWorkspace; title = 'Session 2026-01-01 00:00' } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$uncRec.json") -NoNewline
 run @{ Cwd = $uncWorkspace }
-$newUncRecords = @(ofSession $uncSession | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })
-check 'a trailing UNC share-root separator is preserved in new app pointers' ($rc -eq 0 -and $newUncRecords.Count -gt 0 -and -not ($newUncRecords | Where-Object { $_.cwd -ne $uncWorkspace -or $_.originCwd -ne $uncWorkspace }))
+$newUncRecords = @(ofSession $uncSession | Where-Object { (Split-Path -Leaf $_.f) -ne "$uncRec.json" } | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })   # not the planted one
+check 'a trailing UNC share-root separator is preserved in new app pointers' ($rc -eq 0 -and $newUncRecords.Count -eq 2 -and -not ($newUncRecords | Where-Object { $_.cwd -ne $uncWorkspace -or $_.originCwd -ne $uncWorkspace }))
+# What Write-Record just wrote on B and C is recognised as fabricated: with seat A's app record gone, A is not given one back
+Remove-Item -LiteralPath (Join-Path $uncBucket "$uncRec.json")
+run @{ Cwd = $uncWorkspace }
+check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
 $beforeUnc = recHash
 run @{ Cwd = $uncWorkspace.TrimEnd('\'); DryRun = $true }
 check 'a UNC root without a separator does not import from a different transcript key' ($rc -eq 0 -and ($out -match '^no transcripts') -and (recHash) -eq $beforeUnc)
@@ -627,6 +814,10 @@ foreach ($pair in @(@('A', $spellA), @('B', $spellB))) {
 }
 $spellSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $spellProj "$spellSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test per-seat workspace spelling"}}') + $asst)
+# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records in their own spelling
+$spellRec = "local_$([guid]::NewGuid())"
+@{ sessionId = $spellRec; cliSessionId = $spellSession; cwd = $spellA; originCwd = $spellA; title = 'Session 2026-01-01 00:00' } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'spelling-fixture') "$spellRec.json") -NoNewline
 # A titled record on seat A only: seats B and C get clones of it, which must not keep A's spelling on B.
 $spellClone = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $spellProj "$spellClone.jsonl") (@('{"type":"user","message":{"role":"user","content":"test a cloned record''s spelling"}}') + $asst)
@@ -639,7 +830,7 @@ run @{ Cwd = $spellA.ToLowerInvariant() }
 $spellOf = { param($cli) $m = @{}; foreach ($r in (ofSession $cli)) { $j = Get-Content -LiteralPath $r.f -Raw | ConvertFrom-Json; $m[(key $r.f).Split('\')[0]] = @($j.cwd, $j.originCwd, $j.title) }; $m }
 $made = & $spellOf $spellSession; $cloned = & $spellOf $spellClone
 $seatOk = { param($m, $s, $want) $m[$s] -and @($m[$s][0, 1] | Where-Object { -not [string]::Equals($_, $want, [StringComparison]::Ordinal) }).Count -eq 0 }
-check 'new records take the destination seat''s own spelling of the workspace' ($rc -eq 0 -and (& $seatOk $made 'A' $spellA) -and (& $seatOk $made 'B' $spellB) -and (& $seatOk $made 'C' $spellA))
+check 'new records take the destination seat''s own spelling of the workspace' ($rc -eq 0 -and (& $seatOk $made 'B' $spellB) -and (& $seatOk $made 'C' $spellA))   # seat A holds the planted app record
 check 'cloned records take the destination seat''s spelling and keep the app''s title and a different origin' ($cloned['B'] -and $cloned['C'] -and [string]::Equals($cloned['B'][0], $spellB, [StringComparison]::Ordinal) -and [string]::Equals($cloned['C'][0], $spellA, [StringComparison]::Ordinal) -and $cloned['B'][1] -eq $cloneOrigin -and $cloned['C'][1] -eq $cloneOrigin -and $cloned['B'][2] -eq 'Titled by the app')
 
 # A record for 'café' (one character) is a different directory from 'cafe' + combining accent: no match.
