@@ -9,6 +9,8 @@ function Get-CodexDesktopProcs {
   # switch. Never match by the bare name "Codex": CLI sessions and review processes share it.
   # The whole tree counts: a surviving child keeps the cached token and rewrites auth.json.
   $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+  # A machine always has processes: none back means the query failed, not that the app is closed. `exit` ends the calling script.
+  if ($all.Count -eq 0) { [Console]::Error.WriteLine('Could not list the running processes (Win32_Process returned nothing); cannot tell whether the Codex app is running. Stopping.'); exit 2 }
   $byId = @{}; foreach ($p in $all) { $byId[[int]$p.ProcessId] = $p }
   $ids = New-Object 'System.Collections.Generic.HashSet[int]'
   foreach ($p in $all) {

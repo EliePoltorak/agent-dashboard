@@ -38,7 +38,7 @@ function Quit-App {
   Write-Host "Quitting the Codex app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
   # Ask the window to close and give the app-server time to finish any token refresh and write
   # auth.json. A force-kill mid-refresh loses the new token and leaves a revoked one on disk, so
-  # if the app is still running after 15s we stop and say so; only an explicit -Force (never
+  # if the app is still running after 15s we stop and say so; only an explicit --force (never
   # passed by the dashboard) stops what is left, by PID.
   foreach ($w in @($p | Where-Object { $_.MainWindowHandle -ne 0 })) { [void]$w.CloseMainWindow() }
   $deadline = (Get-Date).AddSeconds(15)
@@ -51,7 +51,7 @@ function Quit-App {
     exit 3
   }
   if ($left) {
-    Write-Host "Still running after 15s; -Force given, force-closing PIDs $($left.Id -join ', ')." -ForegroundColor DarkYellow
+    Write-Host "Still running after 15s; --force given, force-closing PIDs $($left.Id -join ', ')." -ForegroundColor DarkYellow
     $script:ForceKilled = $true
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep 2
@@ -85,7 +85,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
 if (-not $mode) { $mode='status' }
 
 switch ($mode) {
-  'help'   { Get-Content $PSCommandPath -TotalCount 29 | Select-Object -Skip 1; break }
+  'help'   { Get-Content $PSCommandPath -TotalCount 23 | Select-Object -Skip 1; break }
   'status' { RunCli @('--status'); break }
   'list'   { RunCli @('--list'); break }
   'usage'  { $x=@('--usage'); if ($Refresh){ $x+='--refresh' }; RunCli $x; break }
