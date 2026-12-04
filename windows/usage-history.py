@@ -570,10 +570,10 @@ def kimi_token(now, home=None):
 
 
 def kimi_base(home=None):
-    """Kimi Code's API base: KIMI_CODE_BASE_URL, else by the region file (global -> api.kimi.ai, anything else -> api.kimi.com).
+    """Kimi Code's API base: KIMI_CODE_BASE_URL when it is https (the saved bearer token goes there), else by the region file (global -> api.kimi.ai, anything else -> api.kimi.com).
     shortcut: a login made against a custom host (a scoped token) is treated like the default one."""
     env = os.environ.get("KIMI_CODE_BASE_URL")
-    if env:
+    if env and env.lower().startswith("https://"):
         return env.rstrip("/")
     try:
         with open(os.path.join(home or kimi_home(), "region"), encoding="utf-8") as fh:
@@ -4254,6 +4254,10 @@ def selftest():
         os.environ["KIMI_CODE_BASE_URL"] = "https://k.example/coding/v1/"
         try:
             assert kimi_base(kh_) == "https://k.example/coding/v1"
+            os.environ["KIMI_CODE_BASE_URL"] = "http://k.example/coding/v1"                               # plain http: the token would travel in clear, so the override is ignored
+            assert kimi_base(kh_) == KIMI_BASES["global"]
+            os.environ["KIMI_CODE_BASE_URL"] = "HTTPS://K.example/v1"
+            assert kimi_base(kh_) == "HTTPS://K.example/v1"
         finally:
             del os.environ["KIMI_CODE_BASE_URL"]
         kreq_ = []
