@@ -195,9 +195,14 @@ class Settings:
             a.setdefault("app", read_text(os.path.join(self.codex, ".active-account")))
         return {k: v for k, v in a.items() if v}
 
-    def local_cfg_data(self):
+    def local_cfg_data(self, strict=False):
+        """rotator.local.json as a dict. No file -> {}. A file that is not a JSON object: {} for reading, but `strict` (every writer) refuses, so a typo never makes a save drop the other keys."""
         d = read_json(self.local_cfg)
-        return d if isinstance(d, dict) else {}
+        if isinstance(d, dict):
+            return d
+        if strict and os.path.exists(self.local_cfg):
+            raise Bad("rotator.local.json is not a valid JSON object, so nothing was changed. Fix that file (or move it aside), then try again.", 409)
+        return {}
 
     def weight_of(self, pid, label, acct):
         w = ((self.local_cfg_data().get("seatWeights") or {}).get(pid) or {}).get(label)
@@ -625,7 +630,7 @@ class Settings:
             raise Bad("A weight is a number from 0 to 100 (how many regular seats this one counts as).")
 
         def go():
-            cfg = self.local_cfg_data()
+            cfg = self.local_cfg_data(strict=True)
             if not isinstance(cfg.get("seatWeights"), dict):
                 cfg["seatWeights"] = {}
             p = cfg["seatWeights"].setdefault(pid, {})
@@ -727,8 +732,8 @@ class Settings:
             raise Bad("Say on or off.")
 
         def go():
-            cfg = self.local_cfg_data()
-            cfg["autoUpdate"] = en                                     # every other key stays as it is
+            cfg = self.local_cfg_data(strict=True)
+            cfg["autoUpdate"] = en                                    # every other key stays as it is
             write_atomic(self.local_cfg, json.dumps(cfg, indent=2) + "\n")
             return {"outcome": "ok", "text": "Automatic updates are %s." % ("on" if en else "off. The dashboard will offer Update now instead")}
         return self.sync(go)

@@ -385,6 +385,17 @@ class TestWeightEmail(Base):
         self.assertEqual(self.do(action="set.weight", provider="codex", label="C", weight=5)[0], 200)
         self.assertEqual(json.load(open(os.path.join(self.here, "rotator.local.json"))), {"seatWeights": {"codex": {"C": 5}}})
 
+    def test_a_config_file_with_a_typo_is_never_overwritten(self):
+        cfg = os.path.join(self.here, "rotator.local.json")
+        for raw in ('{"hostId": "h", "codexRedeemScript": "x",', "[1, 2]", ""):
+            put(cfg, raw)
+            for b in (dict(action="set.weight", provider="claude", label="A", weight=2), dict(action="update.auto", enabled=True)):
+                code, r = self.do(**b)
+                self.assertEqual(code, 409, (raw, b))
+                self.assertIn("nothing was changed", r["text"])
+                self.assertEqual(open(cfg, "rb").read(), raw.encode())                 # not one byte rewritten
+        self.assertEqual(self.provider("claude")["seats"], [])                           # reading a broken file still works (no weights, no crash)
+
     def test_claude_email(self):
         self.claude_seat("A", "old@x.example")
         self.assertEqual(self.do(action="set.email", provider="claude", label="A", email="new@x.example")[0], 200)
