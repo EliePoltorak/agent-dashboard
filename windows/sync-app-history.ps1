@@ -68,7 +68,7 @@
   are here and some seat has an app record of them (a session the app started a side session from counts as having one). Sessions whose transcript is only in an app worktree folder of -Cwd are classified and kept like any other, with
   or without a parent, but are not archived for age; they (transcripts only in projects folders named after <-Cwd>\.claude\worktrees\<name>, records with cwd
   = the worktree and originCwd = -Cwd) are carried the same way, only from such a worktree-cwd record (so they keep their worktree
-  folder, its repo part in the destination seat's spelling), and are never fabricated: with no well-titled worktree record on any seat to clone they are skipped (counted when some seat has a record of them). A session whose transcript is in the repo folder
+  folder, its repo part in the destination seat's spelling), and are never fabricated: with no well-titled worktree record on any seat to clone they are skipped (counted when some seat has an app record of them). A session whose transcript is in the repo folder
   is copied as before, from a cwd = -Cwd record only (a blank-titled one as a last resort, rather than fabricating).
   Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = -Cwd records only;
   issue #31). Every copy gets a new session id, as before: the same id on two
@@ -437,12 +437,21 @@ function Write-Record([string]$subDir, $file) {
 # Write-Record's own shape, literal fields included. The app rewrites a record once a turn runs there (turn count, last reply), so one still
 # in this shape was fabricated by an earlier run for a session that ran only in the terminal: it does not make that session
 # the app's. A record that links a parent, or that is pinned, is never treated as fabricated: a pin starts in the app (this
-# script only spreads one, onto every record of the session, fabricated ones included).
+# script only spreads one, onto every record of the session, fabricated ones included). A record with any field Write-Record never
+# writes (turn state such as postTurnSummary, a parent link), or a permission granted in the app, is the app's too.
+$FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
+  'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'isStarred', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
+  'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
+  'spawnSeed'))   # Write-Record's keys (isStarred only when pinned)
+function Test-EmptyList($v) { $null -eq $v -or @($v).Count -eq 0 }
 function Test-Fabricated($j) {
   $j.permissionMode -eq 'default' -and [string]$j.completedTurns -eq '1' -and -not $j.lastAssistantUuid -and
     $j.effort -eq 'xhigh' -and $j.titleSource -eq 'auto' -and $j.chromePermissionMode -eq 'skip_all_permission_checks' -and
     $null -ne $j.spawnSeed -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
-    $j.isStarred -ne $true
+    $j.isStarred -ne $true -and
+    (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and
+    (Test-EmptyList $j.remoteMcpServersConfig) -and
+    -not @($j.PSObject.Properties.Name | Where-Object { -not $FabKeys.Contains($_) }).Count
 }
 
 # ---- classify every transcript once ------------------------------------------
@@ -1186,7 +1195,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
-  if ($cliOnly.Count) { "$($cliOnly.Count) terminal-only session(s) left out of the app: no seat has an app record of them$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read: retry after the desktop app closes)" })" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) terminal-only session(s) not copied to the seats that lack them: no seat has an app record of them$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read: retry after the desktop app closes)" })" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {

@@ -418,7 +418,7 @@ Set-Content -LiteralPath "$proj\$T.jsonl" (@('{"type":"user","message":{"role":"
 (Get-Item -LiteralPath "$proj\$T.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
 run
 check 'terminal-only session: no record on any seat' ((ofSession $T).Count -eq 0)
-check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
+check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$T.jsonl"
 "--- a record this script fabricated on an earlier run does not make a terminal session the app's"
 $F = [guid]::NewGuid().ToString()
@@ -438,7 +438,7 @@ $fabPath = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid.
 fabRec $fid $F | Set-Content -LiteralPath $fabPath -NoNewline
 run
 check 'old fabricated record: not copied to the other seats' ((ofSession $F).Count -eq 1)
-check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
+check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$F.jsonl", $fabPath
 "--- a record that differs from Write-Record's shape in one field the app sets is the app's, and is copied"
 foreach ($nm in @(
@@ -451,6 +451,8 @@ foreach ($nm in @(
     @{ n = 'another Chrome permission mode'; x = @{ chromePermissionMode = 'ask' } },
     @{ n = 'a spawn seed'; x = @{ spawnSeed = @{ x = 1 } } },
     @{ n = 'no spawn seed'; x = @{ spawnSeed = $null } },
+    @{ n = 'a permission granted in the app'; x = @{ alwaysAllowedReasons = @('Bash(git status)') } },
+    @{ n = 'app turn state'; x = @{ postTurnSummary = 'did a thing' } },
     @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
   $N = [guid]::NewGuid().ToString()
   Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
@@ -708,7 +710,7 @@ check 'a trailing UNC share-root separator is preserved in new app pointers' ($r
 # What Write-Record just wrote on B and C is recognised as fabricated: with seat A's app record gone, A is not given one back
 Remove-Item -LiteralPath (Join-Path $uncBucket "$uncRec.json")
 run @{ Cwd = $uncWorkspace }
-check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
+check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '1 terminal-only session\(s\) not copied to the seats that lack them'))
 $beforeUnc = recHash
 run @{ Cwd = $uncWorkspace.TrimEnd('\'); DryRun = $true }
 check 'a UNC root without a separator does not import from a different transcript key' ($rc -eq 0 -and ($out -match '^no transcripts') -and (recHash) -eq $beforeUnc)
