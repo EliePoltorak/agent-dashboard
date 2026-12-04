@@ -592,7 +592,7 @@ earlier versions of the sync fabricated for them stay until you delete them in t
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
 machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
-that has its transcript on this machine (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
+that has its transcript on this machine and an app record on some seat (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
 spreads to every seat, not the sidebar's own pin list (see below).
 
 **Old sessions are archived (2026-11-16).** A `-Cwd` session whose transcript is on this machine
@@ -757,7 +757,8 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   many it left out. Records earlier runs fabricated are not removed.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
-  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript
+  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine and that some seat has an
+  app record of (a session the app started a side session from counts as having one), whatever their length. Sessions whose transcript
   is only in an app worktree folder of `-Cwd` are classified and kept like any other, with or without a parent, but are not archived for age; they (transcripts only under `~/.claude/projects/` folders named after `<-Cwd>\.claude\worktrees\<name>`, `<enc>--claude-worktrees-*` except at a drive or share root) are carried too, only from a worktree-cwd record (so
   they keep their worktree folder, its repo part respelled the way the destination seat spells the workspace), and are never fabricated (no well-titled worktree record on any seat: skipped, and counted
   when some seat has an app record of them). A session whose transcript is in

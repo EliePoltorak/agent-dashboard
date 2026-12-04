@@ -437,8 +437,9 @@ function Write-Record([string]$subDir, $file) {
   return $true
 }
 # Write-Record's own shape, exactly: its literal values, all of its keys and no other, empty lists. The app rewrites a record once
-# a turn runs there (turn count, last reply), so one still in this shape was fabricated by an earlier run for a session that
-# ran only in the terminal: it does not make that session the app's. A record with any field Write-Record never writes (turn
+# a turn runs there (turn count, last reply), so one still in this shape was written by an earlier run (for a terminal
+# session, or as a fallback copy of an app session whose record could not be cloned): on its own it does not make that
+# session the app's. A record with any field Write-Record never writes (turn
 # state such as postTurnSummary, a parent link) or a permission granted in the app is the app's. A pin is app evidence too, but
 # it is read through $pinnedCli (pass 2), not from this function: this script spreads pins onto fabricated records. With the app
 # synced $pinnedCli is the pin as this run resolves it; with flags not synced this run (the app open, or the flag state file in use
