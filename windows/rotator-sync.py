@@ -910,7 +910,7 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
-        check("ps_quote makes a literal PowerShell string", ps_quote("C:\\a $b`c'd\u2019e") == "'C:\\a $b`c''d\u2019\u2019e'")
+        check("ps_quote makes a literal PowerShell string", ps_quote("C:\\a $b`c'd\u2018\u2019\u201a\u201be") == "'C:\\a $b`c''d\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201be'")
         check("a pull that only adds the installer does not say to re-run it", "added" in buf.getvalue() and "re-run" not in buf.getvalue())
         write(os.path.join(live2, INSTALL_FILE), b"old\n")
         buf = io.StringIO()

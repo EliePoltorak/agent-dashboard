@@ -160,13 +160,17 @@ def lower_priority():
 
 def raise_priority():
     """--serve only: this process and every child it starts at Below Normal. At Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes).
-    The calling thread (it runs the accept loop) goes to normal thread priority too: a task registered before priority 6 (at 10) starts it at a lower thread level, which the class change alone does not undo."""
+    The calling thread (it runs the accept loop) goes to normal thread priority too: a task registered before priority 6 (at 10) starts it at a lower thread level, which the class change alone does not undo.
+    Returns a line for the app log saying where the server ended up ("" off Windows), so a refused raise or a task still at Idle leaves a trace."""
     global CHILD_FLAGS
-    if os.name == "nt":
-        k = _kernel32()
-        k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
-        k.SetThreadPriority(k.GetCurrentThread(), THREAD_PRIORITY_NORMAL)
-        CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
+    if os.name != "nt":
+        return ""
+    k = _kernel32()
+    was = k.GetPriorityClass(k.GetCurrentProcess())
+    ok = bool(k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)) & bool(k.SetThreadPriority(k.GetCurrentThread(), THREAD_PRIORITY_NORMAL))
+    CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
+    return "serve priority: class %#x (started at %#x), thread %d%s" % (k.GetPriorityClass(k.GetCurrentProcess()), was, k.GetThreadPriority(k.GetCurrentThread()),
+                                                                        "" if ok else "; a raise was REFUSED, so the server may still compete with Idle runs")
 
 
 BUCKET5 = 300               # imported history keeps one point per 5 minutes
@@ -3115,7 +3119,9 @@ def make_handler(store, port):
 
 
 def serve(port):
-    raise_priority()
+    note = raise_priority()
+    if note:
+        applog(note)
     from http.server import ThreadingHTTPServer
     store = Store()
     H = make_handler(store, port)
@@ -3884,11 +3890,11 @@ def selftest():
     assert build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": ["a.ps1", "b.py"]}})["drift"] == {"n": 2, "names": ["a.ps1", "b.py"], "checked": 1}
     assert build([], 5, {}, False, {"drift": {"ref": "r", "differing": ["a"]}})["drift"]["checked"] is None
     # B: CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself to Idle in main(), and --serve raises it and CHILD_FLAGS to Below Normal
-    with open(__file__, encoding="utf-8") as fh:
+    with open(__file__, encoding="utf-8-sig") as fh:     # -sig: a live copy an editor saved with a BOM must still parse below
         own_src = fh.read()
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
-    assert "def serve(port):\n    raise_priority()\n" in own_src      # --serve raises itself first; raise_priority is asserted below
+    assert "def serve(port):\n    note = raise_priority()\n" in own_src      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
@@ -5805,6 +5811,8 @@ def selftest():
         shutil.rmtree(sd_, ignore_errors=True)
     ins_ = open(os.path.join(HERE, "usage-app-install.ps1"), encoding="utf-8-sig").read()
     act_ = [ln for ln in ins_.splitlines() if "New-ScheduledTaskAction" in ln]
+    set_ = ins_.split("New-ScheduledTaskSettingsSet", 1)[1].split("Register-ScheduledTask", 1)[0]
+    assert re.search(r"-Priority 6\b", set_), set_      # 6: Normal class, normal disk and memory priority; --serve then lowers its CPU class to Below Normal
     assert len(act_) == 1 and "$stateArg" in act_[0] and "--state-dir" in ins_.split("New-ScheduledTaskAction")[0], act_
     # the installer's quoting survives the Windows command-line parse a task's arguments go through: spaces, a trailing backslash, a drive root
     qfn_ = [ln for ln in ins_.splitlines() if ln.startswith("function Quote-Arg")]
