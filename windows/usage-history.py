@@ -3664,7 +3664,7 @@ def make_handler(store, port):
                 return self.send(403, "forbidden")
             path = self.path.split("?")[0]
             if dashboard_settings and dashboard_settings.owns(path):
-                return dashboard_settings.serve(self, "GET", store)
+                return dashboard_settings.serve(self, "GET", store, applog)
             if path == "/":
                 return self.send(200, page_html(store.blob), "text/html; charset=utf-8")
             if path == "/api/data":
@@ -3703,7 +3703,7 @@ def make_handler(store, port):
                 return self.refuse(403, "forbidden")
             path = self.path.split("?")[0]
             if dashboard_settings and dashboard_settings.owns(path):
-                return dashboard_settings.serve(self, "POST", store)
+                return dashboard_settings.serve(self, "POST", store, applog)
             if path not in ("/api/refresh", "/api/codex-reset", "/api/codex-reset-clear", "/api/claude-reset", "/api/claude-reset-clear", "/api/switch", "/api/update"):
                 return self.refuse(404, "not found")
             if self.headers.get("X-Quota-App") != "1":

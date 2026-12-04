@@ -40,6 +40,7 @@ def put(path, data=b""):
 class FakeProc:
     def __init__(self, rc, out, gate=None):
         self.returncode, self.out, self.gate = rc, out, gate
+        self.pid = 4242
 
     def communicate(self, timeout=None):
         if self.gate:
@@ -79,10 +80,11 @@ class Base(unittest.TestCase):
         self.homes = os.path.join(self.home, ".codex", "homes")
         self.pop = FakePopen()
         self.running = []
+        self.logs = []
         self.clock = [1_800_000_000]
         self.store = types.SimpleNamespace(blob={"providers": []})
         self.s = ds.Settings(home=self.home, here=self.here, popen=self.pop, procs=lambda: list(self.running),
-                             now=lambda: self.clock[0], store=self.store, which=lambda n: None)
+                             now=lambda: self.clock[0], store=self.store, which=lambda n: None, log=self.logs.append)
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -247,6 +249,20 @@ class TestClaudeActions(Base):
         self.assertIn("REFUSED", j["text"])
         self.assertNotIn("a@b.example", json.dumps(j))
         self.assertNotIn("abcdef", json.dumps(j))
+
+    def test_a_job_writes_one_app_log_line_at_its_start_and_one_at_its_end(self):
+        self.claude_seat("A", app=True)
+        self.pop.reply = lambda argv: (0, ("Switched to me@x.example with %s\nDone.\n" % SECRET).encode())
+        self.wait(self.do(action="claude.app.switch", label="A"))
+        self.assertEqual(len(self.logs), 2, self.logs)
+        self.assertEqual(self.logs[0], "settings: Switch the Claude app to A -> started (pid 4242)")
+        self.assertTrue(self.logs[1].startswith("settings: Switch the Claude app to A -> Done"), self.logs[1])
+        self.assertNotIn("me@x.example", "".join(self.logs))                                    # nothing Store.switch would not log: no address, no token
+        self.assertNotIn(SECRET, "".join(self.logs))
+        self.pop.reply = lambda argv: (1, b"REFUSED: no way\n")
+        self.wait(self.do(action="claude.app.switch", label="A"))
+        self.assertEqual(len(self.logs), 4)
+        self.assertIn("Failed (exit 1): REFUSED", self.logs[3])
 
     def test_cli_add_opens_console_without_page_text_in_the_command(self):
         os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = "x"

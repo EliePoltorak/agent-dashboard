@@ -131,7 +131,7 @@ def real_procs():
 
 
 class Settings:
-    def __init__(self, home=None, here=None, popen=real_popen, procs=real_procs, now=time.time, store=None, which=shutil.which):
+    def __init__(self, home=None, here=None, popen=real_popen, procs=real_procs, now=time.time, store=None, which=shutil.which, log=None):
         self.home = home or os.path.expanduser("~")
         self.root = os.path.join(self.home, ".claude-cli-accounts")             # Claude CLI seats
         self.app_seats = os.path.join(self.home, ".claude-app-seats")           # Claude desktop-app seats
@@ -140,6 +140,7 @@ class Settings:
         self.here = here or HERE
         self.local_cfg = os.path.join(self.here, "rotator.local.json")
         self.popen, self.procs, self.now, self.store, self.which = popen, procs, now, store, which
+        self.log = log or (lambda msg: None)                                    # the dashboard's app log (usage-history.applog); a job writes one line at its start and one at its end, as Store.switch does
         self.busy = threading.Lock()
         self.jobs = {}
         self.jlock = threading.Lock()
@@ -398,6 +399,7 @@ class Settings:
             rc, out = None, ""
             try:
                 p = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=CHILD_FLAGS, env=env)
+                self.log("settings: %s -> started (pid %s)" % (title, p.pid))
                 o, _ = p.communicate()
                 rc, out = p.returncode, (o or b"").decode("utf-8", "replace")
             except (OSError, subprocess.SubprocessError) as e:
@@ -413,6 +415,7 @@ class Settings:
                     j["text"] = ("Done" if rc == 0 else "Failed (exit %s)" % rc) + (": " + last[:200] if last else ".")
                     j["state"] = "ok" if rc == 0 else "error"
                     j["ended"] = int(self.now())
+                    self.log("settings: %s -> %s" % (title, j["text"]))
                     self.rebuild()
                     release()
         threading.Thread(target=run, daemon=True).start()
@@ -822,8 +825,8 @@ def owns(path):
     return path == "/settings.js" or path.startswith("/api/settings/")
 
 
-def serve(h, method, store=None):
-    """Answer one request on the dashboard's handler `h` (its Host check already passed). Needs h.send(code, body, ctype) and h.js(code, obj)."""
+def serve(h, method, store=None, log=None):
+    """Answer one request on the dashboard's handler `h` (its Host check already passed). Needs h.send(code, body, ctype) and h.js(code, obj). `log`: the app-log function."""
     path, _, qs = h.path.partition("?")
     if method == "GET" and path == "/settings.js":
         try:
@@ -846,7 +849,7 @@ def serve(h, method, store=None):
             body = None
     s = _default.get("s")
     if s is None or (store is not None and s.store is not store):
-        s = _default["s"] = Settings(store=store)
+        s = _default["s"] = Settings(store=store, log=log)
     q = dict(kv.split("=", 1) for kv in qs.split("&") if "=" in kv)
     code, obj = s.handle(method, path, q, body)
     return h.js(code, obj)
