@@ -3924,12 +3924,14 @@ def selftest():
             th_was = k.GetThreadPriority(th)
             try:
                 assert k.SetThreadPriority(th, -2)                    # THREAD_PRIORITY_LOWEST: raise_priority must lift the thread too
-                started, STARTED_AT = STARTED_AT, (0x40, -2)
+                started, STARTED_AT = STARTED_AT, None
                 try:
+                    lower_priority()                                  # as main() does first: it must record what it found before dropping to Idle
+                    assert STARTED_AT == (0x20, -2), STARTED_AT
                     note = raise_priority()
                 finally:
                     STARTED_AT = started
-                assert note == "serve priority: class 0x4000, thread 0 (started at class 0x40, thread -2)", note    # what a task still at 10 logs
+                assert note == "serve priority: class 0x4000, thread 0 (started at class 0x20, thread -2)", note    # the launch values, not Idle; 0x40 here means a task still at 10
                 assert k.GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS and CHILD_FLAGS == 0x08004000, hex(CHILD_FLAGS)
                 assert k.GetThreadPriority(th) == THREAD_PRIORITY_NORMAL
             finally:
