@@ -240,15 +240,22 @@ class Settings:
         now = now or self.now()
         return any(isinstance(w.get("used"), (int, float)) and w["used"] >= 1.0 and not (isinstance(w.get("reset"), (int, float)) and w["reset"] <= now) for w in windows or ())
 
-    def pick_best(self, pid, role=None):
-        """(label, headroom) of the usable seat with the most headroom that is not already in use for `role`, from the dashboard's own numbers."""
+    def pick_best(self, pid, role):
+        """(label, headroom) of the usable seat with the most headroom, only when switching to it helps: the seat in use for `role` is capped, or has strictly less headroom.
+        None when no other seat has a usable reading; raises Bad when the seat in use is already the best or has no reading (a guess could move to a worse seat and restart the app)."""
+        seats = self.state_for(pid)["seats"]
+        cur = next((s for s in seats if s["active"].get(role)), None)
+        if cur is None or (cur.get("headroom") is None and not cur.get("capped")):
+            raise Bad("The seat in use has no usage reading right now, so the dashboard can't tell whether another seat is better. Nothing was changed.")
         best = None
-        for s in self.state_for(pid)["seats"]:
-            if (s["active"].get(role) if role else any(s["active"].values())) or (role in (s.get("roles") or {}) and not s["roles"][role]):
+        for s in seats:
+            if s is cur or (role in (s.get("roles") or {}) and not s["roles"][role]):
                 continue
             h = s.get("headroom")
             if h is not None and (best is None or h > best[1]):
                 best = (s["label"], h)
+        if best and not cur.get("capped") and best[1] <= cur["headroom"]:
+            raise Bad("Seat %s, the one in use, already has the most room left. Nothing was changed." % cur["label"])
         return best
 
     # ------------------------------------------------------------ seat listing

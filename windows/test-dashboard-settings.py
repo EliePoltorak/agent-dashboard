@@ -492,12 +492,32 @@ class TestHeadroom(Base):
             self.codex_seat(l, l.lower() + "@x.example")
         put(os.path.join(self.home, ".codex", ".active-account"), "A")
         acc = lambda l, u: {"label": l, "windows": [{"used": u}]}
-        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("B", 0.9), acc("C", 0.4), acc("D", 1.0)]}]}
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.8), acc("B", 0.9), acc("C", 0.4), acc("D", 1.0)]}]}
         self.assertEqual(self.s.pick_best("codex", "app"), ("C", 0.6))
         self.wait(self.do(action="codex.best"))
         self.assertEqual(self.pop.argvs()[-1][-2:], ["--switch", "C"])
-        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("D", 1.0)]}]}
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.8), acc("D", 1.0)]}]}
+        self.assertEqual(self.do(action="codex.best")[0], 400)                                 # no other seat is usable
+
+    def test_best_never_moves_to_a_worse_seat_or_guesses_without_a_reading(self):
+        for l in "ABC":
+            self.codex_seat(l, l.lower() + "@x.example")
+        put(os.path.join(self.home, ".codex", ".active-account"), "A")
+        acc = lambda l, u: {"label": l, "windows": [{"used": u}]}
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.2), acc("B", 0.5), acc("C", 0.2)]}]}
+        code, r = self.do(action="codex.best")                                                  # the seat in use is already the best (a tie is not "more")
+        self.assertEqual(code, 400)
+        self.assertIn("already has the most room", r["text"])
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [{"label": "A"}, acc("B", 0.1)]}]}
+        code, r = self.do(action="codex.best")                                                  # no reading for the seat in use: refused, not guessed
+        self.assertEqual(code, 400)
+        self.assertIn("no usage reading", r["text"])
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("B", 0.1)]}]}          # nothing says which seat is in use
         self.assertEqual(self.do(action="codex.best")[0], 400)
+        self.assertEqual(self.pop.calls, [])                                                    # nothing started: the Codex app was not restarted
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 1.0), acc("B", 0.9)]}]}
+        self.wait(self.do(action="codex.best"))                                                 # the seat in use is used up: any usable seat is better
+        self.assertEqual(self.pop.argvs()[-1][-2:], ["--switch", "B"])
 
     def test_claude_app_best(self):
         self.claude_seat("A", app=True)
@@ -505,9 +525,13 @@ class TestHeadroom(Base):
         self.claude_seat("C", app=False)
         put(os.path.join(self.apps, ".active"), "A")
         acc = lambda l, u: {"label": l, "windows": [{"used": u}]}
-        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "A", "app": "A"}, "accounts": [acc("A", 0.0), acc("B", 0.5), acc("C", 0.1)]}]}
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "A", "app": "A"}, "accounts": [acc("A", 0.8), acc("B", 0.5), acc("C", 0.1)]}]}
         self.wait(self.do(action="claude.app.best"))
         self.assertEqual(self.pop.argvs()[-1][-3:], ["--switch", "B", "--relaunch"])         # C has no app login
+        n = len(self.pop.calls)
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "A", "app": "A"}, "accounts": [acc("A", 0.1), acc("B", 0.5)]}]}
+        self.assertEqual(self.do(action="claude.app.best")[0], 400)                             # already the best: the app is not restarted
+        self.assertEqual(len(self.pop.calls), n)
 
 
 class TestKimiTab(Base):
