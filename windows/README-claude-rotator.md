@@ -1012,7 +1012,7 @@ addresses removed; the action is also written to the app log, and the data is re
 
 The gear button in the page's top row opens the Settings drawer, so the rotator needs no terminal. The page loads `settings.js` (served by
 `dashboard_settings.serve`); `usage-history.py` only hands `/settings.js` and `/api/settings/*` to that module. Every action needs the same
-`X-Quota-App: 1` header as the other POSTs, takes a seat name of 1 to 32 letters, and runs an
+`X-Quota-App: 1` header as the other POSTs, takes an existing seat's name (1 to 32 letters, digits, `-` or `_`, not starting with `-` or `_`) or a new name of letters only, and runs an
 existing rotator as an argv list (no shell, no page text in a command). A long action is a background job: the page polls
 `GET /api/settings/job?id=` and shows the last output lines (tokens and addresses removed) when it fails; one settings action runs at a time and
 it also waits for a running Refresh or switch. A rotator started this way is never killed. Tests: `test-dashboard-settings.py` (fake command runner,

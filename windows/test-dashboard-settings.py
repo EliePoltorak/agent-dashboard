@@ -757,6 +757,14 @@ class TestHttp(Base):
         self.assertEqual(code, 404)
         self.assertEqual(self.req("GET", "/api/data")[0], 200)                                                 # the page's own routes still work
 
+    def test_seat_names_new_letters_only_existing_keep_their_name(self):
+        self.claude_seat("Work1", "w@x.example")                      # made by the CLI rotator, which allows digits
+        self.assertIn("Work1", self.s.claude_labels()[1])             # still listed in Settings
+        self.assertEqual(self.s.claude_label({"label": "work1"}), "Work1")
+        with self.assertRaises(ds.Bad):                # a NEW name with a digit is refused
+            self.s.claude_label({"label": "New2"})
+        self.assertEqual(self.s.claude_label({"label": "Fresh"}), "Fresh")
+
     def test_job_over_http_and_no_token_in_any_response(self):
         self.claude_seat("A", "a@x.example")
         self.pop.reply = lambda argv: (0, b"Stored. " + SECRET.encode())

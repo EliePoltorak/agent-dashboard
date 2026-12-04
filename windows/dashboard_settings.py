@@ -29,7 +29,8 @@ import urllib.request
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LABEL_RE = re.compile(r"[A-Za-z]{1,32}")      # letters only, like SEAT_RE / valid_seat in usage-history.py: a seat with a digit would get no Switch button, no Codex reset and no learned email
+LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")      # an EXISTING seat name (the Claude rotators accept this; no leading - (it would read as an option) or _ (the rotators ignore such a folder))
+NEW_RE = re.compile(r"[A-Za-z]{1,32}")      # a name Settings CREATES: letters only, like SEAT_RE / valid_seat in usage-history.py, so the main page can switch it and reset Codex on it
 EMAIL_OK = re.compile(r"[^\s@<>\"',;()]{1,64}@[^\s@<>\"',;()]{1,190}\.[A-Za-z]{2,}")
 EMAIL_ANY = re.compile(r"[^\s@()<>\"',;]+@[^\s@()<>\"',;]+\.[A-Za-z]{2,}")
 TOKEN_OK = re.compile(r"[A-Za-z0-9._~+/=-]{20,1000}")
@@ -173,13 +174,16 @@ class Settings:
         Windows folder names ignore case, so `a` IS seat `A`; every Claude action uses this one spelling, so no action splits a seat in two."""
         l = self.label(b)
         _, cli, app = self.claude_labels()
-        return self.ci(l, app) or self.ci(l, cli) or l
+        old = self.ci(l, app) or self.ci(l, cli)
+        if old is None and not NEW_RE.fullmatch(l):
+            raise Bad("A new seat name is 1 to 32 letters.")
+        return old or l
 
     def codex_email(self, d):
         return jwt_email(((read_json(os.path.join(d, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "")
 
     def codex_labels(self):
-        return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if os.path.isfile(os.path.join(d, "auth.json")) and LABEL_RE.fullmatch(os.path.basename(d)))
+        return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if os.path.isfile(os.path.join(d, "auth.json")) and NEW_RE.fullmatch(os.path.basename(d)))
 
     def active_of(self, pid):
         """{role: label} of the seats in use: from the dashboard's own reading when it has one, else the rotators' pointer files."""
@@ -417,7 +421,7 @@ class Settings:
     def label(self, b, key="label"):
         v = b.get(key)
         if not isinstance(v, str) or not LABEL_RE.fullmatch(v):
-            raise Bad("A seat name is 1 to 32 letters.")
+            raise Bad("A seat name is 1 to 32 letters, digits, - or _.")
         return v
 
     def act(self, b):
@@ -454,7 +458,7 @@ class Settings:
 
     # --- Claude
     def do_claude_cli_add(self, b):
-        l = self.label(b)
+        l = self.claude_label(b)
         env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
         self.console(["cmd.exe", "/k", "claude setup-token"], env)
         return {"outcome": "ok", "text": "A window opened. Sign in to the account there, copy the token it prints, and paste it below. Seat name: %s." % l}
@@ -523,6 +527,8 @@ class Settings:
     # --- Codex
     def do_codex_add(self, b):
         l = self.label(b)
+        if not NEW_RE.fullmatch(l):
+            raise Bad("A new seat name is 1 to 32 letters.")
         d = os.path.join(self.homes, ".pending", l)          # signed in here, and moved into homes/<label> only once Check has validated it: the review tools take any homes\<n>\auth.json as a live seat
         if os.path.exists(os.path.join(self.homes, l)) or os.path.exists(d):
             raise Bad("Codex seat %s already exists. Pick a new name (logging in over an existing seat overwrites its login)." % l)
