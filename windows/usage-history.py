@@ -73,6 +73,7 @@ CARRY_MAX = 3600            # a failed read keeps a seat's last good reading in 
 PY = ["py", "-3"]
 IDLE_PRIORITY_CLASS = 0x40
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # --serve only: above the Idle test and build runs agents start, still below the desktop
+THREAD_PRIORITY_NORMAL = 0
 CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority (Below Normal under --serve: raise_priority)
 BOUND_GRACE = 1.0           # run_bounded: how long output still held by a grandchild's copy of the pipe is waited for once the child itself is done
 
@@ -144,6 +145,9 @@ def _kernel32():
     k.GetCurrentProcess.restype = wintypes.HANDLE
     k.SetPriorityClass.argtypes, k.SetPriorityClass.restype = (wintypes.HANDLE, wintypes.DWORD), wintypes.BOOL
     k.GetPriorityClass.argtypes, k.GetPriorityClass.restype = (wintypes.HANDLE,), wintypes.DWORD
+    k.GetCurrentThread.restype = wintypes.HANDLE
+    k.SetThreadPriority.argtypes, k.SetThreadPriority.restype = (wintypes.HANDLE, ctypes.c_int), wintypes.BOOL
+    k.GetThreadPriority.argtypes, k.GetThreadPriority.restype = (wintypes.HANDLE,), ctypes.c_int
     return k
 
 
@@ -155,11 +159,13 @@ def lower_priority():
 
 
 def raise_priority():
-    """--serve only: this process and every child it starts at Below Normal. At Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes)."""
+    """--serve only: this process and every child it starts at Below Normal. At Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes).
+    The calling thread (it runs the accept loop) goes to normal thread priority too: a task registered before priority 6 (at 10) starts it at a lower thread level, which the class change alone does not undo."""
     global CHILD_FLAGS
     if os.name == "nt":
         k = _kernel32()
         k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        k.SetThreadPriority(k.GetCurrentThread(), THREAD_PRIORITY_NORMAL)
         CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
 
 
@@ -3883,6 +3889,7 @@ def selftest():
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
     assert "def serve(port):\n    raise_priority()\n" in own_src      # --serve raises itself first; raise_priority is asserted below
+    assert len(re.findall(r"^\s+raise_priority\(\)", own_src, re.M)) == 2       # only serve() and this selftest call it: one-shot runs stay Idle
     if os.name == "nt":
         k = _kernel32()
         me, was = k.GetCurrentProcess(), k.GetPriorityClass(k.GetCurrentProcess())
@@ -3895,12 +3902,16 @@ def selftest():
                                 "k.GetPriorityClass.argtypes = (c.c_void_p,); print(k.GetPriorityClass(k.GetCurrentProcess()))"],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=CHILD_FLAGS)
             assert int(r.stdout) == IDLE_PRIORITY_CLASS, r
-            flags_was = CHILD_FLAGS
+            flags_was, th = CHILD_FLAGS, k.GetCurrentThread()
+            th_was = k.GetThreadPriority(th)
             try:
+                assert k.SetThreadPriority(th, -2)                    # THREAD_PRIORITY_LOWEST: raise_priority must lift the thread too
                 raise_priority()
                 assert k.GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS and CHILD_FLAGS == 0x08004000, hex(CHILD_FLAGS)
+                assert k.GetThreadPriority(th) == THREAD_PRIORITY_NORMAL
             finally:
                 CHILD_FLAGS = flags_was
+                k.SetThreadPriority(th, th_was)
         finally:
             k.SetPriorityClass(me, was)
     with tempfile.TemporaryDirectory() as td:

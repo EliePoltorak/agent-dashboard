@@ -874,7 +874,7 @@ tested headless with `claude -p --plugin-dir <mod folder> "/seats"`. Needs Claud
 ## Agent Dashboard (`usage-history.py`)
 
 The Agent Dashboard is a local app. `usage-app-install.ps1` registers the logon task `Claude usage dashboard`,
-which runs `usage-history.py --serve` on `127.0.0.1:8787` at Below Normal CPU priority (the task starts at Task Scheduler priority 6, so disk and memory priority stay normal, and `--serve` lowers its CPU class to Below Normal), above the Idle test and build runs agents start (with `--state-dir` naming the folder when
+which runs `usage-history.py --serve` on `127.0.0.1:8787` at Below Normal CPU priority (the task starts at Task Scheduler priority 6, so disk and memory priority stay normal, and `--serve` lowers its CPU class to Below Normal), above the Idle test and build runs agents start; the task keeps the settings it was registered with, so after a pull that changes `usage-app-install.ps1` re-run it (`rotator-sync` says so), and until then `--serve` still raises its CPU class and its main thread (with `--state-dir` naming the folder when
 `QUOTA_STATE_DIR` is set at install, since a scheduled task does not inherit the installing shell's environment), and adds the Start-menu shortcut
 `Agent Dashboard` that opens the page as an app window (install and `-Uninstall` also remove the shortcuts of the
 app's earlier names, `Quota Management` and `Quota`). Every 5 minutes it reads each

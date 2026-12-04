@@ -207,7 +207,7 @@ function Start-ClaudeApp {
   $l = Find-AppLauncher
   if (-not $l) { Write-Host "Could not find the installed Claude app to reopen; open it from the Start menu." -ForegroundColor DarkYellow; return $false }
   try {
-    # The app is a user-facing program: it must not inherit this shell's class. The dashboard server runs this script at Idle (or BelowNormal), and a
+    # The app is a user-facing program: it must not inherit this shell's class. The dashboard server (--serve) runs this script at BelowNormal, and a
     # child starts at its parent's class, so the shell goes to Normal for the launch and back after: the reverse of Get-CliVersion (claude-cli-account.ps1).
     # Nor may it inherit a Claude session's environment. A relaunch run from a terminal session, a review window or a shell
     # that once ran the orchestrator would otherwise hand the app CLAUDE_CODE_ENTRYPOINT=cli (app-subagent-guard.py tells
