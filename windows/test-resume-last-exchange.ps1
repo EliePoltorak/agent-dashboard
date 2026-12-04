@@ -1,0 +1,56 @@
+<#
+test-resume-last-exchange.ps1 — self-check for Test-StoppedByLimit in claude-resume-sessions.ps1.
+
+  pwsh -NoProfile -File test-resume-last-exchange.ps1      (from the rotator folder)
+
+Loads the script's real Get-LastExchange and Test-StoppedByLimit (via the parser, so the
+script's top-level code does not run) against transcript tails shaped like the two
+2026-12-03 matar stalls.
+#>
+$ErrorActionPreference = 'Stop'
+$fail = 0
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+  if ($ok) { Write-Host "  PASS  $name" -ForegroundColor Green }
+  else { $script:fail++; Write-Host "  FAIL  $name  $detail" -ForegroundColor Red }
+}
+
+$src = Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($src, [ref]$null, [ref]$null)
+foreach ($n in 'Get-LastExchange', 'Test-StoppedByLimit') {
+  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
+  if (-not $f) { throw "function $n not found in $src" }
+  . ([scriptblock]::Create($f.Extent.Text))
+}
+
+$LimitErrors = @('rate_limit', 'billing_error')
+$ProjectsDir = Join-Path ([IO.Path]::GetTempPath()) ("resume-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $ProjectsDir 'proj') | Out-Null
+$script:sessionId = $null
+function Get-SessionFile([int]$p) { [pscustomobject]@{ sessionId = $script:sessionId; status = 'idle' } }
+
+$limit = '{"type":"assistant","isSidechain":false,"isApiErrorMessage":true,"error":"rate_limit","timestamp":"2026-12-03T07:33:32.004Z","message":{"role":"assistant","content":[{"type":"text","text":"You''ve hit your org''s monthly spend limit"}]}}'
+$prompt = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:00.000Z","message":{"role":"user","content":"go on"}}'
+$sys = '{"type":"system","timestamp":"2026-12-03T07:33:32.009Z"}'
+$qop = '{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-03T07:33:37.158Z","content":"<task-notification>\n<task-id>x</task-id>\n</task-notification>"}'
+$notif = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:37.202Z","message":{"role":"user","content":"<task-notification>\n<task-id>a4210f123e08c2576</task-id>\n<status>completed</status>\n</task-notification>"}}'
+$snap = '{"type":"file-history-snapshot"}'
+$real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
+$answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
+
+function Verdict([string[]]$lines) {
+  $script:sessionId = [guid]::NewGuid().ToString()
+  Set-Content -Path (Join-Path $ProjectsDir "proj/$($script:sessionId).jsonl") -Value $lines -Encoding utf8
+  (Test-StoppedByLimit 1)[0]
+}
+
+try {
+  Check '05:29 shape: limit then queue-operations -> yes' ((Verdict @($prompt, $limit, $qop, $snap, $qop)) -eq 'yes')
+  Check '07:33 shape: limit then a task-notification user entry -> yes' ((Verdict @($prompt, $limit, $sys, $sys, $qop, $qop, $notif, $snap)) -eq 'yes')
+  Check 'a real user message after the limit still counts -> no' ((Verdict @($prompt, $limit, $notif, $real)) -eq 'no')
+  Check 'a notification after a normal finished turn -> no' ((Verdict @($prompt, $answer, $notif)) -eq 'no')
+} finally {
+  Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
+}
+
+if ($fail) { Write-Host "$fail check(s) failed" -ForegroundColor Red; exit 1 }
+Write-Host 'all checks passed' -ForegroundColor Green
