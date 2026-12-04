@@ -188,6 +188,26 @@ class TestClaudeActions(Base):
         self.assertFalse(os.path.exists(os.path.join(self.apps, "A")))                          # the (fake) rotator ran and captured nothing; the old login is aside
         self.assertEqual(len(glob.glob(os.path.join(self.apps, ".removed", "A-*", "owner-uuid.txt"))), 1)
 
+    def test_mixed_case_seat_names_never_split_or_skip_a_guard(self):
+        self.claude_seat("X", "x@x.example", cli=True)                                           # CLI seat spelled X ...
+        put(os.path.join(self.apps, "x", "config.json"), "{}")                                  # ... app seat spelled x: one seat on Windows
+        put(os.path.join(self.apps, "x", "owner-uuid.txt"), "u-x")
+        for typed in ("X", "x"):
+            code, r = self.do(action="claude.app.capture", label=typed)
+            self.assertEqual(code, 400, typed)                                                   # the existing app login is found in any spelling: Replace is required
+            self.assertIn("Tick Replace", r["text"])
+        self.assertEqual(self.pop.calls, [])
+        put(os.path.join(self.apps, ".active"), "x")
+        code, r = self.do(action="remove", provider="claude", label="X")
+        self.assertEqual(code, 400)                                                              # in use as `x` is in use as `X`
+        self.assertTrue(os.path.isdir(os.path.join(self.apps, "x")))
+        self.claude_seat("A", app=True, cli=False)                                               # an app-only seat A
+        cli = os.path.join(self.here, "claude-cli-account.ps1")
+        self.wait(self.do(action="claude.cli.import", label="a", token="sk-ant-oat01-" + "Q" * 60))
+        self.assertEqual(self.pop.argvs()[-1][:6], ["pwsh", "-NoProfile", "-File", cli, "--import", "A"])     # the token lands on seat A, not a new seat a
+        self.wait(self.do(action="claude.app.switch", label="a"))
+        self.assertEqual(self.pop.argvs()[-1][-3:], ["--switch", "A", "--relaunch"])
+
     def test_app_capture_uses_the_stored_spelling_of_a_seat_name(self):
         self.claude_seat("A", "a@x.example", app=True)
         self.claude_seat("B", "b@x.example", app=False)                                         # a CLI-only seat

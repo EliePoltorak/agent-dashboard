@@ -163,6 +163,18 @@ class Settings:
         ok = lambda s: {l for l in s if LABEL_RE.fullmatch(l)}
         return sorted(ok(cli | app)), ok(cli), ok(app)
 
+    @staticmethod
+    def ci(name, names):
+        """`name` as it is stored in `names`, ignoring case (Windows folder names do), else None."""
+        return next((x for x in sorted(names) if x.lower() == name.lower()), None)
+
+    def claude_label(self, b):
+        """The typed Claude seat name in its stored spelling: an app seat's first, then a CLI seat's, else as typed.
+        Windows folder names ignore case, so `a` IS seat `A`; every Claude action uses this one spelling, so no action splits a seat in two."""
+        l = self.label(b)
+        _, cli, app = self.claude_labels()
+        return self.ci(l, app) or self.ci(l, cli) or l
+
     def codex_email(self, d):
         return jwt_email(((read_json(os.path.join(d, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "")
 
@@ -448,7 +460,7 @@ class Settings:
         return {"outcome": "ok", "text": "A window opened. Sign in to the account there, copy the token it prints, and paste it below. Seat name: %s." % l}
 
     def do_claude_cli_import(self, b):
-        l, tok = self.label(b), b.get("token")
+        l, tok = self.claude_label(b), b.get("token")
         if not isinstance(tok, str) or not TOKEN_OK.fullmatch(tok.strip()):
             raise Bad("That doesn't look like a token from `claude setup-token`. Paste only the token.")
         self.need("claude-cli-account.ps1")
@@ -464,9 +476,9 @@ class Settings:
             raise
 
     def do_claude_cli_switch(self, b):
-        l = self.label(b)
-        if l not in self.claude_labels()[1]:
-            raise Bad("Seat %s has no CLI token." % l)
+        l = self.ci(self.label(b), self.claude_labels()[1])
+        if not l:
+            raise Bad("Seat %s has no CLI token." % self.label(b))
         self.need("claude-cli-account.ps1")
         return self.job_of("Switch Claude CLI to %s" % l, self.ps("claude-cli-account.ps1", "--switch", l, "--no-usage"))
 
@@ -478,10 +490,9 @@ class Settings:
         return any(n == "claude.exe" and CLAUDE_APP_PATH.search(p) for n, p in self.procs())
 
     def do_claude_app_capture(self, b):
-        l = self.label(b)
+        l = self.claude_label(b)
         self.need("claude-app-rotator.ps1")
-        l = next((x for x in self.claude_labels()[0] if x.lower() == l.lower()), l)     # Windows folder names ignore case: `a` IS seat `A`, so use its stored spelling, or the seat splits in two
-        replace = l in self.claude_labels()[2]                  # the rotator overwrites an existing label with no backup
+        replace = self.ci(l, self.claude_labels()[2]) is not None     # an app login under this name in any spelling: the rotator overwrites it with no backup
         if replace and b.get("replace") is not True:
             raise Bad("Seat %s already has a saved app login. Tick Replace to overwrite it (the old one is moved to Removed seats first)." % l)
         if self.claude_app_running():
@@ -497,9 +508,9 @@ class Settings:
         return dict(r, text=r["text"] + " The old login of seat %s was moved to Removed seats first." % l) if replace else r
 
     def do_claude_app_switch(self, b):
-        l = self.label(b)
-        if l not in self.claude_labels()[2]:
-            raise Bad("Seat %s has no saved app login." % l)
+        l = self.ci(self.label(b), self.claude_labels()[2])
+        if not l:
+            raise Bad("Seat %s has no saved app login." % self.label(b))
         self.need("claude-app-rotator.ps1")
         return self.job_of("Switch the Claude app to %s" % l, self.ps("claude-app-rotator.ps1", "--switch", l, "--relaunch"))
 
@@ -578,16 +589,17 @@ class Settings:
         return fn(b)
 
     def do_set_email(self, b):
-        pid, l, em = b.get("provider"), self.label(b), b.get("email")
+        pid, em = b.get("provider"), b.get("email")
+        l = self.claude_label(b) if pid == "claude" else self.label(b)
         if not isinstance(em, str) or not (em == "" or (len(em) <= 254 and EMAIL_OK.fullmatch(em))):
             raise Bad("That is not an email address.")
         ok = {"outcome": "ok", "text": "Saved the address for seat %s." % l}
 
         def claude():
-            lab, cli, _ = self.claude_labels()
-            if l not in lab:
+            lab, cli, app = self.claude_labels()
+            if not self.ci(l, lab):
                 raise Bad("There is no Claude seat %s." % l)
-            f = os.path.join(self.root if l in cli else self.app_seats, l, "email.txt")
+            f = os.path.join(self.root, self.ci(l, cli), "email.txt") if self.ci(l, cli) else os.path.join(self.app_seats, self.ci(l, app), "email.txt")
             if em:
                 write_atomic(f, em + "\n")
             elif os.path.exists(f):
@@ -599,7 +611,8 @@ class Settings:
         raise Bad("Codex shows the address its own login gives.")
 
     def do_set_weight(self, b):
-        pid, l, w = b.get("provider"), self.label(b), b.get("weight")
+        pid, w = b.get("provider"), b.get("weight")
+        l = self.claude_label(b) if pid == "claude" else self.label(b)
         if pid not in ("claude", "codex"):
             raise Bad("Unknown provider.", 404)
         if w is not None and (isinstance(w, bool) or not isinstance(w, (int, float)) or not math.isfinite(w) or not 0 <= w <= 100):
@@ -636,15 +649,16 @@ class Settings:
         return "%s-%s" % (pairs[0][1], ts)
 
     def do_remove(self, b):
-        pid, l = b.get("provider"), self.label(b)
+        pid = b.get("provider")
+        l = self.claude_label(b) if pid == "claude" else self.label(b)
         if pid == "claude":
             lab, cli, app = self.claude_labels()
             act = self.active_of("claude")
-            if l not in lab:
+            if not self.ci(l, lab):
                 raise Bad("There is no Claude seat %s." % l)
-            if l in act.values():
+            if any(v.lower() == l.lower() for v in act.values()):    # `a` in use is seat `A` in use
                 raise Bad("Seat %s is the one in use. Switch to another seat first." % l)
-            pairs = [(self.app_seats, l), (self.root, l)]       # the app seat first: it is the one most likely to be locked
+            pairs = [(self.app_seats, self.ci(l, app) or l), (self.root, self.ci(l, cli) or l)]       # the app seat first: it is the one most likely to be locked
         elif pid == "codex":
             if l not in self.codex_labels():
                 raise Bad("There is no Codex seat %s." % l)
