@@ -316,6 +316,13 @@ def cmd_pull(repo, live, ref, state):
 SERVER_FILE = "usage-history.py"                  # the dashboard's server code: a running server keeps the old version until it is restarted
 PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js")      # re-read on every request: new as soon as they are replaced
 DASHBOARD_TASK = "Claude usage dashboard"           # the logon task usage-app-install.ps1 registers
+
+
+def ps_quote(s):
+    """A PowerShell single-quoted literal: no $ or backtick expansion; an apostrophe is doubled."""
+    return "'" + s.replace("'", "''") + "'"
+
+
 INSTALL_FILE = "usage-app-install.ps1"              # the task's settings (priority, port, state folder) are saved only when it is registered: a new installer needs a re-run
 PROXY_FILES = ("claude-rotate-proxy.py", "rotator_access.py")   # the long-running proxy loads both at start
 PROXY_TASK = "Claude rotate proxy"
@@ -388,8 +395,8 @@ def pull_locked(repo, live, ref, state, jpath):
               "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
     if any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged):      # replaced, not added: an installer new to this folder cannot have registered a task from it
         print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run "
-              "pwsh -File \"%s\" with the same -Port and the same QUOTA_STATE_DIR (the absolute folder after --state-dir in the task's arguments; none there: leave it unset) as at install; "
-              "a re-run without them moves the task to the default port and state folder" % (DASHBOARD_TASK, os.path.join(live, INSTALL_FILE)))
+              "pwsh -File %s with the same -Port and the same QUOTA_STATE_DIR (the absolute folder after --state-dir in the task's arguments; none there: leave it unset) as at install; "
+              "a re-run without them moves the task to the default port and state folder" % (DASHBOARD_TASK, ps_quote(os.path.join(live, INSTALL_FILE))))
     if any(rel in PROXY_FILES for rel, _ in staged):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
         print("rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"%s\") and it is "
@@ -903,6 +910,7 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
+        check("ps_quote makes a literal PowerShell string", ps_quote("C:\\a $b`c'd") == "'C:\\a $b`c''d'")
         check("a pull that only adds the installer does not say to re-run it", "added" in buf.getvalue() and "re-run" not in buf.getvalue())
         write(os.path.join(live2, INSTALL_FILE), b"old\n")
         buf = io.StringIO()
@@ -910,7 +918,7 @@ def selftest():
             cmd_pull(repo2, live2, "HEAD", st2)
         out_ = buf.getvalue()
         check("a pull that replaces the installer says to re-run it, keeping -Port and QUOTA_STATE_DIR",
-              "re-run" in out_ and os.path.join(live2, INSTALL_FILE) in out_ and "-Port" in out_ and "QUOTA_STATE_DIR" in out_ and "restart" not in out_)
+              "re-run" in out_ and ps_quote(os.path.join(live2, INSTALL_FILE)) in out_ and "-Port" in out_ and "QUOTA_STATE_DIR" in out_ and "restart" not in out_)
         # only the page (template / usage-sim.js) replaced: already live, no restart; the server file as well: restart
         write(os.path.join(repo2, "windows", "usage-dashboard.template.html"), b"t\n")
         write(os.path.join(repo2, "windows", "usage-sim.js"), b"s\n")
