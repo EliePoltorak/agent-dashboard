@@ -30,6 +30,7 @@ $Cli   = Join-Path $here 'codex-cli-account.ps1'
 $Aumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
 . (Join-Path $here 'CodexDesktopProcs.ps1')   # Get-CodexDesktopProcs: quit the whole tree or a surviving child keeps the cached token and rewrites auth.json
 
+if (-not (Get-Command Get-CodexDesktopProcs -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('CodexDesktopProcs.ps1 did not load (Get-CodexDesktopProcs is missing); cannot tell whether the Codex app is running. Stopping.'); exit 2 }
 function App-Procs { @(Get-CodexDesktopProcs) }
 function Quit-App {
   $p = @(App-Procs)

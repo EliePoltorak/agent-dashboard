@@ -38,6 +38,7 @@ $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'SessionInput.ps1')
 . (Join-Path $here 'CodexDesktopProcs.ps1')   # Get-CodexDesktopProcs: the packaged Codex app's processes only (window + its app-server children)
+if (-not (Get-Command Get-CodexDesktopProcs -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('CodexDesktopProcs.ps1 did not load (Get-CodexDesktopProcs is missing); cannot tell whether the Codex app is running. Stopping.'); exit 2 }
 
 # reuse the PEB cwd reader from the Claude script's type if already loaded; else define it
 if (-not ('ProcCwd' -as [type])) {

@@ -141,6 +141,7 @@ function Get-ActiveLabel {
 }
 # Get-CodexDesktopProcs: the one detector shared with codex-app-rotator.ps1 and codex-resume-sessions.ps1.
 . (Join-Path (Split-Path -Parent $PSCommandPath) 'CodexDesktopProcs.ps1')
+if (-not (Get-Command Get-CodexDesktopProcs -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('CodexDesktopProcs.ps1 did not load (Get-CodexDesktopProcs is missing); cannot tell whether the Codex app is running. Stopping.'); exit 2 }
 function App-Running { @(Get-CodexDesktopProcs).Count -gt 0 }
 
 # ---------- usage ----------
