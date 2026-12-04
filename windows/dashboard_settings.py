@@ -538,6 +538,8 @@ class Settings:
         l = self.label(b)
         if l not in self.codex_labels():
             raise Bad("Codex seat %s has no saved login." % l)
+        if l in self.active_of("codex").values():
+            raise Bad("Seat %s is already in use." % l)
         self.need("codex-app-rotator.ps1")
         return self.job_of("Switch Codex to %s" % l, self.ps("codex-app-rotator.ps1", "--switch", l))
 

@@ -361,6 +361,19 @@ function Invoke-Switch([string]$label, [bool]$AllowShared = $false) {
   # Never write an older token over a newer one: if the home is newer, something else (a review)
   # refreshed it and the active copy is already dead; overwriting would destroy the live token.
   $leaving = Find-HomeByEmail (Decode-Email $Active)
+  if ($leaving -and $leaving -eq $label) {
+    # Switching to the login that is already active: copying the home over it would put an older token over a
+    # refreshed one (and revoke the refresh token the app now holds). Keep whichever copy is newer.
+    $dst = Home-Auth $leaving
+    if ((Get-RefreshHash $Active) -eq (Get-RefreshHash $dst)) {
+      Write-Host "'$leaving' is already the active login; nothing to switch." -ForegroundColor DarkGray
+      exit 0
+    } elseif ((Get-AccessExp $Active) -ge (Get-AccessExp $dst)) {
+      if ((Get-AccessExp $Active) -gt (Get-AccessExp $dst)) { Write-AuthAtomic $Active $dst }
+      Write-Host "'$leaving' is already the active login; nothing to switch." -ForegroundColor DarkGray
+      exit 0
+    }
+  }
   if ($leaving -and $leaving -ne $label) {
     $dst = Home-Auth $leaving
     if ((Get-RefreshHash $Active) -eq (Get-RefreshHash $dst)) {

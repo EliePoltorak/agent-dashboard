@@ -325,6 +325,11 @@ class TestRemoveRestore(Base):
 
     def test_codex_switch_argv(self):
         self.codex_seat("B", "b@x.example")
+        self.codex_seat("A", "a@x.example")
+        put(os.path.join(self.home, ".codex", ".active-account"), "A")
+        code, r = self.do(action="codex.switch", label="A")                                     # the seat already in use: nothing runs
+        self.assertEqual((code, r["text"]), (400, "Seat A is already in use."))
+        self.assertEqual(self.pop.calls, [])
         self.wait(self.do(action="codex.switch", label="B"))
         self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", os.path.join(self.here, "codex-app-rotator.ps1"), "--switch", "B"])
 
