@@ -527,6 +527,17 @@ $otherWs = Join-Path $sb 'another-workspace'
 run
 check 'parent named by another workspace''s record: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $PX).Count -eq 3)
 foreach ($r in (ofSession $PX)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$PX.jsonl", (Join-Path $wsA "$cxid.json")
+"--- a parent named by a real record with no cliSessionId of its own is the app's"
+$PN = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$PN.jsonl" (@('{"type":"user","message":{"role":"user","content":"a parent named by a record without a session id"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$PN.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$pnid = "local_$([guid]::NewGuid())"; $cnid = "local_$([guid]::NewGuid())"
+fabRec $pnid $PN | Set-Content -LiteralPath (Join-Path $wsA "$pnid.json") -NoNewline
+@{ sessionId = $cnid; cwd = $workspace; originCwd = $workspace; title = 'A side session with no CLI id'; isArchived = $false; spawnedFrom = @{ sessionId = $pnid } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$cnid.json") -NoNewline
+run
+check 'parent named by a record with no cliSessionId: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $PN).Count -eq 3)
+foreach ($r in (ofSession $PN)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$PN.jsonl", (Join-Path $wsA "$cnid.json")
 "--- a session a real record names as its chain root is the app's, though its own record is fabricated-shape"
 $G = [guid]::NewGuid().ToString(); $C2 = [guid]::NewGuid().ToString()
 foreach ($s in $G, $C2) {

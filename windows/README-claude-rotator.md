@@ -589,7 +589,8 @@ earlier versions of the sync fabricated for them stay until you delete them in t
 `claude-sync-history` copies pointer records of the app's sessions worth keeping and **never removes a record**
 (pruning was removed 2026-11-16). A session is copied to the seats that lack it only if some seat already has an
 **app record** of it (not one this script fabricated on an earlier run), a real record names it as its parent or chain
-root, or it is pinned, and only if it is **recent**
+root, or it is pinned (as a run with flags synced resolved it: with the app open, or the flag state file in use or
+unreadable, such a session waits for the next synced run), and only if it is **recent**
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
 machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
@@ -751,7 +752,7 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
 - **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
   CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
-  earlier runs (the app rewrites a record once a turn is run there; a pinned session, a record that differs from what the
+  earlier runs (the app rewrites a record once a turn is run there; a session pinned as a synced run resolved it, a record that differs from what the
   sync writes in a field it fixes (permission mode, effort, title source, turn count, the four lists and so on), has any
   other key (pin and archive flags aside), or lacks one -- and a session a real record names as its parent
   or chain root, count as the app's); the run reports how

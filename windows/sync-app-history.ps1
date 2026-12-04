@@ -13,7 +13,8 @@
   that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
-  ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned session, a
+  ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a session pinned as a run with flags synced
+  resolved it, a
   record that differs from what Write-Record writes in a field it fixes (permissionMode, effort, titleSource, completedTurns,
   chromePermissionMode, classifierSummaryEnabled, spawnSeed, the four lists), has any other key (pin and archive flags aside), or lacks one -- and a
   session a real record names as its parent or chain root, count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
@@ -936,7 +937,8 @@ $wtSkip = New-Object 'System.Collections.Generic.HashSet[string]'   # worktree s
 $cliOnly = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # sessions due on a seat with no app record on any seat: terminal-only, never added
 # A pinned session of -Cwd whose transcript is on this machine is copied to the seats that lack it, like a kept
 # one, whatever its age. "Pinned" is the records' isStarred flag as this run resolved it ($pinResolved, set in a
-# dry run too and for held sessions), else as read.
+# dry run too and for held sessions), else as read. Only the resolved pin is app evidence in pass 2 (the read one may be
+# a stale pin this script spread).
 $pinnedCli = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   $pc = [string]$r.j.cliSessionId; if (-not $pc) { continue }
@@ -1043,7 +1045,7 @@ foreach ($acct in $accts) {
   foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
     # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
-    # (a session pinned as of this run counts as the app's: only the app starts a pin)
+    # (a session pinned as this run resolved it counts as the app's: only the app starts a pin; with flags not synced it waits)
     if (-not ($hasRec.Contains($m.BaseName) -or ($pinnedCli.Contains($m.BaseName) -and $pinResolved.ContainsKey($m.BaseName)))) { [void]$cliOnly.Add($m.BaseName); continue }
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
@@ -1206,7 +1208,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
-  if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($flagSkip) { '; a pinned one waits for a run that syncs flags' })$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {
