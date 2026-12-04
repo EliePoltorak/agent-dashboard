@@ -557,6 +557,7 @@ class TestHeadroom(Base):
         code, r = self.do(action="codex.best")                                                  # the seat in use is already the best (a tie is not "more")
         self.assertEqual(code, 400)
         self.assertIn("already has the most room", r["text"])
+        self.assertTrue(r.get("info"))                                                          # not a failure: the page shows it as a plain message
         self.store.blob = {"providers": [{"id": "codex", "accounts": [{"label": "A"}, acc("B", 0.1)]}]}
         code, r = self.do(action="codex.best")                                                  # no reading for the seat in use: refused, not guessed
         self.assertEqual(code, 400)

@@ -53,9 +53,9 @@ LATER = {"gemini": "Gemini", "grok": "xAI (Grok)", "kimi": "Kimi"}   # seat swit
 class Bad(Exception):
     """A refused request: its text is shown to the owner as is."""
 
-    def __init__(self, text, code=400):
+    def __init__(self, text, code=400, info=False):
         Exception.__init__(self, text)
-        self.text, self.code = text, code
+        self.text, self.code, self.info = text, code, info          # info: a refusal that is not a failure (nothing needed doing); the page shows it as a plain message
 
 
 def scrub(text, keep_emails=False):
@@ -259,7 +259,7 @@ class Settings:
             if h is not None and (best is None or h > best[1]):
                 best = (s["label"], h)
         if best and not cur.get("capped") and best[1] <= cur["headroom"]:
-            raise Bad("Seat %s, the one in use, already has the most room left. Nothing was changed." % cur["label"])
+            raise Bad("Seat %s, the one in use, already has the most room left. Nothing was changed." % cur["label"], info=True)
         return best
 
     # ------------------------------------------------------------ seat listing
@@ -813,7 +813,7 @@ class Settings:
                 return (202 if res.get("outcome") == "running" else 200), res
             return 404, {"outcome": "error", "text": "Not found."}
         except Bad as e:
-            return e.code, {"outcome": "error", "text": e.text}
+            return e.code, dict({"outcome": "error", "text": e.text}, **({"info": True} if e.info else {}))
         except Exception as e:   # shortcut: one broad catch so a bug is a message on the page, not a dropped connection
             return 500, {"outcome": "error", "text": "That did not work: %s." % type(e).__name__}
 

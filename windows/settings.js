@@ -120,8 +120,8 @@
     const r = await api('/api/settings/action', body);
     S.wait = false;
     if (r.job) { S.job = { id: r.job, title: r.text.replace(/ started\.$/, ''), state: 'running', tail: [] }; render(); poll(after); return; }
-    toast(r.text || 'Done', r.outcome === 'ok' ? 'ok' : 'error');
-    S.note = { text: r.text || 'Done', ok: r.outcome === 'ok' };
+    toast(r.text || 'Done', r.outcome === 'ok' ? 'ok' : r.info ? 'info' : 'error');           // info: a refusal that is not a failure ("already the best seat"), shown as a plain message
+    S.note = { text: r.text || 'Done', ok: r.outcome === 'ok' || !!r.info };
     if (after) after(r);
     await load();
   }
