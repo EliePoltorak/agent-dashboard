@@ -366,6 +366,11 @@ class TestRemoveRestore(Base):
         self.assertEqual(self.pop.calls, [])
         self.wait(self.do(action="codex.switch", label="B"))
         self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", os.path.join(self.here, "codex-app-rotator.ps1"), "--switch", "B"])
+        self.assertNotIn("--force", [a.lower() for a in self.pop.argvs()[-1]])                  # the dashboard never asks for a forced stop
+        self.pop.reply = lambda argv: (3, b"The Codex app (PIDs 7) was still running 15 s after it was asked to close. Nothing was changed.\nClose the Codex app yourself, then retry.\n")
+        j = self.wait(self.do(action="codex.switch", label="B"))                                # the app would not close: the owner is told what to do
+        self.assertEqual(j["state"], "error")
+        self.assertIn("Close the Codex app yourself, then retry.", j["text"])
 
 
 class TestWeightEmail(Base):

@@ -8,7 +8,8 @@ CLI. So there is nothing app-specific to swap — switching the account is just 
 job. What the APP additionally needs is a clean restart, because a running app caches the token
 in memory and rewrites auth.json on refresh (which would clobber a switch made underneath it).
 
-This script therefore: quits the app -> switches the shared login via codex-cli-account.ps1 ->
+This script therefore: asks the app to close (and exits 3, changing nothing, if it is still running
+15 s later: close it yourself and retry) -> switches the shared login via codex-cli-account.ps1 ->
 relaunches the app so its app-server reads the new account. --status/--list/--usage delegate to
 the CLI rotator (same accounts).
 
@@ -19,6 +20,7 @@ USAGE  (run from a normal terminal)
   codex-app-rotator.ps1 --switch <label>     (aliases: --use/--to, or just <label>)
   codex-app-rotator.ps1 --rotate              (aliases: --toggle/--swap/--next)
   codex-app-rotator.ps1 --no-relaunch <...>   (switch but leave the app closed)
+  codex-app-rotator.ps1 --force <...>         (only if the app will not close: stop what is left by PID after 15 s)
 #>
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Args)
 $ErrorActionPreference = 'Continue'
@@ -60,15 +62,22 @@ function Quit-App {
   $p = @(App-Procs)
   if (-not $p) { return }
   Write-Host "Quitting the Codex app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
-  # Ask the window to close first and give the app-server time to finish any token refresh
-  # and write auth.json. A force-kill mid-refresh loses the new token and leaves a revoked
-  # one on disk. Force-kill only what is still running after 15s.
+  # Ask the window to close and give the app-server time to finish any token refresh and write
+  # auth.json. A force-kill mid-refresh loses the new token and leaves a revoked one on disk, so
+  # if the app is still running after 15s we stop and say so; only an explicit -Force (never
+  # passed by the dashboard) stops what is left, by PID.
   foreach ($w in @($p | Where-Object { $_.MainWindowHandle -ne 0 })) { [void]$w.CloseMainWindow() }
   $deadline = (Get-Date).AddSeconds(15)
   while ((Get-Date) -lt $deadline -and @(App-Procs).Count) { Start-Sleep -Milliseconds 500 }
   $left = @(App-Procs)
+  if ($left -and -not $Force) {
+    Write-Host "The Codex app (PIDs $($left.Id -join ', ')) was still running 15 s after it was asked to close. Nothing was changed." -ForegroundColor Red
+    Write-Host "If it lives in the system tray, quit it from the tray icon." -ForegroundColor Red
+    Write-Host "Close the Codex app yourself, then retry." -ForegroundColor Red
+    exit 3
+  }
   if ($left) {
-    Write-Host "Still running after 15s; force-closing PIDs $($left.Id -join ', ')." -ForegroundColor DarkYellow
+    Write-Host "Still running after 15s; -Force given, force-closing PIDs $($left.Id -join ', ')." -ForegroundColor DarkYellow
     $script:ForceKilled = $true
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep 2
@@ -81,7 +90,7 @@ function Launch-App {
 function RunCli([string[]]$cliArgs) { & pwsh -NoProfile -File $Cli @cliArgs }
 
 # ---- flag parse ----
-$mode=$null; $label=$null; $Refresh=$false; $NoRelaunch=$false; $AllowShared=$false
+$mode=$null; $label=$null; $Refresh=$false; $NoRelaunch=$false; $AllowShared=$false; $Force=$false
 $a = @($Args | Where-Object { $_ })
 for ($i=0; $i -lt $a.Count; $i++) {
   switch -regex ($a[$i]) {
@@ -90,6 +99,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
     '^--?(usage|u)$'                   { $mode='usage' }
     '^--?refresh$'                     { $Refresh=$true }
     '^--?no-?relaunch$'                { $NoRelaunch=$true }
+    '^--?force$'                       { $Force=$true }
     '^--?allow-vm-shared$'             { $AllowShared=$true }
     '^--?(rotate|toggle|swap|next)$'   { $mode='rotate' }
     '^--?(switch|use|to)$'             { $mode='switch'; if ($i+1 -lt $a.Count){ $label=$a[$i+1]; $i++ } }
@@ -101,7 +111,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
 if (-not $mode) { $mode='status' }
 
 switch ($mode) {
-  'help'   { Get-Content $PSCommandPath -TotalCount 26 | Select-Object -Skip 1; break }
+  'help'   { Get-Content $PSCommandPath -TotalCount 29 | Select-Object -Skip 1; break }
   'status' { RunCli @('--status'); break }
   'list'   { RunCli @('--list'); break }
   'usage'  { $x=@('--usage'); if ($Refresh){ $x+='--refresh' }; RunCli $x; break }
