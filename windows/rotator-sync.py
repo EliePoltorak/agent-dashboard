@@ -319,8 +319,8 @@ DASHBOARD_TASK = "Claude usage dashboard"           # the logon task usage-app-i
 
 
 def ps_quote(s):
-    """A PowerShell single-quoted literal: no $ or backtick expansion; an apostrophe is doubled."""
-    return "'" + s.replace("'", "''") + "'"
+    """A PowerShell single-quoted literal: no $ or backtick expansion. PowerShell also closes such a string on the typographic quotes U+2018-U+201B, so every one of them is doubled too."""
+    return "'" + "".join(c * 2 if c in "'\u2018\u2019\u201a\u201b" else c for c in s) + "'"
 
 
 INSTALL_FILE = "usage-app-install.ps1"              # the task's settings (priority, port, state folder) are saved only when it is registered: a new installer needs a re-run
@@ -394,7 +394,7 @@ def pull_locked(repo, live, ref, state, jpath):
         print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py changed in an earlier pull and the dashboard "
               "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
     if any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged):      # replaced, not added: an installer new to this folder cannot have registered a task from it
-        print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run "
+        print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run, from a PowerShell prompt, "
               "pwsh -File %s with the same -Port and the same QUOTA_STATE_DIR (the absolute folder after --state-dir in the task's arguments; none there: leave it unset) as at install; "
               "a re-run without them moves the task to the default port and state folder" % (DASHBOARD_TASK, ps_quote(os.path.join(live, INSTALL_FILE))))
     if any(rel in PROXY_FILES for rel, _ in staged):
@@ -910,7 +910,7 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
-        check("ps_quote makes a literal PowerShell string", ps_quote("C:\\a $b`c'd") == "'C:\\a $b`c''d'")
+        check("ps_quote makes a literal PowerShell string", ps_quote("C:\\a $b`c'd\u2019e") == "'C:\\a $b`c''d\u2019\u2019e'")
         check("a pull that only adds the installer does not say to re-run it", "added" in buf.getvalue() and "re-run" not in buf.getvalue())
         write(os.path.join(live2, INSTALL_FILE), b"old\n")
         buf = io.StringIO()
