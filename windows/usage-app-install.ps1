@@ -5,8 +5,8 @@
     usage-app-install.ps1 -Uninstall   remove the task and the shortcut
   A QUOTA_STATE_DIR set when this runs is resolved once (against the current folder) and passed to the task as --state-dir,
   since a scheduled task does not inherit this shell's environment.
-  PowerShell 7. The task runs at Idle CPU priority (Task Scheduler priority 10); usage-history.py also lowers itself to Idle
-  and starts every child at Idle, whatever launched it.
+  PowerShell 7. The task runs at Below Normal CPU priority (Task Scheduler priority 7); usage-history.py also sets itself to Below Normal
+  and starts every child at Below Normal, whatever launched it.
 #>
 param([switch]$Uninstall, [int]$Port = 8787)
 
@@ -62,7 +62,7 @@ foreach ($l in $oldLnks) { if (Test-Path $l) { Remove-Item $l } }
 $action = New-ScheduledTaskAction -Execute $pythonw -Argument "`"$script`" --serve --port $Port$stateArg" -WorkingDirectory $dir
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
 $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) `
-    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 10 `
+    -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Priority 7 `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings `
     -Description 'Quota dashboard: samples AI-seat usage every 5 minutes and serves it on 127.0.0.1' | Out-Null

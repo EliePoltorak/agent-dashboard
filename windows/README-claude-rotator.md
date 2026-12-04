@@ -874,7 +874,7 @@ tested headless with `claude -p --plugin-dir <mod folder> "/seats"`. Needs Claud
 ## Agent Dashboard (`usage-history.py`)
 
 The Agent Dashboard is a local app. `usage-app-install.ps1` registers the logon task `Claude usage dashboard`,
-which runs `usage-history.py --serve` on `127.0.0.1:8787` at Idle CPU priority (with `--state-dir` naming the folder when
+which runs `usage-history.py --serve` on `127.0.0.1:8787` at Below Normal CPU priority, above the Idle test and build runs agents start (with `--state-dir` naming the folder when
 `QUOTA_STATE_DIR` is set at install, since a scheduled task does not inherit the installing shell's environment), and adds the Start-menu shortcut
 `Agent Dashboard` that opens the page as an app window (install and `-Uninstall` also remove the shortcuts of the
 app's earlier names, `Quota Management` and `Quota`). Every 5 minutes it reads each
@@ -885,7 +885,7 @@ the weekly quota left (all models or Fable) as a share of the whole pool (100 % 
 when the pool runs out, with each seat refilled at its weekly reset. It reloads itself every 5 min.
 **Refresh** (app only) probes every Claude seat (`claude-cli-account.ps1 --status`) and samples again. It updates Codex too when
 `codexUsageScript` (and `codexUsageArgs`) in `rotator.local.json` name your Codex usage command (a `.ps1` runs under pwsh, a `.py`
-under `py -3`; see `rotator.local.example.json`): Refresh runs it first, at Idle and never killed; still running after 120 s, the page
+under `py -3`; see `rotator.local.example.json`): Refresh runs it first, at Below Normal and never killed; still running after 120 s, the page
 says Codex is still updating and the lock is held until it ends, then the dashboard samples again (`codex_usage_argv`,
 `run_codex_usage`, `Store.codex_usage_wait`, selftest). Unset, the Codex tab says Refresh cannot update it and how to set it up.
 `--render` re-renders without sampling; `--selftest` runs the checks. `--backfill [--days N]` rebuilds past history (Claude from
