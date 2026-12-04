@@ -451,9 +451,10 @@ $FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessio
   'spawnSeed'))   # Write-Record's keys, kept in step with its $json; isStarred (written only when pinned) and autoArchiveExempt (the app's un-archive marker) are allowed besides
 function Test-EmptyList($v) { $v -is [array] -and $v.Count -eq 0 }   # Write-Record writes [] (never null)
 function Test-Fabricated($j) {
-  # literal on the left: PowerShell converts the right operand to the left's type, so a JSON true never equals a string here
-  if (-not ('default' -ceq $j.permissionMode -and ($j.completedTurns -is [long] -or $j.completedTurns -is [int]) -and $j.completedTurns -eq 1 -and
-    -not $j.lastAssistantUuid -and 'xhigh' -ceq $j.effort -and 'auto' -ceq $j.titleSource -and 'skip_all_permission_checks' -ceq $j.chromePermissionMode -and
+  # each fixed string must BE a string (an array or a boolean would otherwise be converted and could match), then equal the literal
+  if (-not ($j.permissionMode -is [string] -and 'default' -ceq $j.permissionMode -and ($j.completedTurns -is [long] -or $j.completedTurns -is [int]) -and $j.completedTurns -eq 1 -and
+    -not $j.lastAssistantUuid -and $j.effort -is [string] -and 'xhigh' -ceq $j.effort -and $j.titleSource -is [string] -and 'auto' -ceq $j.titleSource -and
+    $j.chromePermissionMode -is [string] -and 'skip_all_permission_checks' -ceq $j.chromePermissionMode -and
     $j.classifierSummaryEnabled -is [bool] -and $j.classifierSummaryEnabled -and
     $j.spawnSeed -is [System.Management.Automation.PSCustomObject] -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
     (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and

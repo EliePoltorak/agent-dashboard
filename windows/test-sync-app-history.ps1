@@ -496,6 +496,10 @@ foreach ($nm in @(
     @{ n = 'another-case effort'; x = @{ effort = 'XHIGH' } },
     @{ n = 'a boolean effort'; x = @{ effort = $true } },
     @{ n = 'a fractional turn count'; x = @{ completedTurns = 1.0 } },
+    @{ n = 'an array effort'; x = @{ effort = @('xhigh') } },
+    @{ n = 'an array permission mode'; x = @{ permissionMode = @('default') } },
+    @{ n = 'a string classifier flag'; x = @{ classifierSummaryEnabled = 'true' } },
+    @{ n = 'a numeric classifier flag'; x = @{ classifierSummaryEnabled = 1 } },
     @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
   $N = [guid]::NewGuid().ToString()
   Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
