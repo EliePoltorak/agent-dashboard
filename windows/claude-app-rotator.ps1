@@ -507,17 +507,79 @@ function Find-AppLauncher {
   } catch {}
   return $null
 }
+function Get-ScopeEnv([string]$name) {
+  # What a Start-menu launch would see for $name: the user-scope value, else the machine-scope one, else $null.
+  # A failed read counts as none.
+  foreach ($scope in 'User', 'Machine') {
+    try { $v = [Environment]::GetEnvironmentVariable($name, $scope); if ($v) { return $v } } catch {}
+  }
+  return $null
+}
+function Get-ScopeEnvNames {
+  # The names set at user or machine scope (a failed read gives none).
+  $names = @()
+  foreach ($scope in 'User', 'Machine') { try { $names += @([Environment]::GetEnvironmentVariables($scope).Keys) } catch {} }
+  return $names
+}
+function Test-SessionEnvName([string]$name, [string]$value) {
+  # True for a variable a Claude session (or a review/orchestrator window) may put in its children's environment.
+  # Every CLAUDE_CODE_* name counts, settings included: Start-ClaudeApp gives each the value a Start-menu launch would,
+  # so a setting persisted at user or machine scope survives and a value only a session set does not.
+  return ($name -like 'CLAUDE_CODE_*' -or $name -like 'MERGE_PR_*' -or $name -like 'CODEX_COMPANION_*' -or
+          $name -in 'CLAUDECODE', 'AI_AGENT', 'CLAUDE_PID', 'CLAUDE_EFFORT', 'TRACEPARENT', 'TRACESTATE', 'CLAUDE_PLUGIN_DATA',
+                    'CLAUDE_CONFIG_DIR', 'PR_REVIEW_CHILD', 'ORCHESTRATOR_SESSION', 'SHELL', 'GIT_EDITOR', 'TMPDIR', 'TMPPREFIX' -or
+          ($name -eq 'ANTHROPIC_BASE_URL' -and (Test-RotateProxyUrl $value)))
+}
+function Test-RotateProxyUrl([string]$value) {
+  # The URL rule of stopfailure-rotate.py's via_proxy() (urlsplit): a literal loopback host (127.0.0.1, localhost or [::1], after the
+  # last '@') with an explicit port, any scheme, path, query or fragment. The port rule is wider than via_proxy()'s on purpose: any of
+  # CLAUDE_ROTATE_PROXY_PORT in this process, CLAUDE_ROTATE_PROXY_PORT at user or machine scope, and 18484 (which
+  # rotator-functions.ps1 writes whatever the variable says) counts. Read as text, not through [Uri], which fills
+  # in a scheme's default port and canonicalises hosts such as 127.1 that via_proxy() does not accept.
+  # Tabs, CR and LF are deleted first, as urlsplit does (Python 3.9.5+). Case is spelled out in the classes, not IgnoreCase,
+  # which would also fold non-ASCII letters such as the Kelvin sign into k.
+  $m = [regex]::Match((([string]$value) -replace '[\t\r\n]', '').Trim(),
+         '^(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//(?:[^/?#]*@)?(?:\[::1\]|127\.0\.0\.1|[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]):([0-9]+)(?:[/?#].*)?$')
+  if (-not $m.Success) { return $false }
+  # The port may be set in this process or persisted at user/machine scope (a relaunch checks a persisted URL too), so either counts.
+  $ports = @(18484)
+  foreach ($p in @($env:CLAUDE_ROTATE_PROXY_PORT, (Get-ScopeEnv 'CLAUDE_ROTATE_PROXY_PORT'))) {
+    $n = 0; if ($p -and [int]::TryParse($p, [ref]$n)) { $ports += $n }
+  }
+  $got = 0
+  return [int]::TryParse($m.Groups[1].Value, [ref]$got) -and ($got -in $ports)
+}
 function Start-ClaudeApp {
   $l = Find-AppLauncher
   if (-not $l) { Write-Host "Could not find the installed Claude app to reopen; open it from the Start menu." -ForegroundColor DarkYellow; return $false }
   try {
-    # The app is a user-facing program: it must not inherit this shell's class. The dashboard server runs this script at Idle (or BelowNormal), and a
+    # The app is a user-facing program: it must not inherit this shell's class. The dashboard server (--serve) runs this script at BelowNormal, and a
     # child starts at its parent's class, so the shell goes to Normal for the launch and back after: the reverse of Get-CliVersion (claude-cli-account.ps1).
+    # Nor may it inherit a Claude session's environment. A relaunch run from a terminal session, a review window or a shell
+    # that once ran the orchestrator would otherwise hand the app CLAUDE_CODE_ENTRYPOINT=cli (app-subagent-guard.py tells
+    # an app session apart by that entrypoint), MERGE_PR_SESSION, ORCHESTRATOR_SESSION, session ids, or the rotate proxy's
+    # ANTHROPIC_BASE_URL. For every name Test-SessionEnvName matches, in this process or at user or machine scope, the app
+    # gets what a Start-menu launch would (Get-ScopeEnv); CLAUDE_CODE_ENTRYPOINT is always dropped, whatever its scope.
+    # This process's own values are put back after.
     $me = Get-Process -Id $PID; $was = $me.PriorityClass
+    $stash = @{}
     try {
+      $names = @(@(Get-ChildItem Env: | ForEach-Object Name) + @(Get-ScopeEnvNames) | Sort-Object -Unique |
+                 Where-Object { (Test-SessionEnvName $_ ([Environment]::GetEnvironmentVariable($_))) -or
+                                ($_ -eq 'ANTHROPIC_BASE_URL' -and (Test-SessionEnvName $_ (Get-ScopeEnv $_))) })   # only that name's match depends on its value
+      foreach ($n in $names) {
+        $stash[$n] = [Environment]::GetEnvironmentVariable($n)      # $null: not set here, so removed again after
+        $v = if ($n -eq 'CLAUDE_CODE_ENTRYPOINT') { $null } else { Get-ScopeEnv $n }
+        if ($v) { Set-Item -LiteralPath "Env:\$n" -Value $v } else { Remove-Item -LiteralPath "Env:\$n" -ErrorAction SilentlyContinue }
+      }
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }
       if ($l.args.Count) { Start-Process -FilePath $l.file -ArgumentList $l.args } else { Start-Process -FilePath $l.file }
-    } finally { try { $me.PriorityClass = $was } catch {} }
+    } finally {
+      try { $me.PriorityClass = $was } catch {}
+      foreach ($k in $stash.Keys) {
+        try { if ($null -eq $stash[$k]) { Remove-Item -LiteralPath "Env:\$k" -ErrorAction SilentlyContinue } else { Set-Item -LiteralPath "Env:\$k" -Value $stash[$k] } } catch {}
+      }
+    }
     return $true
   } catch { Write-Host "Could not reopen the Claude app: $($_.Exception.Message)" -ForegroundColor DarkYellow; return $false }
 }
