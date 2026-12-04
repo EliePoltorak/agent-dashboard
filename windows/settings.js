@@ -309,7 +309,7 @@
       const tok = f.token.trim(); f.token = '';
       return act({ action: 'claude.cli.import', label: f.label, token: tok, replace: f.replace }, () => { f.token = ''; });
     }
-    if (a === 'app-capture') { if (!need()) return; return act({ action: 'claude.app.capture', label: f.label }); }
+    if (a === 'app-capture') { if (!need()) return; return act({ action: 'claude.app.capture', label: f.label, replace: f.replace }); }
     if (a === 'codex-add') { if (!need()) return; return act({ action: 'codex.add', label: f.label }); }
     if (a === 'codex-check') { if (!need()) return; return act({ action: 'codex.check', label: f.label }); }
     if (a === 'cred-signin') return act({ action: 'cred.signin', provider: p });

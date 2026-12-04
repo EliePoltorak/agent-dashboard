@@ -477,9 +477,20 @@ class Settings:
     def do_claude_app_capture(self, b):
         l = self.label(b)
         self.need("claude-app-rotator.ps1")
+        replace = l in self.claude_labels()[2]                  # the rotator overwrites an existing label with no backup
+        if replace and b.get("replace") is not True:
+            raise Bad("Seat %s already has a saved app login. Tick Replace to overwrite it (the old one is moved to Removed seats first)." % l)
         if self.claude_app_running():
             raise Bad("The Claude app is running. Sign in to the account in the app, then quit the app completely (also from the system tray) and try again.", 409)
-        return self.job_of("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l))
+        release = self.enter()
+        try:
+            if replace:
+                self.move_out([(self.app_seats, l)])
+            r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release)
+        except BaseException:
+            release()
+            raise
+        return dict(r, text=r["text"] + " The old login of seat %s was moved to Removed seats first." % l) if replace else r
 
     def do_claude_app_switch(self, b):
         l = self.label(b)
