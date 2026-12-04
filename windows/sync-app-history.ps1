@@ -13,7 +13,7 @@
   that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
-  ones this script fabricated on earlier runs (the app rewrites a record once the session is opened there; a pinned
+  ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned
   record, and a session the app started a side session from, count as the app's).
   It never removes a record.
 
@@ -434,7 +434,7 @@ function Write-Record([string]$subDir, $file) {
   $script:madeRecs.Add(@{ cli = $file.BaseName; path = $path; isArchived = [bool]($fw -and $fw.isArchived); isStarred = [bool]($fw -and $fw.isStarred) })
   return $true
 }
-# Write-Record's own shape, literal fields included. The app rewrites a record it opens (turn count, last reply), so one still
+# Write-Record's own shape, literal fields included. The app rewrites a record once a turn runs there (turn count, last reply), so one still
 # in this shape was fabricated by an earlier run for a session that ran only in the terminal: it does not make that session
 # the app's. A record that links a parent, or that is pinned, is never treated as fabricated: a pin starts in the app (this
 # script only spreads one, onto every record of the session, fabricated ones included).
@@ -525,7 +525,7 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 # pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
-$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated), plus (after families) the parents such records name; letter case aside, like $recIndex
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated), plus the parents such records name (added in the FAMILIES section, before the family union, which they feed); letter case aside, like $recIndex
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)

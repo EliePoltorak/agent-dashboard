@@ -450,6 +450,7 @@ foreach ($nm in @(
     @{ n = 'more turns'; x = @{ completedTurns = 3 } },
     @{ n = 'another Chrome permission mode'; x = @{ chromePermissionMode = 'ask' } },
     @{ n = 'a spawn seed'; x = @{ spawnSeed = @{ x = 1 } } },
+    @{ n = 'no spawn seed'; x = @{ spawnSeed = $null } },
     @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
   $N = [guid]::NewGuid().ToString()
   Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
@@ -476,6 +477,17 @@ run
 check 'side session''s parent: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $P).Count -eq 3)
 check 'side session: copied to the seats that lack it' ((ofSession $C).Count -eq 3)
 foreach ($s in $P, $C) { foreach ($r in (ofSession $s)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$s.jsonl" }
+"--- a seat holding the session under other letter case is not given a second record"
+$K = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$K.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session whose record spells its id in capitals"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$K.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$kid = "local_$([guid]::NewGuid())"
+@{ sessionId = $kid; cliSessionId = $K.ToUpperInvariant(); cwd = $workspace; originCwd = $workspace; title = 'Titled by the app'; isArchived = $false } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$kid.json") -NoNewline
+run
+$kA = @(ofSession $K | Where-Object { (key $_.f).Split('\')[0] -eq 'A' })
+check 'case-mismatched record: copied to the other seats, not duplicated on its own' ($rc -eq 0 -and $kA.Count -eq 1 -and (ofSession $K).Count -eq 3)
+foreach ($r in (ofSession $K)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$K.jsonl"
 "--- the app's own record is cloned in preference to a fabricated one of the same title rank (issue #53)"
 $M = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath "$proj\$M.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session fabricated on one seat and opened in the app on another"}}') + $asst)
@@ -732,7 +744,7 @@ run @{ Cwd = $spellA.ToLowerInvariant() }
 $spellOf = { param($cli) $m = @{}; foreach ($r in (ofSession $cli)) { $j = Get-Content -LiteralPath $r.f -Raw | ConvertFrom-Json; $m[(key $r.f).Split('\')[0]] = @($j.cwd, $j.originCwd, $j.title) }; $m }
 $made = & $spellOf $spellSession; $cloned = & $spellOf $spellClone
 $seatOk = { param($m, $s, $want) $m[$s] -and @($m[$s][0, 1] | Where-Object { -not [string]::Equals($_, $want, [StringComparison]::Ordinal) }).Count -eq 0 }
-check 'new records take the destination seat''s own spelling of the workspace' ($rc -eq 0 -and (& $seatOk $made 'A' $spellA) -and (& $seatOk $made 'B' $spellB) -and (& $seatOk $made 'C' $spellA))
+check 'new records take the destination seat''s own spelling of the workspace' ($rc -eq 0 -and (& $seatOk $made 'B' $spellB) -and (& $seatOk $made 'C' $spellA))   # seat A holds the planted app record
 check 'cloned records take the destination seat''s spelling and keep the app''s title and a different origin' ($cloned['B'] -and $cloned['C'] -and [string]::Equals($cloned['B'][0], $spellB, [StringComparison]::Ordinal) -and [string]::Equals($cloned['C'][0], $spellA, [StringComparison]::Ordinal) -and $cloned['B'][1] -eq $cloneOrigin -and $cloned['C'][1] -eq $cloneOrigin -and $cloned['B'][2] -eq 'Titled by the app')
 
 # A record for 'café' (one character) is a different directory from 'cafe' + combining accent: no match.
