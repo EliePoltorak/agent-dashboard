@@ -503,7 +503,7 @@ if ($cacheDirty) {
 if (-not $Quiet) {
   $ageNote = if ($MaxAgeDays -le 0) { 'no age limit' } else { "$nStale over ${MaxAgeDays}d" }
   $resNote = if ($KeepResumable) { "$nInterrupted interrupted + $nUnfinishedMpr unfinished merge-pr" } else { 'resumability off' }
-  "classified $($transcripts.Count) transcripts for ${Cwd}: $($keep.Count) to be on every seat ($resNote), $($allT.Count - $keep.Count) not ($ageNote; MinAssistant=$MinAssistant)"
+  "classified $($transcripts.Count) transcripts for ${Cwd}: $($keep.Count) eligible for every seat ($resNote; copied only where some seat has an app record of them), $($allT.Count - $keep.Count) not ($ageNote; MinAssistant=$MinAssistant)"
 }
 
 # Is the desktop app running? Checked BEFORE any record is read, so a record the app writes as it quits
@@ -948,9 +948,10 @@ foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
 $sidCli = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
 # A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
-# record of this repo names (spawnedFrom, or its chain's first session) joins $hasRec, so pass 2 copies it before the child links to it.
+# record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
+# workspaces) joins $hasRec, so pass 2 copies it before the child links to it.
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
-  if (-not $r.j.cliSessionId -or -not (Test-OfRepo $r.j) -or $(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
+  if (-not $r.j.cliSessionId -or $(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
 } }
 $uf = @{}
@@ -966,7 +967,7 @@ foreach ($fm in $fams.Values) {
   if (-not @($fm | Where-Object { $keep.Contains($_) -or ($pinnedCli.Contains($_) -and $allT.Contains($_)) }).Count) { continue }
   foreach ($x in $fm) { if ($allT.Contains($x) -and $keep.Add($x)) { $famAdded++ } }
 }
-if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those to be on every seat" }
+if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those eligible for every seat" }
 # Pass 2 clones a parent before its side sessions, so a child cloned in the same pass can point at the id the parent got on that seat.
 $cliParent = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {

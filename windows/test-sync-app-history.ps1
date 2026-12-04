@@ -503,6 +503,18 @@ run
 check 'side session''s parent: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $P).Count -eq 3)
 check 'side session: copied to the seats that lack it' ((ofSession $C).Count -eq 3)
 foreach ($s in $P, $C) { foreach ($r in (ofSession $s)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$s.jsonl" }
+"--- a parent named only by a real record of another workspace is the app's (families link across workspaces)"
+$PX = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$PX.jsonl" (@('{"type":"user","message":{"role":"user","content":"a parent whose side session runs in another workspace"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$PX.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$pxid = "local_$([guid]::NewGuid())"; $cxid = "local_$([guid]::NewGuid())"
+fabRec $pxid $PX | Set-Content -LiteralPath (Join-Path $wsA "$pxid.json") -NoNewline
+$otherWs = Join-Path $sb 'another-workspace'
+@{ sessionId = $cxid; cliSessionId = [guid]::NewGuid().ToString(); cwd = $otherWs; originCwd = $otherWs; title = 'A side session elsewhere'; isArchived = $false; spawnedFrom = @{ sessionId = $pxid } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$cxid.json") -NoNewline
+run
+check 'parent named by another workspace''s record: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $PX).Count -eq 3)
+foreach ($r in (ofSession $PX)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$PX.jsonl", (Join-Path $wsA "$cxid.json")
 "--- a session a real record names as its chain root is the app's, though its own record is fabricated-shape"
 $G = [guid]::NewGuid().ToString(); $C2 = [guid]::NewGuid().ToString()
 foreach ($s in $G, $C2) {
