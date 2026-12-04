@@ -290,7 +290,7 @@
     const b = e.target.closest('[data-a]');
     if (!b || b.disabled) return;
     const a = b.dataset.a, l = b.dataset.l, p = S.tab, f = S.form;
-    const need = () => { if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(f.label)) { S.note = { text: 'Type a seat name first: 1 to 32 letters, digits, - or _, starting with a letter or digit.', ok: false }; render(); return false; } return true; };
+    const need = () => { if (!/^[A-Za-z]{1,32}$/.test(f.label)) { S.note = { text: 'Type a seat name first: 1 to 32 letters.', ok: false }; render(); return false; } return true; };
     if (a === 'close') return drawer.close();
     if (a === 'sw-cli') return act({ action: 'claude.cli.switch', label: l });
     if (a === 'sw-app') return confirmDlg('Switch the Claude app to seat ' + l + '?', ['This closes the Claude app and opens it again on seat ' + l + '.', 'Sessions running in the app end.'], () => act({ action: 'claude.app.switch', label: l }), 'Switch');

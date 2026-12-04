@@ -2966,8 +2966,7 @@ EMAIL_RE = re.compile(r"[^\s@()<>\"',;]+@[^\s@()<>\"',;]+\.[A-Za-z]{2,}")
 
 def switch_targets(here=None, cli_root=None, app_root=None, codex_dir=None):
     """{provider: {role: [seats]}}: the seats each rotator can switch to (letters-only names): Claude CLI seats with a token.txt, Claude app seats with a
-    captured config.json, Codex homes with a saved auth.json. A role is left out when its rotator script is not next to this one (the Codex rotators are
-    not in the public repo)."""
+    captured config.json, Codex homes with a saved auth.json. A role is left out when its rotator script is not next to this one."""
     here = here or HERE
 
     def seats(d, need):

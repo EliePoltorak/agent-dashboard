@@ -29,7 +29,7 @@ import urllib.request
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LABEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,31}")      # no leading - (it would read as an option to the rotators) or _ (the rotators ignore such a folder)
+LABEL_RE = re.compile(r"[A-Za-z]{1,32}")      # letters only, like SEAT_RE / valid_seat in usage-history.py: a seat with a digit would get no Switch button, no Codex reset and no learned email
 EMAIL_OK = re.compile(r"[^\s@<>\"',;()]{1,64}@[^\s@<>\"',;()]{1,190}\.[A-Za-z]{2,}")
 EMAIL_ANY = re.compile(r"[^\s@()<>\"',;]+@[^\s@()<>\"',;]+\.[A-Za-z]{2,}")
 TOKEN_OK = re.compile(r"[A-Za-z0-9._~+/=-]{20,1000}")
@@ -417,7 +417,7 @@ class Settings:
     def label(self, b, key="label"):
         v = b.get(key)
         if not isinstance(v, str) or not LABEL_RE.fullmatch(v):
-            raise Bad("A seat name is 1 to 32 letters, digits, - or _.")
+            raise Bad("A seat name is 1 to 32 letters.")
         return v
 
     def act(self, b):

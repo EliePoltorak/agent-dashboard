@@ -47,7 +47,7 @@ $BackupDir = Join-Path $CodexHome '.auth-backups'
 
 # A rate-limit window whose limit_window_seconds is >= this is the WEEKLY window; anything
 # shorter is a 5h SESSION window. Codex suspended the session window 2026-07-15, so the API
-# now returns only the weekly window (in the primary_window slot). We classify by duration
+# now returns only the weekly window (in the primary_window slot).
 
 $stamp     = Get-Date -Format 'yyyyMMdd-HHmmss'
 
@@ -346,8 +346,9 @@ function Invoke-Switch([string]$label, [bool]$AllowShared = $false) {
   }
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; exit 1 }
   $homes = Get-Homes
-  $label = ($homes | Where-Object { $_ -ieq $label } | Select-Object -First 1)
-  if (-not $label) { Write-Host "No captured home '$($Args)'. Have: $($homes -join ', '). Use --capture <label> first." -ForegroundColor Red; exit 1 }
+  $want = $label
+  $label = ($homes | Where-Object { $_ -ieq $want } | Select-Object -First 1)
+  if (-not $label) { Write-Host "No captured home '$want'. Have: $($homes -join ', '). Use --capture <label> first." -ForegroundColor Red; exit 1 }
   $src = Home-Auth $label
   $why = Get-VmBlockReason $label
   if ($why -and -not $AllowShared) {
