@@ -436,7 +436,7 @@ function Write-Record([string]$subDir, $file) {
   $script:madeRecs.Add(@{ cli = $file.BaseName; path = $path; isArchived = [bool]($fw -and $fw.isArchived); isStarred = [bool]($fw -and $fw.isStarred) })
   return $true
 }
-# Write-Record's own shape, exactly: its literal values, all of its keys and no other, empty lists. The app rewrites a record once
+# Write-Record's own shape, exactly: its literal values, all of its keys and no other (isStarred and autoArchiveExempt aside), empty lists. The app rewrites a record once
 # a turn runs there (turn count, last reply), so one still in this shape was written by an earlier run (for a terminal
 # session, or as a fallback copy of an app session whose record could not be cloned): on its own it does not make that
 # session the app's. A record with any field Write-Record never writes (turn
@@ -447,7 +447,7 @@ function Write-Record([string]$subDir, $file) {
 $FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
   'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
   'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
-  'spawnSeed'))   # Write-Record's keys, kept in step with its $json; isStarred (written only when pinned) is allowed besides
+  'spawnSeed'))   # Write-Record's keys, kept in step with its $json; isStarred (written only when pinned) and autoArchiveExempt (the app's un-archive marker) are allowed besides
 function Test-EmptyList($v) { $v -is [array] -and $v.Count -eq 0 }   # Write-Record writes [] (never null)
 function Test-Fabricated($j) {
   if (-not ($j.permissionMode -ceq 'default' -and ($j.completedTurns -is [long] -or $j.completedTurns -is [int]) -and $j.completedTurns -eq 1 -and
