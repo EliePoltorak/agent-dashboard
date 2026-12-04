@@ -750,8 +750,9 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
 - **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
   CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
-  earlier runs (the app rewrites a record once a turn is run there; a pinned session, a record that is not exactly what the
-  sync writes -- any other value, key or permission grant, or a missing key -- and a session a real record names as its parent
+  earlier runs (the app rewrites a record once a turn is run there; a pinned session, a record that differs from what the
+  sync writes in a field it fixes (permission mode, effort, title source, turn count, the four lists and so on), has any
+  other key, or lacks one -- and a session a real record names as its parent
   or chain root, count as the app's); the run reports how
   many it left out. Records earlier runs fabricated are not removed.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.

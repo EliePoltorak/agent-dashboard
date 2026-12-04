@@ -14,7 +14,8 @@
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
   ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned session, a
-  record that is not exactly what Write-Record writes -- any other value, key or permission grant, or a missing key -- and a
+  record that differs from what Write-Record writes in a field it fixes (permissionMode, effort, titleSource, completedTurns,
+  chromePermissionMode, classifierSummaryEnabled, spawnSeed, the four lists), has any other key, or lacks one -- and a
   session a real record names as its parent or chain root, count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
 
   AUTO-ARCHIVE
@@ -540,7 +541,7 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
 $hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated), plus the parents such records name (added in the FAMILIES section, before the family union, which they feed); letter case aside, like $recIndex
-$bucketRecs = @{}  # "acct|sub" -> list of @{ file; j }
+$bucketRecs = @{}  # "acct|sub" -> list of @{ file; j; fab }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
 foreach ($acct in $accts) {
