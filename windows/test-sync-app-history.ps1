@@ -489,6 +489,13 @@ foreach ($nm in @(
     @{ n = 'app turn state'; x = @{ postTurnSummary = 'did a thing' } },
     @{ n = 'classifier summary off'; x = @{ classifierSummaryEnabled = $false } },
     @{ n = 'a missing key'; x = @{ model = '<absent>' } },
+    @{ n = 'a permission update'; x = @{ sessionPermissionUpdates = @('x') } },
+    @{ n = 'a bridge session'; x = @{ bridgeSessionIds = @('b') } },
+    @{ n = 'a remote MCP server'; x = @{ remoteMcpServersConfig = @(@{ name = 'm' }) } },
+    @{ n = 'a null list'; x = @{ bridgeSessionIds = $null } },
+    @{ n = 'another-case effort'; x = @{ effort = 'XHIGH' } },
+    @{ n = 'a boolean effort'; x = @{ effort = $true } },
+    @{ n = 'a fractional turn count'; x = @{ completedTurns = 1.0 } },
     @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
   $N = [guid]::NewGuid().ToString()
   Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
