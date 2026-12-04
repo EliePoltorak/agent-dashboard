@@ -15,7 +15,7 @@
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
   ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned session, a
   record that differs from what Write-Record writes in a field it fixes (permissionMode, effort, titleSource, completedTurns,
-  chromePermissionMode, classifierSummaryEnabled, spawnSeed, the four lists), has any other key, or lacks one -- and a
+  chromePermissionMode, classifierSummaryEnabled, spawnSeed, the four lists), has any other key (pin and archive flags aside), or lacks one -- and a
   session a real record names as its parent or chain root, count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
 
   AUTO-ARCHIVE
@@ -456,8 +456,9 @@ function Test-Fabricated($j) {
     $j.spawnSeed -is [System.Management.Automation.PSCustomObject] -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
     (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and
     (Test-EmptyList $j.remoteMcpServersConfig))) { return $false }
-  $n = 0   # exactly Write-Record's keys: all of them, no other (isStarred aside)
-  foreach ($p in $j.PSObject.Properties.Name) { if ($FabKeys.Contains($p)) { $n++ } elseif ($p -cne 'isStarred') { return $false } }
+  $n = 0   # exactly Write-Record's keys: all of them, no other (isStarred and autoArchiveExempt aside: archive/pin metadata, which
+           # the app adds on an un-archive without a turn, and isArchived is not compared either)
+  foreach ($p in $j.PSObject.Properties.Name) { if ($FabKeys.Contains($p)) { $n++ } elseif ($p -cne 'isStarred' -and $p -cne 'autoArchiveExempt') { return $false } }
   return $n -eq $FabKeys.Count
 }
 
@@ -1204,7 +1205,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
-  if ($cliOnly.Count) { "$($cliOnly.Count) terminal-only session(s) not copied to the seats that lack them: no seat has an app record of them$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {

@@ -418,7 +418,7 @@ Set-Content -LiteralPath "$proj\$T.jsonl" (@('{"type":"user","message":{"role":"
 (Get-Item -LiteralPath "$proj\$T.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
 run
 check 'terminal-only session: no record on any seat' ((ofSession $T).Count -eq 0)
-check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '^1 terminal-only session\(s\) not copied to the seats that lack them'))
+check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$T.jsonl"
 "--- a record this script fabricated on an earlier run does not make a terminal session the app's"
 $F = [guid]::NewGuid().ToString()
@@ -438,7 +438,7 @@ $fabPath = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid.
 fabRec $fid $F | Set-Content -LiteralPath $fabPath -NoNewline
 run
 check 'old fabricated record: not copied to the other seats' ((ofSession $F).Count -eq 1)
-check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '^1 terminal-only session\(s\) not copied to the seats that lack them'))
+check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$F.jsonl", $fabPath
 "--- a fabricated record carrying an unpinned flag (isStarred false, as a spread unpin writes) is still fabricated"
 $F2 = [guid]::NewGuid().ToString()
@@ -449,8 +449,19 @@ $fabPath2 = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid
 fabRec $fid2 $F2 @{ isStarred = $false } | Set-Content -LiteralPath $fabPath2 -NoNewline
 run
 check 'unpinned fabricated record: not copied to the other seats' ((ofSession $F2).Count -eq 1)
-check 'unpinned fabricated record: reported' ($rc -eq 0 -and ($out -match '^1 terminal-only session\(s\) not copied to the seats that lack them'))
+check 'unpinned fabricated record: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$F2.jsonl", $fabPath2
+"--- a fabricated record the app marked autoArchiveExempt (an un-archive in the app, no turn run) is still fabricated"
+$F3 = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$F3.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session whose fabricated record was un-archived in the app"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$F3.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fid3 = "local_$([guid]::NewGuid())"
+$fabPath3 = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid3.json"
+fabRec $fid3 $F3 @{ autoArchiveExempt = $true } | Set-Content -LiteralPath $fabPath3 -NoNewline
+run
+check 'autoArchiveExempt fabricated record: not copied to the other seats' ((ofSession $F3).Count -eq 1)
+check 'autoArchiveExempt fabricated record: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+Remove-Item -LiteralPath "$proj\$F3.jsonl", $fabPath3
 "--- a record that is not exactly Write-Record's output, or is pinned (via the resolved pin), is the app's, and is copied"
 foreach ($nm in @(
     @{ n = 'a last reply'; x = @{ lastAssistantUuid = [guid]::NewGuid().ToString() } },
@@ -736,7 +747,7 @@ check 'a trailing UNC share-root separator is preserved in new app pointers' ($r
 # What Write-Record just wrote on B and C is recognised as fabricated: with seat A's app record gone, A is not given one back
 Remove-Item -LiteralPath (Join-Path $uncBucket "$uncRec.json")
 run @{ Cwd = $uncWorkspace }
-check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '^1 terminal-only session\(s\) not copied to the seats that lack them'))
+check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
 $beforeUnc = recHash
 run @{ Cwd = $uncWorkspace.TrimEnd('\'); DryRun = $true }
 check 'a UNC root without a separator does not import from a different transcript key' ($rc -eq 0 -and ($out -match '^no transcripts') -and (recHash) -eq $beforeUnc)

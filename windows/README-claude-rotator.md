@@ -753,7 +753,7 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
   earlier runs (the app rewrites a record once a turn is run there; a pinned session, a record that differs from what the
   sync writes in a field it fixes (permission mode, effort, title source, turn count, the four lists and so on), has any
-  other key, or lacks one -- and a session a real record names as its parent
+  other key (pin and archive flags aside), or lacks one -- and a session a real record names as its parent
   or chain root, count as the app's); the run reports how
   many it left out. Records earlier runs fabricated are not removed.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
