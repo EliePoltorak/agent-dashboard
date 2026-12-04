@@ -47,7 +47,7 @@
   A session must have an app record on some seat (terminal-only sessions are never added), be
   RECENT (last activity within -MaxAgeDays, default 7; 0 = no limit)
   AND match a keep category below. A pinned session of -Cwd whose transcript is on this machine
-  is copied too, whatever its age (a pin counts as the app's).
+  is copied too, whatever its age (a pin counts as the app's, once a run with flags synced has resolved it).
 
   1. SUBSTANTIVE work (the only category kept by default): first instruction is NOT an
      automated-dispatch signature (merge-pr / address-pr, review agents, ping tests, bare
@@ -441,9 +441,9 @@ function Write-Record([string]$subDir, $file) {
 # session, or as a fallback copy of an app session whose record could not be cloned): on its own it does not make that
 # session the app's. A record with any field Write-Record never writes (turn
 # state such as postTurnSummary, a parent link) or a permission granted in the app is the app's. A pin is app evidence too, but
-# it is read through $pinnedCli (pass 2), not from this function: this script spreads pins onto fabricated records. With the app
-# synced $pinnedCli is the pin as this run resolves it; with flags not synced this run (the app open, or the flag state file in use
-# or unreadable) it is any record's pin, including one this script spread, so an unpin then takes effect on the next synced run.
+# it is read in pass 2, not from this function: this script spreads pins onto fabricated records. Only a pin this run resolved
+# ($pinResolved) counts there: with flags not synced this run (the app open, or the flag state file in use or unreadable) a
+# record's pin may be a stale one this script spread, so a session whose only evidence is a pin waits for the next synced run.
 $FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
   'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
   'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
@@ -951,7 +951,7 @@ foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -an
 # record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
 # workspaces) joins $hasRec, so pass 2 copies it before the child links to it.
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
-  if (-not $r.j.cliSessionId -or $(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
+  if ($(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
 } }
 $uf = @{}
@@ -1044,7 +1044,7 @@ foreach ($acct in $accts) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
     # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
     # (a session pinned as of this run counts as the app's: only the app starts a pin)
-    if (-not ($hasRec.Contains($m.BaseName) -or $pinnedCli.Contains($m.BaseName))) { [void]$cliOnly.Add($m.BaseName); continue }
+    if (-not ($hasRec.Contains($m.BaseName) -or ($pinnedCli.Contains($m.BaseName) -and $pinResolved.ContainsKey($m.BaseName)))) { [void]$cliOnly.Add($m.BaseName); continue }
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
     if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { [void]$wtSkip.Add($m.BaseName); continue }

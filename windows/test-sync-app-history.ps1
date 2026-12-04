@@ -462,6 +462,18 @@ run
 check 'autoArchiveExempt fabricated record: not copied to the other seats' ((ofSession $F3).Count -eq 1)
 check 'autoArchiveExempt fabricated record: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$F3.jsonl", $fabPath3
+"--- a session whose only evidence is a pin waits for a run that resolves the pin (with the app open it may be a stale spread pin)"
+$FP = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$FP.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session whose fabricated record carries a pin"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$FP.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fpid = "local_$([guid]::NewGuid())"
+fabRec $fpid $FP @{ isStarred = $true } | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fpid.json") -NoNewline
+run @{ AssumeAppRunning = $true }
+check 'pin-only session, app open: not copied yet' ((ofSession $FP).Count -eq 1)
+check 'pin-only session, app open: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+run
+check 'pin-only session, app closed: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $FP).Count -eq 3)
+foreach ($r in (ofSession $FP)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$FP.jsonl"
 "--- a record that is not exactly Write-Record's output, or is pinned (via the resolved pin), is the app's, and is copied"
 foreach ($nm in @(
     @{ n = 'a last reply'; x = @{ lastAssistantUuid = [guid]::NewGuid().ToString() } },
