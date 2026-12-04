@@ -58,8 +58,13 @@ def _first_percent(line):
 ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
 
 
+def _label(line):
+    # Window names count only in the label: "Weekly usage: 34% used across all sessions" is weekly, not 5-hour.
+    return re.split(r":|\d+(?:\.\d+)?\s*%", line, maxsplit=1)[0]
+
+
 def _has_key(line, keys):
-    low = line.lower()
+    low = _label(line).lower()
     return any(k in low for k in keys)
 
 
@@ -81,11 +86,13 @@ def _find_percent(lines, keys):
 
 def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
-    for i, line in enumerate(lines):
-        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]):
-            continue
-        if "reset" in line.lower():
+    others = [k for k in ALL_KEYS if k not in keys]
+    for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
+        if _has_key(line, keys) and not _has_key(line, others) and "reset" in line.lower():
             return _clean_reset(line)
+    for i, line in enumerate(lines):
+        if not _has_key(line, keys) or _has_key(line, others):
+            continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
         if "reset" in nxt.lower() and not _has_key(nxt, ALL_KEYS):
             return _clean_reset(nxt)
@@ -205,6 +212,14 @@ def self_test():
     r = parse_usage_text("5-hour usage: 12% used\nResets at 11:00 PM\n")
     good = r["five_hour_resets_at"] == "11:00 PM" and r["weekly_resets_at"] is None
     print(("PASS" if good else "FAIL"), "reset on the line after the label ->", r["five_hour_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly usage: 34% used across all sessions\nWeekly limit resets Monday\nAlert threshold: 90%\n")
+    good = r["weekly_used_percent"] == 34.0 and r["five_hour_used_percent"] is None
+    print(("PASS" if good else "FAIL"), "'sessions' after the label is not a 5-hour label; a later % is not weekly ->", r["weekly_used_percent"])
+    ok = ok and good
+    r = parse_usage_text("Weekly usage: 34%\nAccount resets tomorrow\nWeekly limit resets Monday\n")
+    good = r["weekly_resets_at"] == "Monday"
+    print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
     ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
