@@ -103,7 +103,35 @@ foreach ($t in $targets) {
   if ($rec.InVSCode) { $vscode+=$rec } else { $own+=$rec }
 }
 
-$appProc = Get-Process Codex -EA SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+# The packaged Codex desktop app's processes only (window + its app-server children). Same detector as
+# codex-app-rotator.ps1; never match by the bare name "Codex": CLI sessions and review processes share it.
+function Get-CodexDesktopProcs {
+  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+  $ids = New-Object 'System.Collections.Generic.HashSet[int]'
+  foreach ($p in $all) {
+    $path = [string]$p.ExecutablePath
+    $cmd = [string]$p.CommandLine
+    $desktop = ($p.Name -eq 'ChatGPT.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*\ChatGPT.exe') -or
+               ($p.Name -eq 'Codex.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*') -or
+               ($p.Name -eq 'codex.exe' -and $cmd -match 'codex-app-tools|code_mode_host') -or
+               ($p.Name -eq 'codex.exe' -and $cmd -match 'exec-server' -and $cmd -match 'codex-cloud-environments')
+    if ($desktop) { [void]$ids.Add([int]$p.ProcessId) }
+  }
+  $changed = $true
+  while ($changed) {
+    $changed = $false
+    foreach ($p in $all) {
+      if ($ids.Contains([int]$p.ParentProcessId) -and -not $ids.Contains([int]$p.ProcessId)) {
+        [void]$ids.Add([int]$p.ProcessId)
+        $changed = $true
+      }
+    }
+  }
+  if ($ids.Count -eq 0) { return @() }
+  @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)
+}
+
+$appProc = Get-CodexDesktopProcs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
 Write-Host ("Codex: {0} CLI TUI session(s) ({1} VS Code, {2} own-window); desktop app {3}." -f `
   ($vscode.Count+$own.Count), $vscode.Count, $own.Count, ($(if ($appProc) { "running (hwnd $($appProc.MainWindowHandle))" } else { 'not running' }))) -ForegroundColor Cyan
 foreach ($r in ($vscode+$own)) {
@@ -144,11 +172,20 @@ if (-not $AppOnly) {
 if (-not $CliOnly) {
   if ($RestartApp) {
     Write-Host "`nCodex app: restart + prompt" -ForegroundColor Green
-    Get-Process Codex -EA SilentlyContinue | Stop-Process -Force -EA SilentlyContinue
+    # Ask the app to close and give it time to finish any token refresh. Never force-stop it, and never touch
+    # a non-app Codex process: if it will not close, stop here rather than relaunch over a live login.
+    foreach ($w in @(Get-CodexDesktopProcs | Where-Object { $_.MainWindowHandle -ne 0 })) { [void]$w.CloseMainWindow() }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $deadline -and @(Get-CodexDesktopProcs).Count) { Start-Sleep -Milliseconds 500 }
+    $left = @(Get-CodexDesktopProcs)
+    if ($left.Count) {
+      Write-Host "The Codex app is still running after 15 s (PIDs $($left.Id -join ', ')). Not restarting it. Close the Codex app yourself, then run this again with -RestartApp." -ForegroundColor Red
+      exit 1
+    }
     Start-Sleep 2
     Start-Process "shell:AppsFolder\$CodexAumid"    # relaunch the packaged app (picks up rotated auth.json)
     Start-Sleep -Milliseconds $CodexStartupMs
-    $appProc = Get-Process Codex -EA SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    $appProc = Get-CodexDesktopProcs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
   }
   if ($appProc) {
     Write-Host "`nCodex app: focus + prompt '$Prompt'" -ForegroundColor Green
