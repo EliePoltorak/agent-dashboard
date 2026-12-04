@@ -130,9 +130,9 @@ function claude-cli-account { claude-rotator @args }   # old name kept as an ali
 # Anthropic rate-limit headers). Also printed automatically after each --rotate / --switch.
 function claude-usage      { claude-rotator --usage @args }   # add --refresh to bypass the cache
 
-# Backfill the desktop APP's session history with CLI / other-account sessions the app never
-# recorded. The app lists only sessions it has a pointer record for; this creates the missing
-# pointers (idempotent), and with the app closed archives old sessions on every seat. Run after CLI work, then refresh the app's sessions panel.
+# Copy the desktop APP's session records to every seat that lacks them (sessions run only in the
+# terminal are never added). The app lists only sessions it has a pointer record for; this copies the
+# missing pointers (idempotent), and with the app closed archives old sessions on every seat. Then refresh the app's sessions panel.
 function claude-sync-history { pwsh -NoProfile -File (Join-Path (Join-Path (Join-Path $ProfileHome '.grok') 'bin') 'sync-app-history.ps1') @args }
 
 # After rotating seats: resume every running Claude session on the new account. VS Code

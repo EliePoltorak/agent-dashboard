@@ -582,11 +582,12 @@ switch/capture waits for it (up to 90 s). Why it exists, and what it does NOT fi
 The **CLI** (`claude --resume`) sees every session, because all accounts share one
 `~/.claude/projects` transcript store. The **desktop app does not scan that store** — it
 lists only sessions it has a small *pointer record* for, in its own private index under
-`%APPDATA%\Claude\claude-code-sessions`. So CLI sessions — and sessions started under
-another account/seat — never appear in the app's history on their own.
+`%APPDATA%\Claude\claude-code-sessions`. So sessions started under another account/seat never
+appear in a seat's history on their own, and sessions run only in the terminal never appear at all.
 
-`claude-sync-history` adds pointer records for sessions worth keeping and **never removes a record**
-(pruning was removed 2026-11-16). A session is copied to the seats that lack it only if it is **recent**
+`claude-sync-history` copies pointer records of the app's sessions worth keeping and **never removes a record**
+(pruning was removed 2026-11-16). A session is copied to the seats that lack it only if some seat already has an
+**app record** of it (not one this script fabricated on an earlier run), and only if it is **recent**
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
 machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
@@ -638,9 +639,9 @@ typed prompt (`~/.claude/history.jsonl`) → summary record → first instructio
 transcript → datestamp as last resort. Old `Session <datestamp>` records are retitled in
 place. It writes to **every account bucket** — accounts that never tracked the workspace get
 seeded with the shared workspace guid (fixed 2026-07-06: they used to be silently skipped,
-which is why a fresh seat showed an empty history). App-started sessions propagate the same
-way: their transcripts land in the shared store, so the next sync copies them into every
-other seat's bucket. Idempotent — re-running is safe.
+which is why a fresh seat showed an empty history). An app session recorded on one seat is
+copied by the next sync into every other seat's bucket; a session run only in the terminal is
+left out. Idempotent — re-running is safe.
 
 **Stale records are reconciled (2026-10-05).** Each seat has its own record per session, and the
 app resumes from the record's `lastAssistantUuid`. Records used to be created once and never
