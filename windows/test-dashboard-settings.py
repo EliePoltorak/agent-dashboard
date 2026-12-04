@@ -401,6 +401,16 @@ class TestRemoveRestore(Base):
         put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": "h.%s.s" % enc({"https://api.openai.com/profile": {"email": "two@x.example"}})}}))
         self.assertEqual(self.do(action="codex.check", label="N")[0], 200)
 
+    def test_codex_add_reopens_the_window_on_a_pending_login_whose_account_cannot_be_read(self):
+        self.codex_seat("A", "one@x.example")
+        pend = os.path.join(self.homes, ".pending", "N")
+        put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": "no.claims.here"}}))
+        n = len(self.pop.calls)
+        code, r = self.do(action="codex.add", label="N")
+        self.assertEqual((code, len(self.pop.calls)), (200, n + 1))                              # the sign-in window opens on it again
+        self.assertNotIn("already finished", r["text"])
+        self.assertEqual(self.pop.calls[-1][1]["env"]["CODEX_HOME"], pend)
+
     def test_codex_switch_argv(self):
         self.codex_seat("B", "b@x.example")
         self.codex_seat("A", "a@x.example")

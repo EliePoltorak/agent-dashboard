@@ -401,7 +401,10 @@ class Settings:
             rc, out = None, ""
             try:
                 p = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=CHILD_FLAGS, env=env)
-                self.log("settings: %s -> started (pid %s)" % (title, p.pid))
+                try:
+                    self.log("settings: %s -> started (pid %s)" % (title, p.pid))
+                except Exception:
+                    pass
                 o, _ = p.communicate()
                 rc, out = p.returncode, (o or b"").decode("utf-8", "replace")
             except (OSError, subprocess.SubprocessError) as e:
@@ -557,7 +560,7 @@ class Settings:
         d = os.path.join(self.homes, ".pending", l)          # signed in here, and moved into homes/<label> only once Check has validated it: the review tools take any homes\<n>\auth.json as a live seat
         if os.path.exists(os.path.join(self.homes, l)):
             raise Bad("Codex seat %s already exists. Pick a new name (logging in over an existing seat overwrites its login)." % l)
-        if os.path.isfile(os.path.join(d, "auth.json")):          # a sign-in that finished but was never checked: never logged over
+        if os.path.isfile(os.path.join(d, "auth.json")) and self.codex_email(d):          # a readable sign-in never checked: never logged over. An unreadable one (Check login says "sign in again") gets the window reopened on it
             return {"outcome": "ok", "text": "A sign-in for %s was already finished. Press 'Check login' to add it." % l}
         os.makedirs(d, exist_ok=True)                              # a sign-in window that was closed early left an empty folder: the window just opens on it again
         self.console(["cmd.exe", "/k", "codex login"], dict(os.environ, CODEX_HOME=d))
