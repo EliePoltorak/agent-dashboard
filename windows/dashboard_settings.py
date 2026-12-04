@@ -246,10 +246,12 @@ class Settings:
 
     def pick_best(self, pid, role):
         """(label, headroom) of the usable seat with the most headroom, only when switching to it helps: the seat in use for `role` is capped, or has strictly less headroom.
-        None when no other seat has a usable reading; raises Bad when the seat in use is already the best or has no reading (a guess could move to a worse seat and restart the app)."""
+        None when no other seat has a usable reading; raises Bad when no seat is marked in use, the seat in use is already the best, or it has no reading (a guess could move to a worse seat and restart the app)."""
         seats = self.state_for(pid)["seats"]
         cur = next((s for s in seats if s["active"].get(role)), None)
-        if cur is None or (cur.get("headroom") is None and not cur.get("capped")):
+        if cur is None:
+            raise Bad("No seat is marked in use, so there is nothing to compare. Nothing was changed.")
+        if cur.get("headroom") is None and not cur.get("capped"):
             raise Bad("The seat in use has no usage reading right now, so the dashboard can't tell whether another seat is better. Nothing was changed.")
         best = None
         for s in seats:

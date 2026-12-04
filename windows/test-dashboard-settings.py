@@ -563,7 +563,10 @@ class TestHeadroom(Base):
         self.assertEqual(code, 400)
         self.assertIn("no usage reading", r["text"])
         self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("B", 0.1)]}]}          # nothing says which seat is in use
-        self.assertEqual(self.do(action="codex.best")[0], 400)
+        code, r = self.do(action="codex.best")
+        self.assertEqual(code, 400)
+        self.assertIn("No seat is marked in use", r["text"])                                    # its own message, not the "no usage reading" one
+        self.assertNotIn("no usage reading", r["text"])
         self.assertEqual(self.pop.calls, [])                                                    # nothing started: the Codex app was not restarted
         self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 1.0), acc("B", 0.9)]}]}
         self.wait(self.do(action="codex.best"))                                                 # the seat in use is used up: any usable seat is better
