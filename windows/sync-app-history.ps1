@@ -543,7 +543,7 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 # pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
-$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that is not in Write-Record's shape (Test-Fabricated false), plus the parents any real record names, of this repo or another (added in the FAMILIES section, before the family union, which they feed); letter case aside, like $recIndex
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that is not in Write-Record's shape (Test-Fabricated false), plus the parents any real record names, of this repo or another (added in the FAMILIES section; read only by the pass-2 copy gate); letter case aside, like $recIndex
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j; fab }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
@@ -951,7 +951,8 @@ $sidCli = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
 # A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
 # record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
-# workspaces) joins $hasRec, so pass 2 copies it before the child links to it.
+# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. A spawnedFrom parent is written before its child (clone
+# order follows spawnedFrom); a chain root is not ordered (#59).
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   if ($(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
@@ -1208,7 +1209,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
-  if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($flagSkip) { '; a pinned one waits for a run that syncs flags' })$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($flagSkip -and @($cliOnly | Where-Object { $pinnedCli.Contains($_) }).Count) { '; the pinned ones among them wait for a run that syncs flags' })$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {
