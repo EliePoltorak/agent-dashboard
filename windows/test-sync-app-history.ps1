@@ -470,7 +470,7 @@ $fpid = "local_$([guid]::NewGuid())"
 fabRec $fpid $FP @{ isStarred = $true } | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fpid.json") -NoNewline
 run @{ AssumeAppRunning = $true }
 check 'pin-only session, app open: not copied yet' ((ofSession $FP).Count -eq 1)
-check 'pin-only session, app open: reported' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
+check 'pin-only session, app open: reported, with the wait hint' ($rc -eq 0 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them.*the pinned ones among them wait for a run that syncs flags'))
 run
 check 'pin-only session, app closed: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $FP).Count -eq 3)
 foreach ($r in (ofSession $FP)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$FP.jsonl"
