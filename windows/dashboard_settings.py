@@ -545,9 +545,11 @@ class Settings:
         if not NEW_RE.fullmatch(l):
             raise Bad("A new seat name is 1 to 32 letters.")
         d = os.path.join(self.homes, ".pending", l)          # signed in here, and moved into homes/<label> only once Check has validated it: the review tools take any homes\<n>\auth.json as a live seat
-        if os.path.exists(os.path.join(self.homes, l)) or os.path.exists(d):
+        if os.path.exists(os.path.join(self.homes, l)):
             raise Bad("Codex seat %s already exists. Pick a new name (logging in over an existing seat overwrites its login)." % l)
-        os.makedirs(d)
+        if os.path.isfile(os.path.join(d, "auth.json")):          # a sign-in that finished but was never checked: never logged over
+            return {"outcome": "ok", "text": "A sign-in for %s was already finished. Press 'Check login' to add it." % l}
+        os.makedirs(d, exist_ok=True)                              # a sign-in window that was closed early left an empty folder: the window just opens on it again
         self.console(["cmd.exe", "/k", "codex login"], dict(os.environ, CODEX_HOME=d))
         return {"outcome": "ok", "text": "A window opened. Sign in to the new account there, then press 'Check login' here. Use an account that is not already a seat."}
 

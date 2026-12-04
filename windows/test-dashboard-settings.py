@@ -326,9 +326,17 @@ class TestRemoveRestore(Base):
         pend = os.path.join(self.homes, ".pending", "N")
         self.assertEqual((argv, kw["env"]["CODEX_HOME"]), (["cmd.exe", "/k", "codex login"], pend))     # signed in under .pending, never in a live seat folder
         self.assertFalse(os.path.exists(os.path.join(self.homes, "N")))
-        self.assertEqual(self.do(action="codex.add", label="N")[0], 400)                        # a pending sign-in is not logged over either
+        n = len(self.pop.calls)
+        self.assertEqual(self.do(action="codex.add", label="N")[0], 200)                        # an abandoned sign-in (no auth.json yet): the window opens on it again
+        argv, kw = self.pop.calls[-1]
+        self.assertEqual((len(self.pop.calls), argv, kw["env"]["CODEX_HOME"]), (n + 1, ["cmd.exe", "/k", "codex login"], pend))
         self.assertEqual(self.do(action="codex.check", label="N")[0], 409)                      # not signed in yet
         put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": jwt("two@x.example")}}))
+        n = len(self.pop.calls)
+        code, r = self.do(action="codex.add", label="N")                                        # a finished sign-in is never logged over: no window, says to press Check
+        self.assertEqual((code, len(self.pop.calls)), (200, n))
+        self.assertIn("Check login", r["text"])
+        self.assertTrue(os.path.isfile(os.path.join(pend, "auth.json")))
         self.assertNotIn("N", self.s.codex_labels())                                            # a pending login is no seat until Check moves it in
         self.assertEqual([p["label"] for p in self.s.state()["providers"][1]["seats"]], ["A"])
         self.assertEqual(self.do(action="codex.check", label="N")[0], 200)                      # a fresh account moves in
