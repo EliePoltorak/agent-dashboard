@@ -13,7 +13,8 @@
   that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
-  ones this script fabricated on earlier runs (the app rewrites a record once the session is opened there).
+  ones this script fabricated on earlier runs (the app rewrites a record once the session is opened there; a pinned
+  record, and a session the app started a side session from, count as the app's).
   It never removes a record.
 
   AUTO-ARCHIVE
@@ -435,7 +436,8 @@ function Write-Record([string]$subDir, $file) {
 }
 # Write-Record's own shape, literal fields included. The app rewrites a record it opens (turn count, last reply), so one still
 # in this shape was fabricated by an earlier run for a session that ran only in the terminal: it does not make that session
-# the app's. A record that links a parent, or that the user pinned (only the app sets a pin), is never treated as fabricated.
+# the app's. A record that links a parent, or that is pinned, is never treated as fabricated: a pin starts in the app (this
+# script only spreads one, onto every record of the session, fabricated ones included).
 function Test-Fabricated($j) {
   $j.permissionMode -eq 'default' -and [string]$j.completedTurns -eq '1' -and -not $j.lastAssistantUuid -and
     $j.effort -eq 'xhigh' -and $j.titleSource -eq 'auto' -and $j.chromePermissionMode -eq 'skip_all_permission_checks' -and
@@ -514,7 +516,7 @@ $appUp = Test-AppUp
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
 $guidVotes = @{}   # sub  -> total count across accounts (workspace guid vote)
-$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only) }
+$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only); fab = in Write-Record's shape (Test-Fabricated) }
 $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from every record of this repo that carries spawnedFrom (grafted onto a source that has no link, or whose link names a parent id no seat holds)
 # A record of this repo: made in -Cwd itself, or in one of its app worktrees (their cwd differs, originCwd stays the repo).
 # A clone source: a session whose transcript is in the repo folder clones only from cwd = -Cwd records, as before; a
@@ -523,7 +525,7 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 # pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
-$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated); letter case aside, like $recIndex
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated), plus (after families) the parents such records name; letter case aside, like $recIndex
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
@@ -986,7 +988,7 @@ foreach ($acct in $accts) {
   # Retitle datestamp-titled records; index what's present.
   # Walks EVERY sub of the account, not just the primary one (records for this cwd can sit in a secondary
   # workspace-guid folder).
-  $present = New-Object System.Collections.Generic.HashSet[string]
+  $present = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)   # letter case aside, like $hasRec: never a second record for a session a seat holds
   $recs = [System.Collections.Generic.List[object]]::new()
   foreach ($subName in @($subCounts[$acct.Name].Keys)) {
     $l = $bucketRecs["$($acct.Name)|$subName"]

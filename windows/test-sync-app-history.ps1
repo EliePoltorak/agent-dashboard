@@ -445,7 +445,12 @@ foreach ($nm in @(
     @{ n = 'a last reply'; x = @{ lastAssistantUuid = [guid]::NewGuid().ToString() } },
     @{ n = 'a pin'; x = @{ isStarred = $true } },
     @{ n = 'another effort'; x = @{ effort = 'high' } },
-    @{ n = 'an app-set title source'; x = @{ titleSource = 'user' } })) {
+    @{ n = 'an app-set title source'; x = @{ titleSource = 'user' } },
+    @{ n = 'another permission mode'; x = @{ permissionMode = 'acceptEdits' } },
+    @{ n = 'more turns'; x = @{ completedTurns = 3 } },
+    @{ n = 'another Chrome permission mode'; x = @{ chromePermissionMode = 'ask' } },
+    @{ n = 'a spawn seed'; x = @{ spawnSeed = @{ x = 1 } } },
+    @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
   $N = [guid]::NewGuid().ToString()
   Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
   (Get-Item -LiteralPath "$proj\$N.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
@@ -688,6 +693,10 @@ $uncRec = "local_$([guid]::NewGuid())"
 run @{ Cwd = $uncWorkspace }
 $newUncRecords = @(ofSession $uncSession | Where-Object { (Split-Path -Leaf $_.f) -ne "$uncRec.json" } | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })   # not the planted one
 check 'a trailing UNC share-root separator is preserved in new app pointers' ($rc -eq 0 -and $newUncRecords.Count -eq 2 -and -not ($newUncRecords | Where-Object { $_.cwd -ne $uncWorkspace -or $_.originCwd -ne $uncWorkspace }))
+# What Write-Record just wrote on B and C is recognised as fabricated: with seat A's app record gone, A is not given one back
+Remove-Item -LiteralPath (Join-Path $uncBucket "$uncRec.json")
+run @{ Cwd = $uncWorkspace }
+check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
 $beforeUnc = recHash
 run @{ Cwd = $uncWorkspace.TrimEnd('\'); DryRun = $true }
 check 'a UNC root without a separator does not import from a different transcript key' ($rc -eq 0 -and ($out -match '^no transcripts') -and (recHash) -eq $beforeUnc)

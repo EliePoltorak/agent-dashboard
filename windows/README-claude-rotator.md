@@ -749,7 +749,8 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
 - **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
   CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
-  earlier runs (the app rewrites a record once you open the session there); the run reports how many it left out.
+  earlier runs (the app rewrites a record once you open the session there; a pinned record, and a session the app started a
+  side session from, count as the app's); the run reports how many it left out.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
   (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript
