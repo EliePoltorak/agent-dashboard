@@ -564,7 +564,7 @@ re-captured into the seat that *actually* matches it (by account UUID) — never
 Settings → Log out; if you do log in manually, quit and `--capture <label>` it right away.
 
 After a successful `--switch`/`--rotate` it automatically runs `sync-app-history.ps1` (below),
-so the account you land on shows your CLI sessions. It also **re-captures the login you're
+so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
 snapshot; from then on it sticks.) Then reopen the app.
@@ -745,6 +745,8 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 ```
 
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
+- **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
+  CLI transcript (run in the terminal) is never added to the app; the run reports how many it left out.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
   (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript

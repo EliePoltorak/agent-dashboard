@@ -1,17 +1,18 @@
 #Requires -Version 7.5
 # (ConvertFrom-Json -DateKind needs 7.5; on an older pwsh every record would look unreadable)
 <#
-  sync-app-history.ps1  --  make SUBSTANTIVE or UNFINISHED CLI / cross-account Claude Code
-  sessions show up in the Claude Code DESKTOP APP's session history, and archive old ones.
+  sync-app-history.ps1  --  make SUBSTANTIVE or UNFINISHED desktop-app Claude Code sessions show up
+  in the DESKTOP APP's session history on every seat, and archive old ones.
 
   WHY THIS EXISTS
   ---------------
   The CLI writes every session transcript to  ~/.claude/projects/<encoded-cwd>/<id>.jsonl.
   The desktop APP lists only sessions it has a pointer record for, in its own private index:
       %APPDATA%\Claude\claude-code-sessions\<account-uuid>\<workspace-guid>\local_<guid>.json
-  This script creates pointer records for transcripts the app never recorded, in EVERY
-  account bucket (an account that never tracked the workspace is seeded with the shared
-  workspace guid -- it is identical across accounts). It never removes a record.
+  This script copies a session's pointer record to every account bucket that lacks it (an account
+  that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
+  accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
+  only as a CLI transcript (run in the terminal) is never added to the app. It never removes a record.
 
   AUTO-ARCHIVE
   ------------
@@ -39,7 +40,8 @@
 
   WHAT IS COPIED to the seats that lack it
   ----------------------------------------
-  A session must be RECENT (last activity within -MaxAgeDays, default 7; 0 = no limit)
+  A session must have an app record on some seat (terminal-only sessions are never added), be
+  RECENT (last activity within -MaxAgeDays, default 7; 0 = no limit)
   AND match a keep category below. A pinned session of -Cwd whose transcript is on this machine
   is copied too, whatever its age.
 
@@ -898,6 +900,7 @@ if (-not $Quiet -and $reconciled -gt 0) { "$(if ($DryRun) { 'WOULD reconcile' } 
 # ---- pass 2: per account -- seed, retitle, add (no record is ever removed) -----
 $made = 0; $cloned = 0; $retitled = 0
 $wtSkip = New-Object 'System.Collections.Generic.HashSet[string]'   # worktree sessions due on a seat, recorded somewhere, with no titled worktree record to copy
+$cliOnly = New-Object 'System.Collections.Generic.HashSet[string]'   # sessions due on a seat with no app record on any seat: terminal-only, never added
 # A pinned session of -Cwd whose transcript is on this machine is copied to the seats that lack it, like a kept
 # one, whatever its age. "Pinned" is the records' isStarred flag as this run resolved it ($pinResolved, set in a
 # dry run too and for held sessions), else as read.
@@ -999,6 +1002,8 @@ foreach ($acct in $accts) {
   # the app's own AI titles; a blank one as a last resort for repo sessions), else fabricate (never a worktree-only session).
   foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
+    # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
+    if (-not $hasRec.Contains($m.BaseName)) { [void]$cliOnly.Add($m.BaseName); continue }
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
     # (one with no record at all, e.g. a CLI session in that folder, is not the app's: skipped without a count)
@@ -1161,6 +1166,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) terminal-only session(s) left out of the app: no seat has an app record of them" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {

@@ -55,6 +55,11 @@ foreach ($seat in 'A','B','C') {
 $X = [guid]::NewGuid().ToString()
 $asst = 1..7 | ForEach-Object { '{"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"ok ' + $_ + '"}]}}' }
 Set-Content -LiteralPath "$proj\$X.jsonl" (@('{"type":"user","message":{"role":"user","content":"please help me with the flag sync test"}}') + $asst)
+# It was started in the app: seat A holds its record, which pass 2 copies to B and C (a transcript with no record on any seat
+# ran only in the terminal and is never added; checked below).
+$xid = "local_$([guid]::NewGuid())"
+@{ sessionId = $xid; cliSessionId = $X; cwd = $workspace; originCwd = $workspace; title = 'Synthetic session'; isArchived = $false } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$xid.json") -NoNewline
 "sandbox: $sb"
 $statePath = "$sb\home\.claude-app-seats\.flag-state.json"
 $workspaceFile = "$sb\home\.claude\history-sync-workspace.txt"
@@ -144,7 +149,7 @@ foreach ($invalidWorkspace in $invalidWorkspaces) {
 }
 $overrideWorkspace = $workspace.Replace('\', '/') + '/ignored/.././'
 run @{ Cwd = $overrideWorkspace; DryRun = $true }
-check 'an explicit workspace overrides an invalid setting and plans additions on all three seats' ($rc -eq 0 -and ($out -match '^WOULD: added 3,') -and (recHash) -eq $initialIndex)
+check 'an explicit workspace overrides an invalid setting and plans copies to the two seats that lack the session' ($rc -eq 0 -and ($out -match '^WOULD: added 0, cloned 2,') -and (recHash) -eq $initialIndex)
 run @{ Cwd = '\\history-sync-fixture.invalid\share\PROJEC~1'; DryRun = $true }
 check 'a valid UNC workspace with no local transcripts can be previewed' ($rc -eq 0 -and ($out -match '^no transcripts') -and (recHash) -eq $initialIndex)
 # Transcripts but no app record for that exact path: the preview says why nothing is planned.
@@ -407,6 +412,14 @@ if ($RX.Count -ge 2) {
   check 'new record is in the saved baseline with its flags' ($new.Count -eq 1 -and $st['isArchived'][(key $new[0].f)] -eq $true -and $st['isStarred'][(key $new[0].f)] -eq $true)
 } else { "SKIP clone scenario: fewer than 2 records of the synthetic session" }
 
+"--- a terminal-only session (a transcript no seat has an app record of) is never added to the app"
+$T = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$T.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session run only in the terminal"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$T.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+run
+check 'terminal-only session: no record on any seat' ((ofSession $T).Count -eq 0)
+check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
+Remove-Item -LiteralPath "$proj\$T.jsonl"
 "--- a record the script fabricates from the transcript carries the flags"
 $RX = ofSession $X
 if ($RX.Count -ge 1) {
@@ -605,6 +618,10 @@ $seedId = "local_$([guid]::NewGuid())"
   ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$seedId.json") -NoNewline
 $uncSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $uncProj "$uncSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test a share root"}}') + $asst)
+# The app knows it from seat A, under a placeholder title only, so the other seats get fabricated records (terminal-only sessions are never added)
+$uncRec = "local_$([guid]::NewGuid())"
+@{ sessionId = $uncRec; cliSessionId = $uncSession; cwd = $uncWorkspace; originCwd = $uncWorkspace; title = 'Session 2026-01-01 00:00' } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$uncRec.json") -NoNewline
 run @{ Cwd = $uncWorkspace }
 $newUncRecords = @(ofSession $uncSession | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })
 check 'a trailing UNC share-root separator is preserved in new app pointers' ($rc -eq 0 -and $newUncRecords.Count -gt 0 -and -not ($newUncRecords | Where-Object { $_.cwd -ne $uncWorkspace -or $_.originCwd -ne $uncWorkspace }))
@@ -627,6 +644,10 @@ foreach ($pair in @(@('A', $spellA), @('B', $spellB))) {
 }
 $spellSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $spellProj "$spellSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test per-seat workspace spelling"}}') + $asst)
+# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records in their own spelling
+$spellRec = "local_$([guid]::NewGuid())"
+@{ sessionId = $spellRec; cliSessionId = $spellSession; cwd = $spellA; originCwd = $spellA; title = 'Session 2026-01-01 00:00' } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'spelling-fixture') "$spellRec.json") -NoNewline
 # A titled record on seat A only: seats B and C get clones of it, which must not keep A's spelling on B.
 $spellClone = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $spellProj "$spellClone.jsonl") (@('{"type":"user","message":{"role":"user","content":"test a cloned record''s spelling"}}') + $asst)
