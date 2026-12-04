@@ -441,8 +441,8 @@ function Write-Record([string]$subDir, $file) {
 # ran only in the terminal: it does not make that session the app's. A record with any field Write-Record never writes (turn
 # state such as postTurnSummary, a parent link) or a permission granted in the app is the app's. A pin is app evidence too, but
 # it is read through $pinnedCli (pass 2), not from this function: this script spreads pins onto fabricated records. With the app
-# closed $pinnedCli is the pin as this run resolves it; with the app open (flags not synced) it is any record's pin, including
-# one this script spread, so an unpin made while the app is open takes effect on the next run with it closed.
+# synced $pinnedCli is the pin as this run resolves it; with flags not synced this run (the app open, or the flag state file in use
+# or unreadable) it is any record's pin, including one this script spread, so an unpin then takes effect on the next synced run.
 $FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
   'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
   'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
@@ -540,7 +540,7 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 # pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
-$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated), plus the parents such records name (added in the FAMILIES section, before the family union, which they feed); letter case aside, like $recIndex
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that is not in Write-Record's shape (Test-Fabricated false), plus the parents such records name (added in the FAMILIES section, before the family union, which they feed); letter case aside, like $recIndex
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j; fab }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
@@ -1203,7 +1203,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
-  if ($cliOnly.Count) { "$($cliOnly.Count) terminal-only session(s) not copied to the seats that lack them: no seat has an app record of them$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read: retry after the desktop app closes)" })" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) terminal-only session(s) not copied to the seats that lack them: no seat has an app record of them$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {
