@@ -440,7 +440,18 @@ run
 check 'old fabricated record: not copied to the other seats' ((ofSession $F).Count -eq 1)
 check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) not copied to the seats that lack them'))
 Remove-Item -LiteralPath "$proj\$F.jsonl", $fabPath
-"--- a record that differs from Write-Record's shape in one field the app sets is the app's, and is copied"
+"--- a fabricated record carrying an unpinned flag (isStarred false, as a spread unpin writes) is still fabricated"
+$F2 = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$F2.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session whose fabricated record was unpinned"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$F2.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fid2 = "local_$([guid]::NewGuid())"
+$fabPath2 = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid2.json"
+fabRec $fid2 $F2 @{ isStarred = $false } | Set-Content -LiteralPath $fabPath2 -NoNewline
+run
+check 'unpinned fabricated record: not copied to the other seats' ((ofSession $F2).Count -eq 1)
+check 'unpinned fabricated record: reported' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) not copied to the seats that lack them'))
+Remove-Item -LiteralPath "$proj\$F2.jsonl", $fabPath2
+"--- a record that is not exactly Write-Record's output, or is pinned (via the resolved pin), is the app's, and is copied"
 foreach ($nm in @(
     @{ n = 'a last reply'; x = @{ lastAssistantUuid = [guid]::NewGuid().ToString() } },
     @{ n = 'a pin'; x = @{ isStarred = $true } },
@@ -481,6 +492,19 @@ run
 check 'side session''s parent: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $P).Count -eq 3)
 check 'side session: copied to the seats that lack it' ((ofSession $C).Count -eq 3)
 foreach ($s in $P, $C) { foreach ($r in (ofSession $s)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$s.jsonl" }
+"--- a session a real record names as its chain root is the app's, though its own record is fabricated-shape"
+$G = [guid]::NewGuid().ToString(); $C2 = [guid]::NewGuid().ToString()
+foreach ($s in $G, $C2) {
+  Set-Content -LiteralPath "$proj\$s.jsonl" (@('{"type":"user","message":{"role":"user","content":"a chain root or a session in its chain"}}') + $asst)
+  (Get-Item -LiteralPath "$proj\$s.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+}
+$gid = "local_$([guid]::NewGuid())"; $c2id = "local_$([guid]::NewGuid())"
+fabRec $gid $G | Set-Content -LiteralPath (Join-Path $wsA "$gid.json") -NoNewline
+@{ sessionId = $c2id; cliSessionId = $C2; cwd = $workspace; originCwd = $workspace; title = 'Later in the chain'; isArchived = $false; startChain = @{ firstSessionId = $gid } } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $wsA "$c2id.json") -NoNewline
+run
+check 'chain root: copied to the seats that lack it' ($rc -eq 0 -and (ofSession $G).Count -eq 3)
+foreach ($s in $G, $C2) { foreach ($r in (ofSession $s)) { Remove-Item -LiteralPath $r.f }; Remove-Item -LiteralPath "$proj\$s.jsonl" }
 "--- a seat holding the session under other letter case is not given a second record"
 $K = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath "$proj\$K.jsonl" (@('{"type":"user","message":{"role":"user","content":"a session whose record spells its id in capitals"}}') + $asst)

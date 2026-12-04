@@ -14,8 +14,8 @@
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
   ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned session, a
-  record with any field or permission grant Write-Record never writes, and a session the app started a side session from,
-  count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
+  record that is not exactly what Write-Record writes -- any other value, key or permission grant, or a missing key -- and a
+  session a real record names as its parent or chain root, count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
 
   AUTO-ARCHIVE
   ------------
@@ -46,7 +46,7 @@
   A session must have an app record on some seat (terminal-only sessions are never added), be
   RECENT (last activity within -MaxAgeDays, default 7; 0 = no limit)
   AND match a keep category below. A pinned session of -Cwd whose transcript is on this machine
-  is copied too, whatever its age (it still needs an app record on some seat).
+  is copied too, whatever its age (a pin counts as the app's).
 
   1. SUBSTANTIVE work (the only category kept by default): first instruction is NOT an
      automated-dispatch signature (merge-pr / address-pr, review agents, ping tests, bare
@@ -439,22 +439,24 @@ function Write-Record([string]$subDir, $file) {
 # a turn runs there (turn count, last reply), so one still in this shape was fabricated by an earlier run for a session that
 # ran only in the terminal: it does not make that session the app's. A record with any field Write-Record never writes (turn
 # state such as postTurnSummary, a parent link) or a permission granted in the app is the app's. A pin is app evidence too, but
-# it is read as this run resolves it ($pinnedCli, pass 2), not from the record: this script spreads pins onto fabricated records.
+# it is read through $pinnedCli (pass 2), not from this function: this script spreads pins onto fabricated records. With the app
+# closed $pinnedCli is the pin as this run resolves it; with the app open (flags not synced) it is any record's pin, including
+# one this script spread, so an unpin made while the app is open takes effect on the next run with it closed.
 $FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
   'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
   'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
   'spawnSeed'))   # Write-Record's keys, kept in step with its $json; isStarred (written only when pinned) is allowed besides
-function Test-EmptyList($v) { $null -eq $v -or @($v).Count -eq 0 }
+function Test-EmptyList($v) { $v -is [array] -and $v.Count -eq 0 }   # Write-Record writes [] (never null)
 function Test-Fabricated($j) {
-  $names = @($j.PSObject.Properties.Name)
-  $j.permissionMode -eq 'default' -and [string]$j.completedTurns -eq '1' -and -not $j.lastAssistantUuid -and
-    $j.effort -eq 'xhigh' -and $j.titleSource -eq 'auto' -and $j.chromePermissionMode -eq 'skip_all_permission_checks' -and
-    $j.classifierSummaryEnabled -eq $true -and
-    $null -ne $j.spawnSeed -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
+  if (-not ($j.permissionMode -ceq 'default' -and ($j.completedTurns -is [long] -or $j.completedTurns -is [int]) -and $j.completedTurns -eq 1 -and
+    -not $j.lastAssistantUuid -and $j.effort -ceq 'xhigh' -and $j.titleSource -ceq 'auto' -and $j.chromePermissionMode -ceq 'skip_all_permission_checks' -and
+    $j.classifierSummaryEnabled -is [bool] -and $j.classifierSummaryEnabled -and
+    $j.spawnSeed -is [System.Management.Automation.PSCustomObject] -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
     (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and
-    (Test-EmptyList $j.remoteMcpServersConfig) -and
-    -not @($names | Where-Object { $_ -ne 'isStarred' -and -not $FabKeys.Contains($_) }).Count -and
-    -not @($FabKeys | Where-Object { $names -notcontains $_ }).Count
+    (Test-EmptyList $j.remoteMcpServersConfig))) { return $false }
+  $n = 0   # exactly Write-Record's keys: all of them, no other (isStarred aside)
+  foreach ($p in $j.PSObject.Properties.Name) { if ($FabKeys.Contains($p)) { $n++ } elseif ($p -cne 'isStarred') { return $false } }
+  return $n -eq $FabKeys.Count
 }
 
 # ---- classify every transcript once ------------------------------------------
@@ -550,9 +552,10 @@ foreach ($acct in $accts) {
       $rawRec = $null; $j = $null
       try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { $unreadableRecs++; continue }
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
-      $list.Add(@{ file = $f; j = $j })
+      $isFab = [bool](Test-Fabricated $j)   # once per record; reused below and by the parent loop (FAMILIES)
+      $list.Add(@{ file = $f; j = $j; fab = $isFab })
       if ($j.cliSessionId -and (Test-OfRepo $j)) {
-        if (-not (Test-Fabricated $j)) { [void]$hasRec.Add([string]$j.cliSessionId) }
+        if (-not $isFab) { [void]$hasRec.Add([string]$j.cliSessionId) }
         if ($j.spawnedFrom.sessionId) {   # a link does not depend on the record's cwd: any record of this repo may lend it
           $lkc = [string]$j.cliSessionId
           if (-not $linkOf.ContainsKey($lkc)) { $linkOf[$lkc] = New-Object System.Collections.Generic.List[object] }
@@ -570,7 +573,7 @@ foreach ($acct in $accts) {
           $good = [bool](([string]$j.title).Trim() -and -not ([string]$j.title -match $DateTitleRx))   # a blank title is not a real one
           $rank = if ($good) { 2 } elseif (-not ([string]$j.title -match $DateTitleRx)) { 1 } else { 0 }   # blank: a last resort, above a date title
           $sf = [bool]$j.spawnedFrom.sessionId   # prefer a record that carries its family link (a fabricated one never does)
-          $fab = [bool](Test-Fabricated $j)      # at equal rank, prefer the app's own record over one an earlier run fabricated (issue #53)
+          $fab = $isFab                          # at equal rank, prefer the app's own record over one an earlier run fabricated (issue #53)
           $cur = $recIndex[$cli]
           if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and (($sf -and -not $cur.sf) -or ($cur.fab -and -not $fab)))) { $recIndex[$cli] = @{ raw = $rawRec; good = $good; rank = $rank; sf = $sf; fab = $fab } }
         }
@@ -944,7 +947,7 @@ foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -an
 # A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
 # record of this repo names (spawnedFrom, or its chain's first session) joins $hasRec, so pass 2 copies it before the child links to it.
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
-  if (-not $r.j.cliSessionId -or -not (Test-OfRepo $r.j) -or (Test-Fabricated $r.j)) { continue }
+  if (-not $r.j.cliSessionId -or -not (Test-OfRepo $r.j) -or $(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
 } }
 $uf = @{}
