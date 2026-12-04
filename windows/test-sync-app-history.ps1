@@ -420,6 +420,18 @@ run
 check 'terminal-only session: no record on any seat' ((ofSession $T).Count -eq 0)
 check 'terminal-only session: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
 Remove-Item -LiteralPath "$proj\$T.jsonl"
+"--- a record this script fabricated on an earlier run does not make a terminal session the app's"
+$F = [guid]::NewGuid().ToString()
+Set-Content -LiteralPath "$proj\$F.jsonl" (@('{"type":"user","message":{"role":"user","content":"an old terminal session the sync once fabricated"}}') + $asst)
+(Get-Item -LiteralPath "$proj\$F.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+$fid = "local_$([guid]::NewGuid())"
+$fabPath = Join-Path (Join-Path (Join-Path $ccs 'A') 'fixture-workspace') "$fid.json"
+@{ sessionId = $fid; cliSessionId = $F; cwd = $workspace; originCwd = $workspace; title = 'An old terminal session'; isArchived = $false; permissionMode = 'default'; completedTurns = 1; spawnSeed = @{} } |
+  ConvertTo-Json -Compress | Set-Content -LiteralPath $fabPath -NoNewline
+run
+check 'old fabricated record: not copied to the other seats' ((ofSession $F).Count -eq 1)
+check 'old fabricated record: reported as left out' ($rc -eq 0 -and ($out -match '1 terminal-only session\(s\) left out of the app'))
+Remove-Item -LiteralPath "$proj\$F.jsonl", $fabPath
 "--- a record the script fabricates from the transcript carries the flags"
 $RX = ofSession $X
 if ($RX.Count -ge 1) {

@@ -442,7 +442,7 @@ errors, so this usually shows up as a pause, not a failure.
 | `claude-rotator <args>` | The rotator CLI (table above) |
 | `claude-cli-account <args>` | Same as `claude-rotator` |
 | `claude-usage [--refresh]` | Usage table for all accounts |
-| `claude-sync-history [-Cwd <path>]` | Backfill the **desktop app** session history with CLI / other-account sessions it never recorded, and archives old sessions on every seat (see "Desktop app session history" below) |
+| `claude-sync-history [-Cwd <path>]` | Copy the **desktop app**'s session records to every seat that lacks them (sessions run only in the terminal are never added), and archives old sessions on every seat (see "Desktop app session history" below) |
 | `claude-account <args>` | Switch the **desktop-app** login (separate tool: `claude-app-rotator.ps1`) |
 | `claude-kill` | Kill background CLI `claude` processes (leaves the desktop app alone) |
 
@@ -717,9 +717,10 @@ pwsh -NoProfile -Command {
 }
 ```
 
-Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If a CLI
-session that meets the copy rules above is missing from the app, the preview should plan an addition
-or a clone. Zero is expected when every eligible session is already present or none qualify. If the
+Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If an app
+session that meets the copy rules above is missing from a seat, the preview should plan a clone (or an
+addition when no seat holds a usable record). A session run only in the terminal is never added: the run
+counts it as left out. Zero is expected when every eligible session is already present or none qualify. If the
 preview says `no transcripts`, check the path and that the workspace has CLI transcripts for this user.
 If it says `no app record on any seat has workspace`, the app has not recorded this path (letter case
 aside: new records take the spelling the app already uses on that seat, or the shared one where the
@@ -746,7 +747,8 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
 - **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
-  CLI transcript (run in the terminal) is never added to the app; the run reports how many it left out.
+  CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
+  earlier runs (the app rewrites a record once you open the session there); the run reports how many it left out.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
   (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript
@@ -835,9 +837,9 @@ Consequently all five match **both** app paths, so they keep working with either
   title; `claude-desktop` sessions all pass). Exceptions that can never reach the CLI: remote/
   cloud sessions and cowork agent-mode sessions (no local transcript), and plain chat (non-Code)
   conversations. The desktop app's history GUI is the opposite: it only lists sessions it has a
-  pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so CLI
-  sessions appear there only after `claude-sync-history` runs (automatic on every
-  `claude-account` switch, or run it manually).
+  pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so a session
+  run only in the terminal never appears there: `claude-sync-history` (automatic on every
+  `claude-account` switch, or run it manually) only copies the app's own records to the seats that lack them.
 - **Desktop-app login is separate.** `claude-account` (`claude-app-rotator.ps1`) swaps the
   Electron app's own login under `%APPDATA%\Claude`; this CLI rotator does not touch it.
 

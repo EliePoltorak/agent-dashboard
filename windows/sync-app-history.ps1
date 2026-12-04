@@ -12,7 +12,9 @@
   This script copies a session's pointer record to every account bucket that lacks it (an account
   that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
-  only as a CLI transcript (run in the terminal) is never added to the app. It never removes a record.
+  only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
+  ones this script fabricated on earlier runs (the app rewrites a record once the session is opened there).
+  It never removes a record.
 
   AUTO-ARCHIVE
   ------------
@@ -430,6 +432,12 @@ function Write-Record([string]$subDir, $file) {
   $script:madeRecs.Add(@{ cli = $file.BaseName; path = $path; isArchived = [bool]($fw -and $fw.isArchived); isStarred = [bool]($fw -and $fw.isStarred) })
   return $true
 }
+# Write-Record's own shape. The app rewrites a record it opens (turn count, last reply), so one still in this shape was
+# fabricated by an earlier run for a session that ran only in the terminal: it does not make that session the app's.
+function Test-Fabricated($j) {
+  $j.permissionMode -eq 'default' -and [string]$j.completedTurns -eq '1' -and -not $j.lastAssistantUuid -and
+    $null -ne $j.spawnSeed -and @($j.spawnSeed.PSObject.Properties).Count -eq 0
+}
 
 # ---- classify every transcript once ------------------------------------------
 $nowUtc = [DateTime]::UtcNow   # age checks compare UTC, so a DST change can't skew them
@@ -511,7 +519,7 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 # pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
-$hasRec = New-Object 'System.Collections.Generic.HashSet[string]'   # cliSessionIds with any record of this repo on some seat
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]'   # cliSessionIds with a record of this repo on some seat that the app made (Test-Fabricated)
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
@@ -526,7 +534,7 @@ foreach ($acct in $accts) {
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $list.Add(@{ file = $f; j = $j })
       if ($j.cliSessionId -and (Test-OfRepo $j)) {
-        [void]$hasRec.Add([string]$j.cliSessionId)
+        if (-not (Test-Fabricated $j)) { [void]$hasRec.Add([string]$j.cliSessionId) }
         if ($j.spawnedFrom.sessionId) {   # a link does not depend on the record's cwd: any record of this repo may lend it
           $lkc = [string]$j.cliSessionId
           if (-not $linkOf.ContainsKey($lkc)) { $linkOf[$lkc] = New-Object System.Collections.Generic.List[object] }
@@ -1006,8 +1014,7 @@ foreach ($acct in $accts) {
     if (-not $hasRec.Contains($m.BaseName)) { [void]$cliOnly.Add($m.BaseName); continue }
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
-    # (one with no record at all, e.g. a CLI session in that folder, is not the app's: skipped without a count)
-    if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { if ($hasRec.Contains($m.BaseName)) { [void]$wtSkip.Add($m.BaseName) }; continue }
+    if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { [void]$wtSkip.Add($m.BaseName); continue }
     # A repo session's blank-titled record is still cloned, as before, rather than fabricated (it keeps its link and resume point)
     if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
