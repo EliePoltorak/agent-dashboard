@@ -73,7 +73,7 @@ CARRY_MAX = 3600            # a failed read keeps a seat's last good reading in 
 PY = ["py", "-3"]
 IDLE_PRIORITY_CLASS = 0x40
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # --serve only: above the Idle test and build runs agents start, still below the desktop
-CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority
+CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority (Below Normal under --serve: raise_priority)
 BOUND_GRACE = 1.0           # run_bounded: how long output still held by a grandchild's copy of the pipe is waited for once the child itself is done
 
 
@@ -148,10 +148,21 @@ def _kernel32():
 
 
 def lower_priority():
-    """This process at Idle CPU priority on Windows, whoever started it (the logon task, a one-shot run): it never competes with the desktop."""
+    """This process at Idle CPU priority on Windows, whoever started it: a one-shot run never competes with the desktop. --serve then raises itself (raise_priority)."""
     if os.name == "nt":
         k = _kernel32()
         k.SetPriorityClass(k.GetCurrentProcess(), IDLE_PRIORITY_CLASS)
+
+
+def raise_priority():
+    """--serve only: this process and every child it starts at Below Normal. At Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes)."""
+    global CHILD_FLAGS
+    if os.name == "nt":
+        k = _kernel32()
+        k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
+
+
 BUCKET5 = 300               # imported history keeps one point per 5 minutes
 GROK_EVERY, SAMPLE_EVERY = 900, 300
 
@@ -2253,7 +2264,7 @@ def codex_usage_argv(cfg=None):
 
 
 def run_codex_usage(argv, popen=subprocess.Popen):
-    """Start the Codex usage command with no window at Idle and wait up to SWITCH_TIMEOUT s -> (error text or None, the process if still running).
+    """Start the Codex usage command with no window at CHILD_FLAGS priority (Below Normal under --serve) and wait up to SWITCH_TIMEOUT s -> (error text or None, the process if still running).
     A non-zero exit is an error too: the command did not update the caches, so Refresh must not report Codex as updated.
     It is never killed: one still running is handed back, and the caller waits for it."""
     try:
@@ -3098,11 +3109,7 @@ def make_handler(store, port):
 
 
 def serve(port):
-    global CHILD_FLAGS
-    if os.name == "nt":   # at Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes); one-shot runs stay Idle
-        k = _kernel32()
-        k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
-        CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
+    raise_priority()
     from http.server import ThreadingHTTPServer
     store = Store()
     H = make_handler(store, port)
@@ -3318,7 +3325,7 @@ def selftest():
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
     # A: history lines and the provider cache lose the retired cursor key, on disk
-    global HIST, PCACHE, _SIG
+    global HIST, PCACHE, _SIG, CHILD_FLAGS
     with tempfile.TemporaryDirectory() as td:
         HIST, PCACHE, keep = os.path.join(td, "h.jsonl"), os.path.join(td, "p.json"), (HIST, PCACHE)
         try:
@@ -3870,7 +3877,7 @@ def selftest():
     assert "drift" not in build([], 5, {}, False, {"drift": None}) and "drift" not in build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": []}})
     assert build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": ["a.ps1", "b.py"]}})["drift"] == {"n": 2, "names": ["a.ps1", "b.py"], "checked": 1}
     assert build([], 5, {}, False, {"drift": {"ref": "r", "differing": ["a"]}})["drift"]["checked"] is None
-    # B: Idle CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself in main()
+    # B: CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself to Idle in main(), and --serve raises it and CHILD_FLAGS to Below Normal
     with open(__file__, encoding="utf-8") as fh:
         flags = re.findall("creation" + r"flags=([^,)\n]+)", fh.read())
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
@@ -3886,6 +3893,12 @@ def selftest():
                                 "k.GetPriorityClass.argtypes = (c.c_void_p,); print(k.GetPriorityClass(k.GetCurrentProcess()))"],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=CHILD_FLAGS)
             assert int(r.stdout) == IDLE_PRIORITY_CLASS, r
+            flags_was = CHILD_FLAGS
+            try:
+                raise_priority()
+                assert k.GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS and CHILD_FLAGS == 0x08004000, hex(CHILD_FLAGS)
+            finally:
+                CHILD_FLAGS = flags_was
         finally:
             k.SetPriorityClass(me, was)
     with tempfile.TemporaryDirectory() as td:
