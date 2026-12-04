@@ -1003,7 +1003,7 @@ refused (409) until it exits, when its outcome is logged and the data rebuilt:
 
 A button is left off the seat that already holds that role (its CLI/App badge) and off seats the rotator cannot use (Claude CLI: no `token.txt`; Claude
 app: no captured `config.json`; Codex: no saved `auth.json`). The Codex buttons appear only when `codex-app-rotator.ps1` sits next to
-`usage-history.py` (it comes with this repo, with `codex-cli-account.ps1`). The result shows as a toast: the exit code and the rotator's last unindented line, with tokens and email
+`usage-history.py` (it comes with this repo, with `codex-cli-account.ps1` and `CodexDesktopProcs.ps1`, the one detector of the Codex app's processes, which the three Codex scripts dot-source). A Codex switch only asks the app to close: if it is still running 15 s later the script exits 3 with "Close the Codex app yourself, then retry." and changes nothing (`codex-app-rotator.ps1 --force`, never passed by the dashboard, stops what is left by PID). The result shows as a toast: the exit code and the rotator's last unindented line, with tokens and email
 addresses removed; the action is also written to the app log, and the data is reloaded so the badges move. Code: `switch_targets`, `switch_check`,
 `switch_argv`, `run_switch`, `switch_outcome`, `Store.switch` in `usage-history.py` (selftest block L); the buttons are `quotaSwitchBtns` /
 `quotaBestBtn` in `usage-sim.js`.

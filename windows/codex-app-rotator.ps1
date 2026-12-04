@@ -28,35 +28,8 @@ $ErrorActionPreference = 'Continue'
 $here  = Split-Path -Parent $PSCommandPath
 $Cli   = Join-Path $here 'codex-cli-account.ps1'
 $Aumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
+. (Join-Path $here 'CodexDesktopProcs.ps1')   # Get-CodexDesktopProcs: quit the whole tree or a surviving child keeps the cached token and rewrites auth.json
 
-function Get-CodexDesktopProcs {
-  # Same detector as codex-cli-account.ps1. The window is ChatGPT.exe in the
-  # OpenAI.Codex package; the login is held by its local-bin app-server child.
-  # Quit the whole tree or a surviving child keeps the cached token and rewrites auth.json.
-  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-  $ids = New-Object 'System.Collections.Generic.HashSet[int]'
-  foreach ($p in $all) {
-    $path = [string]$p.ExecutablePath
-    $cmd = [string]$p.CommandLine
-    $desktop = ($p.Name -eq 'ChatGPT.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*\ChatGPT.exe') -or
-               ($p.Name -eq 'Codex.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*') -or
-               ($p.Name -eq 'codex.exe' -and $cmd -match 'codex-app-tools|code_mode_host') -or
-               ($p.Name -eq 'codex.exe' -and $cmd -match 'exec-server' -and $cmd -match 'codex-cloud-environments')
-    if ($desktop) { [void]$ids.Add([int]$p.ProcessId) }
-  }
-  $changed = $true
-  while ($changed) {
-    $changed = $false
-    foreach ($p in $all) {
-      if ($ids.Contains([int]$p.ParentProcessId) -and -not $ids.Contains([int]$p.ProcessId)) {
-        [void]$ids.Add([int]$p.ProcessId)
-        $changed = $true
-      }
-    }
-  }
-  if ($ids.Count -eq 0) { return @() }
-  @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)
-}
 function App-Procs { @(Get-CodexDesktopProcs) }
 function Quit-App {
   $p = @(App-Procs)

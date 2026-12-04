@@ -139,35 +139,8 @@ function Get-ActiveLabel {
   if (Test-Path $ActivePtr) { return (Get-Content $ActivePtr -Raw).Trim() }
   return $null
 }
-function Get-CodexDesktopProcs {
-  # The desktop app's window is ChatGPT.exe inside the OpenAI.Codex package.
-  # Its backend is a local-bin codex.exe app-server (codex-app-tools / code_mode_host),
-  # not a WindowsApps\Codex.exe. A headless `codex app-server` usage read matches none
-  # of these, so a review does not block a switch.
-  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-  $ids = New-Object 'System.Collections.Generic.HashSet[int]'
-  foreach ($p in $all) {
-    $path = [string]$p.ExecutablePath
-    $cmd = [string]$p.CommandLine
-    $desktop = ($p.Name -eq 'ChatGPT.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*\ChatGPT.exe') -or
-               ($p.Name -eq 'Codex.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*') -or
-               ($p.Name -eq 'codex.exe' -and $cmd -match 'codex-app-tools|code_mode_host') -or
-               ($p.Name -eq 'codex.exe' -and $cmd -match 'exec-server' -and $cmd -match 'codex-cloud-environments')
-    if ($desktop) { [void]$ids.Add([int]$p.ProcessId) }
-  }
-  $changed = $true
-  while ($changed) {
-    $changed = $false
-    foreach ($p in $all) {
-      if ($ids.Contains([int]$p.ParentProcessId) -and -not $ids.Contains([int]$p.ProcessId)) {
-        [void]$ids.Add([int]$p.ProcessId)
-        $changed = $true
-      }
-    }
-  }
-  if ($ids.Count -eq 0) { return @() }
-  @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)
-}
+# Get-CodexDesktopProcs: the one detector shared with codex-app-rotator.ps1 and codex-resume-sessions.ps1.
+. (Join-Path (Split-Path -Parent $PSCommandPath) 'CodexDesktopProcs.ps1')
 function App-Running { @(Get-CodexDesktopProcs).Count -gt 0 }
 
 # ---------- usage ----------

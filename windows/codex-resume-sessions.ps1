@@ -37,6 +37,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $PSCommandPath
 . (Join-Path $here 'SessionInput.ps1')
+. (Join-Path $here 'CodexDesktopProcs.ps1')   # Get-CodexDesktopProcs: the packaged Codex app's processes only (window + its app-server children)
 
 # reuse the PEB cwd reader from the Claude script's type if already loaded; else define it
 if (-not ('ProcCwd' -as [type])) {
@@ -101,34 +102,6 @@ foreach ($t in $targets) {
   if ($selfAncestorPids -contains [int]$t.ProcessId) { continue }
   $rec = [pscustomobject]@{ Pid=[int]$t.ProcessId; Cmd=$t.CommandLine; Cwd=[ProcCwd]::Get([int]$t.ProcessId); InVSCode=(Is-InVSCode ([int]$t.ProcessId)) }
   if ($rec.InVSCode) { $vscode+=$rec } else { $own+=$rec }
-}
-
-# The packaged Codex desktop app's processes only (window + its app-server children). Same detector as
-# codex-app-rotator.ps1; never match by the bare name "Codex": CLI sessions and review processes share it.
-function Get-CodexDesktopProcs {
-  $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
-  $ids = New-Object 'System.Collections.Generic.HashSet[int]'
-  foreach ($p in $all) {
-    $path = [string]$p.ExecutablePath
-    $cmd = [string]$p.CommandLine
-    $desktop = ($p.Name -eq 'ChatGPT.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*\ChatGPT.exe') -or
-               ($p.Name -eq 'Codex.exe' -and $path -like '*\WindowsApps\OpenAI.Codex*') -or
-               ($p.Name -eq 'codex.exe' -and $cmd -match 'codex-app-tools|code_mode_host') -or
-               ($p.Name -eq 'codex.exe' -and $cmd -match 'exec-server' -and $cmd -match 'codex-cloud-environments')
-    if ($desktop) { [void]$ids.Add([int]$p.ProcessId) }
-  }
-  $changed = $true
-  while ($changed) {
-    $changed = $false
-    foreach ($p in $all) {
-      if ($ids.Contains([int]$p.ParentProcessId) -and -not $ids.Contains([int]$p.ProcessId)) {
-        [void]$ids.Add([int]$p.ProcessId)
-        $changed = $true
-      }
-    }
-  }
-  if ($ids.Count -eq 0) { return @() }
-  @(Get-Process -Id @($ids) -ErrorAction SilentlyContinue)
 }
 
 $appProc = Get-CodexDesktopProcs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
