@@ -570,11 +570,12 @@ def kimi_token(now, home=None):
 
 
 def kimi_base(home=None):
-    """Kimi Code's API base: KIMI_CODE_BASE_URL when it is https (the saved bearer token goes there), else by the region file (global -> api.kimi.ai, anything else -> api.kimi.com).
+    """Kimi Code's API base: KIMI_CODE_BASE_URL when set, else by the region file (global -> api.kimi.ai, anything else -> api.kimi.com).
+    None when the override is not https: the saved bearer token then goes nowhere (not in clear, and not to the official host either, since it may be the custom service's).
     shortcut: a login made against a custom host (a scoped token) is treated like the default one."""
     env = os.environ.get("KIMI_CODE_BASE_URL")
-    if env and env.lower().startswith("https://"):
-        return env.rstrip("/")
+    if env:
+        return env.rstrip("/") if env.lower().startswith("https://") else None
     try:
         with open(os.path.join(home or kimi_home(), "region"), encoding="utf-8") as fh:
             return KIMI_BASES.get(fh.read().strip(), KIMI_BASES["mainland-cn"])
@@ -613,7 +614,10 @@ def fetch_kimi(now, home=None, post=http_json):
         return {"ok": False, "note": KIMI_SIGNED_OUT}, None
     if state == "expired":
         return {"ok": False, "note": KIMI_EXPIRED}, None
-    code, j = post(urllib.request.Request(kimi_base(home) + "/usages", headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}), 10)
+    base = kimi_base(home)
+    if base is None:
+        return {"ok": False, "note": "Kimi usage not read: KIMI_CODE_BASE_URL is not an https address"}, None
+    code, j = post(urllib.request.Request(base + "/usages", headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}), 10)
     if code in (401, 403):
         return {"ok": False, "note": KIMI_EXPIRED}, None
     seat = kimi_seat(j, now) if code == 200 else None
@@ -4254,8 +4258,10 @@ def selftest():
         os.environ["KIMI_CODE_BASE_URL"] = "https://k.example/coding/v1/"
         try:
             assert kimi_base(kh_) == "https://k.example/coding/v1"
-            os.environ["KIMI_CODE_BASE_URL"] = "http://k.example/coding/v1"                               # plain http: the token would travel in clear, so the override is ignored
-            assert kimi_base(kh_) == KIMI_BASES["global"]
+            os.environ["KIMI_CODE_BASE_URL"] = "http://k.example/coding/v1"                               # plain http: the token goes nowhere, not in clear and not to the official host
+            assert kimi_base(kh_) is None
+            nreq_ = []
+            assert fetch_kimi(1000, kh_, lambda r, t=10: (nreq_.append(r), (200, KJ_))[1])[0]["note"].startswith("Kimi usage not read") and nreq_ == []
             os.environ["KIMI_CODE_BASE_URL"] = "HTTPS://K.example/v1"
             assert kimi_base(kh_) == "HTTPS://K.example/v1"
         finally:

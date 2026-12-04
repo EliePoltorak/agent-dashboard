@@ -175,8 +175,8 @@ class TestClaudeActions(Base):
     def test_app_capture_never_overwrites_an_existing_seat_unless_told_to(self):
         self.claude_seat("A", "a@x.example", app=True)
         app = os.path.join(self.here, "claude-app-rotator.ps1")
-        for rep in ({}, {"replace": "yes"}, {"replace": False}):
-            code, r = self.do(action="claude.app.capture", label="A", **rep)
+        for lab, rep in (("A", {}), ("A", {"replace": "yes"}), ("A", {"replace": False}), ("a", {})):         # `a` is seat `A` on Windows
+            code, r = self.do(action="claude.app.capture", label=lab, **rep)
             self.assertEqual(code, 400)
             self.assertIn("Tick Replace", r["text"])
         self.assertEqual(self.pop.calls, [], "nothing is launched without Replace")
@@ -316,6 +316,10 @@ class TestRemoveRestore(Base):
         self.assertFalse(os.path.exists(os.path.join(self.homes, ".pending", "M")))
         self.assertEqual(len(self.provider("codex")["removed"]), 1)
         self.assertTrue(glob.glob(os.path.join(self.homes, ".removed", "M-*", "auth.json")))    # the pending copy was moved aside, not deleted
+        code, r = self.do(action="restore", provider="codex", id=self.provider("codex")["removed"][0]["id"])
+        self.assertEqual(code, 409)                                                              # Restore runs the same account check: a rejected duplicate stays out of the pool
+        self.assertIn("seat A", r["text"])
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "M")))
         self.assertEqual(self.do(action="remove", provider="codex", label="A")[0], 400)         # in use
         code, r = self.do(action="remove", provider="codex", label="N")
         self.assertEqual(code, 200)

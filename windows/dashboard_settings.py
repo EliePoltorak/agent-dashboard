@@ -163,6 +163,9 @@ class Settings:
         ok = lambda s: {l for l in s if LABEL_RE.fullmatch(l)}
         return sorted(ok(cli | app)), ok(cli), ok(app)
 
+    def codex_email(self, d):
+        return jwt_email(((read_json(os.path.join(d, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "")
+
     def codex_labels(self):
         return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if os.path.isfile(os.path.join(d, "auth.json")) and LABEL_RE.fullmatch(os.path.basename(d)))
 
@@ -477,7 +480,8 @@ class Settings:
     def do_claude_app_capture(self, b):
         l = self.label(b)
         self.need("claude-app-rotator.ps1")
-        replace = l in self.claude_labels()[2]                  # the rotator overwrites an existing label with no backup
+        old = next((x for x in self.claude_labels()[2] if x.lower() == l.lower()), None)     # Windows folder names ignore case: `a` is seat `A`
+        replace = old is not None                               # the rotator overwrites an existing label with no backup
         if replace and b.get("replace") is not True:
             raise Bad("Seat %s already has a saved app login. Tick Replace to overwrite it (the old one is moved to Removed seats first)." % l)
         if self.claude_app_running():
@@ -485,7 +489,7 @@ class Settings:
         release = self.enter()
         try:
             if replace:
-                self.move_out([(self.app_seats, l)])
+                self.move_out([(self.app_seats, old)])
             r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release)
         except BaseException:
             release()
@@ -521,8 +525,8 @@ class Settings:
         auth = os.path.join(pend, "auth.json")
         if not os.path.isfile(auth):
             raise Bad("No login was saved for %s yet. Finish the sign-in in the window first." % l, 409)
-        em = jwt_email(((read_json(auth) or {}).get("tokens") or {}).get("id_token") or "")
-        other = next((o for o in self.codex_labels() if em and jwt_email(((read_json(os.path.join(self.homes, o, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "").lower() == em.lower()), None)
+        em = self.codex_email(pend)
+        other = next((o for o in self.codex_labels() if em and self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
         if other:
             self.move_out([(self.homes, l)], ".pending")
             raise Bad("That account is already seat %s. The new copy was moved to Removed seats (a second login can sign the first out); use seat %s." % (other, other))
@@ -666,6 +670,11 @@ class Settings:
             raise Bad("That removed seat is gone.", 404)
         if any(os.path.exists(os.path.join(s, l)) for s in have):
             raise Bad("There is already a seat %s. Remove or rename it first, then restore." % l, 409)
+        if pid == "codex":                                      # the same account check as Check login: a rejected duplicate must not re-enter the review pool this way
+            em = self.codex_email(os.path.join(self.homes, ".removed", rid))
+            other = next((o for o in self.codex_labels() if em and self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
+            if other:
+                raise Bad("That login is the same account as seat %s, so it was not restored (a second login can sign the first out)." % other, 409)
 
         def go():
             done = []
