@@ -480,8 +480,8 @@ class Settings:
     def do_claude_app_capture(self, b):
         l = self.label(b)
         self.need("claude-app-rotator.ps1")
-        old = next((x for x in self.claude_labels()[2] if x.lower() == l.lower()), None)     # Windows folder names ignore case: `a` is seat `A`
-        replace = old is not None                               # the rotator overwrites an existing label with no backup
+        l = next((x for x in self.claude_labels()[0] if x.lower() == l.lower()), l)     # Windows folder names ignore case: `a` IS seat `A`, so use its stored spelling, or the seat splits in two
+        replace = l in self.claude_labels()[2]                  # the rotator overwrites an existing label with no backup
         if replace and b.get("replace") is not True:
             raise Bad("Seat %s already has a saved app login. Tick Replace to overwrite it (the old one is moved to Removed seats first)." % l)
         if self.claude_app_running():
@@ -489,7 +489,7 @@ class Settings:
         release = self.enter()
         try:
             if replace:
-                self.move_out([(self.app_seats, old)])
+                self.move_out([(self.app_seats, l)])
             r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release)
         except BaseException:
             release()

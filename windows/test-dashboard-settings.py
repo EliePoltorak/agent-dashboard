@@ -188,6 +188,16 @@ class TestClaudeActions(Base):
         self.assertFalse(os.path.exists(os.path.join(self.apps, "A")))                          # the (fake) rotator ran and captured nothing; the old login is aside
         self.assertEqual(len(glob.glob(os.path.join(self.apps, ".removed", "A-*", "owner-uuid.txt"))), 1)
 
+    def test_app_capture_uses_the_stored_spelling_of_a_seat_name(self):
+        self.claude_seat("A", "a@x.example", app=True)
+        self.claude_seat("B", "b@x.example", app=False)                                         # a CLI-only seat
+        app = os.path.join(self.here, "claude-app-rotator.ps1")
+        self.wait(self.do(action="claude.app.capture", label="a", replace=True))                # replacing A, typed as a
+        self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", app, "--capture", "A"])
+        self.assertEqual(len(glob.glob(os.path.join(self.apps, ".removed", "A-*"))), 1)
+        self.wait(self.do(action="claude.app.capture", label="b"))                              # the app login for CLI seat B, typed as b
+        self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", app, "--capture", "B"])
+
     def test_import_token_never_leaks_and_temp_file_goes(self):
         seen = {}
 
