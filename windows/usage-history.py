@@ -3889,7 +3889,11 @@ def selftest():
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
     assert "def serve(port):\n    raise_priority()\n" in own_src      # --serve raises itself first; raise_priority is asserted below
-    assert len(re.findall(r"^\s+raise_priority\(\)", own_src, re.M)) == 2       # only serve() and this selftest call it: one-shot runs stay Idle
+    import ast
+    callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+               for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
+    n_calls = sum(1 for n in ast.walk(ast.parse(own_src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority")
+    assert sorted(callers) == ["selftest", "serve"] and n_calls == 2, (callers, n_calls)     # only serve() and this selftest call it: one-shot runs stay Idle
     if os.name == "nt":
         k = _kernel32()
         me, was = k.GetCurrentProcess(), k.GetPriorityClass(k.GetCurrentProcess())

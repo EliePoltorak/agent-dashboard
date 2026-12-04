@@ -388,7 +388,7 @@ def pull_locked(repo, live, ref, state, jpath):
               "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
     if any(rel == INSTALL_FILE for rel, _ in staged):
         print("rotator-sync: the dashboard installer changed; the task \"%s\" keeps the settings it was registered with until you re-run "
-              "pwsh -File usage-app-install.ps1 in the rotator folder (pass the same -Port if you gave one)" % DASHBOARD_TASK)
+              "pwsh -File usage-app-install.ps1 in the rotator folder, with the same -Port and QUOTA_STATE_DIR as at install (a re-run without them moves the task to the default port and state folder)" % DASHBOARD_TASK)
     if any(rel in PROXY_FILES for rel, _ in staged):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
         print("rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"%s\") and it is "
