@@ -583,7 +583,8 @@ The **CLI** (`claude --resume`) sees every session, because all accounts share o
 `~/.claude/projects` transcript store. The **desktop app does not scan that store** — it
 lists only sessions it has a small *pointer record* for, in its own private index under
 `%APPDATA%\Claude\claude-code-sessions`. So sessions started under another account/seat never
-appear in a seat's history on their own, and sessions run only in the terminal never appear at all.
+appear in a seat's history on their own, and sessions run only in the terminal are never added (records
+earlier versions of the sync fabricated for them stay until you delete them in the app).
 
 `claude-sync-history` copies pointer records of the app's sessions worth keeping and **never removes a record**
 (pruning was removed 2026-11-16). A session is copied to the seats that lack it only if some seat already has an
@@ -749,8 +750,9 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
 - **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
   CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
-  earlier runs (the app rewrites a record once a turn is run there; a pinned record, and a session the app started a
-  side session from, count as the app's); the run reports how many it left out.
+  earlier runs (the app rewrites a record once a turn is run there; a pinned session, a record with any field or permission
+  grant the sync never writes, and a session the app started a side session from, count as the app's); the run reports how
+  many it left out. Records earlier runs fabricated are not removed.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
   (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript

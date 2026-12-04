@@ -13,9 +13,9 @@
   that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
   accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
   only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
-  ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned
-  record, and a session the app started a side session from, count as the app's).
-  It never removes a record.
+  ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a pinned session, a
+  record with any field or permission grant Write-Record never writes, and a session the app started a side session from,
+  count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
 
   AUTO-ARCHIVE
   ------------
@@ -427,6 +427,7 @@ function Write-Record([string]$subDir, $file) {
   $fw = $flagWant[$file.BaseName]
   $arch = if ($fw -and $fw.isArchived) { 'true' } else { 'false' }
   $starPart = if ($fw -and $fw.isStarred) { ',"isStarred":true' } else { '' }
+  # Test-Fabricated recognises exactly this shape ($FabKeys): keep the two in step
   $json = '{"sessionId":"' + $sid + '","cliSessionId":"' + $file.BaseName + '","cwd":"' + $cwdJson + '","originCwd":"' + $cwdJson + '","lastFocusedAt":' + $act + ',"createdAt":' + $created + ',"lastActivityAt":' + $act + ',"model":"' + $model + '","effort":"xhigh","isArchived":' + $arch + $starPart + ',"title":' + $tj + ',"titleSource":"auto","permissionMode":"default","remoteMcpServersConfig":[],"chromePermissionMode":"skip_all_permission_checks","completedTurns":1,"bridgeSessionIds":[],"alwaysAllowedReasons":[],"sessionPermissionUpdates":[],"classifierSummaryEnabled":true,"spawnSeed":{}}'
   try { $null = $json | ConvertFrom-Json } catch { return $false }
   $path = Join-Path $subDir "$sid.json"
@@ -434,24 +435,26 @@ function Write-Record([string]$subDir, $file) {
   $script:madeRecs.Add(@{ cli = $file.BaseName; path = $path; isArchived = [bool]($fw -and $fw.isArchived); isStarred = [bool]($fw -and $fw.isStarred) })
   return $true
 }
-# Write-Record's own shape, literal fields included. The app rewrites a record once a turn runs there (turn count, last reply), so one still
-# in this shape was fabricated by an earlier run for a session that ran only in the terminal: it does not make that session
-# the app's. A record that links a parent, or that is pinned, is never treated as fabricated: a pin starts in the app (this
-# script only spreads one, onto every record of the session, fabricated ones included). A record with any field Write-Record never
-# writes (turn state such as postTurnSummary, a parent link), or a permission granted in the app, is the app's too.
+# Write-Record's own shape, exactly: its literal values, all of its keys and no other, empty lists. The app rewrites a record once
+# a turn runs there (turn count, last reply), so one still in this shape was fabricated by an earlier run for a session that
+# ran only in the terminal: it does not make that session the app's. A record with any field Write-Record never writes (turn
+# state such as postTurnSummary, a parent link) or a permission granted in the app is the app's. A pin is app evidence too, but
+# it is read as this run resolves it ($pinnedCli, pass 2), not from the record: this script spreads pins onto fabricated records.
 $FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
-  'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'isStarred', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
+  'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
   'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
-  'spawnSeed'))   # Write-Record's keys (isStarred only when pinned)
+  'spawnSeed'))   # Write-Record's keys, kept in step with its $json; isStarred (written only when pinned) is allowed besides
 function Test-EmptyList($v) { $null -eq $v -or @($v).Count -eq 0 }
 function Test-Fabricated($j) {
+  $names = @($j.PSObject.Properties.Name)
   $j.permissionMode -eq 'default' -and [string]$j.completedTurns -eq '1' -and -not $j.lastAssistantUuid -and
     $j.effort -eq 'xhigh' -and $j.titleSource -eq 'auto' -and $j.chromePermissionMode -eq 'skip_all_permission_checks' -and
+    $j.classifierSummaryEnabled -eq $true -and
     $null -ne $j.spawnSeed -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
-    $j.isStarred -ne $true -and
     (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and
     (Test-EmptyList $j.remoteMcpServersConfig) -and
-    -not @($j.PSObject.Properties.Name | Where-Object { -not $FabKeys.Contains($_) }).Count
+    -not @($names | Where-Object { $_ -ne 'isStarred' -and -not $FabKeys.Contains($_) }).Count -and
+    -not @($FabKeys | Where-Object { $names -notcontains $_ }).Count
 }
 
 # ---- classify every transcript once ------------------------------------------
@@ -1033,7 +1036,8 @@ foreach ($acct in $accts) {
   foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
     # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
-    if (-not $hasRec.Contains($m.BaseName)) { [void]$cliOnly.Add($m.BaseName); continue }
+    # (a session pinned as of this run counts as the app's: only the app starts a pin)
+    if (-not ($hasRec.Contains($m.BaseName) -or $pinnedCli.Contains($m.BaseName))) { [void]$cliOnly.Add($m.BaseName); continue }
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
     if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { [void]$wtSkip.Add($m.BaseName); continue }

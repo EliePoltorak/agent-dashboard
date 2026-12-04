@@ -430,7 +430,7 @@ function fabRec($id, $cli, [hashtable]$extra = @{}) {
     model = 'claude-opus-4-8'; effort = 'xhigh'; isArchived = $false; title = 'An old terminal session'; titleSource = 'auto'; permissionMode = 'default'
     remoteMcpServersConfig = @(); chromePermissionMode = 'skip_all_permission_checks'; completedTurns = 1; bridgeSessionIds = @(); alwaysAllowedReasons = @()
     sessionPermissionUpdates = @(); classifierSummaryEnabled = $true; spawnSeed = @{} }
-  foreach ($k in $extra.Keys) { $r[$k] = $extra[$k] }
+  foreach ($k in $extra.Keys) { if ($extra[$k] -is [string] -and $extra[$k] -eq '<absent>') { $r.Remove($k) } else { $r[$k] = $extra[$k] } }
   $r | ConvertTo-Json -Compress -Depth 5
 }
 $fid = "local_$([guid]::NewGuid())"
@@ -453,6 +453,8 @@ foreach ($nm in @(
     @{ n = 'no spawn seed'; x = @{ spawnSeed = $null } },
     @{ n = 'a permission granted in the app'; x = @{ alwaysAllowedReasons = @('Bash(git status)') } },
     @{ n = 'app turn state'; x = @{ postTurnSummary = 'did a thing' } },
+    @{ n = 'classifier summary off'; x = @{ classifierSummaryEnabled = $false } },
+    @{ n = 'a missing key'; x = @{ model = '<absent>' } },
     @{ n = 'a parent link'; x = @{ spawnedFrom = @{ sessionId = "local_$([guid]::NewGuid())" } } })) {
   $N = [guid]::NewGuid().ToString()
   Set-Content -LiteralPath "$proj\$N.jsonl" (@('{"type":"user","message":{"role":"user","content":"a near-miss of a fabricated record"}}') + $asst)
