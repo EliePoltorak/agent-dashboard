@@ -151,26 +151,34 @@ def _kernel32():
     return k
 
 
+STARTED_AT = None           # (class, thread level) this process had before lower_priority first ran: what the launcher (the task) gave it
+
+
 def lower_priority():
-    """This process at Idle CPU priority on Windows, whoever started it: a one-shot run never competes with the desktop. --serve then raises itself (raise_priority)."""
+    """This process at Idle CPU priority on Windows, whoever started it: a one-shot run never competes with the desktop. --serve then raises itself (raise_priority).
+    The first call records the class and thread level it found, so --serve can log what the task started it at."""
+    global STARTED_AT
     if os.name == "nt":
         k = _kernel32()
+        if STARTED_AT is None:
+            STARTED_AT = (k.GetPriorityClass(k.GetCurrentProcess()), k.GetThreadPriority(k.GetCurrentThread()))
         k.SetPriorityClass(k.GetCurrentProcess(), IDLE_PRIORITY_CLASS)
 
 
 def raise_priority():
     """--serve only: this process and every child it starts at Below Normal. At Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes).
     The calling thread (it runs the accept loop) goes to normal thread priority too: a task registered before priority 6 (at 10) starts it at a lower thread level, which the class change alone does not undo.
-    Returns a line for the app log saying where the server ended up ("" off Windows), so a refused raise or a task still at Idle leaves a trace."""
+    Returns a line for the app log saying where the server ended up and what it was started at ("" off Windows): a refused raise, or a task still
+    registered at 10 (started at class 0x40), leaves a trace."""
     global CHILD_FLAGS
     if os.name != "nt":
         return ""
     k = _kernel32()
-    was = k.GetPriorityClass(k.GetCurrentProcess())
+    was = STARTED_AT or (k.GetPriorityClass(k.GetCurrentProcess()), k.GetThreadPriority(k.GetCurrentThread()))
     ok = bool(k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)) & bool(k.SetThreadPriority(k.GetCurrentThread(), THREAD_PRIORITY_NORMAL))
     CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
-    return "serve priority: class %#x (started at %#x), thread %d%s" % (k.GetPriorityClass(k.GetCurrentProcess()), was, k.GetThreadPriority(k.GetCurrentThread()),
-                                                                        "" if ok else "; a raise was REFUSED, so the server may still compete with Idle runs")
+    return "serve priority: class %#x, thread %d (started at class %#x, thread %d)%s" % (k.GetPriorityClass(k.GetCurrentProcess()), k.GetThreadPriority(k.GetCurrentThread()),
+                                                                                         was[0], was[1], "" if ok else "; a raise was REFUSED, so the server may still compete with Idle runs")
 
 
 BUCKET5 = 300               # imported history keeps one point per 5 minutes
@@ -3337,7 +3345,7 @@ def selftest():
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
     # A: history lines and the provider cache lose the retired cursor key, on disk
-    global HIST, PCACHE, _SIG, CHILD_FLAGS
+    global HIST, PCACHE, _SIG, CHILD_FLAGS, STARTED_AT
     with tempfile.TemporaryDirectory() as td:
         HIST, PCACHE, keep = os.path.join(td, "h.jsonl"), os.path.join(td, "p.json"), (HIST, PCACHE)
         try:
@@ -3916,7 +3924,12 @@ def selftest():
             th_was = k.GetThreadPriority(th)
             try:
                 assert k.SetThreadPriority(th, -2)                    # THREAD_PRIORITY_LOWEST: raise_priority must lift the thread too
-                raise_priority()
+                started, STARTED_AT = STARTED_AT, (0x40, -2)
+                try:
+                    note = raise_priority()
+                finally:
+                    STARTED_AT = started
+                assert note == "serve priority: class 0x4000, thread 0 (started at class 0x40, thread -2)", note    # what a task still at 10 logs
                 assert k.GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS and CHILD_FLAGS == 0x08004000, hex(CHILD_FLAGS)
                 assert k.GetThreadPriority(th) == THREAD_PRIORITY_NORMAL
             finally:
@@ -5812,7 +5825,7 @@ def selftest():
     ins_ = open(os.path.join(HERE, "usage-app-install.ps1"), encoding="utf-8-sig").read()
     act_ = [ln for ln in ins_.splitlines() if "New-ScheduledTaskAction" in ln]
     set_ = ins_.split("New-ScheduledTaskSettingsSet", 1)[1].split("Register-ScheduledTask", 1)[0]
-    assert re.search(r"-Priority 6\b", set_), set_      # 6: Normal class, normal disk and memory priority; --serve then lowers its CPU class to Below Normal
+    assert re.search(r"-Priority 6\b", set_), set_      # 6: Normal class (7 is Below Normal and reportedly lowers disk and memory priority too); --serve then lowers its CPU class to Below Normal
     assert len(act_) == 1 and "$stateArg" in act_[0] and "--state-dir" in ins_.split("New-ScheduledTaskAction")[0], act_
     # the installer's quoting survives the Windows command-line parse a task's arguments go through: spaces, a trailing backslash, a drive root
     qfn_ = [ln for ln in ins_.splitlines() if ln.startswith("function Quote-Arg")]
