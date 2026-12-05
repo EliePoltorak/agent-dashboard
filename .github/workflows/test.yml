@@ -27,15 +27,13 @@ jobs:
         with:
           python-version: '3.x'
       # Every test under windows/ is found by filename, so a new test file is run without editing this list:
-      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node), plus the scripts' own --self-test/--selftest modes. They are self-contained: fakes,
+      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node), plus every script's own --self-test/--selftest mode. They are self-contained: fakes,
       # temp dirs, no secrets, no live accounts, no outside network. A block that needs the owner's ~/.claude
       # skips itself when that file is absent, as it is on a runner.
       - name: Run every test under windows/
         run: |
           $fail = @()
-          # shortcut: test-cli-access-fallback.ps1 spawns a real `claude` (setup-token, auth login) that a runner lacks; run it locally, mock the binary to bring it in.
-          $skip = @('test-cli-access-fallback.ps1')
-          $tests = Get-ChildItem windows -File | Where-Object { $skip -notcontains $_.Name } | Where-Object { $_.Name -match '^test-.*\.(ps1|py)$|-test\.py$|\.test\.js$' } | Sort-Object Name
+          $tests = Get-ChildItem windows -File | Where-Object { $_.Name -match '^test-.*\.(ps1|py)$|-test\.py$|\.test\.js$' } | Sort-Object Name
           if (-not $tests) { throw 'no tests found under windows/' }
           foreach ($t in $tests) {
             Write-Host "::group::$($t.Name)"
@@ -47,10 +45,14 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $fail += $t.Name }
             Write-Host '::endgroup::'
           }
-          python -I windows/claude-rotate-proxy.py --self-test
-          if ($LASTEXITCODE -ne 0) { $fail += 'claude-rotate-proxy.py --self-test' }
-          python -I windows/usage-history.py --selftest
-          if ($LASTEXITCODE -ne 0) { $fail += 'usage-history.py --selftest' }
-          python -I windows/rotator-sync.py --selftest
-          if ($LASTEXITCODE -ne 0) { $fail += 'rotator-sync.py --selftest' }
+          # scripts that carry their own offline checks: any windows/*.py that handles --selftest or --self-test
+          foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
+            $m = Select-String -LiteralPath $f.FullName -Pattern '"(--self-?test)"' | Select-Object -First 1
+            if (-not $m) { continue }
+            $flag = $m.Matches[0].Groups[1].Value
+            Write-Host "::group::$($f.Name) $flag"
+            python -I $f.FullName $flag
+            if ($LASTEXITCODE -ne 0) { $fail += "$($f.Name) $flag" }
+            Write-Host '::endgroup::'
+          }
           if ($fail) { throw "failed: $($fail -join ', ')" }
