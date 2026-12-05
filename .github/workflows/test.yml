@@ -17,7 +17,7 @@ permissions:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     defaults:
       run:
         shell: pwsh
@@ -45,14 +45,17 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $fail += $t.Name }
             Write-Host '::endgroup::'
           }
+          $selftests = 0
           # scripts that carry their own offline checks: any windows/*.py that handles --selftest or --self-test
           foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
             $m = Select-String -LiteralPath $f.FullName -Pattern '"(--self-?test)"' | Select-Object -First 1
             if (-not $m) { continue }
             $flag = $m.Matches[0].Groups[1].Value
+            $selftests++
             Write-Host "::group::$($f.Name) $flag"
             python -I $f.FullName $flag
             if ($LASTEXITCODE -ne 0) { $fail += "$($f.Name) $flag" }
             Write-Host '::endgroup::'
           }
+          if (-not $selftests) { throw 'no --selftest scripts found under windows/' }
           if ($fail) { throw "failed: $($fail -join ', ')" }

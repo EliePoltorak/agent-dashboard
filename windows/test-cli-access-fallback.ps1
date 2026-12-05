@@ -1303,10 +1303,11 @@ Set-Content -LiteralPath (Join-Path $ga '.active') -Value 'B' -NoNewline
 $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb | Out-Null
 # a real python.exe plus a pyvenv.cfg beside it (not the py launcher, which does not find Python once renamed, as on a CI runner)
 $pyl = try { (& python -c 'import sys; print(sys.executable)' 2>$null | Select-Object -First 1) } catch { $null }
+if (-not $pyl) { $pyl = try { (& py -c 'import sys; print(sys.executable)' 2>$null | Select-Object -First 1) } catch { $null } }
 if ($pyl -and (Test-Path -LiteralPath $pyl)) {
   Copy-Item $pyl (Join-Path $gb 'claude.exe')
   Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyl)"
-} else { $pyl = $null }
+} else { $pyl = $null; if ($env:CI) { throw 'CI: no python to build the stand-in claude.exe; the token assertions below would silently skip' } }
 foreach ($n in 'setup-token', 'auth', 'run') { Set-Content -LiteralPath (Join-Path $gd $n) -Value 'import os; print("TOKEN=" + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "-"))' }
 Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
 # (the wrapper's paths come from USERPROFILE at dot-source time; the py shim then needs the real one back to find Python)
