@@ -6,9 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A newer PR run supersedes an older one; runs on main are never cancelled, so each merge keeps its own result.
+# A newer PR run supersedes an older one; every other run gets its own group, so none is cancelled or dropped from a queue.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -27,7 +27,7 @@ jobs:
         with:
           python-version: '3.x'
       # Every test under windows/ is found by filename, so a new test file is run without editing this list:
-      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node). They are self-contained: fakes,
+      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node), plus the scripts' own --self-test/--selftest modes. They are self-contained: fakes,
       # temp dirs, no secrets, no live accounts, no outside network. A block that needs the owner's ~/.claude
       # skips itself when that file is absent, as it is on a runner.
       - name: Run every test under windows/
@@ -47,4 +47,8 @@ jobs:
           }
           python -I windows/claude-rotate-proxy.py --self-test
           if ($LASTEXITCODE -ne 0) { $fail += 'claude-rotate-proxy.py --self-test' }
+          python -I windows/usage-history.py --selftest
+          if ($LASTEXITCODE -ne 0) { $fail += 'usage-history.py --selftest' }
+          python -I windows/rotator-sync.py --selftest
+          if ($LASTEXITCODE -ne 0) { $fail += 'rotator-sync.py --selftest' }
           if ($fail) { throw "failed: $($fail -join ', ')" }
