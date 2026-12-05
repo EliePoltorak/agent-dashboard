@@ -431,7 +431,7 @@ def fetch_grok(now):
     return seat, email
 
 
-MUSE_SCRIPT, MUSE_OUT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), os.path.join(STATE, ".muse_usage.json"), 300
+MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
 
 
 def muse_seat(j, now):
@@ -460,18 +460,15 @@ def muse_seat(j, now):
 
 
 def fetch_muse(now):
-    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) with --out, and reads its JSON.
+    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) and reads its JSON from stdout.
     python.exe, not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden."""
     if not shutil.which("muse"):
         return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
     try:
-        if os.path.exists(MUSE_OUT):
-            os.remove(MUSE_OUT)     # a failed run must not leave the last good reading to be stamped as fresh
-        run_bounded(PY + [MUSE_SCRIPT, "--out", MUSE_OUT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
-        with open(MUSE_OUT, encoding="utf-8") as fh:
-            j = json.load(fh)
+        r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
+        j = json.loads(r.stdout.decode("utf-8", "replace"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
     return muse_seat(j, now), None
@@ -3367,7 +3364,7 @@ def selftest():
     assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
     assert muse_seat({"ok": True, "parse_notes": ["x"]}, 1)["ok"] is False and muse_seat(None, 1)["ok"] is False
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
-    globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query) or write .muse_usage.json
+    globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
     assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb

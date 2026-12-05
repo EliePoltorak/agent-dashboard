@@ -51,9 +51,16 @@ WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
 BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
+SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
+
+
 def _first_percent(line):
-    m = re.search(r"(\d+(?:\.\d+)?)\s*%", line)
-    return float(m.group(1)) if m else None
+    """The first percentage, as USED: its own direction word ("88% remaining") binds to it, not to a later number on the line."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%(?:\s*(used|left|remaining))?", line, re.I)
+    if not m:
+        return None
+    pct = float(m.group(1))
+    return 100 - pct if (m.group(2) or "").lower() in ("left", "remaining") else pct
 
 
 ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
@@ -81,14 +88,14 @@ def _find_percent(lines, keys):
     A line naming both windows is ambiguous and is skipped: unknown stays unknown.
     """
     for i, line in enumerate(lines):
-        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(r"\boff\b|discount|threshold|budget", line, re.I):
+        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
             continue
         src = line
         if not re.search(r"\d", line) and i + 1 < len(lines) and not _has_key(lines[i + 1], ALL_KEYS) and re.search(r"used|left|remaining", lines[i + 1], re.I):
             src = lines[i + 1]  # a label-only header: its figure is on the next line
         pct = _first_percent(src)
         if pct is not None and 0 <= pct <= 100:
-            return 100 - pct if re.search(r"left|remaining", src, re.I) else pct
+            return pct
     return None
 
 
@@ -105,10 +112,10 @@ def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
-        if _has_key(line, keys) and not _has_key(line, others) and "reset" in line.lower():
+        if _has_key(line, keys) and not _has_key(line, others) and "reset" in line.lower() and not re.search(SKIP_LINE, line, re.I):
             return _clean_reset(line)
     for i, line in enumerate(lines):
-        if not _has_key(line, keys) or _has_key(line, others):
+        if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
         if "reset" in nxt.lower() and not _has_key(nxt, ALL_KEYS):
@@ -248,6 +255,8 @@ def self_test():
         ("Usage this week: 3 sessions\nCache hit rate: 91%\n", (None, None, None, None)),
         ("5-hour plan discount: 50% off\n", (None, None, None, None)),
         ("5-hour usage: 250% used\n", (None, None, None, None)),
+        ("Weekly: 20% used, 80% remaining\n", (None, 20.0, None, None)),
+        ("Weekly budget: 5% used, resets in 2h\nWeekly: 20% used\n", (None, 20.0, None, None)),
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
