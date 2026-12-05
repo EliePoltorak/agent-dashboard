@@ -46,8 +46,9 @@ import subprocess
 import sys
 
 # Keywords that identify the two allowances. Keep them broad on purpose.
-FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session")
+FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window")
 WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
+BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
 def _first_percent(line):
@@ -64,8 +65,14 @@ def _label(line):
 
 
 def _has_key(line, keys):
-    low = _label(line).lower()
-    return any(k in low for k in keys)
+    low = _label(line).lower().strip()
+    for k in keys:
+        if k in BARE_KEYS:
+            if re.fullmatch(r"(?:current\s+)?" + k, low):
+                return True
+        elif re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", low):
+            return True
+    return False
 
 
 def _find_percent(lines, keys):
@@ -74,14 +81,24 @@ def _find_percent(lines, keys):
     A line naming both windows is ambiguous and is skipped: unknown stays unknown.
     """
     for i, line in enumerate(lines):
-        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]):
+        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(r"\boff\b|discount|threshold|budget", line, re.I):
             continue
-        pct = _first_percent(line)
-        if pct is None and i + 1 < len(lines) and not _has_key(lines[i + 1], ALL_KEYS):
-            pct = _first_percent(lines[i + 1])
-        if pct is not None:
-            return pct
+        src = line
+        if not re.search(r"\d", line) and i + 1 < len(lines) and not _has_key(lines[i + 1], ALL_KEYS) and re.search(r"used|left|remaining", lines[i + 1], re.I):
+            src = lines[i + 1]  # a label-only header: its figure is on the next line
+        pct = _first_percent(src)
+        if pct is not None and 0 <= pct <= 100:
+            return 100 - pct if re.search(r"left|remaining", src, re.I) else pct
     return None
+
+
+def _reset_seconds(text):
+    """'in 1d 23h' / 'in 46m' -> seconds; None for anything else (absolute times stay text)."""
+    m = re.fullmatch(r"in\s+((?:\d+\s*[dhms]\s*)+)", (text or "").strip(), re.I)
+    if not m:
+        return None
+    mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(int(n) * mult[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", m.group(1))) or None
 
 
 def _find_reset(lines, keys):
@@ -144,8 +161,10 @@ def parse_usage_text(raw):
         "tier": _find_tier(lines),
         "five_hour_used_percent": five,
         "five_hour_resets_at": five_reset,
+        "five_hour_resets_in_s": _reset_seconds(five_reset),
         "weekly_used_percent": weekly,
         "weekly_resets_at": weekly_reset,
+        "weekly_resets_in_s": _reset_seconds(weekly_reset),
         "raw": raw,
         "parse_notes": notes,
     }
@@ -221,6 +240,19 @@ def self_test():
     good = r["weekly_resets_at"] == "Monday"
     print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
     ok = ok and good
+    for raw_, want in (
+        ("Tier: Pro\nWindow: 40% used, resets in 46m\nWeekly: 20% used, resets in 1d 23h\n", (40.0, 20.0, 2760, 169200)),  # the live CLI's shape
+        ("5-hour limit: 88% remaining\nWeekly limit: 66% left\n", (12.0, 34.0, None, None)),
+        ("Weekly usage: 34% used\nResets in 15h 3m\nOverage budget: 80% used\n", (None, 34.0, None, 54180)),  # the unlabeled reset right under the weekly line is the weekly one
+        ("Session ID: abc123\nContext window: 45% used\n", (None, None, None, None)),
+        ("Usage this week: 3 sessions\nCache hit rate: 91%\n", (None, None, None, None)),
+        ("5-hour plan discount: 50% off\n", (None, None, None, None)),
+        ("5-hour usage: 250% used\n", (None, None, None, None)),
+    ):
+        r = parse_usage_text(raw_)
+        got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
+        print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
+        ok = ok and got == want
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
@@ -251,7 +283,7 @@ def main(argv=None):
             "error": error,
             "parse_notes": [],
         }
-        text = json.dumps(result, indent=2, ensure_ascii=False)
+        text = json.dumps(result, indent=2)
         if args.out:
             with open(args.out, "w", encoding="utf-8") as f:
                 f.write(text)
@@ -260,7 +292,7 @@ def main(argv=None):
         return 2 if code is None else code
 
     result = parse_usage_text(raw)
-    text = json.dumps(result, indent=2, ensure_ascii=False)
+    text = json.dumps(result, indent=2)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(text)

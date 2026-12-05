@@ -444,8 +444,11 @@ def muse_seat(j, now):
     seat = {"ts": int(now)}
     for key, field in (("s", "five_hour_used_percent"), ("w", "weekly_used_percent")):
         v = _f(j.get(field))
-        if v is not None:
+        if v is not None and not isinstance(j.get(field), bool) and 0 <= v <= 100:
             seat[key] = v / 100
+            secs = j.get(field.replace("used_percent", "resets_in_s"))
+            if isinstance(secs, int) and not isinstance(secs, bool) and secs > 0:
+                seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
     if "s" not in seat and "w" not in seat:
         return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300]}
     if isinstance(j.get("tier"), str) and j["tier"]:
@@ -463,9 +466,10 @@ def fetch_muse(now):
         return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
-    exe = shutil.which("python") or sys.executable
     try:
-        run_bounded([exe, MUSE_SCRIPT, "--out", MUSE_OUT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+        if os.path.exists(MUSE_OUT):
+            os.remove(MUSE_OUT)     # a failed run must not leave the last good reading to be stamped as fresh
+        run_bounded(PY + [MUSE_SCRIPT, "--out", MUSE_OUT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
         with open(MUSE_OUT, encoding="utf-8") as fh:
             j = json.load(fh)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -3363,6 +3367,8 @@ def selftest():
     assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
     assert muse_seat({"ok": True, "parse_notes": ["x"]}, 1)["ok"] is False and muse_seat(None, 1)["ok"] is False
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
+    globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query) or write .muse_usage.json
+    assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
