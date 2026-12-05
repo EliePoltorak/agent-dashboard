@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""
+muse_usage_for_dashboard.py -- Muse Code usage for a quota dashboard (Windows)
+
+Runs plain `muse usage` and parses its TEXT output into JSON.
+No network calls, no API endpoint, no credentials read, no --json flag.
+
+Usage (Windows, in PowerShell or cmd):
+    python muse_usage_for_dashboard.py
+    python muse_usage_for_dashboard.py --out muse_usage.json
+    python muse_usage_for_dashboard.py --self-test
+
+Output (stdout, or the --out file) is JSON like:
+    {
+      "provider": "muse_code",
+      "source": "muse usage",
+      "ok": true,
+      "collected_at": "2026-11-21T18:30:00",
+      "tier": "Power Usage",
+      "five_hour_used_percent": 12.0,
+      "five_hour_resets_at": "2026-11-21 23:00",
+      "weekly_used_percent": 34.0,
+      "weekly_resets_at": "2026-11-24 14:00",
+      "raw": "<full text from `muse usage`>",
+      "parse_notes": []
+    }
+
+Fields are null when the text does not contain them. `raw` is always
+included, so the dashboard can fall back to it, and so a format change
+in `muse usage` is visible instead of silently producing wrong numbers.
+
+This parser is deliberately defensive: the exact wording of
+`muse usage` is not documented and may change. It looks for the
+5-hour and weekly allowances by keyword, not by fixed line numbers.
+If it ever returns nulls for values you can see in the raw text,
+paste me the raw text (with any account details removed) and I will
+adjust the patterns.
+"""
+
+import argparse
+import datetime
+import json
+import re
+import shutil
+import subprocess
+import sys
+
+# Keywords that identify the two allowances. Keep them broad on purpose.
+FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window")
+WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
+BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
+
+
+SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
+
+
+def _first_percent(line):
+    """The first percentage, as USED: its own direction word ("88% remaining") binds to it, not to a later number on the line."""
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%(?:\s*(used|left|remaining))?", line, re.I)
+    if not m:
+        return None
+    pct = float(m.group(1))
+    return 100 - pct if (m.group(2) or "").lower() in ("left", "remaining") else pct
+
+
+ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
+
+
+def _label(line):
+    # Window names count only in the label: "Weekly usage: 34% used across all sessions" is weekly, not 5-hour.
+    return re.split(r":|\d+(?:\.\d+)?\s*%", line, maxsplit=1)[0]
+
+
+def _has_key(line, keys):
+    low = _label(line).lower().strip()
+    for k in keys:
+        if k in BARE_KEYS:
+            if re.fullmatch(r"(?:current\s+)?" + k, low):
+                return True
+        elif re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", low):
+            return True
+    return False
+
+
+def _find_percent(lines, keys):
+    """% on the first line naming `keys`; else on the next line only if that line names no window.
+
+    A line naming both windows is ambiguous and is skipped: unknown stays unknown.
+    """
+    for i, line in enumerate(lines):
+        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
+            continue
+        src = line
+        if not re.search(r"\d", line) and i + 1 < len(lines) and not _has_key(lines[i + 1], ALL_KEYS) and re.search(r"used|left|remaining", lines[i + 1], re.I):
+            src = lines[i + 1]  # a label-only header: its figure is on the next line
+        pct = _first_percent(src)
+        if pct is not None and 0 <= pct <= 100:
+            return pct
+    return None
+
+
+def _reset_seconds(text):
+    """'in 1d 23h' / 'in 46m' -> seconds; None for anything else (absolute times stay text)."""
+    m = re.fullmatch(r"in\s+((?:\d+\s*[dhms]\s*)+)", (text or "").strip(), re.I)
+    if not m:
+        return None
+    mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(int(n) * mult[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", m.group(1))) or None
+
+
+def _find_reset(lines, keys):
+    """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
+    others = [k for k in ALL_KEYS if k not in keys]
+    for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
+        if _has_key(line, keys) and not _has_key(line, others) and "reset" in line.lower() and not re.search(SKIP_LINE, line, re.I):
+            return _clean_reset(line)
+    for i, line in enumerate(lines):
+        if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
+            continue
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if "reset" in nxt.lower() and not _has_key(nxt, ALL_KEYS):
+            return _clean_reset(nxt)
+    return None
+
+
+def _clean_reset(line):
+    # "Resets Nov 24 at 2:00 PM" -> "Nov 24 at 2:00 PM"
+    # "Weekly limit resets ..." -> keep the tail after 'reset(s)'.
+    m = re.search(r"resets?\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
+    if m:
+        return m.group(1).strip(" .:-")
+    return line.strip()
+
+
+def _find_tier(lines):
+    # Only an explicit "Plan: X" / "Tier: X" label; a plan name elsewhere in the text is not trusted.
+    for line in lines:
+        m = re.match(r"(?:current\s+)?(?:plan|tier|subscription)\s*[:\-\u2013\u2014]\s*(.+)$", line, re.IGNORECASE)
+        if m and m.group(1).strip():
+            return m.group(1).strip()
+    return None
+
+
+def parse_usage_text(raw):
+    """Parse `muse usage` text. Returns a dict; unknown fields are None."""
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    notes = []
+
+    five = _find_percent(lines, FIVE_HOUR_KEYS)
+    weekly = _find_percent(lines, WEEKLY_KEYS)
+
+    if five is None and weekly is None and re.search(r"\d\s*%", raw):
+        notes.append("Percentages found but none labeled 5-hour/weekly; left unknown.")
+
+    five_reset = _find_reset(lines, FIVE_HOUR_KEYS)
+    weekly_reset = _find_reset(lines, WEEKLY_KEYS)
+
+    if five is None:
+        notes.append("5-hour usage % not found in text.")
+    if weekly is None:
+        notes.append("Weekly usage % not found in text.")
+
+    return {
+        "provider": "muse_code",
+        "source": "muse usage",
+        "ok": True,
+        "collected_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tier": _find_tier(lines),
+        "five_hour_used_percent": five,
+        "five_hour_resets_at": five_reset,
+        "five_hour_resets_in_s": _reset_seconds(five_reset),
+        "weekly_used_percent": weekly,
+        "weekly_resets_at": weekly_reset,
+        "weekly_resets_in_s": _reset_seconds(weekly_reset),
+        "raw": raw,
+        "parse_notes": notes,
+    }
+
+
+def run_muse_usage(timeout=60):
+    """Run plain `muse usage`. Returns (returncode, stdout_text, error_message)."""
+    exe = shutil.which("muse")
+    if not exe:
+        return None, "", "`muse` was not found on PATH. Install / log in to Muse Code first, then retry."
+    try:
+        proc = subprocess.run(
+            [exe, "usage"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "", "`muse usage` timed out after %d seconds." % timeout
+    except OSError as exc:
+        return None, "", "Could not run `muse usage`: %s" % exc
+    raw = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    if proc.returncode != 0:
+        return proc.returncode, raw.strip(), "`muse usage` exited with code %d." % proc.returncode
+    return 0, raw.strip(), None
+
+
+def self_test():
+    """Check the parser against illustrative samples (not real output)."""
+    samples = [
+        (
+            "Plan: Power Usage\n5-hour usage: 12% used\nResets at 11:00 PM\nWeekly usage: 34% used\nWeekly limit resets Nov 24 at 2:00 PM\n",
+            12.0, 34.0, "Power Usage",
+        ),
+        (
+            "Weekly: 61% used, resets Monday\n5 hour: 8% used\n",
+            8.0, 61.0, None,
+        ),
+        (
+            "Usage\n5-hour allowance 45%\nWeekly allowance 70%\n",
+            45.0, 70.0, None,
+        ),
+        # Unknown stays unknown: none of these may be guessed.
+        ("CPU 10%\ndisk 20%\n", None, None, None),
+        ("powered by the engine\n", None, None, None),
+        ("Current session\nWeekly allowance 70%\n", None, 70.0, None),
+    ]
+    ok = True
+    for raw, want_five, want_weekly, want_tier in samples:
+        got = parse_usage_text(raw)
+        good = (
+            got["five_hour_used_percent"] == want_five
+            and got["weekly_used_percent"] == want_weekly
+            and got["tier"] == want_tier
+        )
+        print(("PASS" if good else "FAIL"), repr(raw[:40]), "->", got["five_hour_used_percent"], got["weekly_used_percent"], got["tier"])
+        ok = ok and good
+    r = parse_usage_text("Account resets tomorrow\nWeekly 5% used, resets Monday\n")
+    good = r["five_hour_resets_at"] is None and r["weekly_resets_at"] == "Monday"
+    print(("PASS" if good else "FAIL"), "unrelated reset line not copied to 5-hour ->", r["five_hour_resets_at"], r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("5-hour usage: 12% used\nResets at 11:00 PM\n")
+    good = r["five_hour_resets_at"] == "11:00 PM" and r["weekly_resets_at"] is None
+    print(("PASS" if good else "FAIL"), "reset on the line after the label ->", r["five_hour_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly usage: 34% used across all sessions\nWeekly limit resets Monday\nAlert threshold: 90%\n")
+    good = r["weekly_used_percent"] == 34.0 and r["five_hour_used_percent"] is None
+    print(("PASS" if good else "FAIL"), "'sessions' after the label is not a 5-hour label; a later % is not weekly ->", r["weekly_used_percent"])
+    ok = ok and good
+    r = parse_usage_text("Weekly usage: 34%\nAccount resets tomorrow\nWeekly limit resets Monday\n")
+    good = r["weekly_resets_at"] == "Monday"
+    print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
+    ok = ok and good
+    for raw_, want in (
+        ("Tier: Pro\nWindow: 40% used, resets in 46m\nWeekly: 20% used, resets in 1d 23h\n", (40.0, 20.0, 2760, 169200)),  # the live CLI's shape
+        ("5-hour limit: 88% remaining\nWeekly limit: 66% left\n", (12.0, 34.0, None, None)),
+        ("Weekly usage: 34% used\nResets in 15h 3m\nOverage budget: 80% used\n", (None, 34.0, None, 54180)),  # the unlabeled reset right under the weekly line is the weekly one
+        ("Session ID: abc123\nContext window: 45% used\n", (None, None, None, None)),
+        ("Usage this week: 3 sessions\nCache hit rate: 91%\n", (None, None, None, None)),
+        ("5-hour plan discount: 50% off\n", (None, None, None, None)),
+        ("5-hour usage: 250% used\n", (None, None, None, None)),
+        ("Weekly: 20% used, 80% remaining\n", (None, 20.0, None, None)),
+        ("Weekly budget: 5% used, resets in 2h\nWeekly: 20% used\n", (None, 20.0, None, None)),
+    ):
+        r = parse_usage_text(raw_)
+        got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
+        print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
+        ok = ok and got == want
+    print("self-test:", "OK" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Parse `muse usage` text output into JSON for a quota dashboard.")
+    parser.add_argument("--out", help="Write JSON to this file instead of stdout")
+    parser.add_argument("--timeout", type=int, default=60, help="Seconds to wait for `muse usage` (default 60)")
+    parser.add_argument("--self-test", action="store_true", help="Run the parser self-test and exit")
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return self_test()
+
+    code, raw, error = run_muse_usage(timeout=args.timeout)
+    if error is not None:
+        result = {
+            "provider": "muse_code",
+            "source": "muse usage",
+            "ok": False,
+            "collected_at": datetime.datetime.now().isoformat(timespec="seconds"),
+            "tier": None,
+            "five_hour_used_percent": None,
+            "five_hour_resets_at": None,
+            "weekly_used_percent": None,
+            "weekly_resets_at": None,
+            "raw": raw,
+            "error": error,
+            "parse_notes": [],
+        }
+        text = json.dumps(result, indent=2)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as f:
+                f.write(text)
+        else:
+            print(text)
+        return 2 if code is None else code
+
+    result = parse_usage_text(raw)
+    text = json.dumps(result, indent=2)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
