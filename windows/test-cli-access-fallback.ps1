@@ -1299,10 +1299,14 @@ Copy-Item (Join-Path $PSScriptRoot 'rotator-functions.ps1') $gd
 Set-Content -LiteralPath (Join-Path $gd 'claude-cli-account.ps1') -Value '# stand-in: --ensure-cli-seat finds nothing'
 Set-Content -LiteralPath (Join-Path $ga '.active') -Value 'B' -NoNewline
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
-# the stand-in claude.exe is a copy of the py launcher: `claude <name>` runs the script <name> here, which prints the token it was handed
+# the stand-in claude.exe is a copy of python.exe: `claude <name>` runs the script <name> here, which prints the token it was handed
 $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb | Out-Null
-$pyl = (Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if ($pyl) { Copy-Item $pyl (Join-Path $gb 'claude.exe') }
+# a real python.exe plus a pyvenv.cfg beside it (not the py launcher, which does not find Python once renamed, as on a CI runner)
+$pyl = try { (& python -c 'import sys; print(sys.executable)' 2>$null | Select-Object -First 1) } catch { $null }
+if ($pyl -and (Test-Path -LiteralPath $pyl)) {
+  Copy-Item $pyl (Join-Path $gb 'claude.exe')
+  Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyl)"
+} else { $pyl = $null }
 foreach ($n in 'setup-token', 'auth', 'run') { Set-Content -LiteralPath (Join-Path $gd $n) -Value 'import os; print("TOKEN=" + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "-"))' }
 Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
 # (the wrapper's paths come from USERPROFILE at dot-source time; the py shim then needs the real one back to find Python)
