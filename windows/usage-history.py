@@ -72,7 +72,9 @@ DRIFT_EVERY = 6 * 3600      # rotator-sync --check runs at most this often
 CARRY_MAX = 3600            # a failed read keeps a seat's last good reading in the graph, burn and profile only this long after it was read (carry_good)
 PY = ["py", "-3"]
 IDLE_PRIORITY_CLASS = 0x40
-CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority
+BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # --serve only: above the Idle test and build runs agents start, still below the desktop
+THREAD_PRIORITY_NORMAL = 0
+CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority (Below Normal under --serve: raise_priority)
 BOUND_GRACE = 1.0           # run_bounded: how long output still held by a grandchild's copy of the pipe is waited for once the child itself is done
 
 
@@ -143,14 +145,42 @@ def _kernel32():
     k.GetCurrentProcess.restype = wintypes.HANDLE
     k.SetPriorityClass.argtypes, k.SetPriorityClass.restype = (wintypes.HANDLE, wintypes.DWORD), wintypes.BOOL
     k.GetPriorityClass.argtypes, k.GetPriorityClass.restype = (wintypes.HANDLE,), wintypes.DWORD
+    k.GetCurrentThread.restype = wintypes.HANDLE
+    k.SetThreadPriority.argtypes, k.SetThreadPriority.restype = (wintypes.HANDLE, ctypes.c_int), wintypes.BOOL
+    k.GetThreadPriority.argtypes, k.GetThreadPriority.restype = (wintypes.HANDLE,), ctypes.c_int
     return k
 
 
+STARTED_AT = None           # (class, thread level) this process had before lower_priority first ran: what the launcher (the task) gave it
+
+
 def lower_priority():
-    """This process at Idle CPU priority on Windows, whoever started it (the logon task, a one-shot run): it never competes with the desktop."""
+    """This process at Idle CPU priority on Windows, whoever started it: a one-shot run never competes with the desktop. --serve then raises itself (raise_priority).
+    The first call records the class and thread level it found, so --serve can log what the task started it at."""
+    global STARTED_AT
     if os.name == "nt":
         k = _kernel32()
+        if STARTED_AT is None:
+            STARTED_AT = (k.GetPriorityClass(k.GetCurrentProcess()), k.GetThreadPriority(k.GetCurrentThread()))
         k.SetPriorityClass(k.GetCurrentProcess(), IDLE_PRIORITY_CLASS)
+
+
+def raise_priority():
+    """--serve only: this process and every child it starts at Below Normal. At Idle the page and Refresh queue behind every Idle test and build run on a busy machine (minutes).
+    The calling thread (it runs the accept loop) goes to normal thread priority too: a task registered before priority 6 (at 10) starts it at a lower thread level, which the class change alone does not undo.
+    Returns a line for the app log saying where the server ended up and what it was started at ("" off Windows): a refused raise, or a task still
+    registered at 10 (started at class 0x40), leaves a trace."""
+    global CHILD_FLAGS
+    if os.name != "nt":
+        return ""
+    k = _kernel32()
+    was = STARTED_AT or (k.GetPriorityClass(k.GetCurrentProcess()), k.GetThreadPriority(k.GetCurrentThread()))
+    ok = bool(k.SetPriorityClass(k.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)) & bool(k.SetThreadPriority(k.GetCurrentThread(), THREAD_PRIORITY_NORMAL))
+    CHILD_FLAGS = 0x08000000 | BELOW_NORMAL_PRIORITY_CLASS
+    return "serve priority: class %#x, thread %d (started at class %#x, thread %d)%s" % (k.GetPriorityClass(k.GetCurrentProcess()), k.GetThreadPriority(k.GetCurrentThread()),
+                                                                                         was[0], was[1], "" if ok else "; a raise was REFUSED, so the server may still compete with Idle runs")
+
+
 BUCKET5 = 300               # imported history keeps one point per 5 minutes
 GROK_EVERY, SAMPLE_EVERY = 900, 300
 
@@ -2252,7 +2282,7 @@ def codex_usage_argv(cfg=None):
 
 
 def run_codex_usage(argv, popen=subprocess.Popen):
-    """Start the Codex usage command with no window at Idle and wait up to SWITCH_TIMEOUT s -> (error text or None, the process if still running).
+    """Start the Codex usage command with no window at CHILD_FLAGS priority (Below Normal under --serve) and wait up to SWITCH_TIMEOUT s -> (error text or None, the process if still running).
     A non-zero exit is an error too: the command did not update the caches, so Refresh must not report Codex as updated.
     It is never killed: one still running is handed back, and the caller waits for it."""
     try:
@@ -3097,6 +3127,9 @@ def make_handler(store, port):
 
 
 def serve(port):
+    note = raise_priority()
+    if note:
+        applog(note)
     from http.server import ThreadingHTTPServer
     store = Store()
     H = make_handler(store, port)
@@ -3312,7 +3345,7 @@ def selftest():
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
     # A: history lines and the provider cache lose the retired cursor key, on disk
-    global HIST, PCACHE, _SIG
+    global HIST, PCACHE, _SIG, CHILD_FLAGS, STARTED_AT
     with tempfile.TemporaryDirectory() as td:
         HIST, PCACHE, keep = os.path.join(td, "h.jsonl"), os.path.join(td, "p.json"), (HIST, PCACHE)
         try:
@@ -3864,10 +3897,17 @@ def selftest():
     assert "drift" not in build([], 5, {}, False, {"drift": None}) and "drift" not in build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": []}})
     assert build([], 5, {}, False, {"drift": {"checked": 1, "ref": "r", "differing": ["a.ps1", "b.py"]}})["drift"] == {"n": 2, "names": ["a.ps1", "b.py"], "checked": 1}
     assert build([], 5, {}, False, {"drift": {"ref": "r", "differing": ["a"]}})["drift"]["checked"] is None
-    # B: Idle CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself in main()
-    with open(__file__, encoding="utf-8") as fh:
-        flags = re.findall("creation" + r"flags=([^,)\n]+)", fh.read())
+    # B: CPU priority. Every child is started with CHILD_FLAGS; this process lowers itself to Idle in main(), and --serve raises it and CHILD_FLAGS to Below Normal
+    with open(__file__, encoding="utf-8-sig") as fh:     # -sig: a live copy an editor saved with a BOM must still parse below
+        own_src = fh.read()
+    flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
+    assert "def serve(port):\n    note = raise_priority()\n" in own_src      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
+    import ast
+    callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+               for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
+    n_calls = sum(1 for n in ast.walk(ast.parse(own_src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority")
+    assert sorted(callers) == ["selftest", "serve"] and n_calls == 2, (callers, n_calls)     # only serve() and this selftest call it: one-shot runs stay Idle
     if os.name == "nt":
         k = _kernel32()
         me, was = k.GetCurrentProcess(), k.GetPriorityClass(k.GetCurrentProcess())
@@ -3880,6 +3920,23 @@ def selftest():
                                 "k.GetPriorityClass.argtypes = (c.c_void_p,); print(k.GetPriorityClass(k.GetCurrentProcess()))"],
                                stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=CHILD_FLAGS)
             assert int(r.stdout) == IDLE_PRIORITY_CLASS, r
+            flags_was, th = CHILD_FLAGS, k.GetCurrentThread()
+            th_was = k.GetThreadPriority(th)
+            try:
+                assert k.SetThreadPriority(th, -2)                    # THREAD_PRIORITY_LOWEST: raise_priority must lift the thread too
+                started, STARTED_AT = STARTED_AT, None
+                try:
+                    lower_priority()                                  # as main() does first: it must record what it found before dropping to Idle
+                    assert STARTED_AT == (0x20, -2), STARTED_AT
+                    note = raise_priority()
+                finally:
+                    STARTED_AT = started
+                assert note == "serve priority: class 0x4000, thread 0 (started at class 0x20, thread -2)", note    # the launch values, not Idle; 0x40 here means a task still at 10
+                assert k.GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS and CHILD_FLAGS == 0x08004000, hex(CHILD_FLAGS)
+                assert k.GetThreadPriority(th) == THREAD_PRIORITY_NORMAL
+            finally:
+                CHILD_FLAGS = flags_was
+                k.SetThreadPriority(th, th_was)
         finally:
             k.SetPriorityClass(me, was)
     with tempfile.TemporaryDirectory() as td:
@@ -5769,6 +5826,8 @@ def selftest():
         shutil.rmtree(sd_, ignore_errors=True)
     ins_ = open(os.path.join(HERE, "usage-app-install.ps1"), encoding="utf-8-sig").read()
     act_ = [ln for ln in ins_.splitlines() if "New-ScheduledTaskAction" in ln]
+    set_ = ins_.split("New-ScheduledTaskSettingsSet", 1)[1].split("Register-ScheduledTask", 1)[0]
+    assert re.search(r"-Priority 6\b", set_), set_      # 6: Normal class (7 is Below Normal and reportedly lowers disk and memory priority too); --serve then lowers its CPU class to Below Normal
     assert len(act_) == 1 and "$stateArg" in act_[0] and "--state-dir" in ins_.split("New-ScheduledTaskAction")[0], act_
     # the installer's quoting survives the Windows command-line parse a task's arguments go through: spaces, a trailing backslash, a drive root
     qfn_ = [ln for ln in ins_.splitlines() if ln.startswith("function Quote-Arg")]
