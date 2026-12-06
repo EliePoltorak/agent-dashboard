@@ -102,6 +102,10 @@ def test_transcript_reader():
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(quota) + "\n")
     check("a known token is used as it is", hook.transcript_api_error(path) == "rate_limit")
+    notice = {"type": "user", "message": {"role": "user", "content": "<task-notification>\n<status>completed</status>\n</task-notification>"}}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(notice) + "\n")
+    check("a task-notification after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates

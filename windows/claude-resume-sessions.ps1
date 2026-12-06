@@ -192,6 +192,8 @@ function Get-LastExchange([string]$sessionId) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
+      # A background-task notice is a harness-written user entry, not an answer: look past it to the real last turn.
+      if ($e.type -eq 'user') { $c = $e.message.content; $txt = if ($c -is [string]) { $c } else { try { [string]$c[0].text } catch { '' } }; if ($txt -match '^\s*<task-notification>') { continue } }
       return $e
     }
   } catch {}

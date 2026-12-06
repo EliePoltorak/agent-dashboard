@@ -84,6 +84,13 @@ def mark_refused(label, code, root=None, tok=None):
     os.replace(tmp, path)
 
 
+def _is_task_notification(entry):
+    content = (entry.get("message") or {}).get("content")
+    if isinstance(content, list) and content and isinstance(content[0], dict):
+        content = content[0].get("text")
+    return isinstance(content, str) and content.lstrip().startswith("<task-notification>")
+
+
 def transcript_api_error(path):
     """The newest assistant API-error token in a transcript, or ''.
 
@@ -114,6 +121,8 @@ def transcript_api_error(path):
             continue
         if entry.get("type") not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
             continue
+        if entry.get("type") == "user" and _is_task_notification(entry):
+            continue  # a background-task notice is not an answer: look past it to the real last turn
         if entry.get("type") == "assistant" and entry.get("isApiErrorMessage"):
             err = entry.get("error")
             err = err.strip() if isinstance(err, str) else ""
