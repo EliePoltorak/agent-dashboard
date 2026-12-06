@@ -84,17 +84,18 @@ def mark_refused(label, code, root=None, tok=None):
     os.replace(tmp, path)
 
 
-def _is_task_notification(entry):
+def _is_not_an_answer(entry):
+    """A harness-written user entry: a background-task notice, or a plugin-run /compact echo."""
     origin = entry.get("origin")
     kind = origin.get("kind") if isinstance(origin, dict) else None
     if kind == "task-notification":
         return True
     if kind not in (None, "", "plugin"):
         return False  # a line stamped as someone else's (e.g. human) is judged by its stamp, not its text
-    content =(entry.get("message") or {}).get("content")
+    content = (entry.get("message") or {}).get("content")
     if isinstance(content, list) and content and isinstance(content[0], dict):
         content = content[0].get("text")
-    return isinstance(content, str) and content.lstrip().startswith("<task-notification>")
+    return isinstance(content, str) and content.lstrip().startswith(("<task-notification>", "<command-name>/compact<", "<local-command-stdout>"))
 
 
 def transcript_api_error(path):
@@ -127,8 +128,8 @@ def transcript_api_error(path):
             continue
         if entry.get("type") not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
             continue
-        if entry.get("type") == "user" and _is_task_notification(entry):
-            continue  # a background-task notice is not an answer: look past it to the real last turn
+        if entry.get("type") == "user" and _is_not_an_answer(entry):
+            continue  # look past it to the real last turn
         if entry.get("type") == "assistant" and entry.get("isApiErrorMessage"):
             err = entry.get("error")
             err = err.strip() if isinstance(err, str) else ""

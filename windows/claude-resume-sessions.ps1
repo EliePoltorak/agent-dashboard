@@ -192,9 +192,9 @@ function Get-LastExchange([string]$sessionId) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
-      # A background-task notice is a harness-written user entry, not an answer: look past it to the real last turn.
+      # A background-task notice, or a plugin-run /compact echo, is a harness-written user entry, not an answer: look past it to the real last turn.
       # Current CLIs stamp origin.kind; the text prefix covers unstamped (older) lines and plugin resubmissions.
-      if ($e.type -eq 'user') { $k = [string]$e.origin.kind; $c = $e.message.content; $txt = if ($c -is [string]) { $c } else { try { [string]$c[0].text } catch { '' } }; if ($k -eq 'task-notification' -or ($k -in @('', 'plugin') -and $txt -match '^\s*<task-notification>')) { continue } }
+      if ($e.type -eq 'user') { $k = [string]$e.origin.kind; $c = $e.message.content; $txt = if ($c -is [string]) { $c } else { try { [string]$c[0].text } catch { '' } }; if ($k -eq 'task-notification' -or ($k -in @('', 'plugin') -and $txt -match '^\s*<(task-notification>|command-name>/compact<|local-command-stdout>)')) { continue } }
       return $e
     }
   } catch {}

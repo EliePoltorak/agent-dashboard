@@ -114,6 +114,19 @@ def test_transcript_reader():
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(typed) + "\n")
     check("a human-stamped line that opens with the tag is an answer", hook.transcript_api_error(path) == "")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(quota) + "\n")
+    for label, origin, content in (
+        ("a cache-keeper resubmitted notification", {"kind": "plugin", "name": "cache-keeper", "asUser": True}, "<task-notification></task-notification>"),
+        ("a plugin-run /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+    ):
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "user", "origin": origin, "message": {"role": "user", "content": content}}) + "\n")
+        check(label + " after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
+    peer = {"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": "<task-notification> quoted by a peer"}}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(peer) + "\n")
+    check("another kind (peer) that opens with the tag is an answer", hook.transcript_api_error(path) == "")
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates
