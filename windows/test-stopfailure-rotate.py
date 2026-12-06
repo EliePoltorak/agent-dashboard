@@ -119,6 +119,8 @@ def test_transcript_reader():
     for label, origin, content in (
         ("a cache-keeper resubmitted notification", {"kind": "plugin", "name": "cache-keeper", "asUser": True}, "<task-notification></task-notification>"),
         ("a plugin-run /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+        ("a plugin-written raw /compact", {"kind": "plugin", "name": "cache-keeper"}, "/compact"),
+        ("a command-message-first /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-message>compact</command-message>\n<command-name>/compact</command-name>"),
     ):
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"type": "user", "origin": origin, "message": {"role": "user", "content": content}}) + "\n")
@@ -127,6 +129,10 @@ def test_transcript_reader():
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(peer) + "\n")
     check("another kind (peer) that opens with the tag is an answer", hook.transcript_api_error(path) == "")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(quota) + "\n")
+        handle.write(json.dumps({"type": "user", "origin": {"kind": "plugin", "name": "compact-early"}, "message": {"role": "user", "content": "<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}) + "\n")
+    check("a plugin-run skill invocation still starts a turn", hook.transcript_api_error(path) == "")
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates

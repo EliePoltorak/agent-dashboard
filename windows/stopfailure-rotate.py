@@ -20,6 +20,7 @@ Always exits 0: a broken backstop must never break a session.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -84,6 +85,10 @@ def mark_refused(label, code, root=None, tok=None):
     os.replace(tmp, path)
 
 
+# Same shapes as Get-LastExchange's pattern in claude-resume-sessions.ps1: a task notice, or a /compact echo or its output.
+NOT_AN_ANSWER = re.compile(r"\s*(<task-notification>|<local-command-stdout>|<command-(name|message)>/?compact</command-|/compact\s*$)")
+
+
 def _is_not_an_answer(entry):
     """A harness-written user entry: a background-task notice, or a plugin-run /compact echo."""
     origin = entry.get("origin")
@@ -95,7 +100,7 @@ def _is_not_an_answer(entry):
     content = (entry.get("message") or {}).get("content")
     if isinstance(content, list) and content and isinstance(content[0], dict):
         content = content[0].get("text")
-    return isinstance(content, str) and content.lstrip().startswith(("<task-notification>", "<command-name>/compact<", "<local-command-stdout>"))
+    return isinstance(content, str) and bool(NOT_AN_ANSWER.match(content))
 
 
 def transcript_api_error(path):

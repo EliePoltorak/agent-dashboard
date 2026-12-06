@@ -39,6 +39,8 @@ $legacy = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:37.2
 $resub = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"cache-keeper","asUser":true},"timestamp":"2026-12-03T07:33:39.000Z","message":{"role":"user","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}}'
 $peerTag = '{"type":"user","isSidechain":false,"origin":{"kind":"peer"},"timestamp":"2026-12-03T07:34:00.000Z","message":{"role":"user","content":"<task-notification> quoted by a peer"}}'
 $compact = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"compact-early"},"timestamp":"2026-12-03T07:33:40.000Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}'
+$rawCompact = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"cache-keeper"},"timestamp":"2026-12-03T07:33:41.000Z","message":{"role":"user","content":"/compact"}}'
+$skill = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"compact-early"},"timestamp":"2026-12-03T07:33:42.000Z","message":{"role":"user","content":"<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}'
 $snap = '{"type":"file-history-snapshot"}'
 $real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
 $answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
@@ -60,6 +62,8 @@ try {
   Check 'a cache-keeper resubmitted notification after the limit -> yes' ((Verdict @($prompt, $limit, $resub)) -eq 'yes')
   Check 'another kind (peer) that opens with the tag -> no' ((Verdict @($prompt, $limit, $peerTag)) -eq 'no')
   Check 'a plugin-run /compact echo after the limit -> yes' ((Verdict @($prompt, $limit, $compact)) -eq 'yes')
+  Check 'a plugin-written raw /compact after the limit -> yes' ((Verdict @($prompt, $limit, $rawCompact)) -eq 'yes')
+  Check 'a plugin-run skill invocation still starts a turn -> no' ((Verdict @($prompt, $limit, $skill)) -eq 'no')
 } finally {
   Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
 }
