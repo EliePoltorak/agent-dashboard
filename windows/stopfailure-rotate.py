@@ -85,7 +85,13 @@ def mark_refused(label, code, root=None, tok=None):
 
 
 def _is_task_notification(entry):
-    content = (entry.get("message") or {}).get("content")
+    origin = entry.get("origin")
+    kind = origin.get("kind") if isinstance(origin, dict) else None
+    if kind == "task-notification":
+        return True
+    if kind not in (None, "", "plugin"):
+        return False  # a line stamped as someone else's (e.g. human) is judged by its stamp, not its text
+    content =(entry.get("message") or {}).get("content")
     if isinstance(content, list) and content and isinstance(content[0], dict):
         content = content[0].get("text")
     return isinstance(content, str) and content.lstrip().startswith("<task-notification>")

@@ -33,6 +33,8 @@ $prompt = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:00.0
 $sys = '{"type":"system","timestamp":"2026-12-03T07:33:32.009Z"}'
 $qop = '{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-03T07:33:37.158Z","content":"<task-notification>\n<task-id>x</task-id>\n</task-notification>"}'
 $notif = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:37.202Z","message":{"role":"user","content":"<task-notification>\n<task-id>a4210f123e08c2576</task-id>\n<status>completed</status>\n</task-notification>"}}'
+$stamped = '{"type":"user","isSidechain":false,"origin":{"kind":"task-notification"},"timestamp":"2026-12-03T07:33:38.000Z","message":{"role":"user","content":"<system-reminder>x</system-reminder>\n<task-notification></task-notification>"}}'
+$typedTag = '{"type":"user","isSidechain":false,"origin":{"kind":"human"},"timestamp":"2026-12-03T07:34:00.000Z","message":{"role":"user","content":"<task-notification> pasted by hand"}}'
 $snap = '{"type":"file-history-snapshot"}'
 $real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
 $answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
@@ -48,6 +50,8 @@ try {
   Check '07:33 shape: limit then a task-notification user entry -> yes' ((Verdict @($prompt, $limit, $sys, $sys, $qop, $qop, $notif, $snap)) -eq 'yes')
   Check 'a real user message after the limit still counts -> no' ((Verdict @($prompt, $limit, $notif, $real)) -eq 'no')
   Check 'a notification after a normal finished turn -> no' ((Verdict @($prompt, $answer, $notif)) -eq 'no')
+  Check 'a stamped notification with leading text after the limit -> yes' ((Verdict @($prompt, $limit, $stamped)) -eq 'yes')
+  Check 'a human-stamped line that opens with the tag -> no' ((Verdict @($prompt, $limit, $typedTag)) -eq 'no')
 } finally {
   Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
 }
