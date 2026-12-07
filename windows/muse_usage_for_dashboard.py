@@ -208,7 +208,7 @@ def _usage_json(stdout):
         # allowance. Recover only one complete JSON object.
         decoder = json.JSONDecoder()
         data, end = None, 0
-        for start in re.finditer(r"(?m)^[ \t]*\{", stdout):
+        for start in re.finditer(r"(?m)^[ \t]*(?:\ufeff[ \t]*)?\{", stdout):
             offset = start.end() - 1
             if offset < end:
                 continue
@@ -238,11 +238,15 @@ def parse_usage(raw):
     data = data if type(schema) is int and schema == 1 else {}
     allowance = data.get("allowance")
     if not isinstance(allowance, dict):
-        result["parse_notes"].append("Muse did not report a recognised allowance.")
+        details = []
         for field, limit in (("reason", 60), ("hint", 150)):
             detail = data.get(field)
             if isinstance(detail, str) and (detail := " ".join(detail.split())):
-                result["parse_notes"].append(detail[:limit])
+                details.append(detail[:limit])
+        if details or ("allowance" in data and allowance is None):
+            result.update(ok=False, error=" ".join(["Muse usage unavailable.", *details]))
+        else:
+            result["parse_notes"].append("Muse did not report a recognised allowance.")
         return result
 
     tier = allowance.get("tier")
@@ -408,7 +412,8 @@ def self_test():
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
         ok = ok and got == want
-    result = parse_usage('{"allowance": {"window": {"usedPercent": 0, "resetsAtMs": 1793961242000}, '
+    result = parse_usage('Muse launcher notice\n\ufeff'
+                         '{"allowance": {"window": {"usedPercent": 0, "resetsAtMs": 1793961242000}, '
                          '"weekly": {"usedPercent": 101, "resetsAtMs": 999999999999999999999}}}')
     good = (
         result["five_hour_used_percent"] == 0
