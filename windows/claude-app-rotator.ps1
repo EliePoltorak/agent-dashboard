@@ -659,6 +659,14 @@ function Test-SwitchTarget([string]$label) {
   }
   $true
 }
+function Copy-SeatSessions([string]$from, [string]$to) {
+  # app-seat-mirror.py: the sessions account $from's bucket shows that $to's lacks are copied into $to's. Never fatal to the switch.
+  $mirror = Join-Path $PSScriptRoot 'app-seat-mirror.py'
+  if ($from -notmatch '^[0-9a-f-]{36}$' -or $to -notmatch '^[0-9a-f-]{36}$' -or $from -eq $to -or -not (Test-Path $mirror)) { return }
+  $py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { , 'python' }
+  try { & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray } }
+  catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+}
 function Invoke-Switch([string]$label) {
   if (-not (Test-SwitchTarget $label)) { exit 1 }
   $label = Resolve-Label $label
@@ -704,8 +712,10 @@ function Invoke-Switch([string]$label) {
     try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop }
     catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }
   }
-  # 3) make this account's app history show your CLI sessions
-  $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
+  # 3) show every session the seat left was showing (the sync below carries only recent, substantive ones of one folder)
+  Copy-SeatSessions $liveUuid (Get-SeatOwnerUuid $label)
+  # 3b) make this account's app history show your CLI sessions
+  $sync ="$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
     try { & $sync } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
