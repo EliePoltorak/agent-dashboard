@@ -200,18 +200,49 @@ def parse_usage_text(raw):
     }
 
 
-def parse_usage(raw):
-    """Use the text parser only when stdout is not JSON."""
+def _usage_json(stdout):
     try:
-        data = json.loads(raw.removeprefix("\ufeff"))
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        # The launcher can put a notice on its own line before or after the
+        # allowance. Recover only one complete JSON object.
+        decoder = json.JSONDecoder()
+        data, end = None, 0
+        for start in re.finditer(r"(?m)^[ \t]*\{", stdout):
+            offset = start.end() - 1
+            if offset < end:
+                continue
+            try:
+                candidate, end = decoder.raw_decode(stdout, offset)
+            except json.JSONDecodeError:
+                continue
+            if stdout[end:].partition("\n")[0].strip():
+                continue
+            if data is not None:
+                return None
+            data = candidate
+        if data is None:
+            raise
+        return data
+
+
+def parse_usage(raw):
+    """Use the text parser for non-JSON output from a supported Muse version."""
+    try:
+        data = _usage_json(raw.removeprefix("\ufeff"))
     except json.JSONDecodeError:
         return parse_usage_text(raw)
 
     result = _usage_result(raw, "muse usage --json")
     schema = data.get("schemaVersion", 1) if isinstance(data, dict) else None
-    allowance = data.get("allowance") if type(schema) is int and schema == 1 else None
+    data = data if type(schema) is int and schema == 1 else {}
+    allowance = data.get("allowance")
     if not isinstance(allowance, dict):
         result["parse_notes"].append("Muse did not report a recognised allowance.")
+        for field, limit in (("reason", 60), ("hint", 150)):
+            detail = data.get(field)
+            if isinstance(detail, str) and (detail := " ".join(detail.split())):
+                result["parse_notes"].append(detail[:limit])
         return result
 
     tier = allowance.get("tier")

@@ -3254,7 +3254,7 @@ def muse_selftest():
     calls = []
     version = "Muse launcher notice\nMuse Code 1.4.14 (1.4.14-R7309.1)\n"
     version_code = 0
-    reading = fixture
+    reading = "Muse launcher notice\n" + fixture + "\nWeekly: 95% used"
     usage_code = 0
     guards = {"MUSE_NO_AUTO_UPDATE": "1", "MUSE_LOGIN": "0", "MUSE_LAUNCHER_INSTALL": "0",
               "MUSE_INTERNAL_UPDATE": "0"}
@@ -3316,11 +3316,17 @@ def muse_selftest():
                 assert not unavailable["ok"] and "verify" in unavailable["note"], unavailable
             assert calls == [["--version"]] * 3, calls
 
-    for raw in ('null', '{"allowance": null, "hint": "Weekly: 99% used"}',
+    for raw in ('null', fixture + "\n" + fixture,
                 '{"schemaVersion": 2, "allowance": {"weekly": {"usedPercent": 99}}}'):
         result = parse_usage(raw)
         assert result["source"] == "muse usage --json" and result["raw"] == raw, result
         assert muse_seat(result, now)["ok"] is False, result
+    diagnostic = parse_usage(json.dumps({
+        "allowance": None, "reason": "not_logged_in", "hint": "Weekly: 99% used\n" + "x" * 160,
+    }))
+    unavailable = muse_seat(diagnostic, now)
+    assert not unavailable["ok"] and "not_logged_in Weekly: 99% used " in unavailable["note"], unavailable
+    assert len(diagnostic["parse_notes"][-1]) == 150 and "w" not in unavailable, unavailable
     partial = parse_usage('{"allowance": {"tier": false, "window": {"usedPercent": 0, "resetsAtMs": true}, '
                           '"weekly": {"usedPercent": "95", "resetsAtMs": 1794182400000}}}')
     assert partial["weekly_used_percent"] is None and partial["weekly_resets_at_ms"] == 1794182400000, partial
