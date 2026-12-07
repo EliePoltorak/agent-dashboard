@@ -11,7 +11,8 @@ is copied into <to>'s bucket, in the same workspace folder (its guid is the same
 un-archived. Parents are copied before children, so a side session's spawnedFrom / startChain is pointed at the parent's
 record on <to>. A record with no cliSessionId has no conversation to open and is skipped.
 Run only while the app is closed (the app keeps its records in memory and rewrites them). Never deletes or edits a file.
-shortcut: a session <to> has but archived stays archived there (counted, not changed); un-archive it in the app.
+shortcut: a session <to> has but archived is not changed here (counted); the history sync that follows un-archives it on every
+seat when it was un-archived since its last run, else it stays archived on <to>.
 """
 import json, os, sys, uuid
 
@@ -45,10 +46,29 @@ def load(root, acct):
     return out
 
 
+def cli_of(root, sid, cache):
+    """cliSessionId of record `sid` on ANY seat (a side session's parent link often names a third seat's record). Records are
+    named <sessionId>.json, so this lists folders and reads only the matching file."""
+    if sid not in cache:
+        cache[sid] = None
+        if isinstance(sid, str) and sid.startswith("local_") and os.sep not in sid and "/" not in sid:
+            for acct in os.listdir(root):
+                for ws in (os.listdir(os.path.join(root, acct)) if os.path.isdir(os.path.join(root, acct)) else ()):
+                    p = os.path.join(root, acct, ws, sid + ".json")
+                    try:
+                        with open(p, encoding="utf-8") as fh:
+                            cache[sid] = json.load(fh).get("cliSessionId")
+                        return cache[sid]
+                    except (OSError, ValueError, AttributeError):
+                        continue
+    return cache[sid]
+
+
 def mirror(root, src, dst, dry=False):
     """-> (copied, archived_on_dst) counts."""
     S, D = load(root, src), load(root, dst)
     sid2cli = {r.get("sessionId"): c for c, l in S.items() for _, r in l}
+    sid2cli.update({r.get("sessionId"): c for c, l in D.items() for _, r in l})
     dsid = {c: max(l, key=lambda x: act(x[1]))[1].get("sessionId") for c, l in D.items() if c}
     want = [c for c, l in S.items() if c and c not in D and any(not r.get("isArchived") for _, r in l)]
     archived = sum(1 for c, l in S.items() if c and c in D and any(not r.get("isArchived") for _, r in l)
@@ -62,19 +82,25 @@ def mirror(root, src, dst, dry=False):
         r["isArchived"] = False
         for k, f in (("spawnedFrom", "sessionId"), ("startChain", "firstSessionId")):
             o = r.get(k)
-            if isinstance(o, dict) and sid2cli.get(o.get(f)) in dsid:
-                o[f] = dsid[sid2cli[o[f]]]
+            if isinstance(o, dict) and o.get(f) is not None:
+                pc = sid2cli[o[f]] if o[f] in sid2cli else cli_of(root, o[f], sid2cli)
+                if pc in dsid:
+                    o[f] = dsid[pc]
         out_dir = os.path.join(root, dst, os.path.basename(os.path.dirname(path)))
         out = os.path.join(out_dir, r["sessionId"] + ".json")
         if not dry:
+            tmp = out + ".mirror-tmp"
             try:
                 os.makedirs(out_dir, exist_ok=True)
-                tmp = out + ".mirror-tmp"
                 with open(tmp, "w", encoding="utf-8") as fh:
                     fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
                 os.replace(tmp, out)
             except OSError as e:
                 print("  (could not copy %s: %s)" % ((r.get("title") or c)[:60], type(e).__name__))
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
                 continue
         dsid[c] = r["sessionId"]
         copied += 1
@@ -97,20 +123,23 @@ def selftest():
         put("K", "W1", {"sessionId": "local_h", "cliSessionId": "ch"})                              # M already has it
         put("K", "W1", {"sessionId": "local_z", "cliSessionId": "cz"})                              # M has it archived
         put("M", "W1", {"sessionId": "local_mh", "cliSessionId": "ch"})
+        put("Z", "W1", {"sessionId": "local_zh", "cliSessionId": "ch"})                              # a third seat's record of ch
+        put("K", "W1", {"sessionId": "local_k3", "cliSessionId": "c3", "createdAt": "2026-12-03", "spawnedFrom": {"sessionId": "local_zh"}})
         put("M", "W1", {"sessionId": "local_mz", "cliSessionId": "cz", "isArchived": True})
         os.makedirs(os.path.join(t, "K", "W1", "junk"))
         with open(os.path.join(t, "K", "W1", "local_bad.json"), "w") as fh:
             fh.write("{")
-        assert mirror(t, "K", "M", dry=True) == (3, 1) and len(load(t, "M")) == 2       # a dry run writes nothing
-        assert mirror(t, "K", "M") == (3, 1)
+        assert mirror(t, "K", "M", dry=True) == (4, 1) and len(load(t, "M")) == 2       # a dry run writes nothing
+        assert mirror(t, "K", "M") == (4, 1)
         M = load(t, "M")
-        assert set(M) == {"ch", "cz", "cp", "cc", "cn"}, set(M)
+        assert set(M) == {"ch", "cz", "cp", "cc", "cn", "c3"}, set(M)
+        assert M["c3"][0][1]["spawnedFrom"]["sessionId"] == "local_mh"                   # a parent named by a third seat's record id
         (pp, p), = M["cp"]; (cpth, ch), = M["cc"]; (npth, n), = M["cn"]
         assert ch["spawnedFrom"]["sessionId"] == p["sessionId"] != "local_p"           # the child points at the parent's copy
         assert os.path.basename(os.path.dirname(npth)) == "W2" and not n["isArchived"] and n["cwd"] is None
         assert M["cz"][0][1]["isArchived"] and len(load(t, "K")["cp"]) == 1             # nothing on either seat edited
         assert mirror(t, "K", "M") == (0, 1)                                            # idempotent
-        assert mirror(t, "K", "nobody-yet") == (5, 0)                                   # a seat with no bucket yet
+        assert mirror(t, "K", "nobody-yet") == (6, 0)                                   # a seat with no bucket yet
         assert mirror(t, "missing", "M") == (0, 0)
     finally:
         shutil.rmtree(t, ignore_errors=True)
@@ -127,9 +156,11 @@ def main(argv):
     if len(a) != 2:
         print(__doc__.strip().splitlines()[0])
         return 2
-    copied, archived = mirror(root, a[0], a[1], "--dry-run" in argv)
-    print("Carried %d session(s) the seat left was showing onto this seat%s." % (
-        copied, "; %d it showed are archived here (un-archive them in the app)" % archived if archived else ""))
+    sys.stdout.reconfigure(errors="replace")      # a title outside the console code page must not stop the copies
+    dry = "--dry-run" in argv
+    copied, archived = mirror(root, a[0], a[1], dry)
+    print("%s %d session(s) the seat left was showing onto this seat%s." % ("Would carry" if dry else "Carried",
+        copied, "; %d it showed are archived on this seat" % archived if archived else ""))
     return 0
 
 

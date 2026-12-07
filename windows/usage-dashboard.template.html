@@ -506,7 +506,7 @@ function openSwitch(pid, role, seat) {
 async function doSwitch() {
   if (!sw || sw.busy) return;
   sw.busy = true;
-  const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]');
+  const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]'), t0 = Date.now();
   if (d.open) { for (const b of d.querySelectorAll('button')) b.disabled = true; go.textContent = 'Switching…'; }
   render();
   let text = 'Switch failed: could not reach the app.', outcome = 'error';
@@ -517,21 +517,21 @@ async function doSwitch() {
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
   } catch (e) {}
   if (d.open) d.close();
-  if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '');
+  if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0);
   sw = null;
   toast(text, outcome); loadData();
 }
-// A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]
-async function waitSwitch(what) {
-  const t0 = Date.now(), clock = () => new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+// A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]. t0: when it started (ms).
+async function waitSwitch(what, t0) {
+  const at = new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running');    // once: a screen reader reads it once
   let fails = 0;
   for (;;) {
-    toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${clock()}. This stays up until it finishes.`, 'running');
     await new Promise(r => setTimeout(r, 3000));
     try {
       const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
       fails = 0;
-      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The switch finished.', 'ok'];
+      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The switch ended, but its result was not recorded (the dashboard restarted). Check which seat is in use.', 'error'];
     } catch (e) { if (++fails >= 5) return ['Lost contact with the dashboard server; the switch may still be running.', 'error']; }
   }
 }
@@ -578,7 +578,7 @@ if (D.app) {
   fetch('/api/switch', { cache: 'no-store' }).then(r => r.json()).then(async j => {
     if (!j.running || sw) return;
     sw = { busy: true }; render();
-    const [text, outcome] = await waitSwitch(j.what);
+    const [text, outcome] = await waitSwitch(j.what, j.since ? j.since * 1000 : Date.now());
     sw = null; toast(text, outcome); loadData();
   }).catch(() => {});
   setInterval(() => { if (!busy) loadData(); }, 60000);

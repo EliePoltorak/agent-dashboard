@@ -34,7 +34,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
                                               # same Anthropic accounts; delegates to the CLI rotator)
   aliases: --toggle/--swap/--next = --rotate ; --use/--to = --switch ; --save/--add = --capture
 
-  After a successful --switch/--rotate this also runs sync-app-history.ps1, so the
+  After a successful --switch/--rotate this also copies every session the seat you left was
+  showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
   account you land on shows your CLI sessions in its history. Then reopen the app.
 
 TYPICAL SETUP
@@ -664,8 +665,20 @@ function Copy-SeatSessions([string]$from, [string]$to) {
   $mirror = Join-Path $PSScriptRoot 'app-seat-mirror.py'
   if ($from -notmatch '^[0-9a-f-]{36}$' -or $to -notmatch '^[0-9a-f-]{36}$' -or $from -eq $to -or -not (Test-Path $mirror)) { return }
   [string[]]$py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { 'python' }
+  # the history sync's own run lock, so a sync already running (the scheduled one) can't clone a session this also copies
+  $lock = $null; $until = (Get-Date).AddMinutes(3)
+  while (-not $lock) {
+    try { $lock = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] {   # only a sharing violation means a sync holds it
+      if (($_.Exception.HResult -band 0xFFFF) -notin 32, 33) { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return }
+      if ((Get-Date) -ge $until) { Write-Host "  (carrying the previous seat's sessions skipped: a history sync is still running)" -ForegroundColor DarkYellow; return }
+      Start-Sleep 2
+    }
+    catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return }
+  }
   try { & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray } }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  finally { $lock.Dispose() }
 }
 function Invoke-Switch([string]$label) {
   if (-not (Test-SwitchTarget $label)) { exit 1 }

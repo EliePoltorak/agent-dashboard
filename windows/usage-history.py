@@ -2482,6 +2482,7 @@ def run_switch(argv, popen=subprocess.Popen):
 class Store:
     """The in-memory history and the last built blob, shared by the sampler thread and the request threads."""
     switching = None       # what a rotator call is switching while it runs, for GET /api/switch
+    switch_since = None    # when it started (epoch s)
     last_switch = None     # the last switch's {"outcome", "text"}
 
     def __init__(self):
@@ -2756,17 +2757,17 @@ class Store:
         upper bound, logs and rebuilds, then releases the lock. The result's outcome is then "running" and the caller must NOT release the lock."""
         what = "%s %s%s" % (provider, role, " " + seat if seat else "")
         argv = switch_argv(provider, role, seat, here)
-        self.switching = what
+        self.switching, self.switch_since = what, time.time()
         try:
             res, p = run_switch(argv, popen)
+            if p is None:
+                self.switch_done(what, res)
+                return res
+            applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, switch_timeout(argv), p.pid))
+            threading.Thread(target=self.switch_wait, args=(what, p), daemon=True).start()
         except BaseException:
             self.switching = None
             raise
-        if p is None:
-            self.switch_done(what, res)
-            return res
-        applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, switch_timeout(argv), p.pid))
-        threading.Thread(target=self.switch_wait, args=(what, p), daemon=True).start()
         return res
 
     def switch_wait(self, what, p):
@@ -2958,7 +2959,7 @@ def make_handler(store, port):
             if path == "/api/data":
                 return self.js(200, store.blob)
             if path == "/api/switch":                    # the page polls this while a switch outlives its POST
-                return self.js(200, {"running": store.switching is not None, "what": store.switching, "result": store.last_switch})
+                return self.js(200, {"running": store.switching is not None, "what": store.switching, "since": store.switch_since, "result": store.last_switch})
             if path == "/manifest.webmanifest":
                 return self.send(200, json.dumps(manifest()), "application/manifest+json")
             if path in ctype:
@@ -5821,7 +5822,8 @@ def selftest():
             st_, body_ = hq(ok_)
             assert st_ == 202 and json.loads(body_) == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
             assert hq(ok_)[0] == 409 and hq(ok_)[0] == 409 and not hs.refreshing.acquire(blocking=False) and not rb
-            assert hg() == (200, {"running": True, "what": "claude app B", "result": None}), hg()     # the page's poll: still running
+            g_ = hg()
+            assert g_[0] == 200 and abs(g_[1].pop("since") - time.time()) < 300 and g_[1] == {"running": True, "what": "claude app B", "result": None}, g_     # the page's poll: still running, and since when
             assert "switch: claude app B -> still running after 240 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
             p_.go.set()
             for _ in range(500):
@@ -5833,7 +5835,8 @@ def selftest():
             hs.refreshing.release()
             assert p_.calls == [("communicate", ROTATOR_TIMEOUT), ("communicate", None)] and len(rb) == 1, p_.calls        # waited with no bound; no kill, no terminate
             assert "switch: claude app B -> Done: Relaunched the Claude app on seat B." in open(APPLOG, encoding="utf-8").read()
-            assert hg() == (200, {"running": False, "what": None, "result": {"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}}), hg()
+            g_ = hg()
+            assert g_[0] == 200 and g_[1]["running"] is False and g_[1]["what"] is None and g_[1]["result"] == {"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, g_
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(P_(0, b"ok")), here)
             assert hq(ok_)[0] == 200 and hs.refreshing.acquire(timeout=5)
             hs.refreshing.release()

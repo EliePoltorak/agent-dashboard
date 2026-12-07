@@ -527,7 +527,7 @@ foreach ($acct in $accts) {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
       $rawRec = $null; $j = $null
-      try { $rawRec = Read-Raw $f.FullName; $j = ConvertFrom-Json -InputObject $rawRec -DateKind String } catch { $unreadableRecs++; continue }   # an empty file throws here: unreadable
+      try { $rawRec = Read-Raw $f.FullName; $j = ConvertFrom-Json -InputObject $rawRec -DateKind String } catch { $unreadableRecs++; continue }   # an empty file parses to $null: unreadable, next line
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $list.Add(@{ file = $f; j = $j })
       if ($j.cliSessionId -and (Test-OfRepo $j)) {
