@@ -925,18 +925,33 @@ foreach ($fm in $fams.Values) {
   foreach ($x in $fm) { if ($allT.Contains($x) -and $keep.Add($x)) { $famAdded++ } }
 }
 if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those to be on every seat" }
-# Pass 2 clones a parent before its side sessions, so a child cloned in the same pass can point at the id the parent got on that seat.
+# Pass 2 writes parents and chain roots before the sessions that link to them, so both links can use the ids on that seat.
 $cliParent = @{}
+$cliChainRoots = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   $fc = [string]$r.j.cliSessionId; $fp = $sidCli[[string]$r.j.spawnedFrom.sessionId]
   if ($fc -and $fp -and $fp -ne $fc -and -not $cliParent.ContainsKey($fc)) { $cliParent[$fc] = $fp }
+  $root = $sidCli[[string]$r.j.startChain.firstSessionId]
+  if ($fc -and $root -and $root -ne $fc -and (Test-OfRepo $r.j)) {
+    if (-not $cliChainRoots.ContainsKey($fc)) { $cliChainRoots[$fc] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+    [void]$cliChainRoots[$fc].Add($root)   # the clone may keep its own chain or take one from a different record
+  }
 } }
-function Get-FamDepth([string]$x) {
-  $d = 0; $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-  while ($cliParent.ContainsKey($x) -and $seen.Add($x) -and $d -lt 50) { $x = $cliParent[$x]; $d++ }
-  return $d
+function Get-CloneAncestorCount([string]$cli) {
+  if (-not ($cliParent.ContainsKey($cli) -or $cliChainRoots.ContainsKey($cli))) { return 0 }
+  # Every descendant in a valid chain has more ancestors. Visit each id once to handle cycles in saved links.
+  $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $pending = [System.Collections.Generic.Stack[string]]::new()
+  $pending.Push($cli)
+  while ($pending.Count) {
+    $id = $pending.Pop()
+    if (-not $seen.Add($id)) { continue }
+    if ($cliParent.ContainsKey($id)) { $pending.Push($cliParent[$id]) }
+    foreach ($root in $cliChainRoots[$id]) { $pending.Push($root) }
+  }
+  return ($seen.Count - 1)
 }
-$cloneOrder = @($transcripts | Sort-Object -Stable -Property @{ Expression = { Get-FamDepth $_.BaseName } })
+$cloneOrder = @($transcripts | Sort-Object -Stable -Property @{ Expression = { Get-CloneAncestorCount $_.BaseName } })
 foreach ($acct in $accts) {
   # primary sub for this workspace = the one holding the most of this cwd's records
   $bestSubName = $null; $bestCount = 0

@@ -288,6 +288,16 @@ $g3A = "local_$([guid]::NewGuid())"; record $A $g3A $g3Cli $repo 'Titled child G
 $f = "$A\$g3A.json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $j.startChain.firstSessionId = $g3GSid; $j.startChain.depth = 2; Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline
 $g3B = "local_$([guid]::NewGuid())"; record $B $g3B $g3Cli $repo '' $g3PSid
 $f = "$B\$g3B.json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $j.PSObject.Properties.Remove('startChain'); Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline
+# The repo transcript is listed before the worktree transcript, and only startChain links the two.
+$chainCli = [guid]::NewGuid().ToString(); $chainSid = "local_$([guid]::NewGuid())"
+$chainRootCli = [guid]::NewGuid().ToString(); $chainRootSid = "local_$([guid]::NewGuid())"
+transcript $pDir $chainCli 7 'session with only a chain root link'
+transcript $wDir $chainRootCli 7 'chain root in a worktree'
+record $A $chainRootSid $chainRootCli $wt 'Chain root' $null
+record $A $chainSid $chainCli $repo 'Chain-only session' $chainRootSid
+$f = "$A\$chainSid.json"; $j = Get-Content $f -Raw | ConvertFrom-Json
+$j.PSObject.Properties.Remove('spawnedFrom')
+Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline
 # Z: a substantive worktree transcript with no record anywhere (a CLI session): not counted as not carried
 transcript $wDir ([guid]::NewGuid().ToString()) 7 'cli session with no app record'
 # N: a repo session with a side-session-notes folder: its copy gets a new id (deleting it must never take the notes)
@@ -336,6 +346,9 @@ $g2P = @($rC | Where-Object { $_.cliSessionId -eq $g2PCli }); $g2G = @($rC | Whe
 check "a grafted link whose record has no startChain keeps the source's own startChain when its root is held (GC2)" ($g2.Count -eq 1 -and $g2P.Count -eq 1 -and $g2G.Count -eq 1 -and $g2[0].spawnedFrom.sessionId -eq $g2P[0].sessionId -and $g2[0].startChain.firstSessionId -eq $g2G[0].sessionId)
 $g3P = @($rC | Where-Object { $_.cliSessionId -eq $g3PCli }); $g3 = @($rC | Where-Object { $_.cliSessionId -eq $g3Cli })
 check "a kept startChain whose root seat C never gets is dropped, not left dangling (GC3)" ($g3.Count -eq 1 -and $g3P.Count -eq 1 -and @($rC | Where-Object { $_.cliSessionId -eq $g3GCli }).Count -eq 0 -and $g3[0].spawnedFrom.sessionId -eq $g3P[0].sessionId -and $null -eq $g3[0].startChain)
+$chain = @($rC | Where-Object { $_.cliSessionId -eq $chainCli })
+$chainRoot = @($rC | Where-Object { $_.cliSessionId -eq $chainRootCli })
+check "a startChain-only copy links to seat C's newly cloned root" ($chain.Count -eq 1 -and $chainRoot.Count -eq 1 -and $chainRoot[0].sessionId -ne $chainRootSid -and $chain[0].startChain.firstSessionId -eq $chainRoot[0].sessionId)
 $gdP = @($rC | Where-Object { $_.cliSessionId -eq $gdPCli }); $gd = @($rC | Where-Object { $_.cliSessionId -eq $gdCli })
 check "a titled source whose own link names a parent no seat holds takes a link that resolves, remapped to seat C's parent" ($gd.Count -eq 1 -and $gdP.Count -eq 1 -and $gd[0].title -eq 'Titled child GD' -and $gd[0].spawnedFrom.sessionId -eq $gdP[0].sessionId -and $gd[0].startChain.firstSessionId -eq $gdP[0].sessionId)
 check 'a blank-titled worktree record is not copied' (@($rB | Where-Object { $_.cliSessionId -eq $tCli }).Count -eq 0)
