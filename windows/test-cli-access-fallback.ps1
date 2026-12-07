@@ -1108,22 +1108,30 @@ Reset-Case
 
 # --- a refusal marker names the refused token by fingerprint and is ignored once the seat holds a different token ---
 Check 'the fingerprint of "abc" is the literal the Python side asserts (SHA-256 first 16 hex)' ((Get-TokenFingerprint 'abc') -ceq 'ba7816bf8f01cfea')
-# a py under WindowsApps (the Python install manager's alias) is never run: it may offer to download a runtime
-$pyExe = (Get-Command py -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '\\WindowsApps\\' } | Select-Object -First 1).Source
-$pyArgs = @('-3')
-if (-not $pyExe -and $env:LOCALAPPDATA) {     # an install-manager-only machine: its interpreters are run directly (no -3: only the py launcher takes it)
-  $pyExe = Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-*\python.exe') -File -ErrorAction SilentlyContinue |
-    Sort-Object { ($_.Directory.Name -replace '^pythoncore-(\d+\.\d+).*$', '$1') -as [version] } -Descending | Select-Object -First 1 -ExpandProperty FullName
-  $pyArgs = @()
+# the two languages hash the same bytes: ASCII, and a non-ASCII string (UTF-8), computed by rotator_access.token_fingerprint.
+# Candidates: a py launcher outside WindowsApps (the install manager's alias is never run: it may offer to download a runtime), then the
+# install manager's interpreters directly (no -3: only the py launcher takes it). The first that prints the three fingerprints is compared,
+# so a py with no Python 3 behind it falls through to the next; a candidate that prints them but differently is a FAIL, never a fall-through
+$fpCands = @(Get-Command py -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '\\WindowsApps\\' } |
+  Select-Object -First 1 | ForEach-Object { , @($_.Source, '-3') })
+if ($env:LOCALAPPDATA) {
+  $fpCands += @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-*\python.exe') -File -ErrorAction SilentlyContinue |
+    Sort-Object { ($_.Directory.Name -replace '^pythoncore-(\d+\.\d+).*$', '$1') -as [version] } -Descending | ForEach-Object { , @($_.FullName) })
 }
-if ($pyExe) {     # the two languages hash the same bytes: ASCII, and a non-ASCII string (UTF-8), computed by rotator_access.token_fingerprint
+$psOut = @((Get-TokenFingerprint 'abc'), (Get-TokenFingerprint ("t$([char]0xE9)st-fake")), (Get-TokenFingerprint ('fake-' + ('x' * 40))))
+$pyOut = $null; $pyUsed = $null
+foreach ($fc in $fpCands) {
   $sandboxProfile = $env:USERPROFILE; $env:USERPROFILE = $envKeep['USERPROFILE']      # (PowerShell variables are case-insensitive: $root is $Root here, so keep the sandbox profile under its own name)
   # the py launcher finds Python through the real profile
-  try { $pyOut = $null | & $pyExe @pyArgs -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot } finally { $env:USERPROFILE = $sandboxProfile }
-  $psOut = @((Get-TokenFingerprint 'abc'), (Get-TokenFingerprint ("t$([char]0xE9)st-fake")), (Get-TokenFingerprint ('fake-' + ('x' * 40))))
-  Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "py=$(@($pyOut) -join ',') ps=$($psOut -join ',')"
-} elseif ($env:CI) { Check 'CI: the py launcher is present, so the PowerShell/Python fingerprint check runs' $false }
-else { Write-Host '  SKIP  PowerShell and Python fingerprint the same strings identically (no py launcher outside WindowsApps and no install-manager python)' -ForegroundColor Yellow }
+  $fcArgs = @($fc | Select-Object -Skip 1)
+  try { $o = @(try { $null | & $fc[0] @fcArgs -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot 2>$null } catch { }) }
+  finally { $env:USERPROFILE = $sandboxProfile }
+  if ($o.Count -eq 3) { $pyOut = $o; $pyUsed = $fc[0]; break }
+}
+if ($pyOut) {
+  Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "python=$pyUsed py=$(@($pyOut) -join ',') ps=$($psOut -join ',')"
+} elseif ($env:CI) { Check 'CI: a Python 3 (py launcher or install-manager interpreter) runs, so the PowerShell/Python fingerprint check runs' $false "tried: $(@($fpCands | ForEach-Object { $_[0] }) -join ', ')" }
+else { Write-Host "  SKIP  PowerShell and Python fingerprint the same strings identically (no Python 3 ran; tried: $(@($fpCands | ForEach-Object { $_[0] }) -join ', '))" -ForegroundColor Yellow }
 $fpOld = Get-TokenFingerprint (TokenOf 'B')
 Write-AccessDisabled -Label 'B' -TokFp $fpOld
 $mj = Get-Content (Join-Path (Join-Path $Root 'B') 'access-disabled.json') -Raw | ConvertFrom-Json
@@ -1313,9 +1321,9 @@ $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb 
 # candidates: python, then py (each asked for its base install's python.exe, never a venv's Scripts\python.exe, which has no DLLs beside it;
 # -I keeps user-site and PYTHON* startup output out, and the path is the last line printed), then the install manager's pythoncore
 # interpreters directly. A path under WindowsApps (the Store python: an app alias, or an ACL-restricted package) is never copied.
-# Every candidate that fails adds its reason, so the skip names all of them
+# every candidate that is found but rejected adds its reason, so the skip names all of them (none found at all: 'no python found')
 $pyl = $null; $standInWhy = [Collections.Generic.List[string]]::new(); $copyFailed = $false
-# the probe runs with the real profile in place (a py or python shim can find its interpreter through it), then the sandbox is put back;
+# the probe runs with the real USERPROFILE and APPDATA in place (a py or python shim can find its interpreter through them), then the sandbox is put back;
 # an alias is never run (below), and stdin is empty, so a launcher that prompts still cannot hang the run
 $sandboxProfile = $env:USERPROFILE; $sandboxAppData = $env:APPDATA
 # the Python install manager's python and py are both WindowsApps aliases; its real interpreters are tried directly, newest first, without running the alias
@@ -1336,7 +1344,7 @@ foreach ($pyCand in @('python', 'py') + $pyCore) {
     $standInWhy.Add($(if ($pyTry) { "$pyCand gave '$pyTry', not a python.exe that can be copied" } else { "$pyCand ($($pyCmd.Source)) printed no base_prefix" }))
     continue
   }
-  # a copy that fails is a FAILED check (below), not a skip, but the next candidate is still tried and the rest of the run still runs
+  # a copy that fails moves on to the next candidate; if none works, the copy failure is a FAILED check (below), not a skip, and the rest of the run still runs
   try {
     Copy-Item -LiteralPath $pyTry -Destination (Join-Path $gb 'claude.exe') -Force
     # python.exe loads python3XX.dll before it reads pyvenv.cfg, so the DLLs go beside the copy (the install folder need not be on PATH)
@@ -1354,6 +1362,7 @@ foreach ($pyCand in @('python', 'py') + $pyCore) {
   $standInWhy.Add("found $pyTry, but its copy printed '$($standInOut -join ' | ')' instead of 1")
   Get-ChildItem -LiteralPath $gb -File | Remove-Item -Force -ErrorAction SilentlyContinue      # the next candidate starts from an empty folder
 }
+if ($pyl -and $standInWhy.Count) { Write-Host "  NOTE  stand-in built from $pyl after rejecting: $($standInWhy -join '; ')" -ForegroundColor Yellow }
 $standInWhy = if ($standInWhy.Count) { $standInWhy -join '; ' } else { 'no python found' }
 $noStandIn = if ($pyl) { '' } else { "  [token part SKIPPED: $standInWhy]" }
 if (-not $pyl) {
