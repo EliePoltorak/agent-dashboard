@@ -450,7 +450,7 @@ function openClear(label, pid, kind) {
 }
 function toast(text, outcome) {
   const t = $('toast'); t.textContent = text; t.dataset.outcome = outcome; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 9000);
+  clearTimeout(toast.t); if (outcome !== 'running') toast.t = setTimeout(() => { t.hidden = true; }, 9000);    // 'running' stays up until replaced
 }
 async function copyText(text) {
   let ok = false;
@@ -516,9 +516,24 @@ async function doSwitch() {
     const j = await r.json().catch(() => ({}));
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
   } catch (e) {}
-  sw = null;
   if (d.open) d.close();
+  if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '');
+  sw = null;
   toast(text, outcome); loadData();
+}
+// A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]
+async function waitSwitch(what) {
+  const t0 = Date.now(), clock = () => new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  let fails = 0;
+  for (;;) {
+    toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${clock()}. This stays up until it finishes.`, 'running');
+    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
+      fails = 0;
+      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The switch finished.', 'ok'];
+    } catch (e) { if (++fails >= 5) return ['Lost contact with the dashboard server; the switch may still be running.', 'error']; }
+  }
 }
 
 function act(a, v, el) {
@@ -559,6 +574,13 @@ addEventListener('resize', () => { if (innerWidth === lastW) return; lastW = inn
 
 if (D.app) {
   const m = document.querySelector('meta[http-equiv="refresh"]'); if (m) m.remove();
+  // a page opened or reloaded mid-switch picks the running switch up again
+  fetch('/api/switch', { cache: 'no-store' }).then(r => r.json()).then(async j => {
+    if (!j.running || sw) return;
+    sw = { busy: true }; render();
+    const [text, outcome] = await waitSwitch(j.what);
+    sw = null; toast(text, outcome); loadData();
+  }).catch(() => {});
   setInterval(() => { if (!busy) loadData(); }, 60000);
 }
 render();
