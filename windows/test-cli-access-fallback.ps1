@@ -1109,29 +1109,40 @@ Reset-Case
 # --- a refusal marker names the refused token by fingerprint and is ignored once the seat holds a different token ---
 Check 'the fingerprint of "abc" is the literal the Python side asserts (SHA-256 first 16 hex)' ((Get-TokenFingerprint 'abc') -ceq 'ba7816bf8f01cfea')
 # the two languages hash the same bytes: ASCII, and a non-ASCII string (UTF-8), computed by rotator_access.token_fingerprint.
-# Candidates: a py launcher outside WindowsApps (the install manager's alias is never run: it may offer to download a runtime), then the
-# install manager's interpreters directly (no -3: only the py launcher takes it). The first that prints the three fingerprints is compared,
-# so a py with no Python 3 behind it falls through to the next; a candidate that prints them but differently is a FAIL, never a fall-through
-$fpCands = @(Get-Command py -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '\\WindowsApps\\' } |
-  Select-Object -First 1 | ForEach-Object { , @($_.Source, '-3') })
+# Candidates: a py launcher, then python, both outside WindowsApps (the install manager's alias is never run: it may offer to download a
+# runtime), then the install manager's interpreters directly (no -3: only the py launcher takes it). The first whose version probe prints 3
+# is used; the fingerprint run itself is then compared on its stdout, with its stderr in the failure detail, so a crash or an import error
+# is a FAIL showing the traceback, never a fall-through to another candidate or a skip (a harmless notice on stderr does not fail it)
+$fpCands = @()
+foreach ($fpName in 'py', 'python') {
+  $fpCands += @(Get-Command $fpName -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '\\WindowsApps\\' } |
+    Select-Object -First 1 | ForEach-Object { if ($fpName -eq 'py') { , @($_.Source, '-3') } else { , @($_.Source) } })
+}
 if ($env:LOCALAPPDATA) {
   $fpCands += @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-*\python.exe') -File -ErrorAction SilentlyContinue |
     Sort-Object { ($_.Directory.Name -replace '^pythoncore-(\d+\.\d+).*$', '$1') -as [version] } -Descending | ForEach-Object { , @($_.FullName) })
 }
+$fpTried = if ($fpCands.Count) { @($fpCands | ForEach-Object { $_[0] }) -join ', ' } else { 'none found' }
 $psOut = @((Get-TokenFingerprint 'abc'), (Get-TokenFingerprint ("t$([char]0xE9)st-fake")), (Get-TokenFingerprint ('fake-' + ('x' * 40))))
-$pyOut = $null; $pyUsed = $null
-foreach ($fc in $fpCands) {
-  $sandboxProfile = $env:USERPROFILE; $env:USERPROFILE = $envKeep['USERPROFILE']      # (PowerShell variables are case-insensitive: $root is $Root here, so keep the sandbox profile under its own name)
-  # the py launcher finds Python through the real profile
-  $fcArgs = @($fc | Select-Object -Skip 1)
-  try { $o = @(try { $null | & $fc[0] @fcArgs -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot 2>$null } catch { }) }
-  finally { $env:USERPROFILE = $sandboxProfile }
-  if ($o.Count -eq 3) { $pyOut = $o; $pyUsed = $fc[0]; break }
-}
-if ($pyOut) {
-  Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "python=$pyUsed py=$(@($pyOut) -join ',') ps=$($psOut -join ',')"
-} elseif ($env:CI) { Check 'CI: a Python 3 (py launcher or install-manager interpreter) runs, so the PowerShell/Python fingerprint check runs' $false "tried: $(@($fpCands | ForEach-Object { $_[0] }) -join ', ')" }
-else { Write-Host "  SKIP  PowerShell and Python fingerprint the same strings identically (no Python 3 ran; tried: $(@($fpCands | ForEach-Object { $_[0] }) -join ', '))" -ForegroundColor Yellow }
+$fpUse = $null
+$sandboxProfile = $env:USERPROFILE; $env:USERPROFILE = $envKeep['USERPROFILE']      # (PowerShell variables are case-insensitive: $root is $Root here, so keep the sandbox profile under its own name)
+try {     # a py launcher or python shim finds its interpreter through the real profile
+  foreach ($fc in $fpCands) {
+    $fcArgs = @($fc | Select-Object -Skip 1)
+    $v = @(try { $null | & $fc[0] @fcArgs -I -c 'import sys; print(sys.version_info[0])' 2>$null } catch { })
+    if ($v.Count -and "$($v[-1])".Trim() -eq '3') { $fpUse = $fc; break }
+  }
+  if ($fpUse) {
+    $fcArgs = @($fpUse | Select-Object -Skip 1)
+    $fpAll = @(try { $null | & $fpUse[0] @fcArgs -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot 2>&1 } catch { $_ })
+    $pyOut = @($fpAll | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() })
+    $pyErr = @($fpAll | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+  }
+} finally { $env:USERPROFILE = $sandboxProfile }
+if ($fpUse) {
+  Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "python=$($fpUse[0]) py=$(@($pyOut) -join ',') ps=$($psOut -join ',') stderr=$($pyErr -join ' | ')"
+} elseif ($env:CI) { Check 'CI: a Python 3 (py launcher, python, or install-manager interpreter) runs, so the PowerShell/Python fingerprint check runs' $false "tried: $fpTried" }
+else { Write-Host "  SKIP  PowerShell and Python fingerprint the same strings identically (no Python 3 ran; tried: $fpTried)" -ForegroundColor Yellow }
 $fpOld = Get-TokenFingerprint (TokenOf 'B')
 Write-AccessDisabled -Label 'B' -TokFp $fpOld
 $mj = Get-Content (Join-Path (Join-Path $Root 'B') 'access-disabled.json') -Raw | ConvertFrom-Json
