@@ -663,7 +663,7 @@ function Copy-SeatSessions([string]$from, [string]$to) {
   # app-seat-mirror.py: the sessions account $from's bucket shows that $to's lacks are copied into $to's. Never fatal to the switch.
   $mirror = Join-Path $PSScriptRoot 'app-seat-mirror.py'
   if ($from -notmatch '^[0-9a-f-]{36}$' -or $to -notmatch '^[0-9a-f-]{36}$' -or $from -eq $to -or -not (Test-Path $mirror)) { return }
-  $py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { , 'python' }
+  [string[]]$py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { 'python' }
   try { & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray } }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
 }
