@@ -1311,19 +1311,27 @@ $pyl = $null; $standInWhy = 'no python found'
 # stdin is empty, so an installer prompt from a python alias cannot hang the run
 $sandboxProfile = $env:USERPROFILE; $sandboxAppData = $env:APPDATA
 foreach ($pyCand in 'python', 'py') {
+  # resolved first, and an app alias under WindowsApps (the Store python, or the install manager, which may offer to download a runtime) is never run
+  $pyCmd = Get-Command $pyCand -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+  if (-not $pyCmd -or $pyCmd.Source -match '\\WindowsApps\\') { if ($pyCmd -and $standInWhy -notlike 'found *') { $standInWhy = "$pyCand is the app alias $($pyCmd.Source), which is not run" }; continue }
   $env:USERPROFILE = $envKeep['USERPROFILE']; $env:APPDATA = $envKeep['APPDATA']
-  try { $pyTry = try { ($null | & $pyCand -I -c 'import os, sys; print(os.path.join(sys.base_prefix, ''python.exe''))' 2>$null | Select-Object -Last 1) } catch { $null } }
+  try { $pyTry = try { ($null | & $pyCmd.Source -I -c 'import os, sys; print(os.path.join(sys.base_prefix, ''python.exe''))' 2>$null | Select-Object -Last 1) } catch { $null } }
   finally { $env:USERPROFILE = $sandboxProfile; $env:APPDATA = $sandboxAppData }
-  if (-not ($pyTry -and $pyTry -notmatch '\\WindowsApps\\' -and (Test-Path -LiteralPath $pyTry -PathType Leaf))) { continue }
-  Copy-Item -LiteralPath $pyTry -Destination (Join-Path $gb 'claude.exe') -Force
-  # python.exe loads python3XX.dll before it reads pyvenv.cfg, so the DLLs go beside the copy (the install folder need not be on PATH)
-  Get-ChildItem -LiteralPath (Split-Path $pyTry) -Filter *.dll -File | Where-Object { $_.Name -match '^(python\d*t?|vcruntime\d+(_\d+)?)\.dll$' } | Copy-Item -Destination $gb -Force
-  Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyTry)"
-  # the copy must actually start (run as the gate runs it, without -I), or the token assertions below would fail for a reason that has nothing to do with the wrapper
-  $standInOut = try { ($null | & (Join-Path $gb 'claude.exe') -c 'print(1)' 2>$null | Select-Object -Last 1) } catch { $null }
-  if ("$standInOut".Trim() -eq '1') { $pyl = $pyTry; break }
-  $standInWhy = "found $pyTry, but its copy printed '$standInOut' instead of 1"
-  Get-ChildItem -LiteralPath $gb -File | Remove-Item -Force      # the next candidate starts from an empty folder
+  if (-not ($pyTry -and $pyTry -notmatch '\\WindowsApps\\' -and (Test-Path -LiteralPath $pyTry -PathType Leaf))) {
+    if ($pyTry -and $standInWhy -notlike 'found *') { $standInWhy = "$pyCand gave '$pyTry', not a python.exe that can be copied" }
+    continue
+  }
+  try {
+    Copy-Item -LiteralPath $pyTry -Destination (Join-Path $gb 'claude.exe') -Force
+    # python.exe loads python3XX.dll before it reads pyvenv.cfg, so the DLLs go beside the copy (the install folder need not be on PATH)
+    Get-ChildItem -LiteralPath (Split-Path $pyTry) -Filter *.dll -File | Where-Object { $_.Name -match '^(python\d*t?|vcruntime\d+(_\d+)?)\.dll$' } | Copy-Item -Destination $gb -Force
+    Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyTry)"
+    # the copy must actually start (run as the gate runs it, without -I), or the token assertions below would fail for a reason that has nothing to do with the wrapper
+    $standInOut = @(try { $null | & (Join-Path $gb 'claude.exe') -c 'print(1)' 2>&1 | ForEach-Object { "$_".Trim() } } catch { "$($_.Exception.Message)" })
+  } catch { $standInOut = @("copy failed: $($_.Exception.Message)") }
+  if ($standInOut -contains '1') { $pyl = $pyTry; break }
+  $standInWhy = "found $pyTry, but its copy printed '$($standInOut -join ' | ')' instead of 1"
+  Get-ChildItem -LiteralPath $gb -File | Remove-Item -Force -ErrorAction SilentlyContinue      # the next candidate starts from an empty folder
 }
 $noStandIn = if ($pyl) { '' } else { "  [token part SKIPPED: $standInWhy]" }
 if (-not $pyl) {
