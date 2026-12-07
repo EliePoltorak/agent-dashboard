@@ -1303,18 +1303,31 @@ Set-Content -LiteralPath (Join-Path $ga '.active') -Value 'B' -NoNewline
 $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb | Out-Null
 # a real python.exe, its DLLs beside it, and a pyvenv.cfg in the folder above it (not the py launcher, which does not find Python once renamed, as on a CI runner)
 # the first of python, py whose interpreter is a real file outside WindowsApps (the Microsoft Store python is an app alias,
-# or an ACL-restricted package, and cannot be copied as a stand-in); -I so a startup hook cannot print a stray first line
+# or an ACL-restricted package, and cannot be copied as a stand-in). It is the base install's python.exe, never a venv's Scripts\python.exe,
+# which has no DLLs beside it; -I keeps user-site and PYTHON* startup output out, and the path is the last line printed
 $pyl = $null
-foreach ($pyCand in 'python', 'py') {
-  $pyTry = try { (& $pyCand -I -c 'import sys; print(sys.executable)' 2>$null | Select-Object -Last 1) } catch { $null }
-  if ($pyTry -and $pyTry -notmatch '\\WindowsApps\\' -and (Test-Path -LiteralPath $pyTry -PathType Leaf)) { $pyl = $pyTry; break }
-}
+# looked up with the real profile in place (a py or python shim can find its interpreter through it), then the sandbox is put back
+$sandboxProfile = $env:USERPROFILE; $sandboxAppData = $env:APPDATA
+$env:USERPROFILE = $envKeep['USERPROFILE']; $env:APPDATA = $envKeep['APPDATA']
+try {
+  foreach ($pyCand in 'python', 'py') {
+    $pyTry = try { (& $pyCand -I -c 'import os, sys; print(os.path.join(sys.base_prefix, ''python.exe''))' 2>$null | Select-Object -Last 1) } catch { $null }
+    if ($pyTry -and $pyTry -notmatch '\\WindowsApps\\' -and (Test-Path -LiteralPath $pyTry -PathType Leaf)) { $pyl = $pyTry; break }
+  }
+} finally { $env:USERPROFILE = $sandboxProfile; $env:APPDATA = $sandboxAppData }
 if ($pyl) {
   Copy-Item -LiteralPath $pyl -Destination (Join-Path $gb 'claude.exe')
   # python.exe loads python3XX.dll before it reads pyvenv.cfg, so the DLLs go beside the copy (the install folder need not be on PATH)
   Get-ChildItem -LiteralPath (Split-Path $pyl) -Filter *.dll -File | Where-Object { $_.Name -match '^(python\d*t?|vcruntime\d+(_\d+)?)\.dll$' } | Copy-Item -Destination $gb
   Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyl)"
-} else { $pyl = $null; if ($env:CI) { Check 'CI: a python is available to build the stand-in claude.exe (the token assertions below skip without one)' $false } }
+  # the copy must actually start, or the token assertions below would fail for a reason that has nothing to do with the wrapper
+  $standInOut = try { (& (Join-Path $gb 'claude.exe') -I -c 'print(1)' 2>$null | Select-Object -Last 1) } catch { $null }
+  if ("$standInOut".Trim() -ne '1') { $pyl = $null }
+}
+if (-not $pyl) {
+  if ($env:CI) { Check 'CI: a python is available to build a working stand-in claude.exe (the token assertions below skip without one)' $false }
+  else { Write-Host '  SKIP  token assertions below: no python found to build a working stand-in claude.exe' -ForegroundColor Yellow }
+}
 foreach ($n in 'setup-token', 'auth', 'run') { Set-Content -LiteralPath (Join-Path $gd $n) -Value 'import os; print("TOKEN=" + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "-"))' }
 Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
 # (the wrapper's paths come from USERPROFILE at dot-source time; the real profile is then put back so `claude` runs with it, as in a real session; the python.exe stand-in does not need it)
