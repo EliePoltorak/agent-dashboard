@@ -2,8 +2,8 @@
 """
 muse_usage_for_dashboard.py -- Muse Code usage for a quota dashboard (Windows)
 
-Runs plain `muse usage` and parses its TEXT output into JSON.
-No network calls, no API endpoint, no credentials read, no --json flag.
+Runs `muse usage --json` on Muse Code 1.4.13 or newer. Non-JSON
+stdout goes through the compatibility text parser.
 
 Usage (Windows, in PowerShell or cmd):
     python muse_usage_for_dashboard.py
@@ -13,37 +13,46 @@ Usage (Windows, in PowerShell or cmd):
 Output (stdout, or the --out file) is JSON like:
     {
       "provider": "muse_code",
-      "source": "muse usage",
+      "source": "muse usage --json",
       "ok": true,
       "collected_at": "2026-11-21T18:30:00",
       "tier": "Power Usage",
       "five_hour_used_percent": 12.0,
-      "five_hour_resets_at": "2026-11-21 23:00",
+      "five_hour_resets_at_ms": 1793961242000,
       "weekly_used_percent": 34.0,
-      "weekly_resets_at": "2026-11-24 14:00",
-      "raw": "<full text from `muse usage`>",
+      "weekly_resets_at_ms": 1794182400000,
+      "raw": "<stdout from muse>",
       "parse_notes": []
     }
 
-Fields are null when the text does not contain them. `raw` is always
-included, so the dashboard can fall back to it, and so a format change
-in `muse usage` is visible instead of silently producing wrong numbers.
-
-This parser is deliberately defensive: the exact wording of
-`muse usage` is not documented and may change. It looks for the
-5-hour and weekly allowances by keyword, not by fixed line numbers.
-If it ever returns nulls for values you can see in the raw text,
-paste me the raw text (with any account details removed) and I will
-adjust the patterns.
+Unknown fields are null. JSON resets use `five_hour_resets_at_ms` and
+`weekly_resets_at_ms`. Text resets retain their original strings and
+relative durations, when available. `raw` retains the CLI output.
 """
 
 import argparse
 import datetime
 import json
+import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
+
+# Older Muse versions can treat the unknown usage subcommand as a prompt.
+MIN_USAGE_VERSION = (1, 4, 13)
+VERSION_TTL = 900
+VERSION_TIMEOUT = 20  # allow for a cold start of the Windows PowerShell launcher
+MAX_RESET_MS = 253_402_300_799_999  # end of year 9999, within the supported date range
+VERSION_LINE = re.compile(
+    r"(?:Muse(?: Code)?\s+)?v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})"
+    r"(?:-R[0-9]+(?:\.[0-9]+)?)?(?:\s+\([0-9.]+-R[0-9.]+\))?",
+    re.I,
+)
+_version_cache = None
 
 # Keywords that identify the two allowances. Keep them broad on purpose.
 FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window")
@@ -141,6 +150,24 @@ def _find_tier(lines):
     return None
 
 
+def _usage_result(raw, source):
+    return {
+        "provider": "muse_code",
+        "source": source,
+        "ok": True,
+        "collected_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "tier": None,
+        "five_hour_used_percent": None,
+        "five_hour_resets_at": None,
+      "five_hour_resets_at_ms": None,
+        "weekly_used_percent": None,
+        "weekly_resets_at": None,
+      "weekly_resets_at_ms": None,
+        "raw": raw,
+        "parse_notes": [],
+    }
+
+
 def parse_usage_text(raw):
     """Parse `muse usage` text. Returns a dict; unknown fields are None."""
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
@@ -161,10 +188,7 @@ def parse_usage_text(raw):
         notes.append("Weekly usage % not found in text.")
 
     return {
-        "provider": "muse_code",
-        "source": "muse usage",
-        "ok": True,
-        "collected_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        **_usage_result(raw, "muse usage"),
         "tier": _find_tier(lines),
         "five_hour_used_percent": five,
         "five_hour_resets_at": five_reset,
@@ -172,37 +196,164 @@ def parse_usage_text(raw):
         "weekly_used_percent": weekly,
         "weekly_resets_at": weekly_reset,
         "weekly_resets_in_s": _reset_seconds(weekly_reset),
-        "raw": raw,
         "parse_notes": notes,
     }
 
 
-def run_muse_usage(timeout=60):
-    """Run plain `muse usage`. Returns (returncode, stdout_text, error_message)."""
-    exe = shutil.which("muse")
-    if not exe:
-        return None, "", "`muse` was not found on PATH. Install / log in to Muse Code first, then retry."
+def _usage_json(stdout):
     try:
-        proc = subprocess.run(
-            [exe, "usage"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "", "`muse usage` timed out after %d seconds." % timeout
-    except OSError as exc:
-        return None, "", "Could not run `muse usage`: %s" % exc
-    raw = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        # The launcher can put a notice on its own line before or after the
+        # allowance. Recover only one complete JSON object.
+        decoder = json.JSONDecoder()
+        data, end = None, 0
+        for start in re.finditer(r"(?m)^[ \t]*(?:\ufeff[ \t]*)?\{", stdout):
+            offset = start.end() - 1
+            if offset < end:
+                continue
+            try:
+                candidate, end = decoder.raw_decode(stdout, offset)
+            except json.JSONDecodeError:
+                continue
+            if stdout[end:].partition("\n")[0].strip():
+                continue
+            if data is not None:
+                return None
+            data = candidate
+        if data is None:
+            raise
+        return data
+
+
+def parse_usage(raw):
+    """Use the text parser for non-JSON output from a supported Muse version."""
+    try:
+        data = _usage_json(raw.removeprefix("\ufeff"))
+    except json.JSONDecodeError:
+        return parse_usage_text(raw)
+
+    result = _usage_result(raw, "muse usage --json")
+    schema = data.get("schemaVersion", 1) if isinstance(data, dict) else None
+    data = data if type(schema) is int and schema == 1 else {}
+    allowance = data.get("allowance")
+    if not isinstance(allowance, dict):
+        details = []
+        for field, limit in (("reason", 60), ("hint", 150)):
+            detail = data.get(field)
+            if isinstance(detail, str) and (detail := " ".join(detail.split())):
+                details.append(detail[:limit])
+        if details or ("allowance" in data and allowance is None):
+            result.update(ok=False, error=" ".join(["Muse usage unavailable.", *details]))
+        else:
+            result["parse_notes"].append("Muse did not report a recognised allowance.")
+        return result
+
+    tier = allowance.get("tier")
+    if isinstance(tier, str):
+        result["tier"] = tier.strip() or None
+    for key, prefix, label in (("window", "five_hour", "5-hour"), ("weekly", "weekly", "Weekly")):
+        period = allowance.get(key)
+        period = period if isinstance(period, dict) else {}
+        used = period.get("usedPercent")
+        if type(used) in (int, float) and 0 <= used <= 100:
+            result[prefix + "_used_percent"] = used
+        else:
+            result["parse_notes"].append(label + " usage % not reported by Muse.")
+        reset = period.get("resetsAtMs")
+        if type(reset) is int and 1000 <= reset <= MAX_RESET_MS:
+            result[prefix + "_resets_at_ms"] = reset
+    return result
+
+
+def _version_cache_key(exe):
+    """Notice launcher switches and executable replacements between polls."""
+    try:
+        path = Path(exe).resolve()
+        stat = path.stat()
+        try:
+            with path.with_name(".muse-version").open("rb") as marker:
+                version = marker.read(128)
+        except FileNotFoundError:
+            if path.suffix.lower() in (".bat", ".cmd", ".ps1"):
+                return None  # a script shim can change its target independently
+            version = None
+    except (OSError, RuntimeError):
+        return None
+    return path, stat.st_ino, stat.st_size, stat.st_mtime_ns, version
+
+
+def _muse_version(exe, run, env, timeout):
+    global _version_cache
+    key = _version_cache_key(exe)
+    now = time.monotonic()
+    cached = _version_cache
+    if key is not None and cached and cached[0] == key and now < cached[1]:
+        return cached[2]
+
+    proc = run([exe, "--version"], timeout=min(VERSION_TIMEOUT, timeout), text=True, env=env, stdin=subprocess.DEVNULL)
     if proc.returncode != 0:
-        return proc.returncode, raw.strip(), "`muse usage` exited with code %d." % proc.returncode
-    return 0, raw.strip(), None
+        return None
+    # A launcher notice can accompany the version line on stdout. Ambiguity
+    # still blocks the usage command.
+    versions = {
+        tuple(int(part) for part in match.groups())
+        for line in proc.stdout.splitlines()
+        if (match := VERSION_LINE.fullmatch(line.strip()))
+    }
+    if len(versions) != 1:
+        return None
+    version = versions.pop()
+    if key is not None:
+        _version_cache = (key, now + VERSION_TTL, version)
+    return version
+
+
+def _run_muse(argv, **kwargs):
+    # The standalone helper must not drain pipes a launcher grandchild still
+    # holds open after subprocess.run() has timed out.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        run = subprocess.run(argv, stdout=stdout, stderr=stderr, **kwargs)
+        stdout.seek(0)
+        stderr.seek(0)
+        run.stdout = stdout.read().decode("utf-8", "replace")
+        run.stderr = stderr.read().decode("utf-8", "replace")
+        return run
+
+
+def collect_usage(exe, timeout=60, *, run=_run_muse):
+    """Return the exit status and dashboard reading for one guarded Muse poll."""
+    env = dict(os.environ, MUSE_NO_AUTO_UPDATE="1", MUSE_LOGIN="0", MUSE_LAUNCHER_INSTALL="0",
+               MUSE_INTERNAL_UPDATE="0")
+    source = "muse usage --json"
+    raw = ""
+    code = 2
+    command = "muse --version"
+    try:
+        if not exe:
+            error = "`muse` was not found on PATH. Install / log in to Muse Code first, then retry."
+        elif (version := _muse_version(exe, run, env, timeout)) is None:
+            error = "Could not verify the Muse Code version."
+        elif version < MIN_USAGE_VERSION:
+            error = "Update Muse to see its usage (requires Muse Code 1.4.13 or later)."
+        else:
+            command = source
+            proc = run([exe, "usage", "--json"], timeout=timeout, text=True, env=env, stdin=subprocess.DEVNULL)
+            if proc.returncode == 0:
+                reading = parse_usage(proc.stdout.strip())
+                return (0 if reading["ok"] else 2), reading
+            code = proc.returncode
+            raw = "\n".join(out.strip() for out in (proc.stdout, proc.stderr) if out and out.strip())
+            error = "`%s` exited with code %d." % (command, code)
+    except subprocess.TimeoutExpired:
+        error = "`%s` timed out." % command
+    except OSError as exc:
+        error = "Could not run `%s`: %s" % (command, exc)
+    return code, {**_usage_result(raw, source), "ok": False, "error": error}
 
 
 def self_test():
-    """Check the parser against illustrative samples (not real output)."""
+    """Check structured output and illustrative text samples."""
     samples = [
         (
             "Plan: Power Usage\n5-hour usage: 12% used\nResets at 11:00 PM\nWeekly usage: 34% used\nWeekly limit resets Nov 24 at 2:00 PM\n",
@@ -262,12 +413,32 @@ def self_test():
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
         ok = ok and got == want
+    result = parse_usage('Muse launcher notice\n\ufeff'
+                         '{"allowance": {"window": {"usedPercent": 0, "resetsAtMs": 1793961242000}, '
+                         '"weekly": {"usedPercent": 101, "resetsAtMs": 999999999999999999999}}}')
+    good = (
+        result["five_hour_used_percent"] == 0
+        and result["five_hour_resets_at_ms"] == 1793961242000
+        and result["weekly_used_percent"] is None
+        and result["weekly_resets_at_ms"] is None
+    )
+    print(("PASS" if good else "FAIL"), "JSON keeps zero and valid resets, and leaves invalid values unknown")
+    ok = ok and good
+
+    def unavailable(argv, **kwargs):
+        stdout = "Muse Code 1.4.13" if argv[-1] == "--version" else '{"allowance": null, "reason": "not_logged_in"}'
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    code, result = collect_usage("muse", run=unavailable)
+    good = code == 2 and result["ok"] is False and "not_logged_in" in result["error"]
+    print(("PASS" if good else "FAIL"), "a structured unavailable result exits non-zero")
+    ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Parse `muse usage` text output into JSON for a quota dashboard.")
+    parser = argparse.ArgumentParser(description="Read Muse Code allowance for a quota dashboard.")
     parser.add_argument("--out", help="Write JSON to this file instead of stdout")
     parser.add_argument("--timeout", type=int, default=60, help="Seconds to wait for `muse usage` (default 60)")
     parser.add_argument("--self-test", action="store_true", help="Run the parser self-test and exit")
@@ -276,38 +447,14 @@ def main(argv=None):
     if args.self_test:
         return self_test()
 
-    code, raw, error = run_muse_usage(timeout=args.timeout)
-    if error is not None:
-        result = {
-            "provider": "muse_code",
-            "source": "muse usage",
-            "ok": False,
-            "collected_at": datetime.datetime.now().isoformat(timespec="seconds"),
-            "tier": None,
-            "five_hour_used_percent": None,
-            "five_hour_resets_at": None,
-            "weekly_used_percent": None,
-            "weekly_resets_at": None,
-            "raw": raw,
-            "error": error,
-            "parse_notes": [],
-        }
-        text = json.dumps(result, indent=2)
-        if args.out:
-            with open(args.out, "w", encoding="utf-8") as f:
-                f.write(text)
-        else:
-            print(text)
-        return 2 if code is None else code
-
-    result = parse_usage_text(raw)
+    code, result = collect_usage(shutil.which("muse"), timeout=args.timeout)
     text = json.dumps(result, indent=2)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(text)
     else:
         print(text)
-    return 0
+    return code
 
 
 if __name__ == "__main__":

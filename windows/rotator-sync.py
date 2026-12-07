@@ -313,7 +313,7 @@ def cmd_pull(repo, live, ref, state):
         lock.__exit__(None, None, None)
 
 
-SERVER_FILE = "usage-history.py"                  # the dashboard's server code: a running server keeps the old version until it is restarted
+SERVER_FILES = ("usage-history.py", "muse_usage_for_dashboard.py")    # the running dashboard keeps imported code until restart
 PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js")      # re-read on every request: new as soon as they are replaced
 DASHBOARD_TASK = "Claude usage dashboard"           # the logon task usage-app-install.ps1 registers
 PROXY_FILES = ("claude-rotate-proxy.py", "rotator_access.py")   # the long-running proxy loads both at start
@@ -379,11 +379,11 @@ def pull_locked(repo, live, ref, state, jpath):
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
     if not (differing or missing):
         print("rotator-sync: nothing to pull, live already matches the ref")
-    if any(rel == SERVER_FILE for rel, _ in staged):
+    if any(rel in SERVER_FILES for rel, _ in staged):
         print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match "
               "(Task Scheduler task \"%s\", or: Stop-ScheduledTask / Start-ScheduledTask -TaskName '%s'), and reload any open dashboard windows" % (DASHBOARD_TASK, DASHBOARD_TASK))
     elif any(rel in PAGE_FILES for rel, _ in staged):
-        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py changed in an earlier pull and the dashboard "
+        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if dashboard server code changed in an earlier pull and the dashboard "
               "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
     if any(rel in PROXY_FILES for rel, _ in staged):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
@@ -892,6 +892,16 @@ def selftest():
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
         check("... and one that replaces only other files does not", "restart" not in buf.getvalue())
+        write(os.path.join(repo2, "windows", "muse_usage_for_dashboard.py"), b"new Muse code\n")
+        git(repo2, "add", "--", "windows/muse_usage_for_dashboard.py")
+        git(repo2, "commit", "-q", "-m", "Muse helper")
+        write(os.path.join(live2, "muse_usage_for_dashboard.py"), b"old Muse code\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_muse = cmd_pull(repo2, live2, "HEAD", st2)
+        check("a Muse helper-only pull names the dashboard task to restart", rc_muse == 0 and
+              "replaced muse_usage_for_dashboard.py" in buf.getvalue() and DASHBOARD_TASK in buf.getvalue()
+              and "restart it now" in buf.getvalue())
         # only the page (template / usage-sim.js) replaced: already live, no restart; the server file as well: restart
         write(os.path.join(repo2, "windows", "usage-dashboard.template.html"), b"t\n")
         write(os.path.join(repo2, "windows", "usage-sim.js"), b"s\n")
@@ -904,7 +914,7 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc_3 = cmd_pull(repo2, live2, "HEAD", st2)
-        check("a pull that replaces only the page says to reload open windows, and to restart only if an earlier pull's usage-history.py was not yet restarted",
+        check("a pull that replaces only the page says to reload open windows, and to restart only if an earlier server update still needs a restart",
               rc_3 == 0 and "reload any open dashboard windows" in buf.getvalue() and "changed in an earlier pull" in buf.getvalue() and "restart it now" not in buf.getvalue())
         write(os.path.join(live2, "usage-dashboard.template.html"), b"old\n")
         write(os.path.join(live2, "usage-history.py"), b"old\n")
