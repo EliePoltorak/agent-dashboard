@@ -3252,7 +3252,7 @@ def muse_selftest():
     }, "reason": None, "hint": None})
     now = 1793948473
     calls = []
-    version = "Muse Code 1.4.14 (1.4.14-R7309.1)"
+    version = "Muse launcher notice\nMuse Code 1.4.14 (1.4.14-R7309.1)\n"
     version_code = 0
     reading = fixture
     usage_code = 0
@@ -3265,7 +3265,7 @@ def muse_selftest():
         assert argv[0] == str(exe), argv
         calls.append(argv[1:])
         if argv[1:] == ["--version"]:
-            assert timeout == 10
+            assert timeout == 20
             return subprocess.CompletedProcess(argv, version_code, version, "")
         assert argv[1:] == ["usage", "--json"] and timeout == 30, argv
         return subprocess.CompletedProcess(argv, usage_code, reading, "Weekly: 95% used")
@@ -3307,10 +3307,14 @@ def muse_selftest():
 
             calls.clear()
             marker.unlink()  # an untracked shim must probe again and fail closed
-            for version, version_code in (("Other tool 9.9.9", 0), ("Muse Code 1.4.25", 1)):
+            for version, version_code in (
+                ("Other tool 9.9.9", 0),
+                ("Muse Code 1.4.25", 1),
+                ("Muse Code 1.4.12\nMuse Code 1.4.25", 0),
+            ):
                 unavailable, _ = fetch_muse(now + 5)
                 assert not unavailable["ok"] and "verify" in unavailable["note"], unavailable
-            assert calls == [["--version"], ["--version"]], calls
+            assert calls == [["--version"]] * 3, calls
 
     for raw in ('null', '{"allowance": null, "hint": "Weekly: 99% used"}',
                 '{"schemaVersion": 2, "allowance": {"weekly": {"usedPercent": 99}}}'):

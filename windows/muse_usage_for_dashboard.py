@@ -39,11 +39,14 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
+# Older Muse versions can treat the unknown usage subcommand as a prompt.
 MIN_USAGE_VERSION = (1, 4, 13)
 VERSION_TTL = 900
-VERSION_TIMEOUT = 10  # allow for a cold start of the Windows PowerShell launcher
+VERSION_TIMEOUT = 20  # allow for a cold start of the Windows PowerShell launcher
+MAX_RESET_MS = 253_402_300_799_999  # end of year 9999, within the supported date range
 VERSION_LINE = re.compile(
     r"(?:Muse(?: Code)?\s+)?v?([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})"
     r"(?:-R[0-9]+(?:\.[0-9]+)?)?(?:\s+\([0-9.]+-R[0-9.]+\))?",
@@ -223,7 +226,8 @@ def parse_usage(raw):
         else:
             result["parse_notes"].append(label + " usage % not reported by Muse.")
         reset = period.get("resetsAtMs")
-        result[prefix + "_resets_at_ms"] = reset if type(reset) is int and reset > 0 else None
+        if type(reset) is int and 1000 <= reset <= MAX_RESET_MS:
+            result[prefix + "_resets_at_ms"] = reset
     return result
 
 
@@ -253,17 +257,33 @@ def _muse_version(exe, run, env, timeout):
         return cached[2]
 
     proc = run([exe, "--version"], timeout=min(VERSION_TIMEOUT, timeout), text=True, env=env, stdin=subprocess.DEVNULL)
-    match = VERSION_LINE.fullmatch(proc.stdout.strip()) if proc.returncode == 0 else None
-    if not match:
+    if proc.returncode != 0:
         return None
-    version = tuple(int(part) for part in match.groups())
+    # A launcher notice can accompany the version line on stdout. Ambiguity
+    # still blocks the usage command.
+    versions = {
+        tuple(int(part) for part in match.groups())
+        for line in proc.stdout.splitlines()
+        if (match := VERSION_LINE.fullmatch(line.strip()))
+    }
+    if len(versions) != 1:
+        return None
+    version = versions.pop()
     if key is not None:
         _version_cache = (key, now + VERSION_TTL, version)
     return version
 
 
 def _run_muse(argv, **kwargs):
-    return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", **kwargs)
+    # The standalone helper must not drain pipes a launcher grandchild still
+    # holds open after subprocess.run() has timed out.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        run = subprocess.run(argv, stdout=stdout, stderr=stderr, **kwargs)
+        stdout.seek(0)
+        stderr.seek(0)
+        run.stdout = stdout.read().decode("utf-8", "replace")
+        run.stderr = stderr.read().decode("utf-8", "replace")
+        return run
 
 
 def collect_usage(exe, timeout=60, *, run=_run_muse):
@@ -297,7 +317,7 @@ def collect_usage(exe, timeout=60, *, run=_run_muse):
 
 
 def self_test():
-    """Check the parser against illustrative samples (not real output)."""
+    """Check structured output and illustrative text samples."""
     samples = [
         (
             "Plan: Power Usage\n5-hour usage: 12% used\nResets at 11:00 PM\nWeekly usage: 34% used\nWeekly limit resets Nov 24 at 2:00 PM\n",
@@ -357,6 +377,16 @@ def self_test():
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
         ok = ok and got == want
+    result = parse_usage('{"allowance": {"window": {"usedPercent": 0, "resetsAtMs": 1793961242000}, '
+                         '"weekly": {"usedPercent": 101, "resetsAtMs": 999999999999999999999}}}')
+    good = (
+        result["five_hour_used_percent"] == 0
+        and result["five_hour_resets_at_ms"] == 1793961242000
+        and result["weekly_used_percent"] is None
+        and result["weekly_resets_at_ms"] is None
+    )
+    print(("PASS" if good else "FAIL"), "JSON keeps zero and valid resets, and leaves invalid values unknown")
+    ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
