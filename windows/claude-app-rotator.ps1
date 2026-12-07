@@ -22,8 +22,11 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   claude-app-rotator.ps1 --list              # list captured account profiles
   claude-app-rotator.ps1 --switch <label>    # back up current login, load profile <label>
   claude-app-rotator.ps1 --switch <label> --relaunch
-                                             # close the running app first (gracefully; aborts if it
-                                             # is still running after 30 s), switch, reopen the app;
+                                             # refuses an unknown or poisoned seat before touching the app; then
+                                             # closes the running app (gracefully; aborts if it
+                                             # is still running 150 s after it was asked to quit, or at once if a window
+                                             # refuses or does not answer, if the quit helper fails, or if the app started this run;
+                                             # each app window first gets up to 5 s to answer), switch, reopen the app;
                                              # exit 3 if the switch stood but the app could not be reopened
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
   claude-app-rotator.ps1 --capture <label>   # save the CURRENT login as profile <label>
@@ -50,6 +53,13 @@ $LoginFiles = @('config.json')
 $LoginDirs  = @('Local Storage','Session Storage','Network','Partitions','IndexedDB')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
+function Test-AppProc($p) {
+  # The desktop app's own exe (either install flavour), never the CLI, which is also named claude.exe.
+  try {
+    $p.Path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
+    $p.Path -like '*\AnthropicClaude\*\claude.exe'
+  } catch { $false }
+}
 function Get-AppProcs {
   # Match BOTH desktop-app install flavours. The MSIX (WindowsApps) build was removed
   # on 2026-08-09 after Windows flagged it Modified/NeedsRemediation and refused to
@@ -57,12 +67,8 @@ function Get-AppProcs {
   # Matching only the MSIX path made this return nothing, so Assert-Closed silently
   # passed and a switch would have swapped Local Storage / Network / IndexedDB out
   # from under a RUNNING app. Keep both patterns so either install is detected.
-  Get-Process -ErrorAction SilentlyContinue | Where-Object {
-    try {
-      $_.Path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
-      $_.Path -like '*\AnthropicClaude\*\claude.exe'
-    } catch { $false }
-  }
+  # Both executables are named claude(.exe): filter by name first, so the path (slow to read on a loaded machine) is read only for those.
+  Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ }
 }
 function Get-LiveAccountEmail {
   if (Test-Path $HomeState) {
@@ -105,20 +111,27 @@ function Get-ProfileEmail([string]$name) {
   if (Test-Path $meta) { return ((Get-Content $meta -Raw) -replace '.*account=([^ ]+).*', '$1').Trim() }
   return '(no email)'
 }
+function Test-SameSeat([string]$a, [string]$b) { [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase) }     # ordinal, as Resolve-Label matches
+function Test-SeatAlias([string]$l) {
+  # $true when <label> reaches an existing folder under the seat root that is not listed by that name: an 8.3 short name (WORKSE~1)
+  # of another seat. A switch or capture through it would act on that other seat's folder.
+  (Test-Path -LiteralPath (Join-Path $SeatRoot $l)) -and -not @(Get-ChildItem -LiteralPath $SeatRoot -Force -ErrorAction SilentlyContinue |
+    Where-Object { [string]::Equals($_.Name, $l, [StringComparison]::OrdinalIgnoreCase) }).Count
+}
 function Resolve-Label([string]$l) {
   # Canonicalize to the seat dir's real name: NTFS is case-insensitive, so '--rotate a'
   # switches into the A dir but would record 'a' -- which the case-SENSITIVE IndexOf in
   # rotate then can't find, breaking the cycle. Resolve once at every entry point.
   if (-not $l) { return $l }
-  $hit = Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notmatch '^\.' -and $_.Name -ieq $l } | Select-Object -First 1
+  $hit = Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue |     # hidden seat folders too
+    Where-Object { $_.Name -notmatch '^\.' -and [string]::Equals($_.Name, $l, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1     # ordinal: a culture match ignores a soft hyphen
   if ($hit) { $hit.Name } else { $l }
 }
 function Assert-Closed {
   $p = @(Get-AppProcs)
   if ($p.Count -gt 0) {
     Write-Host "BLOCKED: the Claude desktop app is RUNNING (PIDs: $($p.Id -join ', '))." -ForegroundColor Red
-    Write-Host "Fully quit it first (tray icon > Quit, or close every window), then re-run." -ForegroundColor Yellow
+    Write-Host "Fully quit it first (tray icon > Quit; closing its windows only hides it to the tray), then re-run." -ForegroundColor Yellow
     Write-Host "Note: quitting the app also ends any CLI session bridged through it." -ForegroundColor DarkGray
     exit 1
   }
@@ -134,17 +147,350 @@ function Enter-SeatLock {
   Write-Host "BLOCKED: $p is held (the seat keep-alive is refreshing a seat). Re-run in a minute." -ForegroundColor Red
   exit 1
 }
-$script:CloseWaitSec = 30
+$script:CloseAskSec = 60      # how long the wait keeps looking for a first window of an app instance not yet asked (one still starting)
+$script:CloseWaitSec = 150    # usually ~15 s, but the app's own quit can take ~100 s (cleanup cap 75 s + watchdog, app 6.28899.6), not counting its
+                              # crash reporter, which can outlive it; a reporter still there at 150 s aborts the run naming its PID, and a retry a minute later usually works
+function Send-AppEndSession([int[]]$Ids) {
+  # Asks the app to quit with the end-session messages Windows sends at log-off, flagged ENDSESSION_CLOSEAPP as the Restart Manager
+  # sends them to close an app for an installer (not ENDSESSION_LOGOFF): WM_QUERYENDSESSION, then WM_ENDSESSION, to the top-level
+  # windows of those PIDs, hidden ones included. After a refusal only the windows already asked get the cancel (WM_ENDSESSION, wParam 0),
+  # posted so it waits behind a query the window is still handling. A plain window close only hides
+  # the app to the tray, and a tray-hidden app has no MainWindowHandle at all (verified on a second app instance, 2026-11-27).
+  # The app runs its own quit, the same code as its tray Exit; nothing is force-killed. NO quit of the app flushes cookies set in the
+  # last ~30 s (measured 2026-11-27; it never calls cookies.flushStore on quit), so a login refreshed just before can reach the stash as the older copy.
+  # -> 1: every window agreed. 0: a window refused or did not answer; like Windows, the query stops there and the quit is cancelled.
+  # -> -1: no app window to ask (a crash reporter still exiting, or the app already gone); nothing was sent.
+  # -> 2: every window agreed, but Windows would not take the quit for one of them. 3: a refusal, and Windows would not take the cancel for one.
+  # -> 4: every window agreed, but Windows would not take the quit for any of them: nothing was asked to quit, so the wait asks again.
+  if (-not ('RotatorEndSession' -as [type])) {
+    Add-Type @'
+using System; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class RotatorEndSession {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll", SetLastError = true)] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr SendMessageTimeout(IntPtr h, uint m, IntPtr w, IntPtr l, uint flags, uint ms, out IntPtr r);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool SendNotifyMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);
+  // 0x1000 = PROCESS_QUERY_LIMITED_INFORMATION, the least access there is, no more than reading the exe path needs: an open handle holds the PID
+  public static IntPtr Pin(int pid) { return OpenProcess(0x1000, false, pid); }
+  // the PIDs the last Send delivered its quit (or cancel) to, and those it could not deliver the quit to (a window that is still theirs)
+  public static int[] Asked = new int[0]; public static int[] Missed = new int[0];
+  public static int Refuser = 0;   // the PID whose window refused or did not answer in the last Send (0: none)
+  public static bool RefuserAnswered = false;   // that window answered no (rather than not answering)
+  // windows this run already delivered a quit to: a later Send asks only windows created since, so a process asked through one window
+  // (a hidden startup window, say) is asked again through a window it opens later, and a window that agreed is never asked twice
+  // the processes those windows belong to, by PID and creation time, so a PID Windows reuses for a new instance is not one of them
+  // told: each window handle with the process (PID, creation time) it belonged to, so a handle Windows reuses for another process is new
+  static Dictionary<IntPtr, Tuple<uint, long>> told = new Dictionary<IntPtr, Tuple<uint, long>>(); static Dictionary<uint, long> quitting = new Dictionary<uint, long>();
+  static bool Told(IntPtr h, uint pid) { Tuple<uint, long> t; return told.TryGetValue(h, out t) && t.Item1 == pid && t.Item2 != 0 && t.Item2 == Created(pid); }
+  [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long created, out long exited, out long kernel, out long user);
+  static long Created(uint pid) {   // 0 when it cannot be read
+    IntPtr h = OpenProcess(0x1000, false, (int)pid); if (h == IntPtr.Zero) return 0;
+    try { long c, e, k, u; return GetProcessTimes(h, out c, out e, out k, out u) ? c : 0; } finally { CloseHandle(h); }
+  }
+  static bool Quitting(uint pid) { long c; return quitting.TryGetValue(pid, out c) && c != 0 && c == Created(pid); }
+  // each close attempt starts with nothing told (a script run twice in one shell keeps this class loaded)
+  public static void Reset() { told.Clear(); quitting.Clear(); }
+  // how many top-level windows those PIDs own; nothing is sent. A failed enumeration throws (as in Send), so it is never read as none
+  public static int Windows(int[] ids) {
+    var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i); int n = 0;
+    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid)) n++; return true; }, IntPtr.Zero))
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
+    return n;
+  }
+  public static int Send(int[] ids) {
+    var want = new HashSet<uint>(); foreach (var i in ids) want.Add((uint)i);
+    var hs = new List<IntPtr>(); var owner = new List<uint>(); Asked = new int[0]; Missed = new int[0]; Refuser = 0; RefuserAnswered = false;
+    // the callback never stops the enumeration, so a false return is a failure: thrown, so the caller treats it as a failed helper, not "no window"
+    if (!EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (want.Contains(pid) && !Told(h, pid)) { hs.Add(h); owner.Add(pid); } return true; }, IntPtr.Zero))
+      throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EnumWindows failed");
+    if (hs.Count == 0) return -1;
+    bool ok = true; IntPtr r; var q = new List<int>();   // the windows actually queried
+    var cancelMiss = new HashSet<int>();   // quitting processes whose skipped window would not take the cancel
+    for (int i = 0; i < hs.Count; i++) {   // no answer from a live window is a refusal, not consent; the first refusal ends the query
+      if (!Mine(hs[i], owner[i])) continue;   // closed meanwhile (its handle may even belong to another window now): nothing to ask
+      q.Add(i); var h = hs[i];
+      // 0x22 = SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT: a window whose thread ends mid-query fails the send (then not a refusal, as it is no longer ours)
+      bool answered = SendMessageTimeout(h, 0x11, IntPtr.Zero, (IntPtr)1, 0x22, 5000, out r) != IntPtr.Zero;
+      if (answered ? r == IntPtr.Zero : Mine(h, owner[i])) {
+        // a window opened during its quit by a process that already took one, and that did not answer, is not a refusal: skip it, so the
+        // windows after it are still asked. An answered no is a refusal from any window.
+        // its query is withdrawn but may still be running: the cancel is posted behind it, so a late yes is not left standing
+        if (!answered && Quitting(owner[i])) {
+          q.RemoveAt(q.Count - 1);
+          if (Mine(h, owner[i]) && !PostMessage(h, 0x16, IntPtr.Zero, (IntPtr)1) && Mine(h, owner[i])) cancelMiss.Add((int)owner[i]);   // reported as a miss
+          continue;
+        }
+        ok = false; Refuser = (int)owner[i]; RefuserAnswered = answered; break;
+      }
+    }
+    // WM_ENDSESSION only to the windows queried, and never with SMTO_ABORTIFHUNG, which returns without delivering to a window that looks hung.
+    // A send that times out before the window takes it is withdrawn, never delivered later (so a timed-out query is simply unasked).
+    // The cancel is posted, so it waits behind a query the window is still handling. The consent goes by SendNotifyMessage: a sent
+    // message (as the Restart Manager sends it) that is not waited for and cannot time out, so a window busy after agreeing still gets it;
+    // whether the app then exits is what the caller's process wait checks.
+    // Each handle is re-checked against the process it was listed under, so a handle Windows reused for another window gets nothing.
+    // A message Windows will not take (a full message queue) for a window that is still the app's is counted, not ignored.
+    if (q.Count == 0) { Missed = new List<int>(cancelMiss).ToArray(); return cancelMiss.Count > 0 ? 4 : -1; }   // nothing asked (every window closed first, or skipped)
+    // Asked = the processes a quit was actually delivered to: one whose queried windows all closed before the quit reached them,
+    // or missed it, can be asked again (through a window it opens later); none delivered on a yes counts as nothing asked (-1)
+    var who = new HashSet<int>(); var miss = new HashSet<int>(cancelMiss); int lost = 0;   // a missed cancel is listed, but no quit was missed
+    foreach (int i in q) {
+      if (!Mine(hs[i], owner[i])) continue;
+      bool took = ok ? SendNotifyMessage(hs[i], 0x16, (IntPtr)1, (IntPtr)1) : PostMessage(hs[i], 0x16, IntPtr.Zero, (IntPtr)1);
+      if (took) { who.Add((int)owner[i]); if (ok) { long c = Created(owner[i]); told[hs[i]] = Tuple.Create(owner[i], c); quitting[owner[i]] = c; } } else if (Mine(hs[i], owner[i])) { lost++; miss.Add((int)owner[i]); }
+    }
+    Asked = new List<int>(who).ToArray(); Missed = new List<int>(miss).ToArray();
+    if (ok && who.Count == 0) return lost > 0 ? 4 : -1;   // 4: every window agreed, and Windows would not deliver the quit to any
+    bool short_ = lost > 0 || (!ok && cancelMiss.Count > 0);   // after a refusal, a skipped window that missed its cancel counts too
+    return !short_ ? (ok ? 1 : 0) : (ok ? 2 : 3);
+  }
+  static bool Mine(IntPtr h, uint pid) { uint now; return IsWindow(h) && GetWindowThreadProcessId(h, out now) != 0 && now == pid; }
+}
+'@
+  }
+  # Get-AppProcs can take minutes on a loaded machine: drop any PID that has since become something other than the app.
+  # Each PID is pinned (an open handle) before its exe is checked and stays pinned until the messages are out, so Windows cannot give it
+  # to another program meanwhile. A process that cannot be pinned is not asked; the caller's wait then ends the run unswitched.
+  $pins = [System.Collections.Generic.List[IntPtr]]::new()
+  try {
+    $keep = @(foreach ($p in @(if ($Ids) { Get-Process -Id $Ids -ErrorAction SilentlyContinue })) {
+      $h = [RotatorEndSession]::Pin($p.Id); if ($h -ne [IntPtr]::Zero) { $pins.Add($h); if (Test-AppProc $p) { $p.Id } } })
+    [RotatorEndSession]::Send([int[]]$keep)
+  } finally { foreach ($h in $pins) { [void][RotatorEndSession]::CloseHandle($h) } }
+}
+function Get-AppWindowCount([int[]]$Ids) {
+  # top-level windows those PIDs own (the helper is loaded by Send-AppEndSession, which always ran first); unknown counts as some
+  try { [RotatorEndSession]::Windows($Ids) } catch { 1 }
+}
+function Split-CommandLine([string]$Line) {
+  # the arguments as Windows (CommandLineToArgvW) splits them: spaces separate outside quotes; 2n backslashes before a quote give n and the
+  # quote toggles quoting, 2n+1 give n and a literal quote; other backslashes are literal; "" inside quotes is a literal quote and ends the quoting
+  $out = [System.Collections.Generic.List[string]]::new(); $cur = [System.Text.StringBuilder]::new(); $inQ = $false; $any = $false; $i = 0
+  while ($i -lt $Line.Length) {
+    $ch = $Line[$i]
+    if ($ch -eq '\') {
+      $n = 0; while ($i -lt $Line.Length -and $Line[$i] -eq '\') { $n++; $i++ }
+      if ($i -lt $Line.Length -and $Line[$i] -eq '"') { [void]$cur.Append('\', [int][math]::Floor($n / 2)); if ($n % 2) { [void]$cur.Append('"'); $i++ } }
+      else { [void]$cur.Append('\', $n) }
+      $any = $true; continue
+    }
+    if ($ch -eq '"') {
+      if ($inQ -and $i + 1 -lt $Line.Length -and $Line[$i + 1] -eq '"') { [void]$cur.Append('"'); $inQ = $false; $i += 2; continue }     # "" in quotes: a quote, and the quoted run ends
+      $inQ = -not $inQ; $any = $true; $i++; continue
+    }
+    if (-not $inQ -and ($ch -eq ' ' -or $ch -eq "`t")) { if ($any) { $out.Add($cur.ToString()); [void]$cur.Clear(); $any = $false }; $i++; continue }
+    [void]$cur.Append($ch); $any = $true; $i++
+  }
+  if ($any) { $out.Add($cur.ToString()) }
+  , $out.ToArray()
+}
+function Test-AppHelpers([int[]]$Ids) {
+  # $true only when every one of those PIDs is an Electron helper of the app (its command line carries --type=, as the crash reporter's
+  # --type=crashpad-handler does); a main process has none. Unreadable counts as not a helper, so a stuck instance is never reopened over.
+  try {
+    $seen = 0
+    foreach ($i in $Ids) {
+      $w = Get-CimInstance Win32_Process -Filter "ProcessId=$i" -OperationTimeoutSec 10 -ErrorAction Stop
+      if (-not $w) { continue }     # exited since it was listed: gone, not a stuck instance (the caller looks again)
+      # whole arguments, as Windows splits them (quoted runs kept together), so a --type= inside a quoted path is not the switch
+      $argv = Split-CommandLine "$($w.CommandLine)"
+      $sw = @(foreach ($x in $argv) { if ($x -eq '--') { break }; $x })     # switches only: nothing after the -- terminator
+      if (-not @($sw | Where-Object { $_ -like '--type=?*' }).Count) { return $false }     # and a process type that is not empty
+      $seen++
+    }
+    $seen -gt 0     # every one exited meanwhile: nothing confirmed, so no reopen (the caller finds nothing left)
+  } catch { $false }
+}
+function Get-RefuserAppId {
+  # the PID whose window refused or did not answer in the last Send-AppEndSession; 0 when unknown
+  try { [RotatorEndSession]::Refuser } catch { 0 }
+}
+function Test-RefuserAnswered {
+  # $true when the refusing window of the last Send-AppEndSession answered no (rather than not answering); $false when unknown
+  try { [RotatorEndSession]::RefuserAnswered } catch { $false }
+}
+function Get-MissedAppIds {
+  # the PIDs the last Send-AppEndSession could not deliver its quit to; empty when unknown
+  try { @([RotatorEndSession]::Missed) } catch { @() }
+}
+function Get-AskedAppIds {
+  # the PIDs the last Send-AppEndSession delivered its quit to; empty when unknown
+  try { @([RotatorEndSession]::Asked) } catch { @() }
+}
+function Test-InsideApp([int[]]$AppIds) {
+  # $true when one of those app processes is a parent (at any depth) of this run, as when it runs from a session the app started:
+  # the app's quit could then end this run before it switched or reopened anything. Only process parentage is seen. pwsh's
+  # Process.Parent (no WMI) skips a parent PID that was reused by a newer process; Windows PowerShell has no .Parent and sees none.
+  try {
+    $p = Get-Process -Id $PID -ErrorAction Stop; $via = @()
+    for ($n = 0; $n -lt 64; $n++) {
+      # .Parent is $null at the top of the chain, for a process this run cannot open with full rights (warned
+      # below), and for a live parent it cannot open even to read its start time (not warned): in the last two cases the answer is unsure
+      # (get_Handle(), not .Handle: PowerShell turns a throwing property getter into $null, so only the method call reaches the catch)
+      $q = $p.Parent
+      if (-not $q) { try { $null = $p.get_Handle() } catch { Write-Host "Could not check past $($p.ProcessName) $($p.Id) whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }; break }
+      $p = $q
+      if ($AppIds -contains $p.Id) { Write-Host "This run was started by the Claude app (PID $($p.Id)), through: $(if ($via) { $via -join ' <- ' } else { 'nothing in between' })." -ForegroundColor DarkYellow; return $true }
+      $via += "$($p.ProcessName) $($p.Id)"
+    }
+  } catch { Write-Host "Could not check whether the Claude app started this run: $($_.Exception.Message)" -ForegroundColor DarkYellow }
+  $false
+}
+function Format-AbortLine([string]$Why, [string]$Steps, [string]$Pids = '') {
+  # the line --relaunch prints when the app would not close; the dashboard shows its first 200 characters, so the PID list goes last
+  "ABORTED: the Claude app $Why. Nothing switched or force-closed. $Steps$Pids"
+}
 function Close-AppGracefully {
-  # --relaunch: ask every app window to close, then wait. Never force-kills: a kill mid-write can tear
+  # --relaunch: ask the app to quit (Send-AppEndSession), then wait. Never force-kills: a kill mid-write can tear
   # the login storage this script is about to move aside. Returns $true once no app process is left.
   $p = @(Get-AppProcs)
   if ($p.Count -eq 0) { return $true }
+  try { [RotatorEndSession]::Reset() } catch {}     # nothing told yet in this attempt (the helper is not loaded before the first ask: nothing to clear)
+  $script:CloseWhy = ''; $script:CloseLeft = @(); $script:CloseAppGone = $false; $script:CloseGoneWhy = ''; $script:CloseGoneSteps = ''; $script:CloseSteps = 'If still closing, wait a minute; else quit it from its system tray icon, then run this again.'
+  # an app process in another Windows session (another sign-in to this account) has no window this run can reach: asking only the
+  # local one would close it and then wait 150 s for the other. Stop before asking anything.
+  $here = try { (Get-Process -Id $PID -ErrorAction Stop).SessionId } catch { $null }
+  $awayIn = {     # sets the stop reason and returns $true when one of these app processes is in another Windows session
+    param($procs)
+    $away = @(if ($null -ne $here) { $procs | Where-Object { $null -ne $_.SessionId -and $_.SessionId -ne $here } })
+    if ($away.Count) {
+      $script:CloseWhy = 'is also running in another Windows session, which this run cannot ask to quit'; $script:CloseSteps = 'Quit it there, then run this again.'
+      $script:CloseLeft = @($away.Id)
+    }
+    [bool]$away.Count
+  }
+  if (& $awayIn $p) { return $false }
+  if (Test-InsideApp @($p.Id)) {
+    $script:CloseWhy = 'started this run, and its quit could end it'; $script:CloseSteps = 'Run this again from a terminal outside the Claude app.'; return $false
+  }
   Write-Host "Closing the Claude app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
-  foreach ($w in @($p | Where-Object { $_.MainWindowHandle -ne 0 })) { [void]$w.CloseMainWindow() }
-  $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
-  while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) { Start-Sleep -Milliseconds 500 }
-  return (@(Get-AppProcs).Count -eq 0)
+  # -1 (no app window left to ask) is not a refusal: the wait below decides whether what is left goes away. 0 and 3 (a refusal) and
+  # anything else (nothing at all because the helper failed) stop at once; 1, 2 and -1 wait.
+  $sent = try { Send-AppEndSession @($p.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
+  $refused = {     # 0 or 3: stop at once
+    if ($sent -eq 3) { $script:CloseWhy = 'refused to quit or did not answer; one window missed the cancel'; $script:CloseSteps = 'If it acts oddly, quit it from its tray icon; then run this again.' }
+    else { $script:CloseWhy = 'refused to quit, or did not answer' }
+  }
+  if ($sent -eq 0 -or $sent -eq 3) { . $refused; return $false }
+  $missed = $sent -eq 4; if ($missed) { $sent = -1 }     # no quit delivered: as if no window was asked, and the stop line says why
+  $failed = {     # the helper failed: the cause is on the lines above, which the dashboard drops (it keeps only the last line), so say where it is
+    $script:CloseWhy = 'was not asked to quit: the quit helper failed (run this in a terminal to see why)'; $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'
+  }
+  # 2: the windows that took the quit end the app as at 1; the wait below decides, and its stop line says a window was not told
+  if ($sent -ne 1 -and $sent -ne -1 -and $sent -ne 2) { . $failed; return $false }
+  # A process is known by its PID and start time, so a PID Windows reuses for a new instance during the wait is a new process.
+  $key = { param($q) "$($q.Id)@$(try { $q.StartTime.Ticks } catch { '' })" }
+  $initial = @($p | ForEach-Object { & $key $_ })
+  # the processes a quit reached (unknown: every process asked counts, so none of them is taken for a leftover helper)
+  # $asked: the processes a quit reached; $missedKeys: those Windows would not deliver one to, until a later ask reaches them.
+  # $record runs after an ask of $procs that answered $r (1, 2 or 4). Unknown (no helper lists): a yes counts for every process asked.
+  $asked = @(); $missedKeys = @(); $missUnknown = $false
+  $record = {
+    $a = @(Get-AskedAppIds); $m = @(Get-MissedAppIds)
+    if ($r -eq 2 -and -not $m.Count) { $missUnknown = $true }     # a window missed the quit, but not known whose: the stop line keeps saying so
+    $got = @($procs | Where-Object { $r -ne 4 -and (-not $a.Count -or $a -contains $_.Id) } | ForEach-Object { & $key $_ })
+    $lostKeys = @($procs | Where-Object { if ($m.Count) { $m -contains $_.Id } else { $r -eq 4 } } | ForEach-Object { & $key $_ })
+    $asked = @($asked) + $got; $missedKeys = @(@($missedKeys | Where-Object { $got -notcontains $_ }) + $lostKeys)     # a miss reported now stays, even with another window's yes
+  }
+  if ($sent -eq 1 -or $sent -eq 2) { $r = $sent; $procs = $p; . $record } elseif ($missed) { $r = 4; $procs = $p; . $record }
+  # The wait. For its first CloseAskSec it looks every 5 s for an app instance not yet asked (one still starting had no window to ask)
+  # and asks it once a window appears; each yes restarts the full CloseWaitSec for the quit, so the run ends within about CloseAskSec + CloseWaitSec,
+  # plus up to 5 s for each window a late ask queries.
+  $start = Get-Date; $deadline = $start.AddSeconds($script:CloseWaitSec); $askUntil = $start.AddSeconds($script:CloseAskSec); $again = $start.AddSeconds(5)
+  while ((Get-Date) -lt $deadline -and @(Get-AppProcs).Count) {
+    Start-Sleep -Milliseconds 500
+    if ((Get-Date) -lt $askUntil -and (Get-Date) -ge $again) {
+      $again = (Get-Date).AddSeconds(5)
+      # every app process, asked or not: the helper asks only windows not yet told, so one already asked is asked through a new window only
+      $now = @(Get-AppProcs); $new = $now
+      if ($new.Count) {
+        if (& $awayIn $now) { return $false }     # an instance started meanwhile in another Windows session: stop before asking more
+        $r = try { Send-AppEndSession @($new.Id) } catch { Write-Host $_.Exception.Message -ForegroundColor DarkYellow; $null }
+        $no = if ($r -eq 0 -or $r -eq 3) { Get-RefuserAppId } else { 0 }
+        $selfNo = $no -and @($new | Where-Object { $_.Id -eq $no -and $asked -contains (& $key $_) }).Count     # the refuser had taken the quit
+        $saidNo = $selfNo -and (Test-RefuserAnswered)     # and now answers no: it changed its mind, so the quit is refused
+        if ($selfNo -and -not $saidNo) {
+          # a process that already took the quit, asked again through a window it opened since, did not say yes: it is quitting, not refusing
+          Write-Host "A window of PID $no, which is already quitting, did not answer; still waiting for the quit." -ForegroundColor DarkGray
+          $r = -1     # nothing more to note for this look
+        } elseif ($r -eq 0 -or $r -eq 3) {
+          if (($sent -eq 1 -or $sent -eq 2) -and -not $saidNo) {     # (a process that said no is not waited for: it is not quitting)
+            # an instance that said yes is already quitting: let it finish (nothing is switched), so the caller can reopen the app on its old login
+            while ((Get-Date) -lt $deadline -and @(Get-AppProcs | Where-Object { $asked -contains (& $key $_) }).Count) { Start-Sleep -Milliseconds 500 }
+            $rest = @(Get-AppProcs)
+            if (& $awayIn $rest) { return $false }     # one in another Windows session now: its own stop line, no reopen
+            if (-not @($rest | Where-Object { $asked -contains (& $key $_) }).Count) {
+              $script:CloseAppGone = $true; $script:CloseGoneWhy = 'quit, but another instance refused or did not answer'
+              $script:CloseGoneSteps = 'Reopened it on the old login; quit the other one from its tray icon, then retry.'
+              if ($r -eq 3) {     # the refuser's window that missed the cancel may still be handling the quit: keep that warning
+                $script:CloseGoneWhy = 'quit, but another refused; a window missed the cancel'     # the steps above already say to quit it from its tray icon
+              }
+            }
+          }
+          $sent = $r; . $refused; return $false
+        }
+        if ($r -eq 1 -or $r -eq 2) {
+          if ($sent -ne 2) { $sent = $r }
+          $procs = $new; . $record
+          $deadline = (Get-Date).AddSeconds($script:CloseWaitSec)
+        } elseif ($r -eq 4) { $procs = $new; . $record
+        } elseif ($r -ne -1) {
+          if ($sent -ne 1 -and $sent -ne 2) { . $failed; return $false }
+          Write-Host 'Could not look for another app window; still waiting for the quit.' -ForegroundColor DarkYellow     # the app already said yes: its quit goes on
+        }
+      }
+    }
+  }
+  $left = @(Get-AppProcs)
+  if ($left.Count) {
+    if (& $awayIn $left) { return $false }     # one started in another Windows session after the looks ended: it has no window here, but it is no helper
+    # the app agreed, none of the processes a quit reached is left, and what is left has no window and was already running when this
+    # run began (often its crash reporter): the app itself is gone, the caller reopens it. A main process still exiting after its windows
+    # closed is one a quit reached, and an instance started during the wait was not there at the start: neither is reopened over
+    $leftKeys = @($left | ForEach-Object { & $key $_ })
+    $script:CloseAppGone = ($sent -eq 1 -or $sent -eq 2) -and $asked.Count -gt 0 -and -not @($leftKeys | Where-Object { $asked -contains $_ }).Count -and
+                           -not @($leftKeys | Where-Object { $initial -notcontains $_ }).Count -and (Get-AppWindowCount @($left.Id)) -eq 0 -and
+                           (Test-AppHelpers @($left.Id))
+    if ($script:CloseAppGone) {
+      $script:CloseGoneWhy = "quit, but a helper of it still ran $($script:CloseWaitSec) s"; $script:CloseGoneSteps = 'Reopened it on the old login; retry once the PIDs left have exited.'
+    }
+    # the helper check can take seconds: look again. Nothing left: closed after all. Anything not among the survivors just checked
+    # (a new instance) is no helper of the app that quit: no reopen, and the stop line names what is there now
+    $after = @(Get-AppProcs)
+    if (-not $after.Count) { $script:CloseAppGone = $false; return $true }
+    if (& $awayIn $after) { $script:CloseAppGone = $false; return $false }     # one started meanwhile in another Windows session: its own stop line
+    if (@($after | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) { $script:CloseAppGone = $false }
+    $left = $after; $leftKeys = @($left | ForEach-Object { & $key $_ })
+    # a survivor Windows would not deliver the quit to, and that no later ask reached: it was never told, so it is not still closing
+    $undelivered = [bool]@($leftKeys | Where-Object { $missedKeys -contains $_ -and $asked -notcontains $_ }).Count
+    # survivors none of which a quit reached, at least one started during the wait (after the looks ended): never asked, not still closing
+    # (a helper the app spawned during its quit is not one started again: a late survivor must own a window or not be a helper)
+    $lateIds = @($left | Where-Object { $initial -notcontains (& $key $_) } | ForEach-Object { $_.Id })
+    $late = -not @($leftKeys | Where-Object { $asked -contains $_ }).Count -and $lateIds.Count -and
+            ((Get-AppWindowCount $lateIds) -gt 0 -or -not (Test-AppHelpers $lateIds))
+    if ($undelivered -or $late) { $script:CloseSteps = 'Quit it from its system tray icon, then run this again.' }
+    $script:CloseWhy = if ($undelivered) { "agreed to quit, but Windows would not deliver it; still ran $($script:CloseWaitSec) s" }
+                       elseif ($late -and $sent -ne -1) { "was started again during the wait, too late to be asked to quit" }
+                       elseif ($sent -eq -1) { "had no window to ask and still ran $($script:CloseWaitSec) s" }
+                       elseif ($sent -eq 2 -and ($missUnknown -or @($leftKeys | Where-Object { $missedKeys -contains $_ }).Count)) { "still ran $($script:CloseWaitSec) s; one window missed the quit" }
+                       else { "still ran $($script:CloseWaitSec) s after it was asked to quit" }
+    # the checks above can take seconds: a run whose last process exited meanwhile is closed after all, and the switch goes on
+    # what is there now decides: a new instance among it is not reopened over, and the PIDs named are the ones seen last
+    $final = @(Get-AppProcs)
+    if (-not $final.Count) { $script:CloseAppGone = $false; return $true }
+    if (& $awayIn $final) { $script:CloseAppGone = $false; return $false }
+    if (@($final | Where-Object { $leftKeys -notcontains (& $key $_) }).Count) {     # never asked: the reason and steps say so
+      $script:CloseAppGone = $false; $script:CloseWhy = 'was started again during the wait, too late to be asked to quit'
+      $script:CloseSteps = 'Quit it from its system tray icon, then run this again.'
+    }
+    $script:CloseLeft = @($final.Id); return $false
+  }
+  $true
 }
 function Find-AppLauncher {
   # The installed app's launcher, as {file; args}: the Squirrel stub the Start-menu shortcut runs (it starts the newest
@@ -241,9 +587,18 @@ function Invoke-SwitchRelaunch([string]$label) {
   # --switch <label> --relaunch. Closing first, then the ordinary switch with every one of its gates; the app is reopened
   # afterwards, on the new login, or on the old one when the switch refused (Invoke-Switch exits, so this runs in finally).
   # Exit 3: switched, but the app could not be reopened.
+  # the switch's own refusals that need no closed app come first: a mistyped or poisoned seat must never close the app
+  if (-not (Test-SwitchTarget $label)) { exit 1 }
   $wasRunning = @(Get-AppProcs).Count -gt 0
   if (-not (Close-AppGracefully)) {
-    Write-Host "ABORTED: the Claude app was still running $($script:CloseWaitSec) s after it was asked to close (if it lives in the system tray, quit it from the tray icon and run this again). Nothing was switched; it was not force-closed (that can tear the login storage)." -ForegroundColor Red
+    # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait
+    if ($script:CloseAppGone) {
+      $script:CloseWhy = $script:CloseGoneWhy
+      $script:CloseSteps = if (Start-ClaudeApp) { $script:CloseGoneSteps } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
+    }
+    # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
+    $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
+    Write-Host (Format-AbortLine $script:CloseWhy $script:CloseSteps $pids) -ForegroundColor Red
     exit 1
   }
   $script:SwitchDone = $false
@@ -264,11 +619,32 @@ function Invoke-SwitchRelaunch([string]$label) {
 function Copy-Dir($src,$dst){ robocopy $src $dst /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
 function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
 
-function Invoke-Switch([string]$label) {
-  if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; exit 1 }
+function Test-SeatName([string]$l) {
+  # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
+  # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
+  # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, 'nul .txt', COM1, COM¹, CONIN$...). Checked before --capture writes, before a switch, and for --rotate's candidates.
+  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|$)')
+}
+function Test-SeatRoot {
+  # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
+  # C:\Users\Sam[1]), or a backtick (read as an escape), would make them skip files and still report success, so both refuse plainly
+  # the live app folder ($AppDir, under APPDATA, which can be redirected) is copied the same way, so it is checked too
+  $bad = @($SeatRoot, $AppDir) | Where-Object { $_ -match '[\[\]*?`]' } | Select-Object -First 1
+  if (-not $bad) { return $true }
+  Write-Host "The folder $bad contains [ ] * ? or a backtick, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
+  $false
+}
+function Test-SwitchTarget([string]$label) {
+  # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
+  # Needs no closed app, so --relaunch runs it before asking the app to quit.
+  if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
+  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
+  if (-not (Test-SeatRoot)) { return $false }
+  if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: use the seat's own name (--list)." -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
-  if (-not (Test-Path $src)) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; exit 1 }
+  # only an existing folder directly under the seat root (hidden ones too), matched exactly (Resolve-Label returns the input unchanged when nothing matches)
+  if (-not @(Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { [string]::Equals($_.Name, $label, [StringComparison]::Ordinal) }).Count) { Write-Host "No captured profile '$label'. Run --capture $label while logged into that account first." -ForegroundColor Red; return $false }
   # Integrity gate: never apply a seat whose snapshot holds a different account than the
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
@@ -278,9 +654,15 @@ function Invoke-Switch([string]$label) {
     if ($snapUuid -and $snapUuid -ne $owner) {
       Write-Host "REFUSED: seat '$label' snapshot holds account uuid $snapUuid, but the seat belongs to $owner." -ForegroundColor Red
       Write-Host "The snapshot is corrupted/poisoned. Log into the right account in the app, quit, then re-run --capture $label." -ForegroundColor Yellow
-      exit 1
+      return $false
     }
   }
+  $true
+}
+function Invoke-Switch([string]$label) {
+  if (-not (Test-SwitchTarget $label)) { exit 1 }
+  $label = Resolve-Label $label
+  $src = Join-Path $SeatRoot $label
   Assert-Closed
   $seatLock = Enter-SeatLock
   # Re-capture the login we're LEAVING into its own profile FIRST, so returning to it later
@@ -290,7 +672,7 @@ function Invoke-Switch([string]$label) {
   # seat A once ended up holding the Noshim login).
   $liveUuid = Get-AppAccountUuid
   $prev = Find-SeatByUuid $liveUuid
-  if ($prev -and $prev -ne $label) {
+  if ($prev -and -not (Test-SameSeat $prev $label)) {
     $pdst = Join-Path $SeatRoot $prev
     foreach ($f in $LoginFiles) { if (Test-Path "$AppDir\$f") { Copy-Item "$AppDir\$f" "$pdst\$f" -Force } }
     foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Mirror-Dir "$AppDir\$d" "$pdst\$d" } }
@@ -416,6 +798,9 @@ switch ($mode) {
 
   'capture' {
     if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
+    if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; exit 1 }
+    if (-not (Test-SeatRoot)) { exit 1 }
+    if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: capture under the seat's own name (--list)." -ForegroundColor Red; exit 1 }
     Assert-Closed
     # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
     # that seat under a new name — then "switching" to the new label silently lands on the
@@ -423,7 +808,7 @@ switch ($mode) {
     # unique across seats; log into the target account first.
     $curUuid = Get-AppAccountUuid
     $dupe = Find-SeatByUuid $curUuid
-    if ($dupe -and ($dupe -ne (Resolve-Label $label))) {
+    if ($dupe -and -not (Test-SameSeat $dupe (Resolve-Label $label))) {
       Write-Host "REFUSED: the app's current login (uuid $curUuid) is already captured as seat '$dupe' ($(Get-ProfileEmail $dupe))." -ForegroundColor Red
       Write-Host "Capturing it as '$label' would make '$label' a duplicate of '$dupe' -- switching to it would land on the same account." -ForegroundColor Yellow
       Write-Host "Open the app, log in as the '$label' account (Settings > Log out > log in), quit fully, then re-run --capture $label." -ForegroundColor Yellow
@@ -451,7 +836,8 @@ switch ($mode) {
     # other machine) joins the cycle, and --rotate silently lands on it: Invoke-Switch moves the
     # current login aside, copies nothing in, and you are logged out mid-session with no warning.
     # --switch <label> still targets an empty seat deliberately, which is how you get the login prompt.
-    $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
+    # (a folder whose name is not a seat name, e.g. one from before the name rule, is skipped: every switch would refuse it)
+    $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-SeatName $_.Name) -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
     if ($names.Count -lt 2) { Write-Host "Need at least 2 CAPTURED profiles to rotate (have $($names.Count)). Seats with no config.json are staged but not captured -- use --switch <label> to log into one." -ForegroundColor Red; exit 1 }
     $cur = if (Test-Path "$SeatRoot\.active") { Resolve-Label ((Get-Content "$SeatRoot\.active" -Raw).Trim()) } else { '' }
     $idx = [array]::IndexOf($names, $cur)
