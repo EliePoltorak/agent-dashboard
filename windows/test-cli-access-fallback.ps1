@@ -1115,7 +1115,7 @@ if ($pyExe) {     # the two languages hash the same bytes: ASCII, and a non-ASCI
   try { $pyOut = & $pyExe -3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot } finally { $env:USERPROFILE = $sandboxProfile }
   $psOut = @((Get-TokenFingerprint 'abc'), (Get-TokenFingerprint ("t$([char]0xE9)st-fake")), (Get-TokenFingerprint ('fake-' + ('x' * 40))))
   Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "py=$(@($pyOut) -join ',') ps=$($psOut -join ',')"
-} elseif ($env:CI) { throw 'CI: no py launcher; the PowerShell/Python fingerprint check would silently skip' }
+} elseif ($env:CI) { Check 'CI: the py launcher is present, so the PowerShell/Python fingerprint check runs' $false }
 $fpOld = Get-TokenFingerprint (TokenOf 'B')
 Write-AccessDisabled -Label 'B' -TokFp $fpOld
 $mj = Get-Content (Join-Path (Join-Path $Root 'B') 'access-disabled.json') -Raw | ConvertFrom-Json
@@ -1303,16 +1303,17 @@ Set-Content -LiteralPath (Join-Path $ga '.active') -Value 'B' -NoNewline
 $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb | Out-Null
 # a real python.exe, its DLLs beside it, and a pyvenv.cfg in the folder above it (not the py launcher, which does not find Python once renamed, as on a CI runner)
 $pyl = try { (& python -c 'import sys; print(sys.executable)' 2>$null | Select-Object -First 1) } catch { $null }
+if ($pyl -match '\\WindowsApps\\') { $pyl = $null }      # the Microsoft Store python is an app alias with no DLLs beside it: it cannot be copied as a stand-in
 if (-not $pyl) { $pyl = try { (& py -c 'import sys; print(sys.executable)' 2>$null | Select-Object -First 1) } catch { $null } }
 if ($pyl -and (Test-Path -LiteralPath $pyl)) {
   Copy-Item $pyl (Join-Path $gb 'claude.exe')
   # python.exe loads python3XX.dll before it reads pyvenv.cfg, so the DLLs go beside the copy (the install folder need not be on PATH)
-  Get-ChildItem -LiteralPath (Split-Path $pyl) -Filter *.dll -File | Where-Object { $_.Name -match '^(python\d*|vcruntime\d+(_\d+)?)\.dll$' } | Copy-Item -Destination $gb
+  Get-ChildItem -LiteralPath (Split-Path $pyl) -Filter *.dll -File | Where-Object { $_.Name -match '^(python\d*t?|vcruntime\d+(_\d+)?)\.dll$' } | Copy-Item -Destination $gb
   Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyl)"
 } else { $pyl = $null; if ($env:CI) { throw 'CI: no python to build the stand-in claude.exe; the token assertions below would silently skip' } }
 foreach ($n in 'setup-token', 'auth', 'run') { Set-Content -LiteralPath (Join-Path $gd $n) -Value 'import os; print("TOKEN=" + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "-"))' }
 Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
-# (the wrapper's paths come from USERPROFILE at dot-source time; the real profile is put back before `claude` runs, which the python.exe stand-in does not itself need)
+# (the wrapper's paths come from USERPROFILE at dot-source time; the real profile is then put back so `claude` runs with it, as in a real session; the python.exe stand-in does not need it)
 $gate = { param($a) & pwsh -NoProfile -NonInteractive -Command "Set-Location '$gd'; `$env:USERPROFILE = '$gh'; `$env:CLAUDE_ROTATOR_PROXY = '0'; `$env:CLAUDE_CODE_OAUTH_TOKEN = 'inherited'; . '$gd\rotator-functions.ps1'; `$env:USERPROFILE = '$($envKeep['USERPROFILE'])'; claude $a" 2>&1 | Out-String }
 Check 'a refused seat still stops a normal start' ((& $gate '--version') -match 'Not starting Claude Code')
 $gateRc = { param($a) & pwsh -NoProfile -NonInteractive -Command "Set-Location '$gd'; `$env:USERPROFILE = '$gh'; `$env:CLAUDE_ROTATOR_PROXY = '0'; . '$gd\rotator-functions.ps1'; `$env:USERPROFILE = '$($envKeep['USERPROFILE'])'; `$global:LASTEXITCODE = 0; claude $a; 'LEC=' + `$LASTEXITCODE" 2>&1 | Out-String }
