@@ -337,6 +337,13 @@ function Test-EndsClean([string]$raw) {
   return $true   # no real messages at all -> nothing worth resuming
 }
 
+# Whole-file read, shared like Get-Content's (a file the CLI or app has open still reads) but about 25x faster on
+# records of ~100 KB: Get-Content -Raw made pass 1 take most of a seat switch. An empty file reads as '' (Get-Content: $null).
+function Read-Raw([string]$path) {
+  $sr = [IO.StreamReader]::new([IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite'))
+  try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+}
+
 # ---- classification cache (size+mtime keyed) --------------------------------
 $cache = @{}
 if (Test-Path -LiteralPath $cachePath) {
@@ -351,7 +358,7 @@ function Get-Class($file) {
   $key = 'v3|{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
   $hit = $cache[$file.BaseName]
   if ($hit -and $hit.k -eq $key) { return $hit }
-  $raw = Get-Content -LiteralPath $file.FullName -Raw
+  $raw = Read-Raw $file.FullName
   if ($null -eq $raw) { $raw = '' }   # an empty transcript is readable: 0 turns, not kept
   $fi = Get-FirstInstruction $raw 40
   $entry = [pscustomobject]@{
@@ -396,7 +403,7 @@ function Get-TitleFor([string]$cliId) {
   $t = ''
   $tf = $tFile[$cliId]
   if ($tf) {
-    try { $t = Get-BestTitle (Get-Content -LiteralPath $tf.FullName -Raw) $cliId } catch { $t = '' }
+    try { $t = Get-BestTitle (Read-Raw $tf.FullName) $cliId } catch { $t = '' }
   }
   if ($t) { $t = ($t -replace '\s+', ' ').Trim(); if ($t.Length -gt 60) { $t = $t.Substring(0, 60) } }
   $titleCache[$cliId] = $t
@@ -520,7 +527,7 @@ foreach ($acct in $accts) {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
       $rawRec = $null; $j = $null
-      try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { $unreadableRecs++; continue }
+      try { $rawRec = Read-Raw $f.FullName; $j = ConvertFrom-Json -InputObject $rawRec -DateKind String } catch { $unreadableRecs++; continue }   # an empty file throws here: unreadable
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $list.Add(@{ file = $f; j = $j })
       if ($j.cliSessionId -and (Test-OfRepo $j)) {
@@ -888,7 +895,7 @@ foreach ($cli in @($byCli.Keys)) {
   $cRank = if ($cloneSrc -and ([string]$cloneSrc.j.title).Trim()) { 2 } else { 1 }
   # (a linkless tip record is fine: pass 2 grafts the link another record of the session carries)
   if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].rank -ge 1 -and $cRank -ge $recIndex[$cli].rank) {
-    try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = ($cRank -eq 2); rank = $cRank } }
+    try { $recIndex[$cli] = @{ raw = (Read-Raw $cloneSrc.file.FullName); good = ($cRank -eq 2); rank = $cRank } }
     catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the older copy" }
   }
  } catch { Write-Warning "could not reconcile session $cli ($($_.Exception.Message)); retried next run" }
@@ -1088,7 +1095,7 @@ if (-not $DryRun -and -not $flagSkip) {
       if ($idx) { foreach ($sid in @($idx.archived)) { if ($sid) { $have.Add([string]$sid) } } }
       $seen = @{}; $on = New-Object System.Collections.Generic.List[string]
       foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter 'local_*.json') {
-        try { $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+        try { $j = ConvertFrom-Json -InputObject (Read-Raw $f.FullName) } catch { continue }
         if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject] -or -not $j.sessionId) { continue }
         $seen[[string]$j.sessionId] = $true
         if ([bool]$j.isArchived) { $on.Add([string]$j.sessionId) }
