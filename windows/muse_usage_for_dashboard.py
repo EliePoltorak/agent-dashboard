@@ -340,7 +340,8 @@ def collect_usage(exe, timeout=60, *, run=_run_muse):
             command = source
             proc = run([exe, "usage", "--json"], timeout=timeout, text=True, env=env, stdin=subprocess.DEVNULL)
             if proc.returncode == 0:
-                return 0, parse_usage(proc.stdout.strip())
+                reading = parse_usage(proc.stdout.strip())
+                return (0 if reading["ok"] else 2), reading
             code = proc.returncode
             raw = "\n".join(out.strip() for out in (proc.stdout, proc.stderr) if out and out.strip())
             error = "`%s` exited with code %d." % (command, code)
@@ -422,6 +423,15 @@ def self_test():
         and result["weekly_resets_at_ms"] is None
     )
     print(("PASS" if good else "FAIL"), "JSON keeps zero and valid resets, and leaves invalid values unknown")
+    ok = ok and good
+
+    def unavailable(argv, **kwargs):
+        stdout = "Muse Code 1.4.13" if argv[-1] == "--version" else '{"allowance": null, "reason": "not_logged_in"}'
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+    code, result = collect_usage("muse", run=unavailable)
+    good = code == 2 and result["ok"] is False and "not_logged_in" in result["error"]
+    print(("PASS" if good else "FAIL"), "a structured unavailable result exits non-zero")
     ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
