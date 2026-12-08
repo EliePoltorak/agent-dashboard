@@ -442,7 +442,7 @@ errors, so this usually shows up as a pause, not a failure.
 | `claude-rotator <args>` | The rotator CLI (table above) |
 | `claude-cli-account <args>` | Same as `claude-rotator` |
 | `claude-usage [--refresh]` | Usage table for all accounts |
-| `claude-sync-history [-Cwd <path>]` | Backfill the **desktop app** session history with CLI / other-account sessions it never recorded, and archives old sessions on every seat (see "Desktop app session history" below) |
+| `claude-sync-history [-Cwd <path>]` | Copy the **desktop app**'s session records to every seat that lacks them (sessions run only in the terminal are never added), and archives old sessions on every seat (see "Desktop app session history" below) |
 | `claude-account <args>` | Switch the **desktop-app** login (separate tool: `claude-app-rotator.ps1`) |
 | `claude-kill` | Kill background CLI `claude` processes (leaves the desktop app alone) |
 
@@ -564,7 +564,7 @@ re-captured into the seat that *actually* matches it (by account UUID) — never
 Settings → Log out; if you do log in manually, quit and `--capture <label>` it right away.
 
 After a successful `--switch`/`--rotate` it automatically runs `sync-app-history.ps1` (below),
-so the account you land on shows your CLI sessions. It also **re-captures the login you're
+so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
 snapshot; from then on it sticks.) Then reopen the app.
@@ -582,15 +582,19 @@ switch/capture waits for it (up to 90 s). Why it exists, and what it does NOT fi
 The **CLI** (`claude --resume`) sees every session, because all accounts share one
 `~/.claude/projects` transcript store. The **desktop app does not scan that store** — it
 lists only sessions it has a small *pointer record* for, in its own private index under
-`%APPDATA%\Claude\claude-code-sessions`. So CLI sessions — and sessions started under
-another account/seat — never appear in the app's history on their own.
+`%APPDATA%\Claude\claude-code-sessions`. So sessions started under another account/seat never
+appear in a seat's history on their own, and sessions run only in the terminal are never added (records
+earlier versions of the sync fabricated for them stay until you delete them in the app).
 
-`claude-sync-history` adds pointer records for sessions worth keeping and **never removes a record**
-(pruning was removed 2026-11-16). A session is copied to the seats that lack it only if it is **recent**
+`claude-sync-history` copies pointer records of the app's sessions worth keeping and **never removes a record**
+(pruning was removed 2026-11-16). A session is copied to the seats that lack it only if some seat already has an
+**app record** of it (not one this script fabricated on an earlier run), a real record names it as its parent or chain
+root, or it is pinned (as a run with flags synced resolved it: with the app open, or the flag state file in use or
+unreadable, such a session waits for the next synced run), and only if it is **recent**
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
 machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
-that has its transcript on this machine (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
+that has its transcript on this machine and an app record on some seat (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
 spreads to every seat, not the sidebar's own pin list (see below).
 
 **Old sessions are archived (2026-11-16).** A `-Cwd` session whose transcript is on this machine
@@ -638,9 +642,9 @@ typed prompt (`~/.claude/history.jsonl`) → summary record → first instructio
 transcript → datestamp as last resort. Old `Session <datestamp>` records are retitled in
 place. It writes to **every account bucket** — accounts that never tracked the workspace get
 seeded with the shared workspace guid (fixed 2026-07-06: they used to be silently skipped,
-which is why a fresh seat showed an empty history). App-started sessions propagate the same
-way: their transcripts land in the shared store, so the next sync copies them into every
-other seat's bucket. Idempotent — re-running is safe.
+which is why a fresh seat showed an empty history). An app session recorded on one seat is
+copied by the next sync into every other seat's bucket; a session run only in the terminal is
+left out. Idempotent — re-running is safe.
 
 **Stale records are reconciled (2026-10-05).** Each seat has its own record per session, and the
 app resumes from the record's `lastAssistantUuid`. Records used to be created once and never
@@ -717,9 +721,10 @@ pwsh -NoProfile -Command {
 }
 ```
 
-Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If a CLI
-session that meets the copy rules above is missing from the app, the preview should plan an addition
-or a clone. Zero is expected when every eligible session is already present or none qualify. If the
+Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If an app
+session that meets the copy rules above is missing from a seat, the preview should plan a clone (or an
+addition when no seat holds a usable record). A session run only in the terminal is never added: when it
+otherwise qualifies (recent, a keep category) and some seat of a recognised workspace lacks it, the run counts it as left out. Zero is expected when every eligible session is already present or none qualify. If the
 preview says `no transcripts`, check the path and that the workspace has CLI transcripts for this user.
 If it says `no app record on any seat has workspace`, the app has not recorded this path (letter case
 aside: new records take the spelling the app already uses on that seat, or the shared one where the
@@ -745,20 +750,28 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 ```
 
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
+- **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
+  CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
+  earlier runs (the app rewrites a record once a turn is run there; a session pinned as a synced run resolved it, a record that differs from what the
+  sync writes in a field it fixes (permission mode, effort, title source, turn count, the four lists and so on), has any
+  other key (pin and archive flags aside), or lacks one -- and a session a real record names as its parent
+  or chain root, count as the app's); the run reports how
+  many it left out. Records earlier runs fabricated are not removed.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
-  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript
+  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine and that some seat has an
+  app record of (a session the app started a side session from counts as having one), whatever their length. Sessions whose transcript
   is only in an app worktree folder of `-Cwd` are classified and kept like any other, with or without a parent, but are not archived for age; they (transcripts only under `~/.claude/projects/` folders named after `<-Cwd>\.claude\worktrees\<name>`, `<enc>--claude-worktrees-*` except at a drive or share root) are carried too, only from a worktree-cwd record (so
   they keep their worktree folder, its repo part respelled the way the destination seat spells the workspace), and are never fabricated (no well-titled worktree record on any seat: skipped, and counted
-  when some seat has a record of them). A session whose transcript is in
+  when some seat has an app record of them). A session whose transcript is in
   the repo folder is copied as before, from a record whose cwd is `-Cwd` (a blank-titled one as a last resort, rather than
   fabricating). Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = `-Cwd`
   records only; issue #31).
   Every copy gets a new session id, as before: the same id on two seats would share state the app keys by session id for
   the whole machine (`git-worktrees.json` leases a worktree to one, `side-session-notes\<id>`, `claude_desktop_config.json`).
   A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is. A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
-  each seat. A family member deleted on one seat comes back on the next run while its family is kept, as a kept session
-  always has.
+  each seat. A family member deleted on one seat comes back on the next run while its family is kept and another seat has an
+  app record of it, as a kept session always has.
 - **No record is moved or deleted.** Runs before 2026-11-16 moved pruned records to
   `~/.claude-app-seats\.pruned-history-backups\<timestamp>\`. Tune what's "substantive" via
   `-MinAssistant` and the `$AutoSignature` list at the top of the script; `-NoPrune` is still
@@ -833,9 +846,10 @@ Consequently all five match **both** app paths, so they keep working with either
   title; `claude-desktop` sessions all pass). Exceptions that can never reach the CLI: remote/
   cloud sessions and cowork agent-mode sessions (no local transcript), and plain chat (non-Code)
   conversations. The desktop app's history GUI is the opposite: it only lists sessions it has a
-  pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so CLI
-  sessions appear there only after `claude-sync-history` runs (automatic on every
-  `claude-account` switch, or run it manually).
+  pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so a session
+  run only in the terminal is not added there: `claude-sync-history` (automatic on every
+  `claude-account` switch, or run it manually) only copies the app's own records to the seats that lack them. Records
+  that earlier versions of the sync fabricated for terminal sessions stay until you delete them in the app.
 - **Desktop-app login is separate.** `claude-account` (`claude-app-rotator.ps1`) swaps the
   Electron app's own login under `%APPDATA%\Claude`; this CLI rotator does not touch it.
 

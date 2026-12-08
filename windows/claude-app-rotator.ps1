@@ -35,7 +35,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   aliases: --toggle/--swap/--next = --rotate ; --use/--to = --switch ; --save/--add = --capture
 
   After a successful --switch/--rotate this also runs sync-app-history.ps1, so the
-  account you land on shows your CLI sessions in its history. Then reopen the app.
+  account you land on shows your app sessions from the other seats (sessions run only in the
+  terminal are never added). Then reopen the app.
 
 TYPICAL SETUP
   1) Log into account A in the app. Quit app. Run: --capture A
@@ -704,7 +705,7 @@ function Invoke-Switch([string]$label) {
     try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop }
     catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }
   }
-  # 3) make this account's app history show your CLI sessions
+  # 3) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
