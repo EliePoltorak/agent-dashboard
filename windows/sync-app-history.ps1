@@ -954,8 +954,8 @@ $sidCli = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
 # A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
 # record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
-# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. A spawnedFrom parent is written before its child (clone
-# order follows spawnedFrom); a chain root is not ordered (#59).
+# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. Pass 2 writes a spawnedFrom parent and a chain root
+# before the sessions that link to them (clone order: Get-CloneAncestorCount).
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   if ($(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
@@ -979,7 +979,10 @@ $cliParent = @{}
 $cliChainRoots = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   $fc = [string]$r.j.cliSessionId; $fp = $sidCli[[string]$r.j.spawnedFrom.sessionId]
-  if ($fc -and $fp -and $fp -ne $fc -and -not $cliParent.ContainsKey($fc)) { $cliParent[$fc] = $fp }
+  if ($fc -and $fp -and $fp -ne $fc) {
+    if (-not $cliParent.ContainsKey($fc)) { $cliParent[$fc] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+    [void]$cliParent[$fc].Add($fp)   # the clone's spawnedFrom may come from any of the session's records
+  }
   $root = $sidCli[[string]$r.j.startChain.firstSessionId]
   if ($fc -and $root -and $root -ne $fc -and (Test-OfRepo $r.j)) {
     if (-not $cliChainRoots.ContainsKey($fc)) { $cliChainRoots[$fc] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
@@ -995,7 +998,7 @@ function Get-CloneAncestorCount([string]$cli) {
   while ($pending.Count) {
     $id = $pending.Pop()
     if (-not $seen.Add($id)) { continue }
-    if ($cliParent.ContainsKey($id)) { $pending.Push($cliParent[$id]) }
+    foreach ($parent in $cliParent[$id]) { $pending.Push($parent) }
     foreach ($root in $cliChainRoots[$id]) { $pending.Push($root) }
   }
   return ($seen.Count - 1)

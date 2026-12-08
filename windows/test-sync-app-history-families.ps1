@@ -21,7 +21,7 @@
   holds a child gets a new id (J; that existing child is not relinked), a stale linked record and a linkless tip record, the copy at the tip with the link (L, L2, L3), a blank title (T), a blank-titled repo record cloned with its link
   (BT), blank-titled records only, the tip one used for new copies (BL), a titled linkless source taking the link a
   blank-titled record carries (GL), the link that resolves preferred over one naming a parent no seat holds (GR), a titled source's own dead link replaced by one that
-  resolves (GD), and its own startChain dropped when the grafted link brings none and its root is not held (GC), kept when it is (GC2), dropped when only another seat holds it (GC3), a
+  resolves (GD), and its own startChain dropped when the grafted link brings none and its root is not held (GC), kept when it is (GC2), dropped when only another seat holds it (GC3), a session linked to a worktree root only by startChain linking to the root copied first on that seat (#59), a
   malformed id (M), the
   not-carried count (Z), a worktree session carried with no repo project folder at all, and a drive-root workspace's
   worktree session carried, its folder in the destination seat's spelling (QR).
