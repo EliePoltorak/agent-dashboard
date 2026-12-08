@@ -954,8 +954,8 @@ $sidCli = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
 # A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
 # record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
-# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. Pass 2 writes a spawnedFrom parent and a chain root
-# before the sessions that link to them (clone order: Get-CloneAncestorCount).
+# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. Pass 2 writes a spawnedFrom parent, and a chain root
+# a record of this workspace names, before the sessions that link to them (clone order: Get-CloneAncestorCount).
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   if ($(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
@@ -974,7 +974,7 @@ foreach ($fm in $fams.Values) {
   foreach ($x in $fm) { if ($allT.Contains($x) -and $keep.Add($x)) { $famAdded++ } }
 }
 if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those eligible for every seat" }
-# Pass 2 writes parents and chain roots before the sessions that link to them, so both links can use the ids on that seat.
+# Pass 2 writes parents, and chain roots this workspace's records name, before the sessions that link to them, so both links can use the ids on that seat.
 $cliParent = @{}
 $cliChainRoots = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
