@@ -1108,14 +1108,41 @@ Reset-Case
 
 # --- a refusal marker names the refused token by fingerprint and is ignored once the seat holds a different token ---
 Check 'the fingerprint of "abc" is the literal the Python side asserts (SHA-256 first 16 hex)' ((Get-TokenFingerprint 'abc') -ceq 'ba7816bf8f01cfea')
-$pyExe = (Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if ($pyExe) {     # the two languages hash the same bytes: ASCII, and a non-ASCII string (UTF-8), computed by rotator_access.token_fingerprint
-  $sandboxProfile = $env:USERPROFILE; $env:USERPROFILE = $envKeep['USERPROFILE']      # (PowerShell variables are case-insensitive: $root is $Root here, so keep the sandbox profile under its own name)
-  # the py shim finds Python through the real profile
-  try { $pyOut = & $pyExe -3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot } finally { $env:USERPROFILE = $sandboxProfile }
-  $psOut = @((Get-TokenFingerprint 'abc'), (Get-TokenFingerprint ("t$([char]0xE9)st-fake")), (Get-TokenFingerprint ('fake-' + ('x' * 40))))
-  Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "py=$(@($pyOut) -join ',') ps=$($psOut -join ',')"
+# the two languages hash the same bytes: ASCII, and a non-ASCII string (UTF-8), computed by rotator_access.token_fingerprint.
+# Candidates: a py launcher, then python, both outside WindowsApps (the install manager's alias is never run: it may offer to download a
+# runtime), then the install manager's interpreters directly (no -3: only the py launcher takes it). The first whose version probe prints 3
+# is used; the fingerprint run itself is then compared on its stdout, with its stderr in the failure detail, so a crash or an import error
+# is a FAIL showing the traceback, never a fall-through to another candidate or a skip (a harmless notice on stderr does not fail it)
+$fpCands = @()
+foreach ($fpName in 'py', 'python') {
+  $fpCands += @(Get-Command $fpName -CommandType Application -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -notmatch '\\WindowsApps\\' } |
+    Select-Object -First 1 | ForEach-Object { if ($fpName -eq 'py') { , @($_.Source, '-3') } else { , @($_.Source) } })
 }
+if ($env:LOCALAPPDATA) {
+  $fpCands += @(Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-*\python.exe') -File -ErrorAction SilentlyContinue |
+    Sort-Object { ($_.Directory.Name -replace '^pythoncore-(\d+\.\d+).*$', '$1') -as [version] } -Descending | ForEach-Object { , @($_.FullName) })
+}
+$fpTried = if ($fpCands.Count) { @($fpCands | ForEach-Object { $_[0] }) -join ', ' } else { 'none found' }
+$psOut = @((Get-TokenFingerprint 'abc'), (Get-TokenFingerprint ("t$([char]0xE9)st-fake")), (Get-TokenFingerprint ('fake-' + ('x' * 40))))
+$fpUse = $null
+$sandboxProfile = $env:USERPROFILE; $env:USERPROFILE = $envKeep['USERPROFILE']      # (PowerShell variables are case-insensitive: $root is $Root here, so keep the sandbox profile under its own name)
+try {     # a py launcher or python shim finds its interpreter through the real profile
+  foreach ($fc in $fpCands) {
+    $fcArgs = @($fc | Select-Object -Skip 1)
+    $v = @(try { $null | & $fc[0] @fcArgs -I -c 'import sys; print(sys.version_info[0])' 2>$null } catch { })
+    if ($v.Count -and "$($v[-1])".Trim() -eq '3') { $fpUse = $fc; break }
+  }
+  if ($fpUse) {
+    $fcArgs = @($fpUse | Select-Object -Skip 1)
+    $fpAll = @(try { $null | & $fpUse[0] @fcArgs -I -c "import sys; sys.path.insert(0, sys.argv[1]); from rotator_access import token_fingerprint as f; print(f('abc')); print(f('t\u00e9st-fake')); print(f('fake-' + 'x' * 40))" $PSScriptRoot 2>&1 } catch { $_ })
+    $pyOut = @($fpAll | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() })
+    $pyErr = @($fpAll | Where-Object { $_ -is [Management.Automation.ErrorRecord] } | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+  }
+} finally { $env:USERPROFILE = $sandboxProfile }
+if ($fpUse) {
+  Check 'PowerShell and Python fingerprint the same strings identically' ((@($pyOut) -join ',') -ceq ($psOut -join ',')) "python=$($fpUse[0]) py=$(@($pyOut) -join ',') ps=$($psOut -join ',') stderr=$($pyErr -join ' | ')"
+} elseif ($env:CI) { Check 'CI: a Python 3 (py launcher, python, or install-manager interpreter) runs, so the PowerShell/Python fingerprint check runs' $false "tried: $fpTried" }
+else { Write-Host "  SKIP  PowerShell and Python fingerprint the same strings identically (no Python 3 ran; tried: $fpTried)" -ForegroundColor Yellow }
 $fpOld = Get-TokenFingerprint (TokenOf 'B')
 Write-AccessDisabled -Label 'B' -TokFp $fpOld
 $mj = Get-Content (Join-Path (Join-Path $Root 'B') 'access-disabled.json') -Raw | ConvertFrom-Json
@@ -1299,13 +1326,64 @@ Copy-Item (Join-Path $PSScriptRoot 'rotator-functions.ps1') $gd
 Set-Content -LiteralPath (Join-Path $gd 'claude-cli-account.ps1') -Value '# stand-in: --ensure-cli-seat finds nothing'
 Set-Content -LiteralPath (Join-Path $ga '.active') -Value 'B' -NoNewline
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
-# the stand-in claude.exe is a copy of the py launcher: `claude <name>` runs the script <name> here, which prints the token it was handed
+# the stand-in claude.exe is a copy of python.exe: `claude <name>` runs the script <name> here, which prints the token it was handed
 $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb | Out-Null
-$pyl = (Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if ($pyl) { Copy-Item $pyl (Join-Path $gb 'claude.exe') }
+# a real python.exe, its DLLs beside it, and a pyvenv.cfg in the folder above it (not the py launcher, which does not find Python once renamed, as on a CI runner)
+# candidates: python, then py (each asked for its base install's python.exe, never a venv's Scripts\python.exe, which has no DLLs beside it;
+# -I keeps user-site and PYTHON* startup output out, and the path is the last line printed), then the install manager's pythoncore
+# interpreters directly. A path under WindowsApps (the Store python: an app alias, or an ACL-restricted package) is never copied.
+# every candidate that is found but rejected adds its reason, so the skip names all of them (none found at all: 'no python found')
+$pyl = $null; $standInWhy = [Collections.Generic.List[string]]::new(); $copyFailed = $false
+# the probe runs with the real USERPROFILE and APPDATA in place (a py or python shim can find its interpreter through them), then the sandbox is put back;
+# an alias is never run (below), and stdin is empty, so a launcher that prompts still cannot hang the run
+$sandboxProfile = $env:USERPROFILE; $sandboxAppData = $env:APPDATA
+# the Python install manager's python and py are both WindowsApps aliases; its real interpreters are tried directly, newest first, without running the alias
+$pyCore = @($(if ($env:LOCALAPPDATA) { Get-ChildItem -Path (Join-Path $env:LOCALAPPDATA 'Python\pythoncore-*\python.exe') -File -ErrorAction SilentlyContinue }) |
+  Sort-Object { ($_.Directory.Name -replace '^pythoncore-(\d+\.\d+).*$', '$1') -as [version] } -Descending | ForEach-Object { $_.FullName })
+foreach ($pyCand in @('python', 'py') + $pyCore) {
+  if ([IO.Path]::IsPathRooted($pyCand)) { $pyTry = $pyCand }
+  else {
+  # resolved first, and an app alias under WindowsApps (the Store python, or the install manager, which may offer to download a runtime) is never run
+  $pyAll = @(Get-Command $pyCand -CommandType Application -All -ErrorAction SilentlyContinue)
+  $pyCmd = $pyAll | Where-Object { $_.Source -notmatch '\\WindowsApps\\' } | Select-Object -First 1
+  if (-not $pyCmd) { if ($pyAll) { $standInWhy.Add("$pyCand is only the app alias $($pyAll[0].Source), which is not run") }; continue }
+  $env:USERPROFILE = $envKeep['USERPROFILE']; $env:APPDATA = $envKeep['APPDATA']
+  try { $pyTry = try { ($null | & $pyCmd.Source -I -c 'import os, sys; print(os.path.join(sys.base_prefix, ''python.exe''))' 2>$null | Select-Object -Last 1) } catch { $null } }
+  finally { $env:USERPROFILE = $sandboxProfile; $env:APPDATA = $sandboxAppData }
+  }
+  if (-not ($pyTry -and $pyTry -notmatch '\\WindowsApps\\' -and (Test-Path -LiteralPath $pyTry -PathType Leaf))) {
+    $standInWhy.Add($(if ($pyTry) { "$pyCand gave '$pyTry', not a python.exe that can be copied" } else { "$pyCand ($($pyCmd.Source)) printed no base_prefix" }))
+    continue
+  }
+  # a copy that fails moves on to the next candidate; if none works, the copy failure is a FAILED check (below), not a skip, and the rest of the run still runs
+  try {
+    Copy-Item -LiteralPath $pyTry -Destination (Join-Path $gb 'claude.exe') -Force
+    # python.exe loads python3XX.dll before it reads pyvenv.cfg, so the DLLs go beside the copy (the install folder need not be on PATH)
+    Get-ChildItem -LiteralPath (Split-Path $pyTry) -Filter *.dll -File | Where-Object { $_.Name -match '^(python\d*t?|vcruntime\d+(_\d+)?)\.dll$' } | Copy-Item -Destination $gb -Force
+    Set-Content -LiteralPath (Join-Path (Split-Path $gb) 'pyvenv.cfg') -Value "home = $(Split-Path $pyTry)"
+  } catch {
+    $copyFailed = $true; $standInWhy.Add("copying $pyTry failed: $($_.Exception.Message)")
+    Get-ChildItem -LiteralPath $gb -File | Remove-Item -Force -ErrorAction SilentlyContinue; continue
+  }
+  # the copy must actually start, run as the gate runs it (without -I; USERPROFILE real, APPDATA the sandbox's), or the token assertions below would fail for a reason that has nothing to do with the wrapper
+  $env:USERPROFILE = $envKeep['USERPROFILE']
+  try { $standInOut = @(try { $null | & (Join-Path $gb 'claude.exe') -c 'print(1)' 2>&1 | ForEach-Object { "$_".Trim() } } catch { "$($_.Exception.Message)" }) }
+  finally { $env:USERPROFILE = $sandboxProfile }
+  if ($standInOut -contains '1') { $pyl = $pyTry; break }
+  $standInWhy.Add("found $pyTry, but its copy printed '$($standInOut -join ' | ')' instead of 1")
+  Get-ChildItem -LiteralPath $gb -File | Remove-Item -Force -ErrorAction SilentlyContinue      # the next candidate starts from an empty folder
+}
+if ($pyl -and $standInWhy.Count) { Write-Host "  NOTE  stand-in built from $pyl after rejecting: $($standInWhy -join '; ')" -ForegroundColor Yellow }
+$standInWhy = if ($standInWhy.Count) { $standInWhy -join '; ' } else { 'no python found' }
+$noStandIn = if ($pyl) { '' } else { "  [token part SKIPPED: $standInWhy]" }
+if (-not $pyl) {
+  if ($copyFailed -and -not $env:CI) { Check 'a python that was found can be copied as the stand-in claude.exe' $false $standInWhy }
+  elseif ($env:CI) { Check 'CI: a working stand-in claude.exe is built (the token assertions below skip without one)' $false $standInWhy }
+  else { Write-Host "  SKIP  token assertions below: no working stand-in claude.exe ($standInWhy)" -ForegroundColor Yellow }
+}
 foreach ($n in 'setup-token', 'auth', 'run') { Set-Content -LiteralPath (Join-Path $gd $n) -Value 'import os; print("TOKEN=" + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "-"))' }
 Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
-# (the wrapper's paths come from USERPROFILE at dot-source time; the py shim then needs the real one back to find Python)
+# (the wrapper's paths come from USERPROFILE at dot-source time; the real profile is then put back so `claude` runs with it, as in a real session; the stand-in is smoke-run the same way above, so a profile that breaks it shows up there, not as a token failure)
 $gate = { param($a) & pwsh -NoProfile -NonInteractive -Command "Set-Location '$gd'; `$env:USERPROFILE = '$gh'; `$env:CLAUDE_ROTATOR_PROXY = '0'; `$env:CLAUDE_CODE_OAUTH_TOKEN = 'inherited'; . '$gd\rotator-functions.ps1'; `$env:USERPROFILE = '$($envKeep['USERPROFILE'])'; claude $a" 2>&1 | Out-String }
 Check 'a refused seat still stops a normal start' ((& $gate '--version') -match 'Not starting Claude Code')
 $gateRc = { param($a) & pwsh -NoProfile -NonInteractive -Command "Set-Location '$gd'; `$env:USERPROFILE = '$gh'; `$env:CLAUDE_ROTATOR_PROXY = '0'; . '$gd\rotator-functions.ps1'; `$env:USERPROFILE = '$($envKeep['USERPROFILE'])'; `$global:LASTEXITCODE = 0; claude $a; 'LEC=' + `$LASTEXITCODE" 2>&1 | Out-String }
@@ -1313,16 +1391,17 @@ Check 'a refused seat leaves LASTEXITCODE at 1 (not the 0 of the seat probe)' ((
 Check 'a credential word that is not the first argument is still gated' ((& $gate '-p login') -match 'Not starting Claude Code')
 Check '/login is never gated' ((& $gate '/login') -notmatch 'Not starting Claude Code')
 $st_ = & $gate 'setup-token'
-Check 'setup-token is never gated, and is handed no token at all' ($st_ -notmatch 'Not starting Claude Code' -and (-not $pyl -or $st_ -match 'TOKEN=-')) $st_
+Check "setup-token is never gated, and is handed no token at all$noStandIn" ($st_ -notmatch 'Not starting Claude Code' -and (-not $pyl -or $st_ -match 'TOKEN=-')) $st_
 $al_ = & $gate 'auth login'
-Check 'auth login is never gated, and is handed no token at all' ($al_ -notmatch 'Not starting Claude Code' -and (-not $pyl -or $al_ -match 'TOKEN=-')) $al_
+Check "auth login is never gated, and is handed no token at all$noStandIn" ($al_ -notmatch 'Not starting Claude Code' -and (-not $pyl -or $al_ -match 'TOKEN=-')) $al_
 Check 'auth status is still gated' ((& $gate 'auth status') -match 'Not starting Claude Code')
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600; tok = (Get-TokenFingerprint 'sk-ant-oat01-SEATB-REPLACED') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
 Check 'a marker for a replaced token does not stop a start' ((& $gate '--version') -notmatch 'Not starting Claude Code')
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600; tok = (Get-TokenFingerprint 'sk-ant-oat01-SEATB-TOKENVALUE') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
 Check 'a marker for the token the seat holds still stops a start' ((& $gate '--version') -match 'Not starting Claude Code')
 Remove-Item -LiteralPath (Join-Path $ga 'B\access-disabled.json')
-Check 'a normal start on a healthy seat gets that seat token' (-not $pyl -or (& $gate 'run') -match 'TOKEN=sk-ant-oat01-SEATB-TOKENVALUE')
+if ($pyl) { Check 'a normal start on a healthy seat gets that seat token' ((& $gate 'run') -match 'TOKEN=sk-ant-oat01-SEATB-TOKENVALUE') }
+else { Write-Host "  SKIP  a normal start on a healthy seat gets that seat token ($standInWhy)" -ForegroundColor Yellow }
 
 # --- the mocks took every machine-wide effect: the rotations above wrote nothing to HKCU and pinged no real session ---
 Check 'rotations persisted the token through the mock only' (@($script:envWrites | Where-Object { $_[0] -eq $EnvName }).Count -ge 1) ("writes=$($script:envWrites.Count)")

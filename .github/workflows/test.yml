@@ -1,0 +1,61 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer PR run supersedes an older one; every other run gets its own group, so none is cancelled or dropped from a queue.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+      # Every test under windows/ is found by filename, so a new test file is run without editing this list:
+      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node), plus every script's own --self-test/--selftest mode. They are self-contained: fakes,
+      # temp dirs, no secrets, no live accounts, no outside network. A block that needs the owner's ~/.claude
+      # skips itself when that file is absent, as it is on a runner.
+      - name: Run every test under windows/
+        run: |
+          $fail = @()
+          $tests = Get-ChildItem windows -File | Where-Object { $_.Name -match '^test-.*\.(ps1|py)$|-test\.py$|\.test\.js$' } | Sort-Object Name
+          if (-not $tests) { throw 'no tests found under windows/' }
+          foreach ($t in $tests) {
+            Write-Host "::group::$($t.Name)"
+            switch -Regex ($t.Name) {
+              '\.ps1$' { pwsh -NoProfile -File $t.FullName }
+              '\.py$'  { python -I $t.FullName }
+              '\.js$'  { node $t.FullName }
+            }
+            if ($LASTEXITCODE -ne 0) { $fail += $t.Name }
+            Write-Host '::endgroup::'
+          }
+          $selftests = 0
+          # scripts that carry their own offline checks: any windows/*.py that handles --selftest or --self-test
+          foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
+            $m = Select-String -LiteralPath $f.FullName -Pattern '"(--self-?test)"' | Select-Object -First 1
+            if (-not $m) { continue }
+            $flag = $m.Matches[0].Groups[1].Value
+            $selftests++
+            Write-Host "::group::$($f.Name) $flag"
+            python -I $f.FullName $flag
+            if ($LASTEXITCODE -ne 0) { $fail += "$($f.Name) $flag" }
+            Write-Host '::endgroup::'
+          }
+          if (-not $selftests) { throw 'no --selftest scripts found under windows/' }
+          if ($fail) { throw "failed: $($fail -join ', ')" }
