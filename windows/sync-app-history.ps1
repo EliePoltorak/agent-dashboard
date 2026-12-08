@@ -147,6 +147,11 @@ $selfProc = Get-Process -Id $PID
 $prevPriority = $selfProc.PriorityClass
 $runLock = $null
 try { $selfProc.PriorityClass = 'Idle' } catch { }
+# One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (wall s/CPU s) and the peak memory, so a slow
+# seat switch can be traced to its stage (judge by CPU: at Idle on a busy machine wall time says little).
+$runWatch = [Diagnostics.Stopwatch]::StartNew(); $cpu0 = $selfProc.TotalProcessorTime.TotalSeconds
+$stageLog = New-Object System.Collections.Generic.List[string]
+function Add-Stage([string]$name) { $selfProc.Refresh(); $stageLog.Add(('{0} {1:n0}/{2:n0}' -f $name, $runWatch.Elapsed.TotalSeconds, ($selfProc.TotalProcessorTime.TotalSeconds - $cpu0))) }
 try {
 
 if (-not $PSBoundParameters.ContainsKey('Cwd')) {
@@ -466,6 +471,7 @@ function Test-Fabricated($j) {
   return $n -eq $FabKeys.Count
 }
 
+Add-Stage 'classify'
 # ---- classify every transcript once ------------------------------------------
 $nowUtc = [DateTime]::UtcNow   # age checks compare UTC, so a DST change can't skew them
 $allT = New-Object System.Collections.Generic.HashSet[string]
@@ -533,6 +539,48 @@ function Test-AppUp {
 }
 $appUp = Test-AppUp
 
+# Session records are ~150 KB, ~99% of it two fields this script never reads (remoteMcpServersConfig, promptAppendSnapshot);
+# holding every record parsed whole took 13 GB and kept a seat switch at 19 min. The helper reads and parses the file itself
+# (handing it the text from PowerShell costs as much as parsing it) and nulls those two fields' values when longer than 256
+# bytes, keeping every key (Test-Fabricated counts the keys and reads remoteMcpServersConfig = []). A record is written back
+# only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
+if (-not ('SyncSlimRecord' -as [type])) {
+  Add-Type -TypeDefinition @'
+using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web;
+public static class SyncSlimRecord {
+  public static string Read(string path) {
+    byte[] b;
+    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+    using (var ms = new MemoryStream()) { fs.CopyTo(ms); b = ms.ToArray(); }
+    int start = (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
+    using (var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(b, start, b.Length - start), new JsonDocumentOptions { MaxDepth = 1024 })) {
+      if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException("not a JSON object");
+      var o = new MemoryStream();
+      using (var w = new Utf8JsonWriter(o, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, MaxDepth = 1024 })) {
+        w.WriteStartObject();
+        foreach (var p in doc.RootElement.EnumerateObject()) {
+          if ((p.NameEquals("remoteMcpServersConfig") || p.NameEquals("promptAppendSnapshot")) && p.Value.GetRawText().Length > 256) { w.WritePropertyName(p.Name); w.WriteNullValue(); }
+          else p.WriteTo(w);
+        }
+        w.WriteEndObject();
+      }
+      return Encoding.UTF8.GetString(o.GetBuffer(), 0, (int)o.Length);
+    }
+  }
+}
+'@
+}
+# -> the record as the whole-file parse below gives it, those two fields nulled when large. A record the helper or the slim parse
+# can't handle (bad JSON, not an object, a lone surrogate, ...) goes through that whole-file parse, so it reads, or fails, as before.
+function Read-Record([string]$path) {
+  $slim = $null; try { $slim = [SyncSlimRecord]::Read($path) | ConvertFrom-Json -DateKind String } catch { }
+  if ($slim -is [System.Management.Automation.PSCustomObject]) { return $slim }
+  Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
+}
+# the whole record, for a write: called only after Test-ChangedSinceRead, so it is what pass 1 read plus this run's own writes
+function Read-FullRecord($r) { Get-Content -LiteralPath $r.file.FullName -Raw | ConvertFrom-Json -DateKind String }
+
+Add-Stage 'pass1'
 # ---- pass 1: scan all account buckets once ------------------------------------
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
@@ -556,8 +604,8 @@ foreach ($acct in $accts) {
     $cnt = 0
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
-      $rawRec = $null; $j = $null
-      try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { $unreadableRecs++; continue }
+      $j = $null
+      try { $j = Read-Record $f.FullName } catch { $unreadableRecs++; continue }
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $isFab = [bool](Test-Fabricated $j)   # once per record; reused below and by the parent loop (FAMILIES)
       $list.Add(@{ file = $f; j = $j; fab = $isFab })
@@ -582,7 +630,7 @@ foreach ($acct in $accts) {
           $sf = [bool]$j.spawnedFrom.sessionId   # prefer a record that carries its family link (a fabricated one never does)
           $fab = $isFab                          # at equal rank, prefer the app's own record over one an earlier run fabricated (issue #53)
           $cur = $recIndex[$cli]
-          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and (($sf -and -not $cur.sf) -or ($cur.fab -and -not $fab)))) { $recIndex[$cli] = @{ raw = $rawRec; good = $good; rank = $rank; sf = $sf; fab = $fab } }
+          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and (($sf -and -not $cur.sf) -or ($cur.fab -and -not $fab)))) { $recIndex[$cli] = @{ path = $f.FullName; good = $good; rank = $rank; sf = $sf; fab = $fab } }
         }
       }
     }
@@ -607,6 +655,7 @@ if (-not $wsGuid -and -not $Quiet) {
   }
 }
 
+Add-Stage 'pass1.4'
 # ---- pass 1.4: archive and pin flags follow you across seats -------------------
 # isArchived and isStarred (the record's pin flag) live in each seat's own record, with no time of change.
 # So we remember every record's flags from the last run (.flag-state.json): a record whose flag
@@ -802,8 +851,10 @@ if (-not $flagSkip) {
           }
           $oldProp = @{ had = ($null -ne $r.j.PSObject.Properties[$flag]); v = $r.j.$flag }
           $r.j | Add-Member -NotePropertyName $flag -NotePropertyValue $want -Force
+          $full = Read-FullRecord $r
+          $full | Add-Member -NotePropertyName $flag -NotePropertyValue $want -Force
           # temp file + replace: a run killed mid-write must not leave a truncated (unreadable) record
-          ($r.j | ConvertTo-Json -Compress -Depth 100) | Set-Content -LiteralPath "$($r.file.FullName).sync-tmp" -Encoding UTF8 -NoNewline
+          ($full | ConvertTo-Json -Compress -Depth 100) | Set-Content -LiteralPath "$($r.file.FullName).sync-tmp" -Encoding UTF8 -NoNewline
           [System.IO.File]::Move("$($r.file.FullName).sync-tmp", $r.file.FullName, $true)
           $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the next flag compares with this, not with pass 1
           $flipped++; $sessFlips++; $next[$r.key] = $want
@@ -852,6 +903,7 @@ if (-not $flagSkip) {
 $madeRecs = New-Object System.Collections.Generic.List[object]   # records pass 2 creates, for the saved baseline
 
 try {   # the archive list and flag state below are saved even if pass 1.5 or pass 2 stops the run
+Add-Stage 'pass1.5'
 # ---- pass 1.5: reconcile stale records of the SAME session across buckets -----
 # Each account bucket holds its own record per session, cloned/created ONCE and never refreshed.
 # The app resumes a session from record.lastAssistantUuid, so a bucket whose record froze at an
@@ -901,15 +953,17 @@ foreach ($cli in @($byCli.Keys)) {
         $dest = Join-Path (Join-Path $env:USERPROFILE ".claude-app-seats\.reconcile-backups\$stamp") $rel
         New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
         Copy-Item -LiteralPath $r.file.FullName -Destination $dest -Force
-        $upd = $r.j | ConvertTo-Json -Depth 100 | ConvertFrom-Json -DateKind String   # copy: a failed write leaves $r.j as on disk
+        $upd = Read-FullRecord $r   # a separate copy: a failed write leaves $r.j as on disk
+        $set = [ordered]@{}
         foreach ($f in $StateFields) {
           if ($null -eq $srcRec.j.PSObject.Properties[$f]) { continue }
           $v = $srcRec.j.$f
           if ($f -eq 'lastActivityAt' -or $f -eq 'lastFocusedAt') { $v = [Math]::Max([double]$v, [double]$r.j.$f) }
-          $upd | Add-Member -NotePropertyName $f -NotePropertyValue $v -Force
+          $set[$f] = $v
         }
+        foreach ($f in $set.Keys) { $upd | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
         Write-RecordFile $r.file.FullName ($upd | ConvertTo-Json -Compress -Depth 100)
-        $r.j = $upd
+        foreach ($f in $set.Keys) { $r.j | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
         $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the retitle compares with this
       } catch {
         Write-Warning "could not reconcile $($r.file.FullName) ($($_.Exception.Message)); retried next run"
@@ -934,6 +988,7 @@ foreach ($cli in @($byCli.Keys)) {
 }
 if (-not $Quiet -and $reconciled -gt 0) { "$(if ($DryRun) { 'WOULD reconcile' } else { 'reconciled' }) $reconciled stale record(s) to their transcript tip (originals backed up under ~\.claude-app-seats\.reconcile-backups\$stamp)" }
 
+Add-Stage 'pass2'
 # ---- pass 2: per account -- seed, retitle, add (no record is ever removed) -----
 $made = 0; $cloned = 0; $retitled = 0
 $wtSkip = New-Object 'System.Collections.Generic.HashSet[string]'   # worktree sessions due on a seat, recorded somewhere, with no titled worktree record to copy
@@ -1030,7 +1085,7 @@ foreach ($acct in $accts) {
       if ($bt -and -not (Test-ChangedSinceRead $r)) {
         if (-not $DryRun) {
           $old = $j.title; $j.title = $bt
-          try { Write-RecordFile $f.FullName ($j | ConvertTo-Json -Compress -Depth 100) }
+          try { $full = Read-FullRecord $r; $full.title = $bt; Write-RecordFile $f.FullName ($full | ConvertTo-Json -Compress -Depth 100) }
           catch { $j.title = $old; Write-Warning "could not retitle $($f.FullName) ($($_.Exception.Message)); retried next run"; continue }
         }
         $retitled++
@@ -1059,7 +1114,7 @@ foreach ($acct in $accts) {
       if ($DryRun) { $cloned++ }
       else {
         try {
-          $cj = $src.raw | ConvertFrom-Json -DateKind String
+          $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String   # pass 1 keeps the path, pass 1.5 the text it re-read
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
           # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
           # resolve it; a linkless source takes any link when none resolves; startChain from the same record, or, when it has
@@ -1139,7 +1194,7 @@ if (-not $DryRun -and -not $flagSkip) {
       if ($idx) { foreach ($sid in @($idx.archived)) { if ($sid) { $have.Add([string]$sid) } } }
       $seen = @{}; $on = New-Object System.Collections.Generic.List[string]
       foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter 'local_*.json') {
-        try { $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+        try { $j = Read-Record $f.FullName } catch { continue }
         if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject] -or -not $j.sessionId) { continue }
         $seen[[string]$j.sessionId] = $true
         if ([bool]$j.isArchived) { $on.Add([string]$j.sessionId) }
@@ -1216,6 +1271,11 @@ if (-not $Quiet) {
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {
+  try {
+    Add-Stage 'end'
+    $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
+    Add-Content -LiteralPath (Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log') -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; peak {3:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $(if ($DryRun) { ' dry-run' } else { '' }), ($stageLog -join ', '), ($selfProc.PeakWorkingSet64 / 1MB))
+  } catch { }
   try { if ($runLock) { $runLock.Dispose() } }
   finally { try { $selfProc.PriorityClass = $prevPriority } catch { } }
 }
