@@ -709,7 +709,7 @@ function Invoke-Switch([string]$label) {
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
-    try { & $sync } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+    try { & $sync -Foreground } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
   # 4) tell the box which seat the app is on now (heartbeat issue); never fatal to the switch
   $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'

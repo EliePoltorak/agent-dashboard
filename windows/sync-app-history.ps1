@@ -139,14 +139,15 @@ param(
   [switch]$NoPrune,           # no-op, kept so old invocations still work (records are never removed)
   [switch]$Quiet,
   [switch]$AssumeAppRunning,  # for the test: behave as if the desktop app were running
-  [switch]$AssumeAppClosed    # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
+  [switch]$AssumeAppClosed,   # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
+  [switch]$Foreground         # a seat switch waits on this run with the app closed: run at Normal, not Idle (at Idle a busy machine stretched 80 CPU-s to 20 min)
 )
 $ErrorActionPreference = 'Stop'
 # Keep configuration and lock setup at Idle too, even when invoked in the caller's shell.
 $selfProc = Get-Process -Id $PID
 $prevPriority = $selfProc.PriorityClass
 $runLock = $null
-try { $selfProc.PriorityClass = 'Idle' } catch { }
+try { $selfProc.PriorityClass = $(if ($Foreground) { 'Normal' } else { 'Idle' }) } catch { }
 # One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (wall s/CPU s) and the peak memory, so a slow
 # seat switch can be traced to its stage (judge by CPU: at Idle on a busy machine wall time says little).
 $runWatch = [Diagnostics.Stopwatch]::StartNew(); $cpu0 = $selfProc.TotalProcessorTime.TotalSeconds
@@ -1274,7 +1275,7 @@ if (-not $Quiet) {
   try {
     Add-Stage 'end'
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
-    Add-Content -LiteralPath (Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log') -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; peak {3:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $(if ($DryRun) { ' dry-run' } else { '' }), ($stageLog -join ', '), ($selfProc.PeakWorkingSet64 / 1MB))
+    Add-Content -LiteralPath (Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log') -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; peak {3:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), ($selfProc.PeakWorkingSet64 / 1MB))
   } catch { }
   try { if ($runLock) { $runLock.Dispose() } }
   finally { try { $selfProc.PriorityClass = $prevPriority } catch { } }
