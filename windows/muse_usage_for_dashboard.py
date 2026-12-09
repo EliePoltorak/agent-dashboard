@@ -251,7 +251,7 @@ def _find_reset(lines, keys):
         got = _clean_reset(ln)
         if got and re.search(r"\b(?:used|left|remaining|spent|available|credits?|tokens?|messages?|requests?|prompts?)\b", got, re.I):
             return False  # "Resets: 1/3 used": a counter, not a time
-        return bool(got and re.match(r"(?:in|at|on|by)?\s*(?:(?:about|around|approx\.?|approximately|roughly|under|less than|nearly|almost|every|just)\s+)?(?:~?\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|secs?|seconds?|weeks?|wks?)(?![a-z])|(?:an?|a few|a couple of)\s+(?:days?|hours?|minutes?|mins?|weeks?)\b|\d{1,2}(?::\d{2}|\s*[ap]\.?m\b)|\d{1,4}[/.-]\d|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|today|tomorrow|tonight|next\b|midnight|noon)", got.strip(), re.I))
+        return bool(got and re.match(r"(?:in|at|on|by)?\s*(?:(?:about|around|approx\.?|approximately|roughly|under|less than|nearly|almost)\s+)?(?:~?\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|secs?|seconds?|weeks?|wks?)(?![a-z])|(?:an?|a few|a couple of)\s+(?:days?|hours?|minutes?|mins?|weeks?)\b|\d{1,2}(?::\d{2}|\s*[ap]\.?m\b)|\d{1,4}[/.-]\d|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|today|tomorrow|tonight|next\b|midnight|noon)", got.strip(), re.I))
     def _own_reset(k, fig=False):  # the window's figure line (its own, or the next one under a label-only header; `fig`: k itself), then a reset on it or right under it
         f = k if fig or re.search(r"\d\s*%", lines[k]) else k + 1
         own = re.search(r"\bresets?\b", lines[f], re.I) and not re.search(PAST_RESET, lines[f], re.I)  # "(last reset 1h ago)" is no reset of its own
@@ -591,14 +591,14 @@ def self_test():
               "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: 5% used\nResets 2 days ago\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nReset credits: 2 available\n",
               "Weekly: 30% used\nResets around 9 PM\n5-hour: 12% used\n", "5-hour: 0% used\nResets in 6d 2h\nWeekly: 30% used\nResets in 3d 4h\nCredits left: 120\n",
               "5-hour: 0% used\nResets in 6d 2h\nWeekly: 30% used\nResets in 3d 4h\nTokens used: 12,345\n",
-              "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nOpus: 1.2M tokens\n", "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nCredit balance: 120\n", "5-hour: 12% used\nResets in 2h\nWeekly: 30% used\nResets: 1/3 used\n"):
+              "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nOpus: 1.2M tokens\n", "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nCredit balance: 120\n", "5-hour: 12% used\nResets in 2h\nWeekly: 30% used\nResets: 1/3 used\n", "5-hour: 12% used\nResets every 5 hours\nWeekly: 30% used\nResets in 2d\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
         ok = ok and good
     for t, five in (("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\nMonthly: 3% used\nResets in 20d\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5d\nPlan: Max 5x\nUpdated 12:30 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets Fri 5:00 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets today at 9pm\n", "in 46m"),
                     ("5-hour: 12% used\nResets in 1h30m\nWeekly: 30% used\nResets in 6d 2h\n", "in 1h30m"), ("5-hour: 12% used\nResets in 45 secs\nWeekly: 30% used\nResets around 9 PM\n", "in 45 secs"), ("5-hour: 12% used\nResets in 2h\nWeekly: 30% used\nResets 11/25\n", "in 2h"),
-                    ("5-hour: 12% used\nResets in about 3 hours\nWeekly: 30% used\nResets every Monday\n", "in about 3 hours")):
+                    ("5-hour: 12% used\nResets in about 3 hours\nWeekly: 30% used\nResets Monday\n", "in about 3 hours")):
         r = parse_usage_text(t)
         good = r["five_hour_resets_at"] == five
         print(("PASS" if good else "FAIL"), "resets printed under their windows keep the 5-hour reset ->", repr(t), r["five_hour_resets_at"])
