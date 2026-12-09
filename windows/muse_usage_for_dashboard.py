@@ -253,8 +253,12 @@ def _clean_reset(line):
         return None  # "2d until reset, resets Monday": two reset words, no single text
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
-        tail = re.sub(r"\s{2,}", " | ", m.group(1))  # a wide gap is a separator; collapsing first keeps the split below linear on padded lines
-        tail = re.split(r" ?(?:[\u00b7|;,/(]| [-\u2013\u2014] ) ?(?=[^\u00b7|;,/(]*\d\s*%)", tail, maxsplit=1)[0].strip(" .:-|")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
+        src, cut = m.group(1)[:300], None  # a reset text is short; the cap bounds the scan below on a padded or hostile line
+        for sep in re.finditer(r"[\u00b7|;,/(]|\s[-\u2013\u2014]\s|\s{2,}", src):  # "in 3h · Weekly: 34% used": stop before the next figure's segment
+            if re.search(r"\d\s*%", re.split(r"[\u00b7|;,/(]|\s[-\u2013\u2014]\s|\s{2,}", src[sep.end():], maxsplit=1)[0]):
+                cut = sep.start()
+                break
+        tail = src[:cut].strip(" .:-|")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
         depth = 0
         for i, ch in enumerate(tail):  # "5-hour: 12% used (resets in 3h) (approx)": cut at the first unmatched ")", the close of the remark we cut into
             depth += (ch == "(") - (ch == ")")
@@ -513,7 +517,12 @@ def self_test():
     good = r["weekly_resets_at"] == "in 5h"
     print(("PASS" if good else "FAIL"), "a plain countdown is not a window name ->", r["weekly_resets_at"])
     ok = ok and good
+    r = parse_usage_text("5-hour: 12% used, resets in 2h  30m\n")
+    good = r["five_hour_resets_in_s"] == 9000 and r["five_hour_resets_at"] == "in 2h  30m"
+    print(("PASS" if good else "FAIL"), "a wide gap inside a countdown is kept ->", r["five_hour_resets_at"], r["five_hour_resets_in_s"])
+    ok = ok and good
     t0 = time.time()
+    parse_usage_text("Weekly: 34% used, resets in 2h" + " - 1" * 30000 + "\n")
     parse_usage_text("Weekly: 34% used, resets in 2h" + " " * 3000 + "x\n")
     good = time.time() - t0 < 1
     print(("PASS" if good else "FAIL"), "a padded reset line parses in linear time ->", round(time.time() - t0, 3))
