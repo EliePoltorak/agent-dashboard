@@ -386,6 +386,19 @@ class TestRemoveRestore(Base):
         os.remove(live)
         self.assertEqual(self.s.in_use("codex"), {"b"})                                           # nor does a missing one
 
+    def test_remove_checks_the_seat_in_use_again_under_the_lock(self):
+        self.codex_seat("A", "a@x.example")
+        self.codex_seat("B", "b@x.example")
+        calls = []
+        real = self.s.in_use
+        self.s.in_use = lambda pid: (calls.append(pid), set() if len(calls) == 1 else {"b"})[1]     # B becomes the seat in use after the early check, before the lock is taken
+        try:
+            code, r = self.do(action="remove", provider="codex", label="B")
+        finally:
+            self.s.in_use = real
+        self.assertEqual((code, calls), (400, ["codex", "codex"]), r)
+        self.assertTrue(os.path.isdir(os.path.join(self.s.homes, "B")))      # nothing was moved
+
     def test_the_claude_app_pointer_is_only_a_fallback(self):
         self.claude_seat("A", "a@x.example", app=True)
         put(os.path.join(self.apps, ".active"), "A")                                              # the app pointer drifts: it says A

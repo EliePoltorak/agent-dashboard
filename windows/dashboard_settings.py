@@ -741,22 +741,28 @@ class Settings:
     def do_remove(self, b):
         pid = b.get("provider")
         l = self.claude_label(b) if pid == "claude" else self.label(b)
+        in_use_msg = "Seat %s is the one in use. Switch to another seat first." % l
         if pid == "claude":
             lab, cli, app = self.claude_labels()
             if not self.ci(l, lab):
                 raise Bad("There is no Claude seat %s." % l)
             if l.lower() in self.in_use("claude"):    # `a` in use is seat `A` in use
-                raise Bad("Seat %s is the one in use. Switch to another seat first." % l)
+                raise Bad(in_use_msg)
             pairs = [(self.app_seats, self.ci(l, app) or l), (self.root, self.ci(l, cli) or l)]       # the app seat first: it is the one most likely to be locked
         elif pid == "codex":
             if l not in self.codex_labels():
                 raise Bad("There is no Codex seat %s." % l)
             if l.lower() in self.in_use("codex"):
-                raise Bad("Seat %s is the one in use. Switch to another seat first." % l)
+                raise Bad(in_use_msg)
             pairs = [(self.homes, l)]
         else:
             raise Bad("Unknown provider.", 404)
-        return self.sync(lambda: {"outcome": "ok", "text": "Moved seat %s to Removed seats (nothing was deleted). You can restore it there." % l, "id": self.move_out(pairs)})
+
+        def go():                                           # the early check above is only a fast answer: a switch may have made the seat the one in use while this waited for the lock
+            if l.lower() in self.in_use(pid):
+                raise Bad(in_use_msg)
+            return {"outcome": "ok", "text": "Moved seat %s to Removed seats (nothing was deleted). You can restore it there." % l, "id": self.move_out(pairs)}
+        return self.sync(go)
 
     def stores_of(self, pid):
         return {"claude": [self.root, self.app_seats], "codex": [self.homes]}.get(pid)
