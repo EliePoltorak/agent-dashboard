@@ -13,8 +13,8 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: records in the shape sync-app-history.ps1's Write-Record writes for terminal-only sessions (the history sync keeps those out
-of the app), unless pinned (isStarred) or an un-archived real record on <from> names one as its parent or chain root (it is then carried, as its
-child's parent or chain root; that is narrower than the history sync, which counts any seat's real records, archived ones too, and only a resolved pin); sessions <to> has but archived (not
+of the app), unless pinned (isStarred) or an un-archived real record on <from> names one as its parent or chain root (it is then carried, as that record's
+parent or chain root; that is narrower than the history sync, which counts any seat's real records, archived ones too, and only a resolved pin); sessions <to> has but archived (not
 changed here, counted: see the shortcut below); a session whose damaged record on <to> still names its session id (a damaged
 record that names none does not stop a copy); a session whose copy fails or is skipped (printed; its wanted children wait for
 it, so the family retries at the next switch from <from> into <to>); every session when a folder of <to> cannot be listed or a
@@ -113,7 +113,7 @@ def load(root, acct, unreadable=None, blind=None):
     and skipped, and added to `blind` as ("folder", path) (what it holds is then unknown); so is a record that cannot be opened
     (OSError; a record that opens but does not parse is only `unreadable`), as ("record", path). On the destination the bucket and
     its workspace folders are listed directly, not gated on isdir: a plain file there (NotADirectoryError) is skipped, a bucket that does
-    not exist (FileNotFoundError) is empty, and any other OSError is blind. The first such entry ends the scan
+    not exist (FileNotFoundError) is empty, a workspace folder that does not exist is skipped, and any other OSError is blind. The first such entry ends the scan
     (the carry is skipped anyway), so no other locked record is retried."""
     out = {}
     base = os.path.join(root, acct)
@@ -136,7 +136,7 @@ def load(root, acct, unreadable=None, blind=None):
         try:
             names = sorted(os.listdir(d))
         except OSError as e:
-            if dst and isinstance(e, NotADirectoryError):      # <to>: a plain file among the workspace folders holds no records
+            if dst and isinstance(e, (FileNotFoundError, NotADirectoryError)):      # <to>: a plain file among the workspace folders, or a folder that vanished / a dangling link, holds no records
                 continue
             print("  (skipped %s: could not be listed: %s)" % (d, type(e).__name__))
             if blind is not None:
@@ -437,7 +437,9 @@ def selftest():
 def selftest_dst_not_isdir():
     """On <to> the bucket and workspace folders are listed directly: a folder whose isdir stat fails is still read (its session is not copied
     again); a plain file among the workspace folders is skipped; a missing bucket is empty and not blind; a plain file as the bucket is
-    skipped; an unlistable folder is still blind. (Were load() to gate <to> on isdir, the first case would copy the session twice.)"""
+    skipped; a workspace folder that vanished (FileNotFoundError on listing, as a dangling link) holds no records and is not blind, while any
+    other listing error (PermissionError) is blind. (Were load() to gate <to> on isdir, the first case would copy the session twice; were it
+    to treat FileNotFoundError as blind, the vanished folder would stop the carry.)"""
     import tempfile, shutil
     t = tempfile.mkdtemp()
     real_isdir = os.path.isdir
@@ -466,6 +468,25 @@ def selftest_dst_not_isdir():
         finally:
             os.path.isdir = real_isdir
         assert mirror(t, "K", "M") == (1, 0) and len(load(t, "M")["dup"]) == 1 and set(load(t, "M")) == {"dup", "oth"}
+        real_listdir = os.listdir
+        def listdir_raising(exc):
+            def f(p, *a, **k):
+                if p == folder:
+                    raise exc
+                return real_listdir(p, *a, **k)
+            return f
+        os.listdir = listdir_raising(FileNotFoundError(2, "No such file or directory"))      # the folder vanished / a dangling link
+        try:
+            b = []
+            assert load(t, "M", blind=b) == {} and b == []
+            info = {}      # nothing is read from it, so both sessions are wanted; the others are not stopped
+            assert mirror(t, "K", "M", dry=True, info=info) == (2, 0) and not info.get("blind"), info
+            os.listdir = listdir_raising(PermissionError(13, "Permission denied"))      # any other error is blind
+            b = []
+            load(t, "M", blind=b)
+            assert b == [("folder", folder)], b
+        finally:
+            os.listdir = real_listdir
     finally:
         os.path.isdir = real_isdir
         shutil.rmtree(t, ignore_errors=True)
