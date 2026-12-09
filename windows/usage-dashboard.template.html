@@ -448,9 +448,9 @@ function openClear(label, pid, kind) {
     `<div class="dact"><button data-a="rscancel" autofocus>Cancel</button><button class="primary" data-a="rsgo">Clear</button></div>`;
   d.showModal();
 }
-function toast(text, outcome) {
+function toast(text, outcome, sticky) {
   const t = $('toast'); t.textContent = text; t.dataset.outcome = outcome; t.hidden = false;
-  clearTimeout(toast.t); if (outcome !== 'running') toast.t = setTimeout(() => { t.hidden = true; }, 9000);    // 'running' stays up until replaced
+  clearTimeout(toast.t); if (!sticky) toast.t = setTimeout(() => { t.hidden = true; }, 9000);    // sticky (only waitSwitch): stays up until replaced
 }
 async function copyText(text) {
   let ok = false;
@@ -515,7 +515,9 @@ async function doSwitch() {
       body: JSON.stringify(sw.seat ? { provider: sw.pid, role: sw.role, seat: sw.seat } : { provider: sw.pid, role: sw.role }) });
     const j = await r.json().catch(() => ({}));
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
-  } catch (e) {}
+  } catch (e) {
+    try { if ((await (await fetch('/api/switch', { cache: 'no-store' })).json()).running) outcome = 'running'; } catch (e2) {}    // the POST may have landed: a running switch is waited for, not reported failed
+  }
   if (d.open) d.close();
   if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0);
   sw = null;
@@ -524,14 +526,14 @@ async function doSwitch() {
 // A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]. t0: when it started (ms).
 async function waitSwitch(what, t0) {
   const at = new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running');    // once: a screen reader reads it once
+  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running', true);    // once: a screen reader reads it once
   let fails = 0;
   for (;;) {
     await new Promise(r => setTimeout(r, 3000));
     try {
       const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
       fails = 0;
-      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The switch ended, but its result was not recorded (the dashboard restarted). Check which seat is in use.', 'error'];
+      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The dashboard restarted and lost track of the switch; it may still be running. Check which seat is in use before switching again.', 'error'];
     } catch (e) { if (++fails >= 5) return ['Lost contact with the dashboard server; the switch may still be running.', 'error']; }
   }
 }
