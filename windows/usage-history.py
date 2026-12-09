@@ -812,7 +812,7 @@ GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket
 GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
 GEMINI_TOKEN = {}                           # a refreshed access token, in memory only: the credential is never written back
 GEMINI_PAIRS = []                           # the OAuth client id/secret pairs found in the installed app (see gemini_pairs for when it is scanned)
-GEMINI_SCAN = {"done": False, "empty": False, "sig": None, "lock": threading.Lock()}     # "done": the installed app was scanned and had them (never repeated); "empty"/"sig": a scan found none (a file busy during an app update) and language_server.exe then had this (mtime, size), so it is scanned again only once that changes
+GEMINI_SCAN = {"scanned": False, "sig": None, "lock": threading.Lock()}     # "scanned"/"sig": the installed app was scanned, and language_server.exe then had this (mtime, size): it is scanned again only once that changes, whether the scan found pairs or none
 GEMINI_PROJECT = {}                         # email -> Cloud Code companion project
 
 
@@ -893,7 +893,7 @@ def gemini_exe_sig(path=None):
 
 def gemini_oauth_pairs(path=None):
     """[(client id, client secret)] found inside the installed language server (every id with every secret), or [].
-    Read at run time on purpose: no client secret is kept in this repo. The file is ~200 MB, so gemini_pairs runs this once once it has found them (and again only when the file has changed, after a scan that found none), and only when a token has to be refreshed."""
+    Read at run time on purpose: no client secret is kept in this repo. The file is ~200 MB, so gemini_pairs runs this once (and again only when the file has changed), and only when a token has to be refreshed."""
     exe = path or gemini_exe()
     idr, sr = re.compile(rb"\d{6,}-[a-z0-9]{20,}\.apps\.googleusercontent\.com"), re.compile(rb"GOCSPX-[A-Za-z0-9_-]{28}")
     ids, secs, tail = [], [], b""
@@ -913,14 +913,16 @@ def gemini_oauth_pairs(path=None):
 
 
 def gemini_pairs(scan=gemini_oauth_pairs, stat=gemini_exe_sig):
-    """GEMINI_PAIRS, scanning the installed app for them when none are known: once when the scan finds some (never again); after one that finds none (it may have hit a file busy during
-    an app update) again only when language_server.exe's (mtime, size) differs from what it was for that scan, never while it is unchanged; never by two threads at once."""
+    """GEMINI_PAIRS, scanning the installed app for them: once, and again only when language_server.exe's (mtime, size) differs from what it was for the last scan (an app update can
+    change the client pairs, and a scan that hit a file busy during an update finds none), never while it is unchanged; never by two threads at once. A rescan that finds some replaces the
+    pairs; one that finds none keeps the ones already known."""
     with GEMINI_SCAN["lock"]:
         sig = stat()                    # taken before the scan, so an update that lands during it is seen as a change next time
-        if not GEMINI_SCAN["done"] and not (GEMINI_SCAN["empty"] and sig == GEMINI_SCAN["sig"]):
+        if not GEMINI_SCAN["scanned"] or sig != GEMINI_SCAN["sig"]:
             found = scan()
-            GEMINI_PAIRS.extend(found)
-            GEMINI_SCAN.update(done=bool(found), empty=not found, sig=sig)
+            if found:
+                GEMINI_PAIRS[:] = found
+            GEMINI_SCAN.update(scanned=True, sig=sig)
     return GEMINI_PAIRS
 
 
@@ -4445,11 +4447,11 @@ def selftest():
     seat_, why_ = read_gemini_api(time.time(), stale_, fake_post, "9.9.9", refresh=lambda rt, post: ("A2", int(time.time()) + 3000))
     assert why_ == "" and [c[1] for c in calls_ if c[0] == "retrieveUserQuotaSummary"] == ["Bearer BAD", "Bearer A2"]       # the API refuses a token that looked valid: one refresh, one retry
     assert [c[0] for c in calls_] == ["loadCodeAssist", "retrieveUserQuotaSummary", "loadCodeAssist", "retrieveUserQuotaSummary"], calls_      # and the project cached by the first call is looked up again for the retry
-    scans_ = []                                                                                          # the installed app is scanned one thread at a time, and again after a scan that found nothing only when language_server.exe changed
+    scans_ = []                                                                                          # the installed app is scanned one thread at a time, and again only when language_server.exe changed (whatever the last scan found)
     sig_ = [("m1", 10)]
     gp_ = [threading.Thread(target=gemini_pairs, args=(lambda: (scans_.append(1), time.sleep(0.05), [])[2], lambda: sig_[0])) for _ in range(4)]
     keep_gs_, keep_gp_ = dict(GEMINI_SCAN), list(GEMINI_PAIRS)
-    GEMINI_SCAN.update(done=False, empty=False, sig=None)
+    GEMINI_SCAN.update(scanned=False, sig=None)
     try:
         [t_.start() for t_ in gp_]
         [t_.join() for t_ in gp_]
@@ -4457,13 +4459,17 @@ def selftest():
         assert gemini_pairs(lambda: scans_.append(3) or [], lambda: sig_[0]) == [] and scans_ == [1]
         sig_[0] = ("m2", 10)                                                                                 # an app update changed the file: scanned again, and it finds them
         assert gemini_pairs(lambda: scans_.append(4) or [("i", "s")], lambda: sig_[0]) == [("i", "s")] and scans_ == [1, 4]
-        sig_[0] = ("m3", 11)
-        assert gemini_pairs(lambda: scans_.append(5) or [], lambda: sig_[0]) == [("i", "s")] and scans_ == [1, 4]                    # found once: never scanned again, whatever the file does
+        assert gemini_pairs(lambda: scans_.append(5) or [("x", "y")], lambda: sig_[0]) == [("i", "s")] and scans_ == [1, 4]            # found, and the file is unchanged: not scanned again
+        sig_[0] = ("m3", 11)                                                                                 # another app update: scanned again even though pairs are known
+        assert gemini_pairs(lambda: scans_.append(6) or [("j", "t")], lambda: sig_[0]) == [("j", "t")] and scans_ == [1, 4, 6]        # and what it finds replaces them
+        sig_[0] = ("m4", 12)
+        assert gemini_pairs(lambda: scans_.append(7) or [], lambda: sig_[0]) == [("j", "t")] and scans_ == [1, 4, 6, 7]                # a scan that finds none (a busy file) keeps the known pairs ...
+        assert gemini_pairs(lambda: scans_.append(8) or [("k", "u")], lambda: sig_[0]) == [("j", "t")] and scans_ == [1, 4, 6, 7]       # ... and is not repeated while the file is unchanged
         GEMINI_PAIRS[:] = []
-        GEMINI_SCAN.update(done=False, empty=False, sig=None)
-        assert gemini_pairs(lambda: scans_.append(6) or [], lambda: None) == [] and GEMINI_SCAN["sig"] is None and GEMINI_SCAN["empty"] and not GEMINI_SCAN["done"]      # no file at all
-        assert gemini_pairs(lambda: scans_.append(7) or [], lambda: None) == [] and scans_ == [1, 4, 6]       # still none: not rescanned
-        assert gemini_pairs(lambda: scans_.append(8) or [], lambda: ("m4", 1)) == [] and scans_ == [1, 4, 6, 8]    # it appeared: scanned
+        GEMINI_SCAN.update(scanned=False, sig=None)
+        assert gemini_pairs(lambda: scans_.append(9) or [], lambda: None) == [] and GEMINI_SCAN["sig"] is None and GEMINI_SCAN["scanned"]      # no file at all
+        assert gemini_pairs(lambda: scans_.append(10) or [], lambda: None) == [] and scans_ == [1, 4, 6, 7, 9]       # still none: not rescanned
+        assert gemini_pairs(lambda: scans_.append(11) or [], lambda: ("m5", 1)) == [] and scans_ == [1, 4, 6, 7, 9, 11]    # it appeared: scanned
     finally:
         GEMINI_SCAN.update(keep_gs_)
         GEMINI_PAIRS[:] = keep_gp_
