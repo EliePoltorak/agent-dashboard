@@ -729,7 +729,7 @@ Invoke-SwitchRelaunch B
   $script:classAtStart = $null
   Check 'Start-ClaudeApp from an Idle shell: Start-Process runs at Normal' ((Start-ClaudeApp) -and $script:classAtStart -eq 'Normal') "class=$($script:classAtStart)"
   $ndApp = if ($env:SystemRoot) { $env:SystemRoot } else { $env:TEMP }
-  Check 'Start-ClaudeApp starts the app in the launcher''s own folder (as a Start-menu shortcut does)' ($script:appWd -eq $sq) "wd=$($script:appWd) sq=$sq"
+  Check 'Start-ClaudeApp starts the app in the launcher''s own folder (not the neutral folder)' ($script:appWd -eq $sq) "wd=$($script:appWd) sq=$sq"
   $savedFAL = ${function:Find-AppLauncher}
   function Find-AppLauncher { @{ file = (Join-Path (Join-Path $root 'no-such-launcher-dir') 'claude.exe'); args = @() } }
   $script:appWd = 'unset'; [void](Start-ClaudeApp)
@@ -1304,7 +1304,7 @@ Invoke-Switch 'D'"
   $script:LastWarn = ''; $script:SidebarNote = 'Sidebar: nothing to sync.'; $script:SidebarWarn = $false
   Check 'Format-LastLine without LastWarn keeps its two forms (a plain note follows the message; a warning note comes first)' ((Format-LastLine 'Done.') -eq 'Done. Sidebar: nothing to sync.')
   $script:SidebarNote = ''; $script:LastWarn = ''
-  # the long-lived detached children (stage, verify, heartbeat) and the app start in a neutral folder: the system folder, else the temp folder (not the caller's, not the seat root)
+  # the long-lived detached children (stage, verify, heartbeat) start in a neutral folder: the system folder, else the temp folder (not the caller's, not the seat root); the reopened app starts in its launcher's own folder (tested above)
   $script:startedWd = $null; $savedSP = ${function:Start-Process}
   function Start-Process { param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory) $script:startedWd = $WorkingDirectory }
   [void](Start-IdleProcess @{ FilePath = 'cmd.exe'; ArgumentList = '/c exit' })
@@ -1622,14 +1622,19 @@ Invoke-Switch 'D'
   # R15-3: a drop recorded in dropped-pending.json (verify could not narrow the baseline) is carried across a stash-install continuation like `dropped`: into the list, out of `pins`
   $sc = New-Scenario 'r15a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
-  '{"gen":"bX","pins":["old","gone2"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-baseline.json"
-  '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old","gone2"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-departure.json"
-  New-Item -ItemType Directory -Path "$st\.sidebar-sync-work\vold" -Force | Out-Null
-  '{"target":"D","baseline_gen":"bX","created":{"ls":5,"idb":6},"dropped":["gone2"]}' | Set-Content "$st\.sidebar-sync-work\vold\dropped-pending.json"
-  '{"target":"D","baseline_gen":"bOTHER","created":{"ls":5,"idb":6},"dropped":["old"]}' | Set-Content "$st\.sidebar-sync-work\vold\other-pending.json"
+  '{"gen":"bX","pins":["old","gone2","n1","n2","n3"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-baseline.json"
+  '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old","gone2","n1","n2","n3"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-departure.json"
+  foreach ($pj in @(@('vold', '{"target":"D","baseline_gen":"bX","created":{"ls":5,"idb":6},"dropped":["gone2"]}'),
+                    @('vold2', '{"target":"D","baseline_gen":"bOTHER","created":{"ls":5,"idb":6},"dropped":["n1"]}'),          # another baseline gen
+                    @('vold3', '{"target":"D","baseline_gen":"bX","created":{"ls":9,"idb":9},"dropped":["n2"]}'),              # another activation (created)
+                    @('vold4', '{"target":"E","baseline_gen":"bX","created":{"ls":5,"idb":6},"dropped":["n3"]}'))) {          # another target
+    New-Item -ItemType Directory -Path "$st\.sidebar-sync-work\$($pj[0])" -Force | Out-Null
+    $pj[1] | Set-Content "$st\.sidebar-sync-work\$($pj[0])\dropped-pending.json"
+  }
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
   Check 'R15-3: a pending drop of the same target + baseline gen + created is carried into `dropped` and out of `pins` at a lineage continuation, tied to the new activation' ($bl.gen -eq 'bX' -and @($bl.dropped) -contains 'gone2' -and @($bl.pins) -notcontains 'gone2' -and @($bl.pins) -contains 'old' -and $bl.dropped_created.ls -eq $bl.created.ls) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
+  Check 'R16-5: records for another baseline gen (vold2), another activation (vold3) and another target (vold4) are NOT folded in: their ids stay in `pins` and are not in `dropped`' (@($bl.pins) -contains 'n1' -and @($bl.pins) -contains 'n2' -and @($bl.pins) -contains 'n3' -and @($bl.dropped) -notcontains 'n1' -and @($bl.dropped) -notcontains 'n2' -and @($bl.dropped) -notcontains 'n3') (Get-Content "$st\D\sidebar-baseline.json" -Raw)
   # a state that records the target's marker (same dep, same baseline gen) as merged: the merge consumed the drop, both fields go
   foreach ($c in @(@('r5k', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0","base":"bX","observed":["old"]}}}', $true), @('r5l', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"older","base":"bX","observed":["old"]}}}', $false), @('r5m', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0"}}}', $false))) {
     $sc = New-Scenario $c[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'

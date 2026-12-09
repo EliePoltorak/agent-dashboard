@@ -582,7 +582,7 @@ function Start-ClaudeApp {
         if ($v) { Set-Item -LiteralPath "Env:\$n" -Value $v } else { Remove-Item -LiteralPath "Env:\$n" -ErrorAction SilentlyContinue }
       }
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }
-      # the app lives for hours and is a user-facing program: it starts in its OWN launcher's folder, as a Start-menu shortcut starts it, not in the caller's folder (that folder could never be
+      # the app lives for hours and is a user-facing program: it starts in its OWN launcher's folder, not in the caller's folder (that folder could never be
       # moved or deleted meanwhile). Only when that folder is missing does it fall back to the neutral folder (Get-NeutralDir); the python / cmd children (Start-IdleProcess) always use the neutral one.
       $sp = @{ FilePath = $l.file }
       if ($l.args.Count) { $sp['ArgumentList'] = $l.args }
@@ -1562,7 +1562,8 @@ function Invoke-Switch([string]$label) {
               if ($merged) { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
               else {
                 # drops a verify recorded in <gen>\dropped-pending.json (the seat lock was busy, or in any case before it waited): the same target, the same baseline gen and the creation
-                # times of the activation the marker belongs to. They are carried exactly like `dropped`: into the list, out of `pins`, tied below to THIS activation
+                # times of the activation the marker belongs to. They are carried exactly like `dropped`: into the list, out of `pins`, tied below to THIS activation.
+                # (-eq on target / baseline_gen is case-insensitive here and created is matched on ls and idb: the same as the Python keys for every file the verify writes, whose values are exact.)
                 foreach ($pf in @(Get-ChildItem -LiteralPath $SidebarWork -Directory -ErrorAction SilentlyContinue)) {
                   $pj = Read-JsonFile (Join-Path $pf.FullName 'dropped-pending.json')
                   if ($pj -is [System.Collections.IDictionary] -and $pj['target'] -eq $label -and $pj['baseline_gen'] -eq $cur['gen'] -and $pj['created'] -and $pj['created']['ls'] -eq $tm['created']['ls'] -and $pj['created']['idb'] -eq $tm['created']['idb']) {
