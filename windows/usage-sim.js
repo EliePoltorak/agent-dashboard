@@ -156,8 +156,7 @@ function quotaBankedChip(p) {
 }
 // Why a provider has no pooled chart when every seat is weighted 0 (weight 0 leaves a seat out of the pool only): '' otherwise.
 const quotaNoPool = p => p.accounts.length && p.accounts.every(a => a.w === 0) ? 'No seats counted in the pool (all weights are 0).' : '';
-// The providers that get a tab: one with no signed-in account (in the owner's case Kimi) is hidden until it has one (owner 2026-12-08).
-const quotaAccounts = p => p.signed == null ? p.total : p.signed;
-function quotaTabs(ps) { return (ps || []).filter(p => quotaAccounts(p) > 0); }
+// The providers that get a tab: one the server marks signedOut (no account, only a "not signed in" row; in the owner's case Kimi) is hidden until it has one (owner 2026-12-08).
+function quotaTabs(ps) { return (ps || []).filter(p => !p.signedOut); }
 
-if (typeof module !== 'undefined') module.exports = { quotaAccounts, quotaTabs, quotaProject, quotaWeight, quotaMeasure, quotaFragment, quotaSuggest, quotaSeat, quotaInUse, quotaShare, quotaPointShare, quotaLevel, quotaIn, quotaBankedCell, quotaBankedTotal, quotaBankedChip, QUOTA_RESET_KINDS, QUOTA_SWITCH, quotaSwitchAsks, quotaSwitchBtn, quotaSwitchBtns, quotaBestBtn, quotaNoPool };
+if (typeof module !== 'undefined') module.exports = { quotaTabs, quotaProject, quotaWeight, quotaMeasure, quotaFragment, quotaSuggest, quotaSeat, quotaInUse, quotaShare, quotaPointShare, quotaLevel, quotaIn, quotaBankedCell, quotaBankedTotal, quotaBankedChip, QUOTA_RESET_KINDS, QUOTA_SWITCH, quotaSwitchAsks, quotaSwitchBtn, quotaSwitchBtns, quotaBestBtn, quotaNoPool };

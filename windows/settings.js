@@ -243,9 +243,9 @@
 
   function render() {
     if (!S.open) return;
-    // A provider the main page hides (no signed-in account; in the owner's case Kimi) loses its tab here too, unless this is where its seats are added.
-    const onMain = id => typeof D === 'undefined' || typeof quotaTabs !== 'function' || quotaTabs(D.providers).some(p => p.id === id);
-    const ps = S.data ? S.data.providers.filter(p => p.kind === 'claude' || p.kind === 'codex' || p.seats.length || onMain(p.id)) : [];
+    // A provider the main page hides as signed out (in the owner's case Kimi) loses its tab here too; Claude and Codex, where seats are added, never do.
+    const hidden = id => typeof D !== 'undefined' && ((D && D.providers) || []).some(p => p.id === id && p.signedOut);
+    const ps = S.data ? S.data.providers.filter(p => p.kind === 'claude' || p.kind === 'codex' || p.seats.length || !hidden(p.id)) : [];
     if (S.data && S.tab !== 'auto' && S.tab !== 'upd' && !ps.some(p => p.id === S.tab)) S.tab = ps.length ? ps[0].id : 'auto';
     const tabs = ps.map(p => `<button data-tab="${esc(p.id)}" aria-pressed="${S.tab === p.id}">${esc(p.name)}</button>`).join('') +
       `<button data-tab="auto" aria-pressed="${S.tab === 'auto'}">Automation</button><button data-tab="upd" aria-pressed="${S.tab === 'upd'}">Updates</button>`;

@@ -460,7 +460,7 @@ def fetch_grok(now):
             a = next(iter(json.load(fh).values()))
         key, email = a["key"], a.get("email")
     except (OSError, ValueError, KeyError, StopIteration, AttributeError, TypeError):      # TypeError: the first value in auth.json is not an object
-        return {"ok": False, "note": "not signed in to Grok: run grok to sign in"}, None
+        return {"ok": False, "note": GROK_SIGNED_OUT}, None
     req = urllib.request.Request("https://cli-chat-proxy.grok.com/v1/billing?format=credits",
                                  headers={"Authorization": "Bearer " + key})
     code, j = http_json(req)
@@ -763,6 +763,8 @@ GEMINI_CRED = "gemini:antigravity"          # Antigravity's login in the Windows
 GEMINI_API = "https://daily-cloudcode-pa.googleapis.com/v1internal"     # not cloudcode-pa: that host answered stale 100 % values
 GEMINI_VER = "2.34.0"                       # shortcut: used when the installed app's version cannot be read; nothing else depends on it, bump it with the app
 GEMINI_NO_LOGIN = "Sign in to Antigravity once"
+GROK_SIGNED_OUT = "not signed in to Grok: run grok to sign in"
+SIGNED_OUT_NOTES = (KIMI_SIGNED_OUT, GEMINI_NO_LOGIN, GROK_SIGNED_OUT)     # the notes that mean "no account here", not "could not read it"
 GEMINI_EXPIRED = "Antigravity sign-in expired — open Antigravity"
 GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket windows -> seconds
 GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
@@ -1987,6 +1989,8 @@ def build_provider(hist, pid, emails, now, extra):
     out = {"id": pid, "name": name, "total": len(accounts), "loaded": sum(a["ok"] for a in accounts),
            "signed": sum(1 for a in accounts if a["ok"] or a["windows"] or a["email"]),        # what the tabs count: a placeholder row for a signed-out program (no reading, no address) is not an account
            "accounts": accounts, "limits": limits}
+    if not out["signed"] and all(a.get("note") in SIGNED_OUT_NOTES for a in accounts):
+        out["signedOut"] = True     # no account at all, only a "not signed in" row: the page hides its tab (owner 2026-12-08: "hide tabs without any accounts (in my case Kimi)"); a reader that fails keeps its tab and note
     if use:
         out["inUse"] = use
     if ("cli" if pid == "claude" else "both") in sw:
@@ -4280,9 +4284,12 @@ def selftest():
             os.remove(f_)
         assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in
         nb_ = build([{"t": 5, "kimi": {"kimi": {"ok": False, "note": KIMI_SIGNED_OUT}}}], 9, {}, False, {})["providers"][0]
-        assert nb_["id"] == "kimi" and nb_["accounts"][0]["ok"] is False and nb_["accounts"][0]["note"] == KIMI_SIGNED_OUT and nb_["loaded"] == 0 and nb_["signed"] == 0     # the page shows the note; a signed-out Kimi has no accounts to count
+        assert nb_.get("signedOut") is True, nb_     # never signed in: the page hides its tab
+        fb_ = build([{"t": 5, "gemini": {"g": {"ok": False, "note": "Antigravity is running as administrator"}}}], 9, {}, False, {})["providers"][0]
+        assert fb_["signed"] == 0 and "signedOut" not in fb_, fb_     # a reader that fails is not signed out: its tab and note stay
+        assert nb_["id"] == "kimi" and nb_["accounts"][0]["ok"] is False and nb_["accounts"][0]["note"] == KIMI_SIGNED_OUT and nb_["loaded"] == 0 and nb_["signed"] == 0     # a signed-out Kimi has no accounts to count
         sb_ = build([{"t": 5, "s": {"A": {"ok": False, "note": "probe failed"}, "B": {"ok": True, "w": 0.1, "wr": 9999, "ts": 5}}}], 9, {"claude": {"A": "a@x.org"}}, False, {})["providers"][0]
-        assert sb_["total"] == 2 and sb_["loaded"] == 1 and sb_["signed"] == 2, sb_     # a real seat whose read failed (its address is known) still counts
+        assert sb_["total"] == 2 and sb_["loaded"] == 1 and sb_["signed"] == 2 and "signedOut" not in sb_, sb_     # a real seat whose read failed (its address is known) still counts
     with tempfile.TemporaryDirectory() as kh2_:
         keep_which_ = shutil.which
         shutil.which = lambda n, *a, **k: None
