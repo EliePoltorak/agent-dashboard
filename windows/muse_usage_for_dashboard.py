@@ -111,11 +111,13 @@ def _has_key(line, keys):
 
 
 def _find_percent(lines, keys):
-    """% on the first line naming `keys`. A label line with no % borrows the next line only if that line starts with the figure, is not a skip line and names no window.
+    """% on the lines naming `keys`. A label line with no % borrows the next line only if that line starts with the figure, is not a skip line and names no window.
 
     A line naming both windows is ambiguous and is skipped. A line that names the window and shows a % that cannot be read (ambiguous direction) makes the window
     unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. So is a readable % outside 0..100 ("105% used"), and a signed one ("-5%" never reads as 5).
+    Scans on after a readable figure: a second line naming the window with a DIFFERENT figure ("Last week: 90%" / "This week: 34%") is ambiguous: None, never a guess. Equal figures agree; lines with no readable figure do not count.
     """
+    found = None
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
             continue
@@ -128,8 +130,12 @@ def _find_percent(lines, keys):
             if re.search(r"\d\s*%", src):
                 return None  # the window's own line has a % we cannot read: unknown, not the next line's figure
             continue
-        return pct if 0 <= pct <= 100 else None  # out of range (105%): unknown, not a later line's figure
-    return None
+        if not 0 <= pct <= 100:
+            return None  # out of range (105%): unknown, not a later line's figure
+        if found is not None and found != pct:
+            return None  # two lines for this window disagree: unknown, not the first
+        found = pct
+    return found
 
 
 RESET_UNIT = r"(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|d|h|m|s)(?![a-z])"
@@ -341,6 +347,11 @@ def self_test():
         ("CPU 10%\ndisk 20%\n", None, None, None),
         ("powered by the engine\n", None, None, None),
         ("Current session\nWeekly allowance 70%\n", None, None, None),
+        # Two lines naming one window: differing readable figures are ambiguous (None); equal ones agree.
+        ("Current week (Opus): 5% used\nCurrent week (all models): 34% used\n", None, None, None),
+        ("Last week: 90% used\nThis week: 34% used\n", None, None, None),
+        ("Weekly per-model limit: 90% used\nWeekly usage: 10% used\n", None, None, None),
+        ("Weekly: 20% used\nWeekly: 20% used\n", None, 20.0, None),
     ]
     ok = True
     for raw, want_five, want_weekly, want_tier in samples:
