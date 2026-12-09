@@ -243,7 +243,7 @@ def _clean_reset(line):
         return None  # "2d until reset, resets Monday": two reset words, no single text
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
-        tail = re.split(r"\s*[\u00b7|;]\s*(?=[^\u00b7|;]*\d\s*%)", m.group(1), maxsplit=1)[0].strip(" .:-")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
+        tail = re.split(r"\s*(?:[\u00b7|;,/(]|\s[-\u2013\u2014]\s|\s{2,})\s*(?=[^\u00b7|;,/(]*\d\s*%)", m.group(1), maxsplit=1)[0].strip(" .:-")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
         depth = 0
         for i, ch in enumerate(tail):  # "5-hour: 12% used (resets in 3h) (approx)": cut at the first unmatched ")", the close of the remark we cut into
             depth += (ch == "(") - (ch == ")")
@@ -492,6 +492,10 @@ def self_test():
     r = parse_usage_text("Weekly: 34% used · 5-hour resets in 46m\n")
     good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
     print(("PASS" if good else "FAIL"), "another window's reset on the weekly line is not the weekly reset ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("5-hour: 12% used · resets in 3h, Weekly: 34% used\n")
+    good = r["five_hour_resets_at"] == "in 3h"
+    print(("PASS" if good else "FAIL"), "a reset tail stops at a comma before the next figure ->", r["five_hour_resets_at"])
     ok = ok and good
     r = parse_usage_text("Weekly: 34% used · 5 hours resets in 46m\n5-hour: 12% used · resets in 3h · Weekly: 34% used\n")
     good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] == "in 3h"
