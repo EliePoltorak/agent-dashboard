@@ -709,7 +709,8 @@ function Invoke-Switch([string]$label) {
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
-    try { & $sync -Foreground } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+    # -Foreground only when the copy in .grok\bin knows it: rotator-sync --pull updates this script, not that copy (README), and an older one rejects the parameter, so the sync would be skipped
+    try { if ((Get-Command $sync).Parameters.ContainsKey('Foreground')) { & $sync -Foreground } else { & $sync } } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
   # 4) tell the box which seat the app is on now (heartbeat issue); never fatal to the switch
   $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'

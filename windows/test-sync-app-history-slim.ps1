@@ -6,17 +6,16 @@
   lone surrogate, deep nesting, a fabricated-shape record with [] and its twin with a big config), with a run that writes
   through every path: a flag write (pin on one seat), a pass 1.5 reconcile (stale lastAssistantUuid), a retitle (date
   title, customTitle in the transcript), and clones (sessions only seat A has). The same sandbox is copied and synced once
-  by the reference script (default: origin/main's sync-app-history.ps1, via git) and once by the script under test; every
-  file must come out byte-identical (new records' random ids, and backup folders' time stamps, normalised). Exit 1 on failure.
+  by the reference and once by the script under test; every file must come out byte-identical (new records' random ids, and
+  backup folders' time stamps, normalised). The default reference is the script under test with its slim reader replaced by
+  one that always throws, so every record goes through the whole-file parse (no git, so it runs on CI and after merge too);
+  a reference script given as the second argument (main's, say) runs as it is. Exit 1 on failure.
     pwsh -File test-sync-app-history-slim.ps1 [<script under test>] [<reference script>]
 #>
 $ErrorActionPreference = 'Stop'
 $Script = if ($args[0]) { [string]$args[0] } else { Join-Path $PSScriptRoot 'sync-app-history.ps1' }
 $root = Join-Path ([IO.Path]::GetTempPath()) "sync-slim-test-$([guid]::NewGuid())"
-$Ref = if ($args[1]) { [string]$args[1] } else {
-  $r = Join-Path $root 'reference-sync-app-history.ps1'; New-Item -ItemType Directory $root -Force | Out-Null
-  $txt = git -C $PSScriptRoot show origin/main:windows/sync-app-history.ps1; if ($LASTEXITCODE) { throw 'git show origin/main failed' }
-  Set-Content -LiteralPath $r ($txt -join "`n") -Encoding UTF8; $r }
+$Ref = if ($args[1]) { [string]$args[1] } else { $null }   # $null: the script under test, whole-file parse only
 $fail = 0
 function check($name, $ok) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
 
@@ -77,6 +76,11 @@ $S1 = [guid]::NewGuid().ToString(); transcript $S1 ''
 $sf = rec 'A\ws' $S1 @{ isStarred = $true; title = 'Lone surrogate' }
 Set-Content -LiteralPath $sf ((Get-Content -LiteralPath $sf -Raw).Replace('"promptAppendSnapshot":"', '"promptAppendSnapshot":"\ud800 ')) -NoNewline
 rec 'B\ws' $S1 @{ title = 'Lone surrogate' } | Out-Null
+# a lone surrogate in the title, pinned: the helper refuses it, so a record that is WRITTEN (the pin, to B) goes through the fallback
+$S2 = [guid]::NewGuid().ToString(); transcript $S2 ''
+$tf = rec 'A\ws' $S2 @{ isStarred = $true; title = 'Surrogate title' }
+Set-Content -LiteralPath $tf ((Get-Content -LiteralPath $tf -Raw).Replace('"title":"Surrogate title"', '"title":"Surrogate \ud800 title"')) -NoNewline
+rec 'B\ws' $S2 @{ title = 'Surrogate title' } | Out-Null
 $D1 = [guid]::NewGuid().ToString(); transcript $D1 ''
 $df = rec 'A\ws' $D1 @{ isStarred = $true; title = 'Deep' }
 Set-Content -LiteralPath $df ((Get-Content -LiteralPath $df -Raw).Replace('"remoteMcpServersConfig":[', '"remoteMcpServersConfig":[' + ('[' * 80) + ('1' + (']' * 80)) + ',')) -NoNewline
@@ -84,15 +88,17 @@ rec 'B\ws' $D1 @{ title = 'Deep' } | Out-Null
 $baseBig = @{}; foreach ($f in Get-ChildItem -LiteralPath $ccs -Recurse -File -Filter *.json) { $baseBig[$f.FullName.Substring($sb.Length)] = [IO.File]::ReadAllText($f.FullName) }
 
 $runSync = @'
-$env:APPDATA, $env:USERPROFILE, $scriptPath = $args
+$env:APPDATA, $env:USERPROFILE, $scriptPath, $whole = $args
+# the script compiles its helper only when the type is missing: defined here first, every record takes the whole-file parse
+if ($whole -eq '1') { Add-Type -TypeDefinition 'public static class SyncSlimRecord { public static string Read(string p) { throw new System.InvalidOperationException("reference run: whole-file parse only"); } }' }
 & $scriptPath -AssumeAppClosed *>&1
 '@
-function sync($dir, $script) {
+function sync($dir, $script, $whole = '0') {
   Copy-Item -LiteralPath $sb -Destination $dir -Recurse
-  $o = @(pwsh -NoProfile -CommandWithArgs $runSync "$dir\app" "$dir\home" $script 2>&1 | ForEach-Object { "$_" })
+  $o = @(pwsh -NoProfile -CommandWithArgs $runSync "$dir\app" "$dir\home" $script $whole 2>&1 | ForEach-Object { "$_" })
   [pscustomobject]@{ rc = $LASTEXITCODE; out = $o }
 }
-$refRun = sync "$root\ref" $Ref
+$refRun = if ($Ref) { sync "$root\ref" $Ref } else { sync "$root\ref" $Script '1' }
 $newRun = sync "$root\new" $Script
 "reference: $($refRun.out -join ' | ')"
 "under test: $($newRun.out -join ' | ')"
@@ -158,6 +164,8 @@ if ($a -ge 0 -and $b -gt $a) {
   check 'the helper keeps a small value ([] on the fabricated shape)' ($slimY.remoteMcpServersConfig -is [array] -and $slimY.remoteMcpServersConfig.Count -eq 0)
   $odd = 0; foreach ($p in "$dirA\local_empty.json", $sf, $df) { try { $null = [SyncSlimRecord]::Read($p) } catch { $odd++ } }
   "    (the helper refused $odd of the 3 odd records; Read-Record reads those through the whole parse)"
+  $tRefused = $false; try { $null = [SyncSlimRecord]::Read($tf) } catch { $tRefused = $true }
+  check 'the helper refuses a lone surrogate in the title, so the pinned record is read whole and still written' ($tRefused -and @($recsNew | Where-Object { $_.j.cliSessionId -eq $S2 -and $_.rel -like '*\B\ws\*' -and $_.j.isStarred -eq $true }).Count -eq 1)
 }
 
 if ($fail) { "$fail check(s) FAILED; sandbox kept: $root"; exit 1 }

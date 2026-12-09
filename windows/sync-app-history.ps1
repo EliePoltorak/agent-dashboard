@@ -546,7 +546,7 @@ $appUp = Test-AppUp
 # bytes, keeping every key (Test-Fabricated counts the keys and reads remoteMcpServersConfig = []). A record is written back
 # only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
 if (-not ('SyncSlimRecord' -as [type])) {
-  Add-Type -TypeDefinition @'
+  try { Add-Type -TypeDefinition @'
 using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web;
 public static class SyncSlimRecord {
   public static string Read(string path) {
@@ -569,7 +569,8 @@ public static class SyncSlimRecord {
     }
   }
 }
-'@
+'@ }
+  catch { Write-Warning "the slim record reader could not be compiled ($($_.Exception.Message)); every record is read whole (slower, more memory)" }
 }
 # -> the record as the whole-file parse below gives it, those two fields nulled when large. A record the helper or the slim parse
 # can't handle (bad JSON, not an object, a lone surrogate, ...) goes through that whole-file parse, so it reads, or fails, as before.
@@ -1114,8 +1115,10 @@ foreach ($acct in $accts) {
     if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
       else {
+        # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
+        try { $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String }   # pass 1 keeps the path, pass 1.5 the text it re-read
+        catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; continue }
         try {
-          $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String   # pass 1 keeps the path, pass 1.5 the text it re-read
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
           # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
           # resolve it; a linkless source takes any link when none resolves; startChain from the same record, or, when it has
