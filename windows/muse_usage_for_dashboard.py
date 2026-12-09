@@ -115,7 +115,7 @@ def _find_percent(lines, keys):
 
     A line naming both windows is ambiguous and is skipped. A line that names the window and shows a % that cannot be read (ambiguous direction) makes the window
     unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. So is a readable % outside 0..100 ("105% used"), and a signed one ("-5%" never reads as 5).
-    Scans on after a readable figure: a second line naming the window with a DIFFERENT figure ("Last week: 90%" / "This week: 34%") is ambiguous: None, never a guess. Equal figures agree; lines with no readable figure do not count.
+    Scans on after a readable figure: a second line naming the window with a DIFFERENT figure ("Last week: 90%" / "This week: 34%") is ambiguous: None, never a guess. Equal figures agree (to 0.05); once a figure is found, a later line with no readable figure, or an unreadable %, does not count.
     """
     found = None
     for i, line in enumerate(lines):
@@ -127,14 +127,15 @@ def _find_percent(lines, keys):
             src = nxt  # a label-only header ("5-hour usage"): its figure starts the next line
         pct = _first_percent(src)
         if pct is None:
-            if re.search(r"\d\s*%", src):
+            if re.search(r"\d\s*%", src) and found is None:
                 return None  # the window's own line has a % we cannot read: unknown, not the next line's figure
-            continue
+            continue  # after a readable figure, an unreadable % on a later line ("Weekly resets Monday, 34% of limit") does not void it
         if not 0 <= pct <= 100:
             return None  # out of range (105%): unknown, not a later line's figure
-        if found is not None and found != pct:
+        if found is not None and abs(found - pct) > 0.05:  # tolerance: "12.3% used" / "87.7% left" agree despite float rounding
             return None  # two lines for this window disagree: unknown, not the first
-        found = pct
+        if found is None:
+            found = pct  # the first figure is kept: an agreeing "left" line's 100 - x carries float noise
     return found
 
 
@@ -352,6 +353,8 @@ def self_test():
         ("Last week: 90% used\nThis week: 34% used\n", None, None, None),
         ("Weekly per-model limit: 90% used\nWeekly usage: 10% used\n", None, None, None),
         ("Weekly: 20% used\nWeekly: 20% used\n", None, 20.0, None),
+        ("Weekly: 34% used\nWeekly resets Monday, 34% of limit\n", None, 34.0, None),  # a later unreadable % does not void a found figure
+        ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),  # used/left agree despite float rounding
     ]
     ok = True
     for raw, want_five, want_weekly, want_tier in samples:
