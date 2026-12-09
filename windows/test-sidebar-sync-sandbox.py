@@ -194,8 +194,9 @@ def launch(root, gdir, target):
     time.sleep(3)
     try:
         ls = SS.read_ls_pins(os.path.join(prof, *SS.LS_DIR))[0]
-        check('the app reopened the staged Local Storage: readable, and its pin list is exactly the staged one (no pin lost, none invented)',
-              ls['value'] == expected and bool(expected), 'expected %s, found %s' % (expected, ls['value']))
+        got, want = set(ls['value']), set(expected)
+        check('the app reopened the staged Local Storage: readable, and its pin set is exactly the staged one (no pin lost, none invented)', got == want and bool(want),
+              'lost by the app (staged, not reopened): %s; invented (reopened, not staged): %s' % (sorted(want - got), sorted(got - want)))
     except (L.LdbError, OSError, ValueError) as e:
         check('the app reopened the staged Local Storage: readable, pin list intact', False, e)
 

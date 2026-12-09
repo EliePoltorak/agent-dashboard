@@ -2,8 +2,9 @@
 
 Used by sidebar-sync.py (issue #10). Ported from the proof-of-concept (ldb_read.py, idb_put.py) and made manifest-aware:
 the reader follows CURRENT -> MANIFEST (VersionEdits: log number, prev log number, last sequence, new/deleted files), reads the
-live tables plus the logs leveldb itself would replay, and verifies every log CRC. The writer appends ONE batch to the single
-recovery log of a STAGING copy and refuses (LdbError, nothing written) in every case it cannot prove safe.
+live tables plus the logs leveldb itself would replay, and verifies every log CRC and every table-block CRC (a flipped bit is an
+LdbError, not a wrong value). The writer appends ONE batch to the single recovery log of a STAGING copy and refuses (LdbError, nothing written) in every case it
+cannot prove safe.
 
 Never open a live database with this module's writer: the caller works on a copy only.
 """
@@ -439,8 +440,8 @@ def create_db(d, puts):
 
 def append_batch(d, puts):
     """Append ONE write batch of `puts` [(key, value)] to the only recovery log of leveldb directory `d` (a staging copy) and return its
-    sequence number. Refuses (LdbError, nothing written) unless exactly one recovery log exists (the only log leveldb replays) and it has
-    no torn tail. Sequence = max(manifest last sequence, highest live entry) + 1; one write, fsync, then CRCs and the keys are re-read."""
+    sequence number. Refuses (LdbError, nothing written) unless exactly one recovery log exists (the only log leveldb replays), it has
+    no torn tail, and its end is where a reader stops: a zero-filled tail other than valid block-trailer padding would hide the new batch, so it is refused. Sequence = max(manifest last sequence, highest live entry) + 1; one write, fsync, then CRCs and the keys are re-read."""
     if not puts:
         raise LdbError('nothing to write')
     snap = read_snapshot(d)

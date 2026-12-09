@@ -319,8 +319,11 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
         base = m['baseline']
         prev = merged.get(s, {})
         base_pins = set(prev['observed']) if prev.get('base') == base['gen'] and isinstance(prev.get('observed'), list) else set(base['pins'])
-        if _str_list(base.get('dropped')):
-            base_pins -= set(base['dropped'])         # pins the app dropped at launch (written by the verifier) are no evidence of an unpin, on either path
+        # pins the app dropped at launch (written by the verifier) are no evidence of an unpin, on either path, but only for the activation that produced them
+        # (dropped_created = its live creation times): a later activation of the same lineage (a continuation) has other creation times, so a pin the user
+        # re-pinned and later really unpins is not swallowed. A baseline without dropped_created (old format) counts as matching.
+        if _str_list(base.get('dropped')) and ('dropped_created' not in base or base['dropped_created'] == m.get('created')):
+            base_pins -= set(base['dropped'])
         ch = departure_changes(views[s], base_pins, set(sp.pins), pins)
         pins.update(ch)
         merged[s] = {'dep': m['dep'], 'base': base['gen'], 'observed': list(sp.pins)}
@@ -764,8 +767,8 @@ NARROW_WAIT = 30
 
 
 def narrow_baseline(a, seats, inst, dropped):
-    '''The pins the app dropped at launch leave the seat's baseline (pins -= dropped, dropped |= dropped), so the next departure does not read them as unpins.
-    Under the seat lock, re-checking that this install is still the live one; an absent baseline is never created. -> the line for verify.txt.'''
+    '''The pins the app dropped at launch leave the seat's baseline (pins -= dropped, dropped |= dropped), so the next departure does not read them as unpins
+    (dropped_created records which activation they belong to). Under the seat lock, re-checking that this install is still the live one; an absent baseline is never created. -> the line for verify.txt.'''
     ids = ', '.join(sorted(dropped))
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
@@ -775,9 +778,13 @@ def narrow_baseline(a, seats, inst, dropped):
             b = jread(bp)
             if not isinstance(b, dict) or not _str_list(b.get('pins')):
                 return 'missing after launch: %s (not narrowed: the baseline is unreadable)' % ids
-            old = b.get('dropped') if _str_list(b.get('dropped')) else []
+            # `dropped` belongs to ONE activation: dropped_created = the live creation times of the install that produced it. Drops recorded by an earlier
+            # activation (another dropped_created) no longer apply and are replaced; a baseline without dropped_created (old format) keeps its list.
+            same = 'dropped_created' not in b or b['dropped_created'] == inst.get('created')
+            old = b.get('dropped') if _str_list(b.get('dropped')) and same else []
             b['pins'] = [x for x in b['pins'] if x not in dropped]
             b['dropped'] = sorted(set(old) | dropped)
+            b['dropped_created'] = inst.get('created')
             write_text(bp + '.tmp', jdump(b))
             os.replace(bp + '.tmp', bp)
     except Skip as e:
@@ -785,6 +792,10 @@ def narrow_baseline(a, seats, inst, dropped):
     except (OSError, ValueError) as e:
         return 'missing after launch: %s (not narrowed: %s)' % (ids, e)
     return 'missing after launch, not treated as unpins: %s' % ids
+
+
+class Torn(Exception):
+    '''a store whose snapshot was still torn after every re-copy'''
 
 
 def run_verify(a, pids=app_pids, sleep=time.sleep):
@@ -821,22 +832,33 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
         base = set(inst['pins'])
         lines, diffs, reads = [], 0, {}
 
-        def clean_ls():
-            j, snap = read_ls_pins(ls)
-            if not snap.clean:           # a torn WAL tail (the app was mid-write when it was copied): its valid prefix is not evidence that a pin is missing
-                raise L.LdbError('Local Storage snapshot is not clean')
-            return j['value']
+        cur = {'ls': ls, 'idb': idb, 'n': 0}
 
-        def clean_idb():
-            j, _, _, snap = read_idb_pins(idb)
-            if not snap.clean:
-                raise L.LdbError('IndexedDB snapshot is not clean')
-            return j['state']['starredIds']
-        for name, fn in (('Local Storage', clean_ls), ('IndexedDB', clean_idb),
+        def read_store(kind):
+            """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied) is copied again, up to 2 more times; still torn -> Torn."""
+            for attempt in range(3):
+                if attempt:
+                    sleep(2)
+                    cur['n'] += 1
+                    cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'again%d' % cur['n']))
+                if kind == 'ls':
+                    j, snap = read_ls_pins(cur['ls'])
+                    got = j['value']
+                else:
+                    j, _, _, snap = read_idb_pins(cur['idb'])
+                    got = j['state']['starredIds']
+                if snap.clean:
+                    return got
+            raise Torn()
+        for name, fn in (('Local Storage', lambda: read_store('ls')), ('IndexedDB', lambda: read_store('idb')),
                          ('config', lambda: jread(os.path.join(a.app, 'claude_desktop_config.json'))['preferences']['epitaxyPrefs'][CFG_PIN])):
             try:
                 got = set(fn())
                 ok = got == base
+            except Torn:          # not a difference, and never evidence that a pin is missing
+                reads[name] = None
+                lines.append('%s: could not read (snapshot torn while the app wrote)' % name)
+                continue
             except (L.LdbError, OSError, ValueError, KeyError, TypeError):
                 ok, got = False, None
             reads[name] = got
