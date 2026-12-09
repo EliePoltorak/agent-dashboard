@@ -160,7 +160,8 @@ const ui = {
   lim: (() => { try { return JSON.parse(store.get('lim', '{}')) || {}; } catch (e) { return {}; } })()
 };
 let off = 0, busy = false, msg = '', charts = {};
-const BUILD = D.build;       // the server build this page came from: a different one in the data means the dashboard was updated, and the page reloads itself
+const BUILD = D.build;       // the build this page came from: a different one in the data means the dashboard was updated, and the page reloads itself (unless the server still runs old code: see loadData)
+const SB_LOAD = D.serverBuild;   // the server code this page was served by
 const prb = {};              // provider id -> a refresh of just that provider is running
 let updating = false, lastText = '';
 let sw = null;   // the switch in progress or awaiting confirmation: {pid, role, seat, busy}
@@ -428,7 +429,8 @@ async function loadData(silent) {
     const r = await fetch('/api/data', { cache: 'no-store' });
     if (!r.ok) throw new Error(r.status);
     const text = await r.text(), nd = JSON.parse(text);
-    if (BUILD && nd.build && nd.build !== BUILD) { location.reload(); return; }
+    // `build` moves the moment an update replaces a page file, while the old server may still be answering (waiting to restart, or the restart failed): reloading then would run the new page against the old server. serverStale says the files on disk differ from what the server loaded; reload anyway if the server itself has already changed (serverBuild). An old server sends neither field: build is all there is.
+    if (BUILD && nd.build && nd.build !== BUILD && (!nd.serverStale || (nd.serverBuild && SB_LOAD && nd.serverBuild !== SB_LOAD))) { location.reload(); return; }
     if (silent && text === lastText) return;               // the poll: nothing new, nothing redrawn
     lastText = text; D = nd; if (!silent) msg = '';
   } catch (e) { if (silent) return; msg = 'Could not reload data.'; }

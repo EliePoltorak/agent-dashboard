@@ -1230,6 +1230,14 @@ def build_id(here=None):
     return h.hexdigest()[:10]
 
 
+def server_stale():
+    """True when the server's files on disk differ from the ones this process loaded (an update replaced them and this process has not restarted yet). A page that sees a new build while this is True would run its new script against old server code."""
+    try:
+        return read_server_sig() != SERVER_SIG
+    except Exception:
+        return False
+
+
 def server_build_id():
     """A short hash of the server code this process started with and nothing else: unlike build_id() it does not change when only a page file is replaced, so it changes exactly when a restarted server answers. Update now waits for it."""
     return hashlib.sha1(SERVER_SIG).hexdigest()[:10]
@@ -2153,6 +2161,8 @@ def build(hist, now, emails=None, app=False, extra=None):
         out["build"], out["update"] = extra["build"], extra.get("update")       # the page reloads itself when `build` changes; `update` says what the banner shows
         if extra.get("serverBuild"):
             out["serverBuild"] = extra["serverBuild"]       # the server's own code only: Update now's wait reloads when this changes (a replaced page file changes `build` while the old server still answers)
+            if "serverStale" in extra:
+                out["serverStale"] = bool(extra["serverStale"])       # the server's files on disk differ from what it loaded: the page does not reload on a new `build` until the server has restarted
     d = extra.get("drift")
     if d and d.get("differing"):
         out["drift"] = {"n": len(d["differing"]), "names": [str(x) for x in d["differing"]], "checked": int(_f(d.get("checked")) or 0) or None}
@@ -2281,7 +2291,7 @@ def load_extra():
             "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
-            "build": build_id(), "serverBuild": server_build_id(), "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
+            "build": build_id(), "serverBuild": server_build_id(), "serverStale": server_stale(), "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
 
 
 LOCK_WAIT = 30                      # s: how long a writer waits for the history or provider-cache lock
@@ -5575,6 +5585,18 @@ def selftest():
             finally:
                 globals()["SERVER_SIG"] = sig_was_
             assert server_build_id() == sb1_ and load_extra()["serverBuild"] == sb1_ and build([], 5, {}, True, load_extra())["serverBuild"] == sb1_      # what /api/data serves
+            # serverStale: the server's files on disk differ from what this process loaded: the page must not reload onto new page code while the old server answers
+            assert server_stale() is False and build([], 5, {}, True, load_extra())["serverStale"] is False
+            keep_rs_ = read_server_sig
+            try:
+                globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
+                assert server_stale() is True and build([], 5, {}, True, load_extra())["serverStale"] is True
+                def boom_(): raise RuntimeError("x")
+                globals()["read_server_sig"] = boom_
+                assert server_stale() is False                                                            # an unreadable file is not a stale server
+            finally:
+                globals()["read_server_sig"] = keep_rs_
+            assert server_stale() is False
             assert SERVER_SIG.startswith(b'"""usage-history') and build([], 5, {}, False, {"build": "abc", "update": {"auto": True}})["build"] == "abc" and "build" not in build([], 5, {}, False, {})
             # a git checkout (a clone, or a worktree of one) is never updated by the dashboard: that is git's job, and rotator-sync would replace its working files
             gd_ = os.path.join(ut_, "co", "windows")
