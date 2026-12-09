@@ -450,7 +450,8 @@ def muse_seat(j, now):
             if isinstance(secs, int) and not isinstance(secs, bool) and secs > 0:
                 seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
     if "s" not in seat and "w" not in seat:
-        return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300]}
+        first = next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), "")[:120]     # what the CLI actually said, so a format change or a login prompt is visible
+        return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300] + (" | " + first if first else "")}
     if isinstance(j.get("tier"), str) and j["tier"]:
         seat["plan"] = j["tier"][:60]
     resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "sr"), ("Weekly", "weekly_resets_at", "wr"))
@@ -461,19 +462,23 @@ def muse_seat(j, now):
 
 
 def fetch_muse(now):
-    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) and reads its JSON from stdout.
-    PY (`py -3`), not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden. The script's own --timeout (30 s) is under
-    run_bounded's 60 s, so the script kills the `muse` tree itself and still prints its JSON; run_bounded's limit is only the backstop."""
+    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text; the wrapper makes no network call and reads no credentials itself, `muse usage`
+    queries the Muse account with its own login) and reads its JSON from stdout.
+    PY (`py -3`), not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden. The script's own --timeout (15 s) is under
+    run_bounded's 30 s, so the script kills the `muse` tree itself and still prints its JSON; run_bounded's limit is only the backstop."""
     if not shutil.which("muse"):
         return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
     try:
-        r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
+        r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "15"], timeout=30, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
         j = json.loads(r.stdout.decode("utf-8", "replace"))
     except subprocess.TimeoutExpired:
         return {"ok": False, "note": "Muse usage unavailable (timed out)"}, None
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except ValueError:
+        applog("muse: the script's output was not JSON; stderr: %s" % (r.stderr or b"").decode("utf-8", "replace")[:300].strip())     # the note stays generic; the reason goes to the log
+        return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
+    except (OSError, subprocess.SubprocessError):
         return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
     return muse_seat(j, now), None
 
@@ -1102,6 +1107,8 @@ def sample(now, force=False):
         rec["muse"] = {"muse": seat}
         if seat.get("plan"):
             cache.setdefault("pnote", {})["muse"] = "Plan: " + seat["plan"]
+    else:
+        rec["muse"] = {}        # no `muse` on PATH: an empty map, like Codex's once its homes are gone, so latest_of lets this newest snapshot retire the old account (no tab)
     try:
         seat, why = read_gemini(now)        # local call: read on every sample
     except Exception as e:
@@ -1330,7 +1337,7 @@ def latest_of(hist, pid):
     """The newest record carrying provider `pid`, a recorded one in preference to a rebuilt (b) one. A record that carries the provider with no seats
     at all counts: sample() records Claude as an empty map once its last seat is gone (deleted, or moved under .inactive), and that newer snapshot must
     win over the older ones, or the removed seat stays on show until its history expires. Codex is recorded the same way once its last saved home is
-    removed. (Grok and Gemini always record their one seat, a failed read as a note.) A failed read's fallback still looks only at records that have seats."""
+    removed, and Muse as an empty map when the CLI is no longer on PATH. (Grok and Gemini always record their one seat, a failed read as a note.) A failed read's fallback still looks only at records that have seats."""
     key = "s" if pid == "claude" else pid
     rows = [h for h in hist if seats_of(h, pid)]
     present = [h for h in hist if isinstance(h.get(key), dict)]
@@ -3367,6 +3374,7 @@ def selftest():
     assert ms["s"] == 0.12 and "w" not in ms and ms["ts"] == 50 and ms["plan"] == "Power Usage" and "5-hour resets 11 PM" in ms["note"], ms
     assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
     assert muse_seat({"ok": True, "parse_notes": ["x"]}, 1)["ok"] is False and muse_seat(None, 1)["ok"] is False
+    assert "Muse usage not recognised: x | Please log in" == muse_seat({"ok": True, "parse_notes": ["x"], "raw": "\n  Please log in  \nmore"}, 1)["note"] and muse_seat({"ok": True, "raw": "y" * 500}, 1)["note"].endswith("| " + "y" * 120)     # the CLI's first line, trimmed, rides along in the note
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
     globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
     assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
@@ -3374,6 +3382,7 @@ def selftest():
     assert nr["sr"] == 3760 and nr["note"] == "Weekly resets Monday", nr      # a relative reset is the reset time, not stale "in 46m" text in the note
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
+    assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
     # A: history lines and the provider cache lose the retired cursor key, on disk
