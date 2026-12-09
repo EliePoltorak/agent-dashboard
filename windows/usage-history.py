@@ -1226,7 +1226,8 @@ def _step(sa_all, sb_all, key, pid="claude"):
         if not sa or w <= 0 or sa.get(key) is None or sb.get(key) is None:
             continue
         ra, rb = sa.get(key + "r") or 0, sb.get(key + "r") or 0
-        if ra and rb > ra + 3600:   # the window reset between the two readings; needs BOTH resets: a Muse reading's reset can be missing on one read and present on the next, which is no reset
+        # A reset: both resets exist and moved forward >1h, or the earlier read has none, the later one does and the use dropped. A missing earlier reset alone cannot tell a reset from a read whose reset text did not parse (counting every one faked a whole window of use in one step); a drop in use can only be a reset.
+        if (ra and rb > ra + 3600) or (not ra and rb and sb[key] < sa[key]):
             total += w * sb[key]
         else:
             total += w * max(0.0, sb[key] - sa[key])
@@ -3411,6 +3412,7 @@ def selftest():
     ma_, mb_ = {"muse": {"ts": 1000, "w": 0.6}}, {"muse": {"ts": 1300, "w": 0.6, "wr": 1300 + 82800}}
     assert _step(ma_, mb_, "w", "muse") == 0 and _step(ma_, ma_, "w", "muse") == 0, "a reset missing on the earlier Muse read is not a window reset"
     assert _step({"muse": {"ts": 1000, "w": 0.6, "wr": 2000}}, {"muse": {"ts": 1300, "w": 0.1, "wr": 2000 + 604800}}, "w", "muse") == 0.1, "both readings carry a reset and it moved: a real reset still counts"
+    assert _step({"muse": {"ts": 1000, "w": 0.9}}, {"muse": {"ts": 1300, "w": 0.05, "wr": 1300 + 604000}}, "w", "muse") == 0.05, "a drop in use with a missing earlier reset can only be a reset"
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
