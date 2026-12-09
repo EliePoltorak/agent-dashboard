@@ -461,16 +461,16 @@ async function updateNow() {
     else if (!j.restart) toast(j.text, 'ok');
     else {
       // How long the server may take to come back: it says so itself (waitS, from usage-history.py); 145 s when an older server does not.
-      const WAIT_S = j.waitS > 0 ? j.waitS : 145;
+      const WAIT_S = j.waitS > 0 ? j.waitS : 145, att = j.attempt || 0;
       let why = '';
       for (let i = 0; i * 1.5 < WAIT_S && !why; i++) {
         await new Promise(s => setTimeout(s, 1500));
         try {
           const d = await (await fetch('/api/data', { cache: 'no-store' })).json();
-          // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. An old server sends no serverBuild: then `build` is all there is.
-          if (d.serverBuild ? d.serverBuild !== sb0 : d.build && d.build !== BUILD) { location.reload(); return; }
-          const u = d.update;      // the old server is still answering: if its restart failed it says so, and waiting longer will not help
-          if (u && (u.state === 'failed' || u.state === 'restart_failed')) why = u.text || 'The update could not restart the dashboard.';
+          // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. Without a serverBuild on either side (an old server) `build` is all there is.
+          if (sb0 && d.serverBuild ? d.serverBuild !== sb0 : (d.build && BUILD && d.build !== BUILD)) { location.reload(); return; }
+          const u = d.update;      // the old server is still answering: when its restart fails it puts that in /api/data at once, and waiting longer will not help. A failure from an EARLIER attempt (attempt older than the one this click started) is not this one's
+          if (u && (u.state === 'failed' || u.state === 'restart_failed') && !(att && (u.attempt || 0) < att)) why = u.text || 'The update could not restart the dashboard.';
         } catch (e) {}
       }
       msg = why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.';

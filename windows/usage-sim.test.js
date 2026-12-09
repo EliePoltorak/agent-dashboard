@@ -444,9 +444,9 @@ assert.strictEqual(quotaShare(600, 600), 100);
   // the quiet poll: unchanged data is not redrawn, a failed poll says nothing, a different build reloads the page
   const src = tpl.slice(tpl.indexOf('async function loadData(silent) {'), tpl.indexOf('\nasync function refreshOne('));
   const calls = { render: 0, reload: 0 }, texts = [];
-  const env = { D: { app: true }, BUILD: 'b1', lastText: '', msg: 'keep', render: () => calls.render++, location: { reload: () => calls.reload++ },
+  const env = { D: { app: true }, BUILD: 'b1', SB_LOAD: 'sb1', lastText: '', msg: 'keep', render: () => calls.render++, location: { reload: () => calls.reload++ },
     fetch: async () => { const t = texts.shift(); if (t instanceof Error) throw t; return { ok: true, text: async () => t }; } };
-  const mk = () => new Function('D', 'BUILD', 'render', 'location', 'fetch', 'let lastText = "", msg = "keep";\n' + src + '\nreturn { loadData, msg: () => msg, D: () => D };')(env.D, env.BUILD, env.render, env.location, env.fetch);
+  const mk = () => new Function('D', 'BUILD', 'SB_LOAD', 'render', 'location', 'fetch', 'let lastText = "", msg = "keep";\n' + src + '\nreturn { loadData, msg: () => msg, D: () => D };')(env.D, env.BUILD, env.SB_LOAD, env.render, env.location, env.fetch);
   (async () => {
     let s = mk();
     texts.push(JSON.stringify({ app: true, build: 'b1', n: 1 })); await s.loadData(true);
@@ -459,6 +459,54 @@ assert.strictEqual(quotaShare(600, 600), 100);
     assert.ok(calls.render === 2 && s.msg() === 'Could not reload data.');                          // a failed click says so
     texts.push(JSON.stringify({ app: true, build: 'b2' })); await s.loadData(true);
     assert.ok(calls.reload === 1 && calls.render === 2);                                            // the dashboard was updated: the page reloads itself
+    // serverStale: a new page build is not run against old server code. Reload only once the server itself has restarted (serverBuild moved)
+    const poll = async (o, st = s) => { texts.push(JSON.stringify(Object.assign({ app: true }, o))); const r0 = calls.reload; await st.loadData(true); return calls.reload - r0; };
+    s = mk();
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb1', serverStale: true }), 0);     // new build, server not restarted yet (same serverBuild): no reload
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb2', serverStale: true }), 1);     // the server changed under a stale flag: reload
+    s = mk();
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb1', serverStale: false }), 1);    // not stale, new build: reload
+    s = mk();
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb1', serverStale: true, n: 1 }) + await poll({ build: 'b2', serverBuild: 'sb1', serverStale: true, n: 2 }), 0);      // stale polls, however many, never reload
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb2', serverStale: false }), 1);    // the restarted server answers: reload, once
+    assert.strictEqual(await poll({ build: 'b1', serverBuild: 'sb1' }), 0);                         // the same build again: nothing
+  })().catch(e => { console.error(e); process.exit(1); });
+}
+// Update now (main page): after the server answers "restarting" the page polls /api/data. It reloads only when the SERVER changed, and takes a failure as this click's only when its attempt id is not older than the one /api/update returned
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  const src = tpl.slice(tpl.indexOf('async function updateNow() {'), tpl.indexOf('\nasync function refreshAll() {'));
+  assert.ok(src.length > 200 && src.includes("fetch('/api/update'"), 'the updateNow slice moved');
+  const run = async (post, polls, D0 = { serverBuild: 'sb1', build: 'b1' }) => {
+    const calls = { reload: 0, polls: 0 }, st = { msg: '' };
+    const fetchStub = async (url, o) => {
+      if (url === '/api/update') return { ok: true, status: 200, json: async () => post };
+      const d = polls[Math.min(calls.polls++, polls.length - 1)];
+      return { ok: true, json: async () => d };
+    };
+    const fn = new Function('D', 'BUILD', 'render', 'toast', 'fetch', 'location', 'setTimeout', 'loadData', 'let updating = false, msg = "";\n' + src + '\nreturn updateNow().then(() => ({ msg }));');
+    const out = await fn(D0, D0.build, () => {}, () => {}, fetchStub, { reload: () => calls.reload++ }, f => f(), async () => {});
+    return { msg: out.msg, reload: calls.reload, polls: calls.polls };
+  };
+  const OLD = { state: 'restart_failed', text: 'OLD failure', attempt: 100 }, NEW = { state: 'restart_failed', text: 'NEW failure', attempt: 200 };
+  const restart = { outcome: 'ok', restart: true, waitS: 6, attempt: 200 };       // 4 polls
+  (async () => {
+    // the blob still carries an older attempt's failure: it is not this click's, the wait goes on until the real one arrives
+    let r = await run(restart, [{ serverBuild: 'sb1', build: 'b1', update: OLD }, { serverBuild: 'sb1', build: 'b1', update: OLD }, { serverBuild: 'sb1', build: 'b1', update: NEW }]);
+    assert.deepStrictEqual([r.msg, r.reload, r.polls], ['NEW failure', 0, 3]);
+    r = await run(restart, [{ serverBuild: 'sb1', build: 'b1', update: OLD }]);                    // only the old failure, all wait long: the generic text, not the old failure
+    assert.ok(r.msg.startsWith('The update installed, but the dashboard has not come back') && r.reload === 0 && r.polls === 4, JSON.stringify(r));
+    r = await run(Object.assign({}, restart, { attempt: undefined }), [{ serverBuild: 'sb1', build: 'b1', update: OLD }]);      // an old server sends no attempt id: the failure is taken as before
+    assert.deepStrictEqual([r.msg, r.polls], ['OLD failure', 1]);
+    r = await run(restart, [{ serverBuild: 'sb1', build: 'b1', update: { state: 'running', text: '', attempt: 200 } }, { serverBuild: 'sb2', build: 'b2', update: { state: 'idle', text: '', attempt: 1 } }]);
+    assert.deepStrictEqual([r.reload, r.polls, r.msg], [1, 2, '']);                                // the restarted server (new serverBuild) answers: reload, and stop waiting
+    r = await run(restart, [{ serverBuild: 'sb1', build: 'b2', update: { state: 'idle' } }, { serverBuild: 'sb1', build: 'b2' }, { serverBuild: 'sb1', build: 'b2' }, { serverBuild: 'sb1', build: 'b2' }]);
+    assert.ok(r.reload === 0 && r.msg.startsWith('The update installed, but'), JSON.stringify(r));  // a page file changed (build) while the old server still answers: no reload
+    // no serverBuild when the click started (the first read failed, or an old server): the new serverBuild is not a change of the server, build decides
+    r = await run(restart, [{ serverBuild: 'sb9', build: 'b1' }, { serverBuild: 'sb9', build: 'b1' }, { serverBuild: 'sb9', build: 'b1' }, { serverBuild: 'sb9', build: 'b1' }], { build: 'b1' });
+    assert.ok(r.reload === 0, JSON.stringify(r));
+    r = await run(restart, [{ serverBuild: 'sb9', build: 'b2' }], { build: 'b1' });
+    assert.strictEqual(r.reload, 1);
   })().catch(e => { console.error(e); process.exit(1); });
 }
 // each provider tab has its own small refresh icon (not in the file page), spinning while that provider refreshes; Gemini's groups and Kimi are on the page

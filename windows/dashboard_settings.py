@@ -279,7 +279,8 @@ class Settings:
         None when no other seat has a usable reading; raises Bad when no seat is marked in use, the seat in use is already the best, or it has no reading (a guess could move to a worse seat and restart the app).
         Codex can flag several seats in use (the pointer, the reading and the live login may disagree): none of them is offered as the target. When the live login names one of them, that
         seat is the one in use and the only one compared against (best must beat its headroom, or it must be capped); a flagged seat the live login does not name, a stale pointer, is ignored.
-        Only when the live login is unknown is the flagged seat with the most room the one to beat (the pointer's seat, then the first, are the ones named when it has no reading)."""
+        Only when the live login is unknown is the flagged seat with the most room the one to beat (the pointer's seat, then the first, are the ones named when it has no reading).
+        A seat flagged only by a stale pointer is still not a target, even when the live login is known: do_codex_switch refuses every seat in_use() names, the pointer included, so offering it would only fail."""
         seats = self.state_for(pid)["seats"]
         flagged = [s for s in seats if s["active"].get(role)]
         if not flagged:
@@ -878,8 +879,9 @@ class Settings:
             if not i.get("checked") or i.get("checked") == before:
                 return {"outcome": "error", "text": "The check did not finish (GitHub could not be reached, or the check is missing). Try again in a minute."}
             if i.get("fetchFailed"):      # the compare ran, but against the clone as the last fetch left it: that is not "up to date with GitHub"
-                f = i.get("fetched")
-                return {"outcome": "error", "text": "GitHub could not be reached; compared with the local copy%s." % (time.strftime(" from %b %d, %H:%M", time.localtime(f)) if f else "")}
+                f, at, why = i.get("fetched"), i.get("fetchFailedAt"), i.get("fetchError")
+                return {"outcome": "error", "text": "The last attempt to reach GitHub%s failed%s; compared with the local copy%s." % (
+                    time.strftime(" (%b %d, %H:%M)", time.localtime(at)) if at else "", ": " + why if why else "", time.strftime(" from %b %d, %H:%M", time.localtime(f)) if f else "")}
             n = len(i.get("differing") or [])
             return {"outcome": "ok", "text": ("%d file%s differ from GitHub. Press Update now to install %s." % (n, "" if n == 1 else "s", "it" if n == 1 else "them")) if n else "Up to date with GitHub."}
         return self.sync(go)

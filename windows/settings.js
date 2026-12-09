@@ -117,15 +117,15 @@
     else {
       S.wait = 'update'; S.note = null; render();
       // How long the server may take to come back: it says so itself (waitS, from usage-history.py); 145 s when an older server does not.
-      const WAIT_S = r.waitS > 0 ? r.waitS : 145;
+      const WAIT_S = r.waitS > 0 ? r.waitS : 145, att = r.attempt || 0;
       let why = '';
       for (let i = 0; i * 1.5 < WAIT_S && !why; i++) {
         await new Promise(ok => setTimeout(ok, 1500));
         const d = await api('/api/data');
-        // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. An old server sends no serverBuild: then `build` is all there is.
-        if (d.serverBuild ? d.serverBuild !== sb0 : d.build && b0 && d.build !== b0) { location.reload(); return; }
-        const u = d.update;      // the old server is still answering: if its restart failed it says so, and waiting longer will not help
-        if (u && (u.state === 'failed' || u.state === 'restart_failed')) why = u.text || 'The update could not restart the dashboard.';
+        // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. Without a serverBuild on either side (an old server, or the first read failed) `build` is all there is.
+        if (sb0 && d.serverBuild ? d.serverBuild !== sb0 : (d.build && b0 && d.build !== b0)) { location.reload(); return; }
+        const u = d.update;      // the old server is still answering: when its restart fails it puts that in /api/data at once, and waiting longer will not help. A failure from an EARLIER attempt (attempt older than the one this click started) is not this one's
+        if (u && (u.state === 'failed' || u.state === 'restart_failed') && !(att && (u.attempt || 0) < att)) why = u.text || 'The update could not restart the dashboard.';
       }
       S.wait = false; S.note = { text: why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.', ok: false };
     }
@@ -248,7 +248,7 @@
       : u.state === 'running' ? 'An update is installing now.'
       : u.state === 'restart_failed' ? u.text      // installed, but the restart could not happen: the server's own sentence says so
       : u.state === 'failed' ? 'The last update did not install: ' + u.text
-      : u.fetchFailed ? 'GitHub could not be reached; compared with the local copy' + (u.fetched ? ' from ' + when(u.fetched) : '') + '.' + (n ? ' ' + n + ' file' + (n === 1 ? '' : 's') + ' differ from it: ' + u.differing.join(', ') + '.' : '')      // the check ran against the clone as the last fetch left it, so it must not say "up to date with GitHub"
+      : u.fetchFailed ? 'The last attempt to reach GitHub' + (u.fetchFailedAt ? ' (' + when(u.fetchFailedAt) + ')' : '') + ' failed' + (u.fetchError ? ': ' + u.fetchError : '') + '; compared with the local copy' + (u.fetched ? ' from ' + when(u.fetched) : '') + '.' + (n ? ' ' + n + ' file' + (n === 1 ? '' : 's') + ' differ from it: ' + u.differing.join(', ') + '.' : '')      // the check ran against the clone as the last fetch left it, so it must not say "up to date with GitHub"
       : n ? n + ' file' + (n === 1 ? '' : 's') + ' differ from GitHub: ' + u.differing.join(', ') + '.'
       : u.checked ? 'Up to date with GitHub.' : 'Not checked yet.';
     const notes = u.done && Array.isArray(u.done.notes) ? u.done.notes : [];      // what the last update left to do (restart the proxy, re-run the installer)
@@ -329,7 +329,7 @@
     if (a === 'best') {
       // Both Claude places move to their own best seat: the CLI first, then the app (one job at a time, so the second starts when the first succeeds).
       if (p === 'claude') return confirmDlg('Switch Claude to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', 'The Claude CLI switches first. Then, only if the app seat in use is used up or another app seat has more room, the Claude app closes and reopens on it, and sessions running in the app end.'], () => act({ action: 'claude.cli.best' }, r => { if (r && (r.state === 'ok' || r.outcome === 'ok') && ((S.data.providers.find(x => x.id === 'claude') || {}).seats || []).some(x => x.active && x.active.app)) act({ action: 'claude.app.best' }); }), 'Switch');
-      return confirmDlg('Switch to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', 'Nothing changes if the seat in use already has the most room left, or has no reading yet.', 'This closes and reopens the Codex app.'], () => act({ action: 'best', provider: p }), 'Switch');
+      return confirmDlg('Switch to the free seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up, or that is marked in use, is never picked.', 'Nothing changes if the seat in use already has the most room left, or has no reading yet.', 'This closes and reopens the Codex app.'], () => act({ action: 'best', provider: p }), 'Switch');
     }
     if (a === 'remove') return confirmDlg('Remove seat ' + l + '?', ['Its login is moved to "Removed seats" on this PC. Nothing is deleted.', 'You can restore it from that list at any time.'], () => act({ action: 'remove', provider: p, label: l }), 'Remove');
     if (a === 'restore') return act({ action: 'restore', provider: p, id: b.dataset.id });

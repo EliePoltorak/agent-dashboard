@@ -864,9 +864,14 @@ class TestHeadroom(Base):
         self.assertIn("already has the most room", r["text"])
         self.assertTrue(r.get("info"))
         self.assertEqual(self.pop.calls, [])
-        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("B", 0.9), acc("C", 0.5)]}]}      # A (flagged: a stale pointer) has the most room but is not what is in use: B, the live login, has 0.1, so C is better
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("B", 0.9), acc("C", 0.5)]}]}      # A has the most room, but only a stale pointer flags it and do_codex_switch refuses any seat the pointer names, so it is never a target; B, the live login, has 0.1, so the free seat with the most room, C, is better
         self.wait(self.do(action="codex.best"))
         self.assertEqual(self.pop.argvs()[-1][-2:], ["--switch", "C"])                          # never to A
+        n_ = len(self.pop.calls)
+        code, r = self.do(action="codex.switch", label="A")                                      # why: a seat the pointer names is refused by the switch itself, so offering it would only fail
+        self.assertEqual(code, 400)
+        self.assertIn("already in use", r["text"])
+        self.assertEqual(len(self.pop.calls), n_)
         self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.9), acc("B", 0.8), acc("C", 0.1)]}]}      # a free seat is better than both flagged ones: C
         self.assertEqual(self.s.pick_best("codex", "app"), ("C", 0.9))
 
@@ -1063,12 +1068,12 @@ class FakeUpdateStore:
     """The slice of the dashboard's Store that the Updates section talks to."""
     def __init__(self, checked=100):
         self.blob, self.checked, self.differing, self.forced, self.fetches, self.rebuilds = {"providers": []}, checked, [], [], [], 0
-        self.fetched, self.fetch_failed = None, False          # what rotator-sync's drift state says about the last fetch
+        self.fetched, self.fetch_failed, self.failed_at = None, False, None          # what rotator-sync's drift state says about the last fetch
         self.lock = threading.RLock()
 
     def update_info(self):
         return {"auto": True, "state": "idle", "text": "", "checkout": False, "installed": "abc1234", "differing": list(self.differing), "checked": self.checked, "done": None,
-                "fetched": self.fetched, "fetchFailed": self.fetch_failed, "fetchError": "Could not resolve host: github.com" if self.fetch_failed else ""}
+                "fetched": self.fetched, "fetchFailed": self.fetch_failed, "fetchError": "Could not resolve host: github.com" if self.fetch_failed else "", "fetchFailedAt": self.failed_at}
 
     def drift_check(self, now, force=False, fetch=False):
         self.forced.append(force)
@@ -1111,15 +1116,15 @@ class TestUpdates(Base):
         self.assertIn("2 files differ from GitHub", self.do(action="update.check")[1]["text"])
 
     def test_check_now_with_github_unreachable_is_an_error_not_up_to_date(self):
-        self.us.fetch_failed, self.us.fetched = True, 1_800_000_000
+        self.us.fetch_failed, self.us.fetched, self.us.failed_at = True, 1_800_000_000, 1_800_000_400
         self.clock[0] = 1_800_000_500
         code, r = self.do(action="update.check")
         self.assertEqual((code, r["outcome"]), (200, "error"))
-        self.assertTrue(r["text"].startswith("GitHub could not be reached; compared with the local copy from "), r["text"])
+        self.assertRegex(r["text"], r"^The last attempt to reach GitHub \(\w{3} \d\d, \d\d:\d\d\) failed: Could not resolve host: github\.com; compared with the local copy from \w{3} \d\d, \d\d:\d\d\.$")
         self.assertNotIn("Up to date", r["text"])
-        self.us.fetched = None                                                              # never fetched: no time to name
+        self.us.fetched = self.us.failed_at = None                                          # never fetched, no time recorded: nothing to name
         self.clock[0] += 5
-        self.assertEqual(self.do(action="update.check")[1]["text"], "GitHub could not be reached; compared with the local copy.")
+        self.assertEqual(self.do(action="update.check")[1]["text"], "The last attempt to reach GitHub failed: Could not resolve host: github.com; compared with the local copy.")
         self.us.fetch_failed = False                                                        # reachable again: the plain answer returns
         self.clock[0] += 5
         self.assertEqual(self.do(action="update.check")[1], {"outcome": "ok", "text": "Up to date with GitHub."})
