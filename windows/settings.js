@@ -291,6 +291,7 @@
     const t = e.target;
     if (t.id === 'qs-replace') { S.form.replace = t.checked; return; }
     if (t.dataset.w) {
+      if (t.value === '' && t.validity.badInput) { S.note = { text: 'Not a number.', ok: false }; render(); return; }     // unparseable text reads as '', which must not clear the weight
       const v = t.value === '' ? null : Number(t.value);
       return act({ action: 'set.weight', provider: S.tab, label: t.dataset.w, weight: v });
     }
