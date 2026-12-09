@@ -584,7 +584,7 @@ public static class SYNC_SLIM_TYPE {
   }
   public static string Read(string path) {
     byte[] b;
-    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
     using (var ms = new MemoryStream()) { fs.CopyTo(ms); b = ms.ToArray(); }
     int start = (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
     using (var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(b, start, b.Length - start), new JsonDocumentOptions { MaxDepth = 1024 })) {
@@ -1212,7 +1212,7 @@ foreach ($acct in $accts) {
             elseif ($cj.cwd -is [string] -and $cj.cwd.StartsWith(($Cwd.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {   # a worktree folder: the repo part in the same spelling
               $cj.cwd = $cloneSpelling.TrimEnd('\') + '\' + $cj.cwd.Substring(($Cwd.TrimEnd('\') + '\').Length) }
           }
-          # the resolved flags, not the source's: pass 1.5 may have re-read a source whose flag write failed
+          # the resolved flags, not the source's: pass 2 reads each source from disk, where a flag write may have failed or the seat may differ
           if ($flagWant.ContainsKey($m.BaseName)) { foreach ($fk in 'isArchived', 'isStarred') { $cj | Add-Member -NotePropertyName $fk -NotePropertyValue ([bool]$flagWant[$m.BaseName][$fk]) -Force } }
           else {   # flags not resolved, or not saved, this run: write a neutral (off) record, which the next run
             $cj | Add-Member -NotePropertyName isArchived -NotePropertyValue $false -Force   # doesn't count as a change
