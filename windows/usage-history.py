@@ -1200,18 +1200,19 @@ def update_notes(out):
     return [scrub_update(x)[:900] for x in lines if x.startswith(UPDATE_NOTES) or (x.startswith(RECOVERED_NOTE) and "restore by hand" in x)]
 
 
+def partial_output(exc):
+    """What a child killed at its time limit had printed (subprocess.TimeoutExpired's stdout and stderr, bytes or text), decoded with replacement -> one string."""
+    return "".join((x.decode("utf-8", "replace") if isinstance(x, bytes) else x or "") + "\n" for x in (exc.stdout, exc.stderr))
+
+
 def timeout_text(exc, rec):
-    """The failure text after a pull killed at its time limit, from what the recovery check printed (`rec`: a list of its output texts, empty when it did not complete). "Nothing was changed" only when that is
-    known: the check ran and found no journal (a pull that never swapped anything leaves none), or put every file back. Files it could not put back: the owner's instruction instead. Anything else (the check did not complete,
-    a journal whose swaps had all happened, one that could not be read or deleted): neutral."""
+    """The failure text after a pull killed at its time limit. What the pull did is not known: it may have finished its swaps and been killed before it said so, so nothing here says that nothing was changed. `rec` is the output of the recovery check
+    that followed (a list of texts, empty when it did not complete): its lines about the journal, files put back or files to restore by hand are the owner's, scrubbed and capped; with none, the neutral sentence says where to look."""
     lines = [x.strip() for x in "\n".join(rec).splitlines() if x.strip()]
-    notes = update_notes("\n".join(rec))
-    if notes:
-        return "The update did not finish (%s). %s" % (exc, " ".join(notes))
-    jr = [x for x in lines if "journal" in x or "interrupted update" in x]
-    if rec and all(x.startswith(RECOVERED_NOTE) and "restore by hand" not in x for x in jr):      # no journal line at all, or only "recovered ...: N file(s) put back"
-        return "The update did not run: %s. Nothing was changed." % exc
-    return "The update did not finish (%s); see the notes." % exc
+    keep = [scrub_update(x) for x in lines if "journal" in x or "put back" in x or "restore by hand" in x]
+    if keep:
+        return "The update did not finish (%s). %s" % (exc, " ".join(keep)[:900])
+    return "The update did not finish (%s); it is not known whether any file was replaced. See .usage-app-log.txt, or run rotator-sync --check." % exc
 
 
 UPDATE_NOTES = ("rotator-sync: the rotate proxy's files changed", "rotator-sync: the dashboard installer changed")      # the start of the two lines rotator-sync --pull prints that ask the owner to do something
@@ -3393,7 +3394,7 @@ class Store:
             if out is not None:
                 out.append((r.stdout or "") + "\n" + (r.stderr or ""))
         except subprocess.TimeoutExpired as e:      # killed at the limit: what it printed before that (its recovery line comes first) is still the answer to "were the files put back"
-            got = "".join((x.decode("utf-8", "replace") if isinstance(x, bytes) else x or "") + "\n" for x in (e.stdout, e.stderr))
+            got = partial_output(e)
             if out is not None and got.strip():      # nothing printed before the limit says nothing: `out` stays empty, which the caller reads as "the check did not complete"
                 out.append(got)
         except (OSError, subprocess.SubprocessError):
@@ -3468,10 +3469,12 @@ class Store:
                 ok, text = False, "The update did not run: %s. Nothing was changed." % type(e).__name__
                 if isinstance(e, subprocess.TimeoutExpired):
                     rec = []
+                    applog("update output (timed out): " + " | ".join([scrub_update(x.strip())[:900] for x in partial_output(e).splitlines() if x.strip()][-40:]))      # the killed pull's own words: the only record of what it did
                     try:
                         self.drift_check(now, force=True, nofetch=True, out=rec)      # the killed --pull may have left a swap half done: this --check runs rotator-sync's journal recovery now, not at the next 6-hourly check, and does not fetch (the network is the likeliest reason the pull hung)
                     except Exception as e2:   # shortcut: best effort, the failure text is already set
                         applog("update: recovery check failed: %s: %s" % (type(e2).__name__, e2))
+                    applog("update recovery output: " + " | ".join([scrub_update(x.strip())[:900] for x in "\n".join(rec).splitlines() if x.strip()][-40:]))
                     text = timeout_text(type(e).__name__, rec)
             applog("update%s: %s" % (" (automatic)" if auto else "", text))
             try:
@@ -5853,29 +5856,37 @@ def selftest():
                 assert res_["restart"] is False and not us.refreshing.locked()                              # a failed pull restarts nothing, whatever is on disk
                 globals()["read_server_sig"] = lambda: SERVER_SIG
                 # a pull killed at its time limit: the forced drift check (whose --check runs rotator-sync's journal recovery) runs at once
+                NEUTRAL_ = "The update did not finish (TimeoutExpired); it is not known whether any file was replaced. See .usage-app-log.txt, or run rotator-sync --check."
                 def timed_out_(argv, timeout, **kw):
                     raise subprocess.TimeoutExpired(argv, timeout)
                 dc_ = []
                 us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: dc_.append((now, force, fetch, nofetch))      # the check did not complete (nothing in `out`)
                 res_ = us.update(run=timed_out_, delay=0, now=777)
                 assert res_["outcome"] == "error" and dc_ == [(777, True, False, True)] and not us.refreshing.locked() and UPDATE["state"] == "failed"      # forced, and not fetching
-                assert res_["text"] == "The update did not finish (TimeoutExpired); see the notes." and UPDATE["text"] == res_["text"] and us.blob["update"]["state"] == "failed" and us.blob["update"]["text"] == res_["text"], res_      # not known that nothing changed
+                assert res_["text"] == NEUTRAL_ and UPDATE["text"] == res_["text"] and us.blob["update"]["state"] == "failed" and us.blob["update"]["text"] == res_["text"], res_      # not known whether anything changed
                 us.update(run=fake_run(1, "x\n"), delay=0, now=778)
                 assert dc_ == [(777, True, False, True)]                                                     # an ordinary failure does not
-                # the check ran and printed nothing about a journal: there was none (a pull that never swapped leaves none), so nothing was changed
-                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("\n")
-                assert us.update(run=timed_out_, delay=0, now=777)["text"] == "The update did not run: TimeoutExpired. Nothing was changed."
-                # ... a journal whose swaps had all happened, or one it could not read or delete: not known
-                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("\nrotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n")
-                assert us.update(run=timed_out_, delay=0, now=777)["text"] == "The update did not finish (TimeoutExpired); see the notes."
-                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("\nrotator-sync: warning: could not delete the update journal x (OSError: y)\n")
-                assert us.update(run=timed_out_, delay=0, now=777)["text"] == "The update did not finish (TimeoutExpired); see the notes."
-                # the recovery check's output is read: when it could not put every file back, that sentence is in the failure text and "Nothing was changed" is not
-                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("rotator-sync: recovered an interrupted update: 2 file(s) put back; restore by hand: usage-history.py\n")
-                res_ = us.update(run=timed_out_, delay=0, now=780)
-                assert res_["outcome"] == "error" and "restore by hand: usage-history.py" in res_["text"] and "Nothing was changed" not in res_["text"] and UPDATE["text"] == res_["text"], res_
-                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("rotator-sync: recovered an interrupted update: 2 file(s) put back\n")
-                assert us.update(run=timed_out_, delay=0, now=781)["text"].endswith("Nothing was changed.")      # a recovery that put everything back changes nothing the owner must do
+                # the check ran and printed nothing, or only a line that is not about the journal: still not known (a pull killed after its last swap and its journal delete leaves no journal either)
+                for rec_out_ in ("\n", "rotator-sync: nothing to pull, live already matches the ref\n"):
+                    us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False, o_=rec_out_: out.append(o_)
+                    assert us.update(run=timed_out_, delay=0, now=777)["text"] == NEUTRAL_ and "Nothing was changed" not in UPDATE["text"]
+                # the recovery check's journal lines are the answer, scrubbed and capped; "Nothing was changed" is never said
+                for rec_out_, want_ in (("\nrotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n", "journal showed no swap left to undo; it was removed"),
+                                        ("\nrotator-sync: warning: could not delete the update journal x (OSError: y)\n", "could not delete the update journal x"),
+                                        ("rotator-sync: recovered an interrupted update: 2 file(s) put back; restore by hand: usage-history.py\n", "restore by hand: usage-history.py"),
+                                        ("rotator-sync: recovered an interrupted update: 2 file(s) put back\n", "2 file(s) put back")):
+                    us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False, o_=rec_out_: out.append(o_)
+                    res_ = us.update(run=timed_out_, delay=0, now=780)
+                    assert res_["outcome"] == "error" and res_["text"].startswith("The update did not finish (TimeoutExpired). ") and want_ in res_["text"] and "Nothing was changed" not in res_["text"] and "not known" not in res_["text"] and UPDATE["text"] == res_["text"], res_
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("rotator-sync: warning: could not delete the update journal " + "x" * 2000 + "\n")
+                assert len(us.update(run=timed_out_, delay=0, now=780)["text"]) < 1000                          # capped
+                # the killed pull's partial output and the recovery output go to the log, scrubbed
+                def timed_out_out_(argv, timeout, **kw):
+                    raise subprocess.TimeoutExpired(argv, timeout, "replaced a.py\n".encode("utf-8"), b"rotator-sync: token sk-ant-SECRET123 in use\n\xff")
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("rotator-sync: recovered an interrupted update: 1 file(s) put back\n")
+                us.update(run=timed_out_out_, delay=0, now=782)
+                log_ = open(APPLOG).read()
+                assert "update output (timed out): replaced a.py | rotator-sync: token [redacted] in use" in log_ and "SECRET123" not in log_ and "update recovery output: rotator-sync: recovered an interrupted update: 1 file(s) put back" in log_, log_[-600:]
                 # a pull that replaced nothing but recovered an earlier one's journal with "restore by hand": the note reaches the answer and the recorded update (the banner)
                 res_ = us.update(run=fake_run(0, "Already up to date.\nrotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n"), delay=0, now=782)
                 assert res_["outcome"] == "ok" and "restore by hand: x.py" in res_["text"] and not res_["restart"], res_
