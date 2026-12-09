@@ -639,4 +639,24 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.deepStrictEqual(quotaTabs(ps).map(p => p.id), ['claude', 'gemini', 'muse']);
   assert.deepStrictEqual(quotaTabs(undefined), []);
 }
+// Settings tabs: a tab-only provider shows only while the main page lists it and it is not signed out; absent (not installed) hides it, Claude/Codex never hide
+{
+  const sjs2 = require('fs').readFileSync(require('path').join(__dirname, 'settings.js'), 'utf8');
+  const i0 = sjs2.indexOf('  function tabShown(p, page) {');
+  assert.ok(i0 > 0, 'tabShown was found in settings.js');
+  const tabShown = new Function(sjs2.slice(i0, sjs2.indexOf('\n  }', i0) + 4) + '\nreturn tabShown;')();
+  const kimi = { id: 'kimi', kind: 'later', seats: [] }, muse = { id: 'muse', kind: 'unsupported', seats: [] }, gem = { id: 'gemini', kind: 'later', seats: [] };
+  const claude = { id: 'claude', kind: 'claude', seats: [] }, codex = { id: 'codex', kind: 'codex', seats: [] };
+  const page = { providers: [{ id: 'claude' }, { id: 'kimi', signedOut: true }, { id: 'muse', signed: 1 }] };
+  assert.strictEqual(tabShown(muse, { providers: [{ id: 'claude' }] }), false);                // absent from the page data: not installed, no tab
+  assert.strictEqual(tabShown(kimi, { providers: [{ id: 'claude' }] }), false);
+  assert.strictEqual(tabShown(gem, page), false);
+  assert.strictEqual(tabShown(muse, page), true);                                              // present and signed in: shown
+  assert.strictEqual(tabShown(kimi, { providers: [{ id: 'kimi', signed: 1 }] }), true);
+  assert.strictEqual(tabShown(kimi, page), false);                                             // present but signedOut: hidden
+  assert.strictEqual(tabShown(claude, { providers: [] }), true);                               // Claude and Codex never hide
+  assert.strictEqual(tabShown(codex, { providers: [{ id: 'codex', signedOut: true }] }), true);
+  assert.strictEqual(tabShown({ id: 'kimi', kind: 'later', seats: [{ label: 'x' }] }, { providers: [] }), true);      // one with seats keeps its tab
+  assert.strictEqual(tabShown(kimi, null), true);                                              // no page data at all: nothing known, show
+}
 console.log('usage-sim tests passed');

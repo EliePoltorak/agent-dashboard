@@ -266,11 +266,16 @@
       `<div class="hint">An update keeps a backup of every file it replaces and never touches your own settings (rotator.local.json). If the dashboard itself changed, it restarts and this page reloads.</div>`;
   }
 
+  // A tab-only provider (Gemini, Grok, Kimi, Muse: no seats here) shows only while the main page lists it and it is not signed out: one the page does not list is not installed, and one it hides as signed out (in the owner's case Kimi) loses its tab here too. Claude and Codex, where seats are added, never lose theirs. With no page data at all (the settings opened on their own) nothing is known, so every tab shows.
+  function tabShown(p, page) {
+    if (p.kind === 'claude' || p.kind === 'codex' || (p.seats && p.seats.length)) return true;
+    if (!page || !Array.isArray(page.providers)) return true;
+    return page.providers.some(q => q.id === p.id && !q.signedOut);
+  }
+
   function render() {
     if (!S.open) return;
-    // A provider the main page hides as signed out (in the owner's case Kimi) loses its tab here too; Claude and Codex, where seats are added, never do.
-    const hidden = id => typeof D !== 'undefined' && ((D && D.providers) || []).some(p => p.id === id && p.signedOut);
-    const ps = S.data ? S.data.providers.filter(p => p.kind === 'claude' || p.kind === 'codex' || p.seats.length || !hidden(p.id)) : [];
+    const ps = S.data ? S.data.providers.filter(p => tabShown(p, typeof D !== 'undefined' ? D : null)) : [];
     if (S.data && S.tab !== 'auto' && S.tab !== 'upd' && !ps.some(p => p.id === S.tab)) S.tab = ps.length ? ps[0].id : 'auto';
     const tabs = ps.map(p => `<button data-tab="${esc(p.id)}" aria-pressed="${S.tab === p.id}">${esc(p.name)}</button>`).join('') +
       `<button data-tab="auto" aria-pressed="${S.tab === 'auto'}">Automation</button><button data-tab="upd" aria-pressed="${S.tab === 'upd'}">Updates</button>`;
