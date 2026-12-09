@@ -217,7 +217,7 @@ def _names_other(text, others):
     return any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", text) for k in others) or bool(re.search(r"\b(?:daily|hourly|monthly|billing)\b", text))
 
 
-FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|\d+(?:[.,]\d+)?\s*(?:[a-z]+\s+)?(?:left|remaining|used|spent)\b"  # a usage figure, not "Plan: Max 5x" or "Updated 12:30 PM"
+FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|\d+(?:[.,]\d+)?\s*(?:[a-z]+\s+){0,2}(?:left|remaining|used|spent)\b|\b(?:left|remaining|used|spent|credits?|tokens?|messages?|requests?|prompts?)\s*:\s*[$\u20ac\u00a3]?\d|\d[\d,.]*\s+(?:credits?|tokens?|messages?|requests?|prompts?)\b"  # a usage figure ("120 left", "Credits left: 120", "12 messages"), not "Plan: Max 5x" or "Updated 12:30 PM"
 
 
 def _find_reset(lines, keys):
@@ -249,7 +249,7 @@ def _find_reset(lines, keys):
         if not re.match(r"\s*resets?\b", ln, re.I) or re.search(PAST_RESET, ln, re.I):
             return False
         got = _clean_reset(ln)
-        return bool(got and re.match(r"(?:in|at|on|by)?\s*(?:~?\d|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|today|tomorrow|tonight|next\b|midnight|noon)", got.strip(), re.I))
+        return bool(got and re.match(r"(?:in|at|on|by)?\s*(?:~?\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)\b|\d{1,2}(?::\d{2}|\s*[ap]\.?m\b)|\d{1,4}[/.-]\d|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|today|tomorrow|tonight|next\b|midnight|noon)", got.strip(), re.I))
     def _own_reset(k, fig=False):  # the window's figure line (its own, or the next one under a label-only header; `fig`: k itself), then a reset on it or right under it
         f = k if fig or re.search(r"\d\s*%", lines[k]) else k + 1
         own = re.search(r"\bresets?\b", lines[f], re.I) and not re.search(PAST_RESET, lines[f], re.I)  # "(last reset 1h ago)" is no reset of its own
@@ -266,7 +266,7 @@ def _find_reset(lines, keys):
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
         if i and (_has_key(lines[i - 1], others) or re.search(r"\d\s*%", lines[i - 1])) and (not re.search(r"\bresets?\b", lines[i - 1], re.I) or re.search(PAST_RESET, lines[i - 1], re.I)):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
-        if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS) and not re.search(PAST_RESET, nxt, re.I):
+        if _reset_line(nxt) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):  # the same test the layout check used
             got = _clean_reset(nxt)
             if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
                 got = None  # "Weekly: 34% used\nResets in 2h (5-hour)": another window's reset
@@ -586,7 +586,9 @@ def self_test():
               "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n",
               "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: $5.00 / $20.00 spent\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nCredits: 120 left\n",
               "Weekly: 0% used\nResets in 2h\n5-hour: 30 of 50 messages\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used (last reset 1h ago)\n",
-              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: 5% used\nResets 2 days ago\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nReset credits: 2 available\n"):
+              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: 5% used\nResets 2 days ago\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nReset credits: 2 available\n",
+              "Weekly: 30% used\nResets around 9 PM\n5-hour: 12% used\n", "5-hour: 0% used\nResets in 6d 2h\nWeekly: 30% used\nResets in 3d 4h\nCredits left: 120\n",
+              "5-hour: 0% used\nResets in 6d 2h\nWeekly: 30% used\nResets in 3d 4h\nTokens used: 12,345\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
