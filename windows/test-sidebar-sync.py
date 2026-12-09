@@ -104,18 +104,23 @@ def block(entries):
     return bytes(out)
 
 
+def trailer(data, ctype=0):
+    """leveldb's 5-byte block trailer: the type byte and the masked crc32c of the block bytes + that byte."""
+    return bytes([ctype]) + struct.pack('<I', L.mask_crc(L.crc32c(data + bytes([ctype]))))
+
+
 def table_bytes(entries):
-    """entries [(user_key, seq, value)] -> a one-data-block .ldb."""
+    """entries [(user_key, seq, value)] -> a one-data-block .ldb with valid block trailers."""
     ents = sorted(entries, key=lambda e: (e[0], -e[1]))
     ik = [(k + struct.pack('<Q', (seq << 8) | 1), v) for k, seq, v in ents]
     data = block(ik)
-    out = bytearray(data + b'\x00' + b'\x00\x00\x00\x00')
+    out = bytearray(data + trailer(data))
     meta = block([])
     moff = len(out)
-    out += meta + b'\x00\x00\x00\x00\x00'
+    out += meta + trailer(meta)
     idx = block([(ik[-1][0], L.uvarint(0) + L.uvarint(len(data)))])
     ioff = len(out)
-    out += idx + b'\x00\x00\x00\x00\x00'
+    out += idx + trailer(idx)
     foot = L.uvarint(moff) + L.uvarint(len(meta)) + L.uvarint(ioff) + L.uvarint(len(idx))
     out += foot + b'\x00' * (40 - len(foot)) + L.TABLE_MAGIC
     return bytes(out)
@@ -200,6 +205,43 @@ def test_ldb(tmp):
     open(os.path.join(d, '000003.log'), 'wb').write(bytes(raw))
     check('a CRC error is a torn tail: reader says not clean, writer refuses', not L.read_snapshot(d).clean and raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError))
     check('missing live table is an error', raises(lambda: L.read_snapshot(_missing_table(tmp)), L.LdbError))
+
+    # table block checksums (a flipped bit in a data block or in the trailer is an error, not a silently wrong value)
+    d = os.path.join(tmp, 'dbt')
+    make_db(d, tables=[(5, [(b'a', 1, b'A1'), (b'b', 2, b'B2')])], logs={3: []}, log_number=3)
+    check('table blocks with valid checksums read', L.read_db(d) == {b'a': b'A1', b'b': b'B2'})
+    tp = os.path.join(d, '000005.ldb')
+    good = open(tp, 'rb').read()
+    ds = len(block([(b'a' + struct.pack('<Q', (1 << 8) | 1), b'A1'), (b'b' + struct.pack('<Q', (2 << 8) | 1), b'B2')]))     # the data block's length: its trailer follows
+    for what, at in (('a data byte', 3), ('the stored checksum of the data block', ds + 2)):
+        bad = bytearray(good)
+        bad[at] ^= 0x01
+        open(tp, 'wb').write(bytes(bad))
+        check('table: %s flipped -> LdbError (block checksum mismatch)' % what, raises(lambda: L.read_snapshot(d), L.LdbError))
+    open(tp, 'wb').write(good)
+
+    # append_batch and a log whose end is not where a reader stops
+    d = os.path.join(tmp, 'dbz')            # a zero-filled tail that is NOT block-trailer padding would hide the new batch: refused, file untouched
+    make_db(d, logs={3: [batch(1, [(b'a', b'1')])]}, log_number=3, last_seq=1)
+    lp = os.path.join(d, '000003.log')
+    open(lp, 'ab').write(b'\x00' * 100)
+    before = open(lp, 'rb').read()
+    check('writer: a log ending in a zero-filled header is read as clean (as leveldb does)', L.read_snapshot(d).clean)
+    check('writer refuses a zero-filled tail BEFORE writing (the batch would be hidden behind it), file untouched',
+          raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError) and open(lp, 'rb').read() == before)
+    open(lp, 'wb').write(frame([batch(1, [(b'a', b'1')])]))
+    L.append_batch(d, [(b'k', b'v')])
+    check('writer: the same log without the padding takes the batch (ordinary EOF)', L.read_db(d) == {b'a': b'1', b'k': b'v'})
+    pv = 32740                               # a first record of exactly BLOCK-10 bytes: the block has 3 bytes left, which are trailer padding
+    for pad, label in ((b'', 'unwritten'), (b'\x00\x00\x00', 'written')):
+        d = os.path.join(tmp, 'dbp' + str(len(pad)))
+        make_db(d, logs={3: [batch(1, [(b'a', b'x' * pv)])]}, log_number=3, last_seq=1)
+        lp = os.path.join(d, '000003.log')
+        sz = os.path.getsize(lp)
+        open(lp, 'ab').write(pad)
+        L.append_batch(d, [(b'k', b'v')])
+        check('writer: valid block-trailer padding (%s) is accepted and the batch lands in the next block' % label,
+              sz == L.BLOCK - 3 and L.read_db(d) == {b'a': b'x' * pv, b'k': b'v'} and L.read_snapshot(d).clean, str(sz))
 
     d = os.path.join(tmp, 'dbc')            # create_db: synthetic fixtures built with the module's own writer
     L.create_db(d, [(b'a', b'1'), (b'b', b'2')])

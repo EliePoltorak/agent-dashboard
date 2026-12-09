@@ -120,6 +120,8 @@ def _read_block(f, off, size):
     if len(raw) != size + 5:
         raise LdbError('short block')
     data, ctype = raw[:size], raw[size]
+    if mask_crc(crc32c(raw[:size + 1])) != struct.unpack('<I', raw[size + 1:])[0]:       # leveldb's block trailer: masked crc32c of the block bytes + the type byte
+        raise LdbError('block checksum mismatch')
     if ctype == 1:
         data = snappy_decompress(data)
     elif ctype != 0:
@@ -176,9 +178,15 @@ def read_table(path):
 def log_records(path):
     """-> (records, clean). Every complete, CRC-valid logical record in a leveldb log file; `clean` is False when anything follows the
     last good record (a torn or corrupt tail, an unfinished fragment). A zero-filled tail (block padding) is clean."""
+    recs, clean, _ = _scan_log(path)
+    return recs, clean
+
+
+def _scan_log(path):
+    """-> (records, clean, end): log_records plus `end`, the file offset just after the last complete logical record (where a reader stops)."""
     with open(path, 'rb') as f:
         data = f.read()
-    recs, pos, frag, clean = [], 0, None, True
+    recs, pos, frag, clean, end = [], 0, None, True, 0
     while pos < len(data):
         left = BLOCK - pos % BLOCK
         if left < 7:                                     # block trailer padding
@@ -207,6 +215,7 @@ def log_records(path):
                 clean = False
                 break
             recs.append(payload)
+            end = pos
         elif typ == 2:
             if frag is not None:
                 clean = False
@@ -223,9 +232,10 @@ def log_records(path):
                 break
             recs.append(frag + payload)
             frag = None
+            end = pos
     if frag is not None:
         clean = False
-    return recs, clean
+    return recs, clean, end
 
 
 def decode_batch(rec):
@@ -448,7 +458,15 @@ def append_batch(d, puts):
     batch = struct.pack('<QI', seq, len(puts))
     for k, v in puts:
         batch += b'\x01' + uvarint(len(k)) + k + uvarint(len(v)) + v
-    out = frame_record(batch, os.path.getsize(path))
+    # The new record goes at the physical end of the file, and a reader stops at the first zero header it meets. So the file's end must also be where a
+    # reader stops: the end of the last good record, or valid block-trailer padding after it (fewer than 7 bytes to the block boundary). A zero-filled tail
+    # of any other kind would hide the new batch, so refuse BEFORE writing.
+    size = os.path.getsize(path)
+    _, _, end = _scan_log(path)
+    left = BLOCK - end % BLOCK
+    if end != size and not (left < 7 and size - end <= left):
+        raise LdbError('the recovery log ends in %d bytes of padding that would hide a new batch' % (size - end))
+    out = frame_record(batch, size)
     with open(path, 'ab') as f:
         f.write(out)
         f.flush()
