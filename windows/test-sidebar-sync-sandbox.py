@@ -174,23 +174,48 @@ def main():
     print('FAILED: %s' % FAILS if FAILS else 'sandbox test passed')
     if ok and not a.keep:
         shutil.rmtree(root, ignore_errors=True)
+        if os.path.exists(root):
+            print('  NOTE  the sandbox could not be removed completely: %s (something still holds files in it)' % root)
     return 0 if ok else 1
 
 
+def newest_app_exe():
+    """The newest AnthropicClaude\\app-<version>\\claude.exe (the real app; AnthropicClaude\\claude.exe is only the Squirrel stub that starts it and exits). None when there is none."""
+    base = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'AnthropicClaude')
+
+    def ver(name):
+        return tuple(int(x) if x.isdigit() else 0 for x in name[len('app-'):].replace('-', '.').split('.'))
+    try:
+        dirs = sorted((d for d in os.listdir(base) if d.startswith('app-') and os.path.exists(os.path.join(base, d, 'claude.exe'))), key=ver)
+    except OSError:
+        return None
+    return os.path.join(base, dirs[-1], 'claude.exe') if dirs else None
+
+
 def launch(root, gdir, target):
-    """Opt-in: the staged (synthetic) Local Storage in a second OFFLINE app instance on a throwaway profile for 30 s, closed by its own PID."""
-    launcher = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'AnthropicClaude', 'claude.exe')
-    if not os.path.exists(launcher):
-        print('  SKIP  --launch-app: the Squirrel launcher was not found')
+    """Opt-in: the staged (synthetic) Local Storage in a second OFFLINE app instance on a throwaway profile for 30 s. The REAL app exe is started directly (the
+    Squirrel stub would start it and exit, and a kill of the stub would leave it running), closed by the PID this script started (and its own children), and the
+    test FAILS if that process is still alive afterwards. Nothing is ever killed by name."""
+    exe = newest_app_exe()
+    if not exe:
+        print('  SKIP  --launch-app: no AnthropicClaude\\app-*\\claude.exe was found')
         return
     prof = os.path.join(root, 'launch-profile')
     expected = SS.read_ls_pins(os.path.join(gdir, *SS.LS_DIR))[0]['value']          # the pins the STAGED store holds, read before the app ever sees it
     shutil.copytree(os.path.join(gdir, 'Local Storage'), os.path.join(prof, 'Local Storage'))
-    p = subprocess.Popen([launcher, '--user-data-dir=' + prof, '--proxy-server=http://127.0.0.1:9'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    p = subprocess.Popen([exe, '--user-data-dir=' + prof, '--proxy-server=http://127.0.0.1:9'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     try:
         time.sleep(30)
     finally:
         subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)      # only the PID this script started (and its own children)
+        try:
+            p.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass
+    exited = p.poll() is not None
+    check('--launch-app: the app process this script started has exited after the kill (nothing is left running on the throwaway profile)', exited, 'pid %d is still alive: close it by hand before deleting %s' % (p.pid, prof))
+    if not exited:
+        return          # never read or delete the profile of a live app
     time.sleep(3)
     try:
         ls = SS.read_ls_pins(os.path.join(prof, *SS.LS_DIR))[0]

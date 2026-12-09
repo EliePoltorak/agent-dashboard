@@ -936,7 +936,7 @@ function Invoke-SwitchRelaunch([string]$label) {
         if ($r -eq 'up') { Write-Host "Switch failed; relaunched the Claude app on its old login." -ForegroundColor Red }
         elseif ($r -eq 'blocked') {
           # the dashboard shows only this line: after a failed INSTALL it carries the reason and where the old login is to be restored from (the backup is kept)
-          if (-not $script:RestoreNote -and (Test-InstallFailed)) { $fj = Read-JsonFile (Get-InstallFailedPath); $script:RestoreNote = "Run this switch again to repair from the seat copy, or restore the old login from .swap-backups\$(Split-Path ([string]$fj['backup']) -Leaf) (an earlier install failed)." }
+          if (-not $script:RestoreNote -and (Test-InstallFailed)) { $fj = Read-JsonFile (Get-InstallFailedPath); $script:RestoreNote = "Run this switch again to repair, or restore .swap-backups\$(Split-Path ([string]$fj['backup']) -Leaf) (an earlier install failed)." }
           if ($script:RestoreNote) { Write-Host "Switch failed, app NOT reopened. $($script:RestoreNote) Then start the app." -ForegroundColor Red }
           else { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because the old login could not be confirmed in place; open it from the Start menu once you have checked." -ForegroundColor Red }
         }
@@ -1190,7 +1190,7 @@ function Invoke-Switch([string]$label) {
         } else {
           $script:ProfileIntact = $false
           Set-InstallFailed $label $prev $gen $bk
-          $script:RestoreNote = "Run this switch again to repair from the seat copy, or restore the old login from .swap-backups\$(Split-Path $bk -Leaf) (login folders not put back)."
+          $script:RestoreNote = "Run this switch again to repair, or restore .swap-backups\$(Split-Path $bk -Leaf) (login folders not put back)."
           Write-Host "FAILED: could not move the current login aside and could not put back: $($bad -join ', '). The previous login is in $bk -- restore those folders into $AppDir, or run the same switch again to repair from the seat copy. The app was not reopened." -ForegroundColor Red
         }
         exit 1
@@ -1203,7 +1203,7 @@ function Invoke-Switch([string]$label) {
           catch {
             $script:ProfileIntact = $false
             Set-InstallFailed $label $prev $gen $bk
-            $script:RestoreNote = "Run this switch again to repair from the seat copy, or restore the old login from .swap-backups\$(Split-Path $bk -Leaf) ($f not copied in)."
+            $script:RestoreNote = "Run this switch again to repair, or restore .swap-backups\$(Split-Path $bk -Leaf) ($f not copied in)."
             Write-Host "FAILED: could not copy the login file $f of seat '$label' in ($($_.Exception.Message)). The previous login is in $bk -- restore it into $AppDir, or run the same switch again to repair from the seat copy. The app was not reopened." -ForegroundColor Red
             exit 1
           }
@@ -1220,7 +1220,7 @@ function Invoke-Switch([string]$label) {
           Remove-SidebarDirs
           $script:ProfileIntact = $false
           Set-InstallFailed $label $prev $gen $bk
-          $script:RestoreNote = "Run this switch again to repair from the seat copy, or restore the old login from .swap-backups\$(Split-Path $bk -Leaf) (sidebar databases not copied in)."
+          $script:RestoreNote = "Run this switch again to repair, or restore .swap-backups\$(Split-Path $bk -Leaf) (sidebar databases not copied in)."
           Write-Host "FAILED: could not copy the sidebar databases of seat '$label' in. The previous login is in $bk -- restore it into $AppDir, or run the same switch again to repair from the seat copy. The app was not reopened." -ForegroundColor Red
           exit 1
         }
@@ -1229,7 +1229,7 @@ function Invoke-Switch([string]$label) {
       if ($owner -and (Get-AppAccountUuid) -ne $owner) {
         $script:ProfileIntact = $false
         Set-InstallFailed $label $prev $gen $bk
-        $script:RestoreNote = "Run this switch again to repair from the seat copy, or restore the old login from .swap-backups\$(Split-Path $bk -Leaf) (login is not seat $label's account)."
+        $script:RestoreNote = "Run this switch again to repair, or restore .swap-backups\$(Split-Path $bk -Leaf) (login is not seat $label's account)."
         Write-Host "FAILED: after the install the app's login is not the account of seat '$label' (expected $owner, found $(Get-AppAccountUuid)). The previous login is in $bk -- restore it into $AppDir, or run the same switch again to repair from the seat copy. The app was not reopened." -ForegroundColor Red
         exit 1
       }

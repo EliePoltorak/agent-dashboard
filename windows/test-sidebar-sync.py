@@ -1114,14 +1114,15 @@ def test_logic(tmp):
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
     LIVE['ls'] = 111
     check('verify: the live databases differ from the install\'s: nothing is compared (no OK line) and it is a failure, not superseded', 'could not check (the live databases were recreated after this install)' in verify_text(w) and 'OK' not in verify_text(w), verify_text(w))
-    # (the same recreated databases are SUPERSEDED, silently, when the login is no longer the seat's or the baseline is no longer this install's)
+    # (the same recreated databases are SUPERSEDED, silently, when the login is no longer the seat's, the baseline is no longer this install's, or a later
+    # activation of this seat exists: see gen_world below)
     w, ns = vworld(['local_d1'])
     LIVE['ls'] = 999
     json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
     LIVE['ls'] = 111
     check('verify: recreated databases AND another login: superseded (cause 1 wins, silent)', 'superseded: the app is no longer on this seat' in verify_text(w), verify_text(w))
-    # the baseline or the live state cannot be read: a failure with its own text, never "superseded" and never blamed on the login
+    # the baseline or the live state cannot be read, and no later activation of this seat exists: a failure with its own text, never "superseded" and never blamed on the login
     w, ns = vworld(['local_d1'])
     os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)

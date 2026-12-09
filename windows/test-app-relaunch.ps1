@@ -89,7 +89,7 @@ try {
   function New-FakeProc([int]$id) { [pscustomobject]@{ Id = $id } }
   function Stop-Process { $script:killed += 1 }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
-  function Start-Process { param($FilePath, $ArgumentList) $script:started += , @($FilePath, @($ArgumentList)) }
+  function Start-Process { param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory) $script:started += , @($FilePath, @($ArgumentList)); $script:startedWd = $WorkingDirectory }
   $realInside = ${function:Test-InsideApp}
   function Test-InsideApp { $false }
   $script:CloseWaitSec = 1
@@ -868,7 +868,7 @@ function Send-AppEndSession { 1 }
 if (-not `$env:REAL_VERIFY) { function Start-SidebarVerify { param(`$l, `$g) Write-Host "VERIFY `$l `$g" } }
 function Find-AppLauncher { @{ file = 'fake-claude.exe'; args = @() } }
 function Start-Process {
-  param(`$FilePath, `$ArgumentList, [switch]`$PassThru, `$WindowStyle, `$RedirectStandardOutput, `$RedirectStandardError)
+  param(`$FilePath, `$ArgumentList, [switch]`$PassThru, `$WindowStyle, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory)
   if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' } else { Microsoft.PowerShell.Management\Start-Process @PSBoundParameters }
 }
 function Get-AppProcs { if (`$script:launched) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }
@@ -957,7 +957,60 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   $gn = @(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory)[0].Name
-  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line (200 characters at most) names the file, the backup generation to restore from and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Length -le 200 -and $last.Contains("Restore the old login from .swap-backups\$gn (config.json not copied in)") -and $last -notmatch [regex]::Escape($sc)) "rc=$($r.rc) last=[$last] len=$($last.Length)"
+  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line (200 characters at most) names the file, the backup generation to restore from and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Length -le 200 -and $last.Contains("restore .swap-backups\$gn (config.json not copied in)") -and $last -notmatch [regex]::Escape($sc)) "rc=$($r.rc) last=[$last] len=$($last.Length)"
+
+  # 4d) a FAILED install leaves a sentinel (.install-failed.json): the live profile is T's login without its sidebar databases. A retry of the SAME switch is a full
+  # install from the seat copy (not "already the live login: nothing to swap"), it saves the broken profile over no seat, and it removes the sentinel
+  $sc = New-Scenario 'r7a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  $body = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*IndexedDB.new'') { $script:RobocopyRc = 8 } }' + "`nInvoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'a failed sidebar install writes the sentinel before it exits (seat, leaving seat, gen, backup)' ($r.rc -eq 1 -and $sj -and $sj.seat -eq 'D' -and $sj.leaving -eq 'C' -and $sj.gen -eq $gen -and $sj.backup -match 'swap-backups') "rc=$($r.rc) $($r.out)"
+  Check 'the FAILED message says what to do: run the same switch again, or restore the backup' ($r.out -match 'run the same switch again to repair from the seat copy') $r.out
+  Check 'after the failed install the live profile is D''s login without its sidebar databases' ((Rdf "$app\config.json") -match 'ud' -and -not (Test-Path "$app\Local Storage") -and -not (Test-Path "$app\IndexedDB"))
+  Set-Content "$app\Network\marker.txt" 'live-broken'                      # what a leaving switch would otherwise save over the stash
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
+  Check 'a retry of the same switch is a FULL install from the seat copy, not "nothing to swap", and the sentinel is removed' ($r.rc -eq 0 -and $r.out -notmatch 'nothing to swap' -and $r.out -match 'FAILED and left the live profile incomplete' -and (Rdf "$app\$ls") -eq 'D-stash' -and (Rdf "$app\$idb") -eq 'D-stash' -and (Rdf "$app\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  Check 'the retry did not save the broken live profile over the seat''s stash (its Network folder is still the good copy) and wrote no departure marker for it' ((Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\D\sidebar-departure.json")) (Rdf "$st\D\Network\marker.txt")
+  Check 'the retry says the sidebar was skipped because an earlier install failed' ($r.out -match 'Sidebar: skipped \(an earlier install failed') $r.out
+  # a switch AWAY from the broken seat does not re-capture it either
+  $sc = New-Scenario 'r7b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  Set-Content "$app\Network\marker.txt" 'live-broken'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'C'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  Check 'a switch away from the broken seat saves nothing from the live profile over D''s stash (no /MIR, no departure marker), installs C in full and clears the sentinel' ($r.rc -eq 0 -and (Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\D\sidebar-departure.json") -and (Rdf "$app\Network\marker.txt") -eq 'C-stash' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  # --relaunch is never reopened while the sentinel exists and no install has completed since: a refused switch (move-aside failure, profile put back) used to reopen
+  $sc = New-Scenario 'r7c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  New-Item -ItemType Directory -Path $st -Force | Out-Null
+  Set-Content "$st\.install-failed.json" ('{"seat":"D","leaving":"C","gen":"' + $gen + '","backup":"' + "$st\.swap-backups\$gen" + '","at":1}')
+  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
+  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'while the failed-install sentinel exists a refused --relaunch does NOT reopen the app, and its last line says how to repair' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last -match 'Run this switch again' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
+  # a leaving seat with no owner-uuid.txt: the sync does not read it, so no departure marker is written and its edits are reported as not synced
+  $sc = New-Scenario 'r7d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  Remove-Item "$st\C\owner-uuid.txt"; Set-Content "$st\C\meta.txt" 'captured=x account=c uuid=uc label=C'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
+  Check 'a leaving seat with no owner-uuid.txt: no departure marker, the seat is re-captured, and the edits are reported as not synced (on the line and in report.txt, with the reason)' ($r.rc -eq 0 -and -not (Test-Path "$st\C\sidebar-departure.json") -and $r.out -match 'Sidebar: edits on C not synced' -and $rep -match 'edits on C not synced: the seat has no owner-uuid\.txt') "rc=$($r.rc) report=[$rep] $($r.out)"
+  # a live login that is no captured seat: this visit's edits will not sync, said in report.txt
+  $sc = New-Scenario 'r7e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  Set-Content "$sc\AppData\Claude\config.json" '{"lastKnownAccountUuid":"stranger"}'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  $rep = Rdf "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt"
+  Check 'the live login is no captured seat: report.txt says the edits of this visit will not sync (no baseline is written)' ($rep -match 'edits made on seat D during this visit will not sync') "report=[$rep] $($r.out)"
+  # the detached children (stage, verify) start in the seat root, not in the caller's folder
+  $script:startedWd = $null; $savedSeatRoot2 = $SeatRoot; $SeatRoot = $root; $savedSP = ${function:Start-Process}
+  function Start-Process { param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory) $script:startedWd = $WorkingDirectory }
+  [void](Start-IdleProcess @{ FilePath = 'cmd.exe'; ArgumentList = '/c exit' })
+  Set-Item -Path Function:\Start-Process -Value $savedSP
+  Check 'Start-IdleProcess starts its child in the seat root' ($script:startedWd -eq $root) "wd=$($script:startedWd)"
+  $SeatRoot = $savedSeatRoot2
 
   # 5) stage over its time: that PID is stopped, nothing published, the checkpoint stays; the next switch consumes it (S73)
   $sc = New-Scenario 's5'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $pidf = Join-Path $sc 'stub.pid'
