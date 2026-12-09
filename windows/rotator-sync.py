@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rotator-sync: keep the running rotator folder identical to this repo's windows/ folder.
 
-  --check [--quiet] [--fetch]   compare every file under windows/ at the ref with the live folder (--fetch: fetch first even when it did so recently)
+  --check [--quiet] [--fetch | --no-fetch]   compare every file under windows/ at the ref with the live folder (--fetch: fetch first even when it did so recently; --no-fetch: never fetch, compare with the clone as it is)
   --pull              copy differing / missing files from the ref into the live folder (backs up first)
   --selftest          run the built-in checks
 
@@ -87,32 +87,42 @@ def is_remote_ref(repo, ref):
 
 
 def short_error(text):
-    """The last line of a git error, short and safe to store and show: credentials in a URL, long token-like runs and control characters removed."""
+    """The last two lines of a git error, short and safe to store and show: credentials in a URL (the whole user:password part, whatever characters the password holds),
+    token and password values in a query string, the user's home folder (written as ~), long token-like runs and control characters removed. At most 200 characters."""
     lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
-    t = re.sub(r"://[^/@\s]+@", "://", lines[-1] if lines else "it gave no reason")
-    t = re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", re.sub(r"[\x00-\x1f\x7f]", " ", t))
-    return t[:160]
+    t = " ".join(lines[-2:]) or "it gave no reason"
+    t = re.sub(r"[\x00-\x1f\x7f]", " ", t)
+    home = os.path.expanduser("~")
+    if len(home.rstrip("/\\")) > 1:
+        t = re.sub("|".join(re.escape(h) for h in {home, home.replace("\\", "/"), home.replace("/", "\\")}), "~", t, flags=re.I)
+    t = re.sub(r"://[^/\s]*@", "://", t)           # greedy: a password may hold an "@"; the host starts after the last one
+    t = re.sub(r"(?i)\b((?:access_)?token|password)=[^&\s'\"]+", r"\1=[redacted]", t)
+    t = re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", t)
+    return t[:200]
 
 
 def maybe_fetch(repo, ref, state, force=False):
-    """Fetch the clone when `ref` is a remote ref and the last fetch is older than FETCH_EVERY (or `force`). A failed fetch leaves the clone as it is; when it was forced
-    (--fetch: the dashboard's Check now) the state says so (fetchFailed, fetchError), so the page does not call the result "up to date with GitHub". A successful fetch clears both."""
+    """Fetch the clone when `ref` is a remote ref and the last fetch is older than FETCH_EVERY, or `force`, or the last forced fetch failed (fetchFailed: the next check tries again
+    instead of waiting out the interval). A failed fetch leaves the clone as it is; when it was forced (--fetch: the dashboard's Check now; --pull always forces) the state says so
+    (fetchFailed, fetchError, fetchFailedAt), so the page does not call the result "up to date with GitHub". A successful fetch clears all three."""
     if not is_remote_ref(repo, ref):
         return
-    if not force and time.time() - float(load_json(state).get("fetched", 0)) < FETCH_EVERY:
+    st = load_json(state)
+    if not force and st.get("fetchFailed") is not True and time.time() - float(st.get("fetched", 0)) < FETCH_EVERY:
         return
     p = git(repo, "fetch", check=False)
     if p.returncode:  # offline etc.: compare against what the clone already has
         err = p.stderr.decode("utf-8", "replace").strip()
         sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % err)
         if force:
-            update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err)}))
+            update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err), "fetchFailedAt": int(time.time())}))
         return
 
     def ok(st):
         st["fetched"] = int(time.time())
         st.pop("fetchFailed", None)
         st.pop("fetchError", None)
+        st.pop("fetchFailedAt", None)
     update_state(state, ok)
 
 
@@ -298,9 +308,10 @@ def recover(live):
     say_recovered(res)
 
 
-def cmd_check(repo, live, ref, state, quiet, fetch=False):
+def cmd_check(repo, live, ref, state, quiet, fetch=False, no_fetch=False):
     recover(live)
-    maybe_fetch(repo, ref, state, force=fetch)       # --fetch: the dashboard's "Check now" must look at GitHub, not at a fetch from under FETCH_EVERY ago
+    if not no_fetch:       # --no-fetch: the dashboard's recovery check after a timed-out pull, which must not wait on the network that probably made it time out
+        maybe_fetch(repo, ref, state, force=fetch)       # --fetch: the dashboard's "Check now" must look at GitHub, not at a fetch from under FETCH_EVERY ago
     differing, missing, sha = record(repo, live, ref, state)
     if not quiet:
         if not (differing or missing):
@@ -884,26 +895,69 @@ def selftest():
             check("--check --fetch on the command line forces it", len(fetches) == 2)
             main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
             check("--check alone on the command line still skips it", len(fetches) == 2)
+            st_n = os.path.join(root, "nofetch-state.json")
+            write_state(st_n, {"fetched": 777})                                # a fetch is long due
+            n0_ = len(fetches)
+            main(["--check", "--quiet", "--no-fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_n])
+            check("--check --no-fetch never fetches, even when the last fetch is old, and still compares", len(fetches) == n0_ and load_json(st_n)["checked"] > 0 and load_json(st_n)["fetched"] == 777)
+            cmd_check(repo, live, "HEAD", st_n, True, fetch=True, no_fetch=True)
+            check("--no-fetch wins over a forced fetch in cmd_check", len(fetches) == n0_)
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    main(["--check", "--fetch", "--no-fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_n])
+                both_ = 0
+            except SystemExit as e:
+                both_ = e.code
+            check("--fetch and --no-fetch together are refused (argparse exit 2)", both_ == 2)
+            main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_n])
+            check("an ordinary --check with an old fetch still fetches", len(fetches) == n0_ + 1)
             # a forced fetch that fails (GitHub unreachable) is written to the state, short and without the URL's credentials; a successful one clears it
             fail_ = types.SimpleNamespace(returncode=128, stderr=b"fatal: unable to access 'https://user:secrettoken@github.com/x/y.git/': Could not resolve host: github.com\n")
             globals().update(git=lambda r, *a, **k: fail_ if a[:1] == ("fetch",) else real_git(r, *a, **k))
             st_x = os.path.join(root, "fetch-fail-state.json")
             write_state(st_x, {"fetched": 777})
             with contextlib.redirect_stderr(io.StringIO()):
-                cmd_check(repo, live, "HEAD", st_x, True)                    # an unforced check is not due: no fetch, nothing recorded
+                cmd_check(repo, live, "HEAD", st_x, True)                    # an unforced check, due (fetched is old): it fetches, the fetch fails, nothing is recorded
                 st0_ = load_json(st_x)
                 cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
             st1_ = load_json(st_x)
             check("an unforced --check records no fetch failure", "fetchFailed" not in st0_)
             check("a failed forced fetch records fetchFailed and a short scrubbed error, and keeps `fetched`",
-                  st1_.get("fetchFailed") is True and "Could not resolve host" in st1_.get("fetchError", "") and "secrettoken" not in st1_["fetchError"] and len(st1_["fetchError"]) <= 160
-                  and st1_["fetched"] == 777 and st1_["checked"] > 0)
+                  st1_.get("fetchFailed") is True and "Could not resolve host" in st1_.get("fetchError", "") and "secrettoken" not in st1_["fetchError"] and len(st1_["fetchError"]) <= 200
+                  and st1_["fetched"] == 777 and st1_["checked"] > 0 and abs(st1_.get("fetchFailedAt", 0) - time.time()) < 60)
+            # a recorded failure makes the next UNFORCED check fetch again, however recent the last good fetch was; a success clears it
+            write_state(st_x, dict(st1_, fetched=int(time.time())))
+            tried_ = []
+            globals().update(git=lambda r, *a, **k: (tried_.append(a), fail_)[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            with contextlib.redirect_stderr(io.StringIO()):
+                cmd_check(repo, live, "HEAD", st_x, True)
+            check("fetchFailed makes the next unforced check retry the fetch although `fetched` is recent (and a failed retry leaves it recorded)", tried_ == [("fetch",)] and load_json(st_x).get("fetchFailed") is True)
+            retried_ = []
+            globals().update(git=lambda r, *a, **k: (retried_.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            cmd_check(repo, live, "HEAD", st_x, True)
+            st3_ = load_json(st_x)
+            check("... and its success clears fetchFailed, fetchError and fetchFailedAt", retried_ == [("fetch",)] and not ({"fetchFailed", "fetchError", "fetchFailedAt"} & set(st3_)))
+            write_state(st_x, {"fetched": 777, "fetchFailed": True, "fetchError": "x", "fetchFailedAt": 5})
+            globals().update(git=lambda r, *a, **k: fail_ if a[:1] == ("fetch",) else real_git(r, *a, **k))
             globals().update(git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
             cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
             st2_ = load_json(st_x)
             check("a successful fetch clears fetchFailed", "fetchFailed" not in st2_ and "fetchError" not in st2_ and st2_["fetched"] > 777)
         finally:
             globals().update(is_remote_ref=real_remote, git=real_git)
+        # short_error: what a git failure leaves in the drift file and on the page
+        se_ = short_error("fatal: unable to access 'https://user:pa@ss@github.com/x/y.git/': Could not resolve host: github.com")
+        check("short_error: a password holding @ leaves no part of the credentials", "ss@" not in se_ and "user" not in se_ and "pa@" not in se_ and "https://github.com/x/y.git/" in se_)
+        se_ = short_error("fatal: unable to access 'https://github.com/x/y.git/?access_token=abc123&x=1&password=hunter2': The requested URL returned error: 403")
+        check("short_error: token and password values in a query string go, the rest stays", "abc123" not in se_ and "hunter2" not in se_ and "access_token=[redacted]" in se_ and "x=1" in se_ and "403" in se_)
+        home_ = os.path.expanduser("~")
+        probe_ = "fatal: detected dubious ownership in repository at '%s/clone'" % home_.replace("\\", "/")
+        se_ = short_error(probe_ + "\n\tgit config --global --add safe.directory %s" % home_.replace("/", "\\") + "\\clone")
+        check("short_error: the user's home folder is written as ~, in either slash style, and both of the last two lines are kept", home_ not in se_ and home_.replace("\\", "/") not in se_ and "'~/clone'" in se_ and "safe.directory ~\\clone" in se_)
+        check("short_error: the home folder is replaced whatever its case", home_.upper() not in short_error("at " + home_.upper() + "/x") and short_error("at " + home_.upper() + "/x") == "at ~/x")
+        se_ = short_error("remote: some noise\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\n")
+        check("short_error: an ssh failure keeps its last two lines, cause included", se_ == "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository.")
+        check("short_error: capped at 200, and an empty error still says something", len(short_error("x " * 300)) == 200 and short_error("") == "it gave no reason" and len(short_error("a/" * 120)) <= 200)
         # roll_back of an added file (backup None) must not remove a relative "None.part" from the working directory
         cwd_, nd = os.getcwd(), os.path.join(root, "nonepart")
         write(os.path.join(nd, "None.part"), b"unrelated")
@@ -1075,7 +1129,9 @@ def main(argv=None):
     g.add_argument("--pull", action="store_true")
     g.add_argument("--selftest", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="with --check: print nothing")
-    ap.add_argument("--fetch", action="store_true", help="with --check: fetch even when the last fetch was less than %d hours ago" % (FETCH_EVERY // 3600))
+    fg = ap.add_mutually_exclusive_group()
+    fg.add_argument("--fetch", action="store_true", help="with --check: fetch even when the last fetch was less than %d hours ago" % (FETCH_EVERY // 3600))
+    fg.add_argument("--no-fetch", action="store_true", help="with --check: never fetch, compare with the clone as it is")
     ap.add_argument("--repo", help="local clone of the repo (default: repoClone in rotator.local.json)")
     ap.add_argument("--live", help="the rotator folder (default: liveDir in rotator.local.json, else this script's folder)")
     ap.add_argument("--ref", default="origin/main")
@@ -1098,7 +1154,7 @@ def main(argv=None):
             (sys.stdout if a.check else sys.stderr).write((IN_REPO % (live, repo)) + "\n")
         return 0 if a.check else 1
     if a.check:
-        return cmd_check(repo, live, a.ref, a.state, a.quiet, a.fetch)
+        return cmd_check(repo, live, a.ref, a.state, a.quiet, a.fetch, a.no_fetch)
     return cmd_pull(repo, live, a.ref, a.state)
 
 
