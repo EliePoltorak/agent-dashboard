@@ -199,6 +199,7 @@ def test_transcript_reader():
         ("limit, echo, armed, notice cancel, /compact -> answered", (echo, armed, notice, user("/compact")), False),
         ("limit, echo, armed, notice cancel, task notice -> answered", (echo, armed, notice, user(notice_xml)), False),
         ("a sidechain notice cancel is ignored", (echo, armed, dict(notice, isSidechain=True)), True),
+        ("a meta notice cancel is ignored", (echo, armed, dict(notice, isMeta=True)), True),
         ("limit, notice cancel (no armed) -> stopped", (notice,), True),
         ("limit, sys-arm line, notice cancel, nothing after -> stopped", (sys_arm, notice), True),
         ("limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped", (notice, hook_drop), True),
@@ -232,6 +233,13 @@ def test_transcript_reader():
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(denied) + "\n")
     check("oauth_org_not_allowed as the newest turn -> oauth_org_not_allowed", hook.transcript_api_error(path) == "oauth_org_not_allowed")
+    # The plain walk after a cancel notice keeps the access-token gate: only harness lines NEWER than the notice count as looked past.
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n" + json.dumps(notice) + "\n")
+    check("oauth_org_not_allowed, notice cancel -> oauth_org_not_allowed", hook.transcript_api_error(path) == "oauth_org_not_allowed")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n" + json.dumps(notice) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("oauth_org_not_allowed, notice cancel, task notice -> ''", hook.transcript_api_error(path) == "")
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(generic, message={"content": [{"type": "text", "text": "API Error: 403 " + case["body"]}]})) + "\n")

@@ -4,8 +4,10 @@ tick (headroom's reactive backstop, 2026-10-30).
 
 The CLI does not always put the failure on the hook's top-level `error` field (that is why
 a 403 kept logging "probe failed twice" and never rotated). When the field is absent this
-reads only the transcript's newest API-error token. A normal stop, and a user message that
-merely quotes the error, does not fire.
+reads only the transcript's newest API-error token, looking past harness-written user lines
+(task notices, /compact and /rate-limit-options output); an access-refusal token found only
+behind such lines is not acted on, since it may belong to an earlier stop. A normal stop, and
+a user message that merely quotes the error, does not fire.
 
 Fire-and-forget: launches `claude-cli-account.ps1 --check-rotate --now` and returns at
 once, so the stopping session never waits on it. The check itself decides whether to rotate.

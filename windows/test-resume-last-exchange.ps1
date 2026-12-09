@@ -129,6 +129,7 @@ try {
   Check 'limit, echo, armed, notice cancel, /compact -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine '/compact'))) -eq 'no')
   Check 'limit, echo, armed, notice cancel, task notice -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine $noticeXml))) -eq 'no')
   Check 'a sidechain notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":false,"isSidechain":true'))) -eq 'yes')
+  Check 'a meta notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":true'))) -eq 'yes')
   Check 'limit, notice cancel (no armed) -> stopped' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'yes')
   Check 'limit, sys-arm line, notice cancel, nothing after -> stopped' ((Verdict @($prompt, $limit, $rlSysArm, $rlNotice)) -eq 'yes')
   Check "limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped" ((Verdict @($prompt, $limit, $rlNotice, $rlHookDrop)) -eq 'yes')
