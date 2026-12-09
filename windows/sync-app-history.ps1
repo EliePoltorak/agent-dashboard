@@ -350,10 +350,10 @@ function Test-EndsClean([string]$raw) {
   return $true   # no real messages at all -> nothing worth resuming
 }
 
-# Whole-file read, shared like Get-Content's (a file the CLI or app has open still reads) but about 25x faster on
+# Whole-file read, shared like Get-Content's (ReadWrite, Delete: a file the CLI or app has open still reads, and the app can still rename or delete it) but about 25x faster on
 # records of ~100 KB: Get-Content -Raw made pass 1 take most of a seat switch. An empty file reads as '' (Get-Content: $null).
 function Read-Raw([string]$path) {
-  $sr = [IO.StreamReader]::new([IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite'))
+  $sr = [IO.StreamReader]::new([IO.FileStream]::new($path, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete'))
   try { $sr.ReadToEnd() } finally { $sr.Dispose() }
 }
 

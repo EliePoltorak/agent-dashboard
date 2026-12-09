@@ -172,6 +172,12 @@ Remove-Item -LiteralPath $brokenRec -Force
 Remove-Item -LiteralPath $unrecordedProj -Recurse -Force
 Set-Content -LiteralPath $workspaceFile "$workspace\"
 
+# -NoWait: another run holds the lock -> this one skips at once (no 3-minute wait, as -Quiet) and still says so, with nothing written
+$null = New-Item -ItemType Directory -Path (Split-Path -LiteralPath $lockPath) -Force
+$held = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+try { $sw = [Diagnostics.Stopwatch]::StartNew(); run @{ NoWait = $true }; $sw.Stop() } finally { $held.Dispose() }
+check '-NoWait with the lock held skips at once and keeps the warning' ($rc -eq 0 -and $sw.Elapsed.TotalSeconds -lt 60 -and ($out -match 'another history sync is still running; this one is skipped') -and -not ($out -match 'waiting for it') -and (recHash) -eq $initialIndex)
+
 # The sandbox index agrees across seats, so plant a disagreement for the first run to resolve.
 $U = recs | Where-Object { $_.cli -ne $X } | Group-Object cli | Where-Object { $_.Count -ge 2 -and -not ($_.Group.star -contains $true) -and -not ($_.Group.arch -contains $true) } | Select-Object -First 1
 if (-not $U) { "FAIL no unflagged multi-seat session in the index to test with"; exit 1 }

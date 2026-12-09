@@ -44,7 +44,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   whose copy failed (printed); a session whose damaged record on the new seat still names its session id (a damaged record
   that names none does not stop a copy); and the whole
   carry when the new seat's folder or a record there can't be listed or opened. The carry waits up to
-  3 min for a running scheduled history sync, then is skipped; the sync that follows is then
+  3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then
   skipped too if that lock is still held.
   Then reopen the app.
 
@@ -678,7 +678,7 @@ function Copy-SeatSessions([string]$from, [string]$to) {
   if ($from -notmatch '^[0-9a-f-]{36}$' -or $to -notmatch '^[0-9a-f-]{36}$') { Write-Host "  (carrying the previous seat's sessions skipped: unknown account id for this or the previous seat)" -ForegroundColor DarkYellow; return $false }
   if (-not (Test-Path $mirror)) { Write-Host "  (carrying the previous seat's sessions skipped: $mirror is missing)" -ForegroundColor DarkYellow; return $false }
   [string[]]$py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { 'python' }
-  # the history sync's own run lock, so a sync already running (the scheduled one) can't clone a session this also copies
+  # the history sync's own run lock, so a sync already running (scheduled, hook or manual) can't clone a session this also copies
   $lock = $null; $until = (Get-Date).AddMinutes(3); $said = $false
   while (-not $lock) {
     try { $lock = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -755,14 +755,19 @@ function Invoke-Switch([string]$label) {
     if ($toUuid -eq $liveUuid -and (-not $prev -or -not (Test-SameSeat $prev $label))) {   # Copy-SeatSessions stays silent for from = to, a real same-seat switch
       Write-Host "  (carrying the previous seat's sessions skipped: the new seat's account id is the same as the old one's)" -ForegroundColor DarkYellow
     }
-    $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a scheduled history sync held its lock for 3 min already
+    $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a running history sync (scheduled, hook or manual) held its lock for 3 min already
   }
   # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones, unless an app side session was started from one: it is then carried with it)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
-    if ($syncBusy) { Write-Host "  (a scheduled history sync is running: this one is skipped if it still holds the lock, rather than waiting another 3 min with the app closed)" -ForegroundColor DarkYellow }
-    try { if ($syncBusy) { & $sync -NoWait } else { & $sync } } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+    if ($syncBusy) { Write-Host "  (a running history sync (scheduled, hook or manual) held the lock for 3 min: this one is skipped if it still does, rather than waiting another 3 min with the app closed)" -ForegroundColor DarkYellow }
+    try {
+      if ($syncBusy) {
+        if ((Get-Command $sync).Parameters.ContainsKey('NoWait')) { & $sync -NoWait }
+        else { Write-Host "  (the deployed sync-app-history.ps1 predates -NoWait: redeploy it from this repo; this run is silent)" -ForegroundColor DarkYellow; & $sync -Quiet }
+      } else { & $sync }
+    } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
   # 4) tell the box which seat the app is on now (heartbeat issue); never fatal to the switch
   $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'

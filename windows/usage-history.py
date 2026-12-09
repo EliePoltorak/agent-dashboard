@@ -2481,9 +2481,10 @@ def run_switch(argv, popen=subprocess.Popen):
 
 class Store:
     """The in-memory history and the last built blob, shared by the sampler thread and the request threads."""
-    switching = None       # what a rotator call is switching while it runs, for GET /api/switch
-    switch_since = None    # when it started (epoch s)
-    last_switch = None     # the last switch's {"outcome", "text", "since"}: since = switch_since of the switch it belongs to (a page tells its own switch from another tab's by it)
+    # GET /api/switch's state, ONE tuple replaced whole (a poll reads it once, so it never sees a half-updated set): (what a rotator call is switching
+    # while it runs, else None; when that switch started (epoch s); the last switch's {"outcome", "text", "since"}, since = its own start, which is how a
+    # page tells its switch from another's). Only the one switch holding `refreshing` writes it, in turn: start, done, end.
+    switch_state = (None, None, None)
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -2757,32 +2758,38 @@ class Store:
         upper bound, logs and rebuilds, then releases the lock. The result's outcome is then "running" and the caller must NOT release the lock."""
         what = "%s %s%s" % (provider, role, " " + seat if seat else "")
         argv = switch_argv(provider, role, seat, here)
-        self.switching, self.switch_since = what, time.time()
-        self.last_switch = None    # a poll during this switch must not read the previous one's result as this one's
+        since = time.time()
+        self.switch_state = (what, since, None)    # a poll during this switch must not read the previous one's result as this one's
         try:
             res, p = run_switch(argv, popen)
+            res = dict(res, since=since)           # the reply names its own switch; the handler reads no shared state after the hand-off
             if p is None:
-                self.switch_done(what, res)
+                self.switch_done(what, res, since)
                 return res
             applog("switch: %s -> still running after %d s (pid %s); waiting for it" % (what, switch_timeout(argv), p.pid))
-            threading.Thread(target=self.switch_wait, args=(what, p), daemon=True).start()
+            threading.Thread(target=self.switch_wait, args=(what, p, since), daemon=True).start()
         except BaseException:
-            self.switching = None
+            self.switch_end(since)
             raise
         return res
 
-    def switch_wait(self, what, p):
+    def switch_end(self, since):
+        """The switch that started at `since` is over: nothing is running (its result, if any, stays)."""
+        s = self.switch_state
+        self.switch_state = (None, since, s[2])
+
+    def switch_wait(self, what, p, since):
         """The waiter for a rotator that outlived switch_timeout(): its outcome, logged and rebuilt, then `refreshing` back, whatever happens."""
         try:
             try:
                 res = switch_result(p, p.communicate())
             except Exception as e:   # shortcut: a broken pipe must not keep the lock
                 res = {"outcome": "error", "text": "Lost track of the rotator: %s." % type(e).__name__}
-            self.switch_done(what, res)
+            self.switch_done(what, res, since)
         except Exception as e:   # shortcut: same broad catch as the handlers
             applog("switch error: %s: %s" % (type(e).__name__, e))
         finally:
-            self.switching = None
+            self.switch_end(since)
             self.refreshing.release()
 
     def codex_usage_wait(self, p, handler=None):
@@ -2802,14 +2809,14 @@ class Store:
         finally:
             self.refreshing.release()
 
-    def switch_done(self, what, res):
-        self.last_switch = dict(res, since=self.switch_since)     # a copy: what POST returns is unchanged
+    def switch_done(self, what, res, since):
+        self.switch_state = (what, since, dict(res, since=since))     # the result, tagged with its switch; still "running" until the rebuild is done
         try:
             applog("switch: %s -> %s" % (what, res["text"]))
             with self.lock:
                 self.rebuild(time.time())
         finally:                    # after the rebuild, so a page that sees it finished reloads the new seats
-            self.switching = None
+            self.switch_end(since)
 
     def claude_reset(self, seat, kind, fetch=None, new_id=None, resend_rid=None, login=app_login):
         """Apply one banked Claude reset of `kind` on `seat` (the caller holds `refreshing`), then re-read that seat's credits and, when the reset is confirmed
@@ -2960,7 +2967,8 @@ def make_handler(store, port):
             if path == "/api/data":
                 return self.js(200, store.blob)
             if path == "/api/switch":                    # the page polls this while a switch outlives its POST
-                return self.js(200, {"running": store.switching is not None, "what": store.switching, "since": store.switch_since, "result": store.last_switch})
+                what, since, last = store.switch_state      # one read: a consistent set
+                return self.js(200, {"running": what is not None, "what": what, "since": since, "result": last})
             if path == "/manifest.webmanifest":
                 return self.send(200, json.dumps(manifest()), "application/manifest+json")
             if path in ctype:
@@ -3139,7 +3147,7 @@ def make_handler(store, port):
             try:
                 res = store.switch(*ok)
                 handed = res["outcome"] == "running"            # the rotator outlived the wait: its waiter thread now holds the lock
-                self.js(202 if handed else 200, dict(res, since=store.switch_since))     # the page tells its own switch by since (Store.switch's result is unchanged)
+                self.js(202 if handed else 200, res)       # res names its switch (since), set by Store.switch
             except Exception as e:   # shortcut: same broad catch as refresh
                 applog("switch error: %s: %s" % (type(e).__name__, e))
                 self.js(500, {"outcome": "error", "text": "The switch did not run: %s." % type(e).__name__})
@@ -5774,11 +5782,7 @@ def selftest():
         globals()["switch_targets"] = lambda *a, **k: tg
         hs = Store.__new__(Store)
         hs.lock, hs.refreshing, hs.blob, hc = threading.RLock(), threading.Lock(), {}, []
-        def sw_ok(p, r, s):
-            hc.append((p, r, s))
-            hs.switch_since = time.time()      # what Store.switch sets
-            return {"outcome": "ok", "text": "Done."}
-        hs.switch = sw_ok
+        hs.switch = lambda p, r, s: (hc.append((p, r, s)), {"outcome": "ok", "text": "Done.", "since": 12345.5})[1]     # Store.switch's reply names its switch
         srv = ThreadingHTTPServer(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
         port = srv.server_address[1]
         srv.RequestHandlerClass = make_handler(hs, port)
@@ -5812,7 +5816,7 @@ def selftest():
                 assert hq(bad)[0] == 400, bad
             assert not hc
             st_, body_ = hq(ok_)
-            assert st_ == 200 and json.loads(body_) == {"outcome": "ok", "text": "Done.", "since": hs.switch_since} and hc == [("claude", "app", "B")]
+            assert st_ == 200 and json.loads(body_) == {"outcome": "ok", "text": "Done.", "since": 12345.5} and hc == [("claude", "app", "B")]
             assert hq({"provider": "codex", "role": "best", "seat": "A"})[0] == 200 and hc[-1] == ("codex", "best", None)
             hs.refreshing.acquire()
             assert hq(ok_)[0] == 409 and len(hc) == 2                                                       # single flight with refresh and the resets

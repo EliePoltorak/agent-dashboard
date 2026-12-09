@@ -570,7 +570,7 @@ archived (if the history sync runs next, it un-archives them on every seat if th
 stay archived), sessions with no session id, sessions whose copy fails or that wait for a parent whose copy failed (printed), a
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
 or anything at all when the new seat's folder or a record there can't be listed or opened.
-The carry waits up to 3 min for a running scheduled history sync, then is skipped; the sync that follows is then skipped too if that lock is
+The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
 still held. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);
 then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added, unless an app side session was started from one: it is then carried with it). It also **re-captures the login you're
@@ -704,7 +704,9 @@ another seat the app may archive such a session again, and the next sync then sp
 
 The script itself lives at `%USERPROFILE%\.grok\bin\sync-app-history.ps1` (the scheduled task and
 `claude-app-rotator.ps1` point there); `windows/sync-app-history.ps1` in this repo is its source: copy it
-there to deploy a change. `rotator-sync --pull` does not deploy it: it copies the file into the live rotator folder,
+there to deploy a change. This version of the rotator expects the sync redeployed alongside it: after a seat switch whose session carry
+already waited for the sync's lock it runs the deployed copy with `-NoWait`, and an older copy lacks that switch, so the rotator then
+falls back to `-Quiet` (a silent run) and says so. `rotator-sync --pull` does not deploy it: it copies the file into the live rotator folder,
 which nothing runs it from, so a clean `rotator-sync --check` does not mean the running copy is current.
 
 Before deploying this version, save the absolute workspace path as a single unquoted UTF-8 line in

@@ -12,12 +12,13 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out of
-the app, unless a real record names one as its parent: it is then carried (as its child's parent), as the history sync treats it);
+the app, unless an un-archived real record on <from> names one as its parent: it is then carried (as its child's parent); that is narrower
+than the history sync, which counts any seat's real records, archived ones too);
 sessions <to> has but archived (not changed here, counted: see the shortcut below); a session whose damaged record on <to> still
 names its session id (a damaged record that names none does not stop a copy); a session whose copy fails or is skipped (printed;
 its wanted children wait for it, so the family retries at the next switch from <from> into <to>); every session when a folder of
 <to> cannot be listed or a record there cannot be opened (what <to> already shows is then unknown, so nothing is copied: "Carry
-skipped", exit 3); every session after waiting up to 3 min for a held history-sync lock (the rotator skips this whole step
+skipped", exit 3); every session after waiting up to 3 min for a running history sync (scheduled, hook or manual) to release its lock (the rotator skips this whole step
 then). Known limitation: a session deleted on <to> has no record there, so it is copied back at the next switch into <to> from a
 seat that still has it (tracked: #90). A <to> record that is locked is retried 3 times (0.5 s apart) before the carry is called
 blind.
@@ -107,8 +108,9 @@ def load(root, acct, unreadable=None, blind=None):
     """key(cliSessionId) -> [(path, record)] for one account bucket; a record here is slim (BIG values over 256 chars -> None),
     the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
     `unreadable`, so a session whose record there is damaged is not copied in again. A folder that cannot be listed is reported
-    and skipped, and added to `blind` (what it holds is then unknown); so is a record that cannot be opened (OSError; a record that
-    opens but does not parse is only `unreadable`)."""
+    and skipped, and added to `blind` as ("folder", path) (what it holds is then unknown); so is a record that cannot be opened
+    (OSError; a record that opens but does not parse is only `unreadable`), as ("record", path). The first such entry ends the scan
+    (the carry is skipped anyway), so no other locked record is retried."""
     out = {}
     base = os.path.join(root, acct)
     if not os.path.isdir(base):
@@ -118,7 +120,7 @@ def load(root, acct, unreadable=None, blind=None):
     except OSError as e:
         print("  (skipped %s: could not be listed: %s)" % (base, type(e).__name__))
         if blind is not None:
-            blind.append(base)
+            blind.append(("folder", base))
         return out
     for ws in wss:
         d = os.path.join(base, ws)
@@ -129,7 +131,8 @@ def load(root, acct, unreadable=None, blind=None):
         except OSError as e:
             print("  (skipped %s: could not be listed: %s)" % (d, type(e).__name__))
             if blind is not None:
-                blind.append(d)
+                blind.append(("folder", d))
+                return out
             continue
         for n in names:
             if not (n.startswith("local_") and n.endswith(".json")):
@@ -140,8 +143,8 @@ def load(root, acct, unreadable=None, blind=None):
             except (OSError, ValueError) as e:
                 print("  (skipped unreadable %s: %s)" % (p, type(e).__name__))
                 if isinstance(e, OSError) and blind is not None:     # <to>'s record exists but cannot be opened: it may be a session it has, so nothing is copied
-                    blind.append(p)
-                    continue
+                    blind.append(("record", p))
+                    return out
                 if unreadable is not None:
                     try:
                         with open(p, encoding="utf-8", errors="replace") as fh:
@@ -249,8 +252,8 @@ def mirror(root, src, dst, dry=False, info=None):
         ids = [x for x in l if isinstance(x[1].get("sessionId"), str)]
         if c and ids:
             dsid[c] = max(ids, key=lambda x: act(x[1]))[1]["sessionId"]
-    # a terminal-only (fabricated-shape) session stays out, unless a real record names it as a parent: the history sync treats it as the app's
-    # then (its FAMILIES section), so it is carried with that child
+    # a terminal-only (fabricated-shape) session stays out, unless an un-archived real record names it as a parent: it is then carried as that
+    # child's parent (the history sync's FAMILIES section counts more: any seat's real records, archived ones too)
     parentish = set()
     for l in S.values():
         for _, r in l:
@@ -411,7 +414,39 @@ def selftest():
     selftest_open_denied()
     selftest_fabricated_parent()
     selftest_output()
+    selftest_blind_stops()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_blind_stops():
+    """Several <to> records denied: only the first is opened (1 try + 3 retries); the scan stops, the others are never touched."""
+    import builtins, tempfile, shutil
+    t = tempfile.mkdtemp()
+    real_open, seen = builtins.open, {}
+    try:
+        os.makedirs(os.path.join(t, "K", "W"))
+        os.makedirs(os.path.join(t, "M", "W"))
+        paths = []
+        for i in (1, 2, 3):
+            p = os.path.join(t, "M", "W", "local_m%d.json" % i)
+            json.dump({"sessionId": "local_m%d" % i, "cliSessionId": "m%d" % i}, real_open(p, "w", encoding="utf-8"))
+            paths.append(p)
+        json.dump({"sessionId": "local_k", "cliSessionId": "k"}, real_open(os.path.join(t, "K", "W", "local_k.json"), "w", encoding="utf-8"))
+        def fake(p, *a, **k):
+            if p in paths:
+                seen[p] = seen.get(p, 0) + 1
+                raise PermissionError(13, "denied")
+            return real_open(p, *a, **k)
+        builtins.open = fake
+        try:
+            info = {}
+            assert mirror(t, "K", "M", info=info) == (0, 0) and info["blind"] == ("record", paths[0])
+        finally:
+            builtins.open = real_open
+        assert seen == {paths[0]: 4}, seen
+    finally:
+        builtins.open = real_open
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_output():
@@ -463,7 +498,7 @@ def selftest_open_denied():
         builtins.open = fake
         try:
             info = {}
-            assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == target and len(seen) == 4      # 1 try + 3 retries, then blind
+            assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == ("record", target) and len(seen) == 4      # 1 try + 3 retries, then blind
             assert sorted(os.listdir(os.path.join(t, "M", "W"))) == ["local_m.json"]                               # nothing copied: no duplicate of "dup"
             seen.clear()
             deny[0], info = 2, {}                                                                                  # a lock that lets go on the 3rd try
@@ -567,7 +602,7 @@ def selftest_failures():
                 os.chmod(rec, 0)
                 locked.append(rec)
                 before, info = sorted(os.listdir(os.path.join(t, "M", "W3"))) + sorted(os.listdir(os.path.join(t, "M", "WQ"))), {}
-                assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == rec
+                assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == ("record", rec)
                 assert sorted(os.listdir(os.path.join(t, "M", "W3"))) + sorted(os.listdir(os.path.join(t, "M", "WQ"))) == before       # nothing was written
                 os.chmod(locked.pop(), 0o600)
                 put("K", "W3", {"sessionId": "local_y2", "cliSessionId": "y2"})
@@ -705,8 +740,8 @@ def main(argv):
     info = {}
     copied, archived = mirror(root, a[0], a[1], dry, info)
     if info.get("blind"):
-        print("Carry skipped: the new seat's %s could not be %s, so what it already shows is unknown." % (
-            ("folder %s" % info["blind"], "listed") if os.path.isdir(info["blind"]) else ("record %s" % info["blind"], "opened")))
+        kind, path = info["blind"]
+        print("Carry skipped: the new seat's %s %s could not be %s, so what it already shows is unknown." % (kind, path, "listed" if kind == "folder" else "opened"))
         return 3
     print("%s %d session(s) the seat left was showing onto this seat%s." % ("Would carry" if dry else "Carried",
         copied, "; %d it showed are archived on this seat" % archived if archived else ""))
