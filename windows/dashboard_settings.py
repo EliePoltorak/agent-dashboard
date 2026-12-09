@@ -796,21 +796,29 @@ class Settings:
         have = [s for s in stores if os.path.isdir(os.path.join(s, ".removed", rid))]
         if not have:
             raise Bad("That removed seat is gone.", 404)
-        if any(os.path.exists(os.path.join(s, l)) for s in have):
-            raise Bad("There is already a seat %s. Remove or rename it first, then restore." % l, 409)
-        if pid == "codex":                                      # the same account check as Check login: a rejected duplicate must not re-enter the review pool this way
-            em = self.codex_email(os.path.join(self.homes, ".removed", rid))
-            if not em:
-                raise Bad("Could not read which account that login is for, so it was not restored (it could be a second login of an account that is already a seat). Nothing was changed.", 409)
-            other = next((o for o in self.codex_homes() if self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
-            if other:
-                raise Bad("That login is the same account as seat %s, so it was not restored (a second login can sign the first out)." % other, 409)
+        taken = "There is already a seat %s. Remove or rename it first, then restore." % l
+
+        def verify():
+            if any(os.path.exists(os.path.join(s, l)) for s in have):
+                raise Bad(taken, 409)
+            if pid == "codex":                                      # the same account check as Check login: a rejected duplicate must not re-enter the review pool this way
+                em = self.codex_email(os.path.join(self.homes, ".removed", rid))
+                if not em:
+                    raise Bad("Could not read which account that login is for, so it was not restored (it could be a second login of an account that is already a seat). Nothing was changed.", 409)
+                other = next((o for o in self.codex_homes() if self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
+                if other:
+                    raise Bad("That login is the same account as seat %s, so it was not restored (a second login can sign the first out)." % other, 409)
+        verify()
 
         def go():
+            verify()                                                # again under the lock: a seat may have been added since the answer above (a move onto an existing folder would nest inside it)
             done = []
             try:
                 for s in have:
-                    shutil.move(os.path.join(s, ".removed", rid), os.path.join(s, l))
+                    dst = os.path.join(s, l)
+                    if os.path.exists(dst):                         # and right before each move
+                        raise FileExistsError(dst)
+                    shutil.move(os.path.join(s, ".removed", rid), dst)
                     done.append(s)
             except OSError as e:
                 stuck = []
@@ -821,6 +829,8 @@ class Settings:
                         stuck.append("Seat %s's folder in %s was restored but could not be moved back to Removed seats (%s); check both places." % (l, s, rid))
                 if stuck:
                     raise Bad("Could not restore it (%s). %s" % (type(e).__name__, " ".join(stuck)), 500)
+                if isinstance(e, FileExistsError):
+                    raise Bad(taken, 409)
                 raise Bad("Could not restore it (%s). Nothing was changed." % type(e).__name__, 500)
             return {"outcome": "ok", "text": "Restored seat %s." % l}
         return self.sync(go)

@@ -557,6 +557,48 @@ class TestRemoveRestore(Base):
         for rid in ("../x", "B", "B-1", None, "B-20260101T000000Z"):
             self.assertIn(self.do(action="restore", provider="claude", id=rid)[0], (404,))
 
+    def test_restore_checks_again_under_the_lock(self):
+        # a seat of that name (or of that Codex account) appearing after the first check, before the move: refused, nothing nests inside it, nothing is left half moved
+        self.claude_seat("B", "b@x.example", app=True)
+        code, r = self.do(action="remove", provider="claude", label="B")
+        rid = r["id"]
+        real = self.s.sync
+        self.s.sync = lambda fn: (put(os.path.join(self.root, "B", "token.txt"), "other"), real(fn))[1]      # the CLI store gets a seat B in the gap
+        code, r = self.do(action="restore", provider="claude", id=rid)
+        self.s.sync = real
+        self.assertEqual(code, 409, r)
+        self.assertIn("already a seat B", r["text"])
+        self.assertTrue(os.path.isdir(os.path.join(self.root, ".removed", rid)) and os.path.isdir(os.path.join(self.apps, ".removed", rid)))      # nothing moved
+        self.assertFalse(os.path.exists(os.path.join(self.root, "B", ".removed")) or os.path.exists(os.path.join(self.root, "B", rid)))      # nothing nested
+        self.assertFalse(os.path.exists(os.path.join(self.apps, "B")))
+        shutil.rmtree(os.path.join(self.root, "B"))
+        # a folder appearing in ONE store between the per-store moves: the first move is put back
+        orig_move, calls = ds.shutil.move, []
+        def racing_move(src, dst, *a, **k):
+            calls.append(dst)
+            if len(calls) == 1:
+                os.makedirs(os.path.join(self.apps, "B"))
+            return orig_move(src, dst, *a, **k)
+        ds.shutil.move = racing_move
+        try:
+            code, r = self.do(action="restore", provider="claude", id=rid)
+        finally:
+            ds.shutil.move = orig_move
+        self.assertEqual((code, len(calls)), (409, 2), r)                                           # the second store's dst existed right before its move: refused, the first move undone
+        self.assertTrue(os.path.isdir(os.path.join(self.root, ".removed", rid)) and not os.path.exists(os.path.join(self.root, "B")))
+        self.assertFalse(os.path.exists(os.path.join(self.apps, "B", rid)) or os.path.exists(os.path.join(self.apps, "B", ".removed")))
+        self.codex_seat("A", "one@x.example")                                                       # the Codex duplicate check as well
+        self.codex_seat("M", "two@x.example")
+        self.assertEqual(self.do(action="remove", provider="codex", label="M")[0], 200)
+        mid = self.provider("codex")["removed"][0]["id"]
+        self.s.sync = lambda fn: (self.codex_seat("Z", "TWO@x.example"), real(fn))[1]              # the same account joins as another seat in the gap
+        code, r = self.do(action="restore", provider="codex", id=mid)
+        self.s.sync = real
+        self.assertEqual(code, 409, r)
+        self.assertIn("seat Z", r["text"])
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "M")))
+        self.assertTrue(os.path.isdir(os.path.join(self.homes, ".removed", mid)))
+
     def test_codex_add_check_remove_restore(self):
         self.codex_seat("A", "one@x.example")
         put(os.path.join(self.home, ".codex", ".active-account"), "A")
