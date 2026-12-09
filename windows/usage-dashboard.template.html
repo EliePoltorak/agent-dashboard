@@ -210,7 +210,7 @@ function pcacheShow(el, m) {
 }
 function driftRow(d, up, ctx) {
   up = up || {}; ctx = ctx || {};
-  const act = (a, t) => ctx.app ? `<button class="ub" data-a="${a}"${ctx.updating ? ' disabled' : ''}>${t}</button>` : '';
+  const act = (a, t) => ctx.app && !(a === 'update' && up.checkout) ? `<button class="ub" data-a="${a}"${ctx.updating ? ' disabled' : ''}>${t}</button>` : '';
   if (ctx.updating || up.state === 'running') return `<div class="drift upd" role="status">${ico('reload')}<span>Updating… the dashboard restarts and reloads by itself.</span></div>`;
   if (d || up.state === 'failed') {
     const n = d ? d.n : 0, sum = up.state === 'failed' ? `The last update did not install: ${esc(up.text)}`
@@ -218,7 +218,7 @@ function driftRow(d, up, ctx) {
     return `<details class="drift" data-p="drift"${closed.drift === false ? ' open' : ''}><summary>${ico('warn')}<span>${sum}</span>` +
       `<span class="dl">${d && d.checked ? `<span>Checked ${esc(ago(d.checked))}</span>` : ''}${act('update', 'Update now')}<b>Details</b></span></summary><div class="dd">` +
       (d ? `<p>The rotator files on this PC differ from the latest version on GitHub:</p><ul>${d.names.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '') +
-      `<p>${up.auto === false ? 'Automatic updates are off. ' : 'It installs by itself when nothing else is running. '}An update keeps a backup of every file it replaces (<code>&lt;name&gt;.bak-sync-&lt;date&gt;</code>) and never touches your own settings (<code>rotator.local.json</code>).</p></div></details>`;
+      `<p>${up.checkout ? 'This copy of the dashboard is a git checkout: update it with git pull there. ' : up.auto === false ? 'Automatic updates are off. ' : 'It installs by itself when nothing else is running. '}An update keeps a backup of every file it replaces (<code>&lt;name&gt;.bak-sync-&lt;date&gt;</code>) and never touches your own settings (<code>rotator.local.json</code>).</p></div></details>`;
   }
   const dn = up.done;
   if (dn && ctx.now - dn.at < 600 && ctx.dismissed !== String(dn.at)) return `<div class="drift upd" role="status">${ico('reload')}<span>Updated${dn.sha ? ' to ' + esc(dn.sha) : ''}.</span>${act('updone', 'Dismiss')}</div>`;

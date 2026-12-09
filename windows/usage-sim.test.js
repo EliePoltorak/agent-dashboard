@@ -406,6 +406,9 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.ok(driftRow({ n: 1, names: ['a.ps1'] }, null, { app: true }).includes('(1 file differs)'));
   assert.ok(driftRow(d2, { auto: false }, { app: true }).includes('Automatic updates are off.'));
   assert.ok(!driftRow(d2, { auto: true }, { app: false }).includes('data-a="update"'));                           // the page opened from its file has no server to ask
+  // a git checkout is updated with git: no Update now button, and no promise that it installs by itself
+  const co = driftRow(d2, { auto: true, state: 'idle', checkout: true }, { app: true, now: 100 });
+  assert.ok(co.includes('git checkout: update it with git pull there.') && !co.includes('data-a="update"') && !co.includes('Update now') && !co.includes('installs by itself'), co);
   // installing: no button, the dashboard says it restarts and reloads by itself
   const run = driftRow(d2, { state: 'running' }, { app: true });
   assert.ok(run.includes('Updating…') && run.includes('reloads by itself') && !run.includes('<button'), run);

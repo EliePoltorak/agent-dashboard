@@ -2189,7 +2189,7 @@ def load_extra():
             "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
-            "build": build_id(), "update": {"auto": autoupdate_enabled(), "state": UPDATE["state"], "text": UPDATE["text"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
+            "build": build_id(), "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
 
 
 LOCK_WAIT = 30                      # s: how long a writer waits for the history or provider-cache lock
@@ -6871,6 +6871,7 @@ def selftest():
         with open(PCACHE, "w") as fh_:
             fh_.write("{}")
         assert load_extra()["pcacheError"] is None and "pcacheError" not in build([], 5, {}, False, load_extra())
+        assert load_extra()["update"]["checkout"] is in_checkout()                                           # the banner needs to know: a git checkout is updated with git, not by the page
         # the drift file is read from STATE (where drift_check's --state writes it), not ROOT: QUOTA_STATE_DIR redirects both
         keep_state_ = globals()["STATE"]
         globals()["STATE"] = os.path.join(os.path.dirname(PCACHE), "state-dir")
