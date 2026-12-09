@@ -606,6 +606,7 @@ $script:SeatLockHeld    = $null
 $script:LockOwnedByRelaunch = $false   # --relaunch holds ONE lock from before the app is closed to after it is up again; Invoke-Switch then neither takes nor releases it
 $GenPattern = '^\d{8}-\d{6}(-[0-9a-f]{4,12})?$'
 $script:ProfileIntact   = $true      # after a refusal: is the old login verified back in place? (the relaunch reopens the app only if so)
+$script:RestoreNote     = ''         # after a FAILED install: why, and where the old login is to be restored from; --relaunch repeats it on its last line (the dashboard shows only that)
 $script:LostDepartures  = @()         # seats whose departure marker could not be written: nothing of theirs was mirrored, their edits are not synced
 $script:TwoVisits        = @()         # seats whose unmerged marker was replaced: two visits are folded into one delta
 $script:SidebarNote     = ''         # 'Sidebar: ...' on the last line, which the dashboard shows (200 characters): no paths in it
@@ -749,7 +750,7 @@ function Commit-SidebarConfig([string]$cf, [string]$pair, [string]$gen) {
     if ((Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash -ine $c.sha256) { return @{ state = 'failed'; why = 'config not changed: it differs from the one that was read' } }
     $bkd = Join-Path $SidebarBackups $gen
     New-Item -ItemType Directory -Path $bkd -Force | Out-Null
-    Copy-Item -LiteralPath $live -Destination (Join-Path $bkd 'claude_desktop_config.json') -Force
+    Copy-Item -LiteralPath $live -Destination (Join-Path $bkd 'claude_desktop_config.json') -Force -ErrorAction Stop     # a failed backup must reach the catch: the live config is never replaced without its preimage
     $tmp = "$live.sidebar-sync.tmp"
     [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String($c.b64))
     [IO.File]::Move($tmp, $live, $true)
@@ -888,7 +889,11 @@ function Invoke-SwitchRelaunch([string]$label) {
         $ok = $script:ProfileIntact -and ((Get-AppAccountUuid) -eq $recorded)
         $r = if ($ok) { Open-ClaudeAppLocked } else { 'blocked' }
         if ($r -eq 'up') { Write-Host "Switch failed; relaunched the Claude app on its old login." -ForegroundColor Red }
-        elseif ($r -eq 'blocked') { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because the old login could not be confirmed in place; open it from the Start menu once you have checked." -ForegroundColor Red }
+        elseif ($r -eq 'blocked') {
+          # the dashboard shows only this line: after a failed INSTALL it carries the reason and where the old login is to be restored from (the backup is kept)
+          if ($script:RestoreNote) { Write-Host "Switch failed and the Claude app was NOT reopened: $($script:RestoreNote) Open it from the Start menu once you have restored it." -ForegroundColor Red }
+          else { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because the old login could not be confirmed in place; open it from the Start menu once you have checked." -ForegroundColor Red }
+        }
         elseif ($r -eq 'deferred') { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because a history sync is still running; open it from the Start menu once it has finished." -ForegroundColor Red }
         else { Write-Host "Switch failed (the reason is above), and the Claude app could not be reopened; open it from the Start menu." -ForegroundColor Red }    # last line: a caller shows it, so it must say the switch failed
       }
@@ -1011,7 +1016,7 @@ function Invoke-Switch([string]$label) {
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:ProfileIntact = $true; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:TwoVisits = @()
+  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:TwoVisits = @()
   $bk = $null; $baselineOk = $false
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1124,6 +1129,7 @@ function Invoke-Switch([string]$label) {
           Write-Host "REFUSED: could not move the current login ('$failed') aside; everything moved so far was put back. Nothing was switched." -ForegroundColor Red
         } else {
           $script:ProfileIntact = $false
+          $script:RestoreNote = "could not put back $($bad -join ', '). Restore it from $bk."
           Write-Host "FAILED: could not move the current login aside and could not put back: $($bad -join ', '). The previous login is in $bk -- restore those folders into $AppDir. The app was not reopened." -ForegroundColor Red
         }
         exit 1
@@ -1135,6 +1141,7 @@ function Invoke-Switch([string]$label) {
           try { Copy-Item "$src\$f" "$AppDir\$f" -Force -ErrorAction Stop }
           catch {
             $script:ProfileIntact = $false
+            $script:RestoreNote = "could not copy $f of seat $label in. Restore the old login from $bk."
             Write-Host "FAILED: could not copy the login file $f of seat '$label' in ($($_.Exception.Message)). The previous login is in $bk -- restore it into $AppDir. The app was not reopened." -ForegroundColor Red
             exit 1
           }
@@ -1150,6 +1157,7 @@ function Invoke-Switch([string]$label) {
         else {
           Remove-SidebarDirs
           $script:ProfileIntact = $false
+          $script:RestoreNote = "could not copy the sidebar databases of seat $label in. Restore the old login from $bk."
           Write-Host "FAILED: could not copy the sidebar databases of seat '$label' in. The previous login is in $bk -- restore it into $AppDir. The app was not reopened." -ForegroundColor Red
           exit 1
         }
@@ -1157,6 +1165,7 @@ function Invoke-Switch([string]$label) {
       # a seat that has an owner must now be THAT account's login; anything else is a failed install, like a failed sidebar install
       if ($owner -and (Get-AppAccountUuid) -ne $owner) {
         $script:ProfileIntact = $false
+        $script:RestoreNote = "the app's login is not the account of seat $label after the install. Restore the old login from $bk."
         Write-Host "FAILED: after the install the app's login is not the account of seat '$label' (expected $owner, found $(Get-AppAccountUuid)). The previous login is in $bk -- restore it into $AppDir. The app was not reopened." -ForegroundColor Red
         exit 1
       }

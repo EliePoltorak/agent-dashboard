@@ -889,6 +889,17 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   $body = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*IndexedDB.new'') { $script:RobocopyRc = 8 } }' + "`nInvoke-SwitchRelaunch 'D'"
   $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'both sidebar copies fail: exit nonzero naming the backup, no relaunch' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not copy the sidebar databases' -and $r.out -match 'swap-backups' -and $r.out -notmatch 'LAUNCHED' -and $r.out -match 'NOT reopened') "rc=$($r.rc) $($r.out)"
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'both sidebar copies fail: the LAST unindented line (all the dashboard shows) carries the reason and the backup to restore from, and keeps the refusal to reopen' ($last -match 'NOT reopened' -and $last -match 'could not copy the sidebar databases' -and $last -match 'swap-backups') "last=[$last] len=$($last.Length)"
+  $sc = New-Scenario 's4c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $body = @'
+function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force)
+  if ($Destination -like '*AppData\Claude\config.json') { Write-Error 'access denied' } else { Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters } }
+Invoke-SwitchRelaunch 'D'
+'@
+  $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line names the file, the backup to restore and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last -match 'could not copy config.json of seat D in' -and $last -match 'Restore the old login from .*swap-backups' -and (Test-Path "$sc\.claude-app-seats\.swap-backups")) "rc=$($r.rc) last=[$last] $($r.out)"
 
   # 5) stage over its time: that PID is stopped, nothing published, the checkpoint stays; the next switch consumes it (S73)
   $sc = New-Scenario 's5'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $pidf = Join-Path $sc 'stub.pid'
@@ -1009,6 +1020,16 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   $sc = New-Scenario 'r1j'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   Check 'config committed, then the baseline written once: synced, verify scheduled' ((Rdf "$sc\AppData\Claude\claude_desktop_config.json") -eq '{"new":true}' -and (Rdf "$sc\.claude-app-seats\D\sidebar-baseline.json") -match '"created":' -and $r.out -match 'Sidebar: synced 1 pins' -and $r.out -match 'VERIFY D') $r.out
+
+  # the config backup fails (ErrorActionPreference is Continue here, as in a plain run): the live config must NOT be replaced, nothing counts as committed
+  $sc = New-Scenario 'r1k'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $body = @'
+function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force)
+  if ($Destination -like '*sidebar-sync-backups*') { Write-Error 'disk full' } else { Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters } }
+Invoke-Switch 'D'
+'@
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  Check 'the config backup fails: the live config is left as it was, no baseline is written, the note says partial (never committed)' ((Rdf "$sc\AppData\Claude\claude_desktop_config.json") -eq '{"old":true}' -and -not (Test-Path "$sc\.claude-app-seats\D\sidebar-baseline.json") -and $r.out -match 'Sidebar: partial \(config not changed: disk full' -and $r.out -notmatch 'VERIFY') $r.out
 
   # 12) review round 2: explicit config outcome and baseline order, capture under the lock, history/heartbeat around the relaunch lock
   $sc = New-Scenario 'r2a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
