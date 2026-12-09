@@ -4257,6 +4257,8 @@ def selftest():
         wk_("kimi-code.json", "T3", 5000)                                                                # the newest login wins
         assert kimi_token(100, kh_) == ("ok", "T3")
         assert kimi_installed(kh_, lambda n: "x") and kimi_base(kh_) == KIMI_BASES["mainland-cn"]
+        os.makedirs(os.path.join(kh_, "bin"))                                                           # installed in its own bin folder, so fetch_kimi below does not depend on a real `kimi` on this machine's PATH
+        open(os.path.join(kh_, "bin", "kimi.exe" if os.name == "nt" else "kimi"), "w").close()
         open(os.path.join(kh_, "region"), "w").write("global\n")
         assert kimi_base(kh_) == KIMI_BASES["global"]
         os.environ["KIMI_CODE_BASE_URL"] = "https://k.example/coding/v1/"
