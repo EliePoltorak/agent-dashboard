@@ -764,7 +764,8 @@ GEMINI_API = "https://daily-cloudcode-pa.googleapis.com/v1internal"     # not cl
 GEMINI_VER = "2.34.0"                       # shortcut: used when the installed app's version cannot be read; nothing else depends on it, bump it with the app
 GEMINI_NO_LOGIN = "Sign in to Antigravity once"
 GROK_SIGNED_OUT = "not signed in to Grok: run grok to sign in"
-SIGNED_OUT_NOTES = (KIMI_SIGNED_OUT, GEMINI_NO_LOGIN, GROK_SIGNED_OUT)     # the notes that mean "no account here", not "could not read it"
+MUSE_SIGNED_OUT = "Muse isn't signed in — open Settings → Muse to sign in."     # muse_usage_for_dashboard.py's error, which muse_seat keeps as the note
+SIGNED_OUT_NOTES = (KIMI_SIGNED_OUT, GEMINI_NO_LOGIN, GROK_SIGNED_OUT, MUSE_SIGNED_OUT)     # the notes that mean "no account here", not "could not read it"
 GEMINI_EXPIRED = "Antigravity sign-in expired — open Antigravity"
 GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket windows -> seconds
 GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
@@ -1989,7 +1990,7 @@ def build_provider(hist, pid, emails, now, extra):
     out = {"id": pid, "name": name, "total": len(accounts), "loaded": sum(a["ok"] for a in accounts),
            "signed": sum(1 for a in accounts if a["ok"] or a["windows"] or a["email"]),        # what the tabs count: a placeholder row for a signed-out program (no reading, no address) is not an account
            "accounts": accounts, "limits": limits}
-    if not out["signed"] and all(a.get("note") in SIGNED_OUT_NOTES for a in accounts):
+    if not out["signed"] and all(a.get("note") in {cap_note(n) for n in SIGNED_OUT_NOTES} for a in accounts):     # a row's note is already through cap_note
         out["signedOut"] = True     # no account at all, only a "not signed in" row: the page hides its tab (owner 2026-12-08: "hide tabs without any accounts (in my case Kimi)"); a reader that fails keeps its tab and note
     if use:
         out["inUse"] = use
@@ -4285,6 +4286,9 @@ def selftest():
         assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in
         nb_ = build([{"t": 5, "kimi": {"kimi": {"ok": False, "note": KIMI_SIGNED_OUT}}}], 9, {}, False, {})["providers"][0]
         assert nb_.get("signedOut") is True, nb_     # never signed in: the page hides its tab
+        for pid_, note_ in (("gemini", GEMINI_NO_LOGIN), ("grok", GROK_SIGNED_OUT), ("muse", muse_seat({"ok": False, "error": MUSE_SIGNED_OUT}, 5)["note"])):
+            assert build([{"t": 5, pid_: {pid_: {"ok": False, "note": note_}}}], 9, {}, False, {})["providers"][0].get("signedOut") is True, pid_     # each not-signed-in note, as the page gets it
+        assert MUSE_SIGNED_OUT in open(MUSE_SCRIPT, encoding="utf-8").read()     # the script's wording and this constant must not drift apart
         fb_ = build([{"t": 5, "gemini": {"g": {"ok": False, "note": "Antigravity is running as administrator"}}}], 9, {}, False, {})["providers"][0]
         assert fb_["signed"] == 0 and "signedOut" not in fb_, fb_     # a reader that fails is not signed out: its tab and note stay
         assert nb_["id"] == "kimi" and nb_["accounts"][0]["ok"] is False and nb_["accounts"][0]["note"] == KIMI_SIGNED_OUT and nb_["loaded"] == 0 and nb_["signed"] == 0     # a signed-out Kimi has no accounts to count
