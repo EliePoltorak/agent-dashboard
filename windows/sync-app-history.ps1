@@ -111,8 +111,9 @@
     pwsh -File sync-app-history.ps1 -AssumeAppClosed    # testing only: skip the app-running check (a sandbox index)
     pwsh -File sync-app-history.ps1 -Foreground     # run at Normal priority, not Idle (the rotator's seat switch, which waits on it)
 
-  TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (wall/CPU seconds per stage, how many records
-  the slim reader handed to the whole parse, the process's peak memory); it keeps the newest 1000 runs.
+  TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (wall/CPU seconds per stage, how many record
+  reads the slim reader handed to the whole parse -- a few per run is normal: unreadable records, a lone surrogate --, the
+  process's peak memory). Past 2000 lines it is cut back to the newest 1000.
 
   SCHEDULED: Windows task 'Claude app-history sync' runs this every 30 min when enabled (hidden, via
   sync-app-history-hidden.vbs), so the app history stays fresh without a seat switch.
@@ -156,7 +157,7 @@ try { $selfProc.PriorityClass = $(if ($Foreground) { 'Normal' } else { 'Idle' })
 # seat switch can be traced to its stage (judge by CPU: at Idle on a busy machine wall time says little).
 $runWatch = [Diagnostics.Stopwatch]::StartNew(); $cpu0 = $selfProc.TotalProcessorTime.TotalSeconds
 $stageLog = New-Object System.Collections.Generic.List[string]
-$slimFallbacks = 0   # records the slim reader handed to the whole parse: in the timing line, so a reader that stops working shows
+$slimFallbacks = 0   # record reads the slim reader handed to the whole parse: in the timing line, so a reader that stops working shows (a few per run is normal)
 function Add-Stage([string]$name) { $selfProc.Refresh(); $stageLog.Add(('{0} {1:n0}/{2:n0}' -f $name, $runWatch.Elapsed.TotalSeconds, ($selfProc.TotalProcessorTime.TotalSeconds - $cpu0))) }
 try {
 
@@ -890,8 +891,8 @@ if (-not $flagSkip) {
           $flipped++; $sessFlips++; $next[$r.key] = $want
         } catch {
           Remove-Item -LiteralPath "$($r.file.FullName).sync-tmp" -Force -ErrorAction SilentlyContinue   # don't leave it in the app's index
-          # undo the in-memory change too: a later write of this record (its other flag, pass 1.5, the retitle) must
-          # not put the value that failed here on disk, or the held baseline no longer matches the file
+          # undo the in-memory change too: the later steps decide from this copy (writes re-read the file), so it must
+          # keep matching the value on disk, which matches the held baseline
           if ($oldProp) { if ($oldProp.had) { $r.j | Add-Member -NotePropertyName $flag -NotePropertyValue $oldProp.v -Force } else { $r.j.PSObject.Properties.Remove($flag) } }
           Write-Warning "could not set $flag on $($r.file.FullName): $($_.Exception.Message) (the session's other records still get the change; its saved state is held back and this record is retried next run)"
           [void]$flagFailCli.Add("$flag|$cli")
@@ -1309,7 +1310,10 @@ if (-not $Quiet) {
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
     $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
     Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB))   # process peak: the whole process's, the rotator's too when it runs this in its own shell
-    $tl = @(Get-Content -LiteralPath $tlog); if ($tl.Count -gt 2000) { Set-Content -LiteralPath $tlog -Encoding UTF8 -Value $tl[-1000..-1] }   # keep the newest 1000 runs
+    if ($runLock) {   # trimmed only under the run lock (a run that skipped for the lock only appends), through a temp file
+      $tl = @(Get-Content -LiteralPath $tlog)
+      if ($tl.Count -gt 2000) { Set-Content -LiteralPath "$tlog.tmp" -Encoding UTF8 -Value $tl[-1000..-1]; [IO.File]::Move("$tlog.tmp", $tlog, $true) }   # back to the newest 1000
+    }
   } catch { }
   try { if ($runLock) { $runLock.Dispose() } }
   finally { try { $selfProc.PriorityClass = $prevPriority } catch { } }

@@ -619,7 +619,7 @@ more (the exclusions above still apply), un-archived ones included. Rolling back
 sessions again, kept ones included, and forgets `autoArchived`; redeploying this version does not bring them back:
 restore them from `.pruned-history-backups`. Opening the app while the sync is writing can undo an auto-archive; the next
 run then reads that as your un-archive and records the session as `kept`.
-The sync runs at Idle CPU priority, or at Normal with `-Foreground`, which the rotator passes on a seat switch (it waits on the sync with the app closed; at Idle a busy machine stretched about 80 CPU-seconds to 20 minutes). It puts the caller's priority back when it ends, including when it stops on an error (the rotator runs it in-process after a switch). Each run appends one line to `~/.claude-app-seats/.sync-timing.log` (wall and CPU seconds per stage, slim-reader fallbacks, the process's peak memory; the newest 1000 runs are kept).
+The sync runs at Idle CPU priority, or at Normal with `-Foreground`, which the rotator passes on a seat switch (it waits on the sync with the app closed; at Idle a busy machine stretched about 80 CPU-seconds to 20 minutes). It puts the caller's priority back when it ends, including when it stops on an error (the rotator runs it in-process after a switch). Each run appends one line to `~/.claude-app-seats/.sync-timing.log` (wall and CPU seconds per stage, record reads the slim reader handed to the whole parse, the process's peak memory; past 2000 lines it is cut back to the newest 1000).
 
 1. **Substantive** (the only category kept by default) — not an automated dispatch (merge-pr /
    address-pr, review agents, ping tests, bare slash commands) and ≥ `-MinAssistant` assistant

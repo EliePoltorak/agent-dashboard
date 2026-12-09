@@ -166,6 +166,34 @@ if ($a -ge 0 -and $b -gt $a) {
   "    (the helper refused $odd of the 3 odd records; Read-Record reads those through the whole parse)"
   $tRefused = $false; try { $null = [SyncSlimRecord]::Read($tf) } catch { $tRefused = $true }
   check 'the helper refuses a lone surrogate in the title, so the pinned record is read whole and still written' ($tRefused -and @($recsNew | Where-Object { $_.j.cliSessionId -eq $S2 -and $_.rel -like '*\B\ws\*' -and $_.j.isStarred -eq $true }).Count -eq 1)
+  # a big value the whole parse would reject is never nulled (the helper throws, so Read-Record parses it whole and fails as before); an empty list stays []
+  $ud = Join-Path $root 'unit'; New-Item -ItemType Directory $ud -Force | Out-Null
+  $pad = 'x' * 400
+  $cases = [ordered]@{
+    'case-colliding keys' = ('{"a":1,"remoteMcpServersConfig":{"Auth":"' + $pad + '","auth":1}}')
+    'an empty key' = ('{"a":1,"promptAppendSnapshot":{"":"' + $pad + '"}}')
+    'case-colliding keys nested in a list' = ('{"a":1,"remoteMcpServersConfig":[{"q":{"Z":1,"z":"' + $pad + '"}}]}')
+  }
+  foreach ($k in $cases.Keys) {
+    $up = Join-Path $ud "c$([array]::IndexOf(@($cases.Keys), $k)).json"; [IO.File]::WriteAllText($up, $cases[$k])
+    $thrown = $false; try { $null = [SyncSlimRecord]::Read($up) } catch { $thrown = $true }
+    $wholeFails = $false; try { $null = $cases[$k] | ConvertFrom-Json -DateKind String } catch { $wholeFails = $true }
+    check "the helper refuses a big value with $k (the whole parse rejects it: $wholeFails)" ($thrown -and $wholeFails)
+  }
+  $up = Join-Path $ud 'padded.json'; [IO.File]::WriteAllText($up, '{"a":1,"remoteMcpServersConfig":[' + (' ' * 400) + ']}')
+  $pj = [SyncSlimRecord]::Read($up) | ConvertFrom-Json
+  check 'the helper keeps an empty list padded past 256 bytes' ($pj.remoteMcpServersConfig -is [array] -and $pj.remoteMcpServersConfig.Count -eq 0)
+  # a write re-reads the file; one that is no longer a JSON object (emptied, "null", [] since pass 1) throws, so nothing is written over it
+  $fm = [regex]::Match($src, '(?ms)^function Read-FullRecord\(\$r\) \{.*?^\}')
+  check 'the script under test has Read-FullRecord' $fm.Success
+  if ($fm.Success) {
+    Invoke-Expression $fm.Value
+    foreach ($body in '', 'null', '[]', '  ') {
+      $up = Join-Path $ud 'gone.json'; [IO.File]::WriteAllText($up, $body)
+      $thrown = $false; try { $null = Read-FullRecord @{ file = (Get-Item -LiteralPath $up) } } catch { $thrown = $true }
+      check "Read-FullRecord throws on a record that became '$body'" $thrown
+    }
+  }
 }
 
 if ($fail) { "$fail check(s) FAILED; sandbox kept: $root"; exit 1 }
