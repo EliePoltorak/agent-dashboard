@@ -606,7 +606,7 @@ $script:SeatLockHeld    = $null
 $script:LockOwnedByRelaunch = $false   # --relaunch holds ONE lock from before the app is closed to after it is up again; Invoke-Switch then neither takes nor releases it
 $GenPattern = '^\d{8}-\d{6}(-[0-9a-f]{4,12})?$'
 $script:ProfileIntact   = $true      # after a refusal: is the old login verified back in place? (the relaunch reopens the app only if so)
-$script:RestoreNote     = ''         # after a FAILED install: why, and where the old login is to be restored from; --relaunch repeats it on its last line (the dashboard shows only that)
+$script:RestoreNote     = ''         # after a FAILED install: where the old login is to be restored from (the backup's name, no full path) and a short reason; --relaunch repeats it on its last line (the dashboard shows only its first 200 characters)
 $script:LostDepartures  = @()         # seats whose departure marker could not be written: nothing of theirs was mirrored, their edits are not synced
 $script:TwoVisits        = @()         # seats whose unmerged marker was replaced: two visits are folded into one delta
 $script:SidebarNote     = ''         # 'Sidebar: ...' on the last line, which the dashboard shows (200 characters): no paths in it
@@ -772,24 +772,33 @@ function Start-SidebarVerify([string]$label, [string]$gen) {
   } catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
 }
 function Get-LastVerifyNote([string]$exceptGen) {
-  # the newest earlier generation that has a verify.txt, and only that one (never an older, possibly days-old result from another seat when the newest
-  # check had no number): ' last check: N differences' when it found any, ' last check: <its outcome>' when it could not check (verify.txt says
-  # differences=-, the line after it names why); its report path goes on an indented line of its own. A clean check (differences=0) adds nothing.
+  # The check of the newest earlier switch that STARTED one (its generation has install.json), and only that one: older generations are never consulted.
+  # No verify.txt there yet = the check is still pending: nothing is said. A clean check, a superseded one and one whose app did not start say nothing either.
+  # ' last check: N differences' when it found any; ' last check failed' when it could not check (the detail stays in verify.txt and report.txt).
+  # The report path of a reported note goes on an indented line of its own.
   foreach ($g in @(Get-ChildItem -LiteralPath $SidebarWork -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern -and $_.Name -ne $exceptGen } | Sort-Object Name -Descending)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $g.FullName 'install.json'))) { continue }
     $v = Join-Path $g.FullName 'verify.txt'
-    if (-not (Test-Path -LiteralPath $v)) { continue }
+    if (-not (Test-Path -LiteralPath $v)) { return '' }
     $lines = @(Get-Content -LiteralPath $v -ErrorAction SilentlyContinue)
     $i = 0; while ($i -lt $lines.Count -and $lines[$i] -notmatch '^differences=') { $i++ }
     $m = if ($i -lt $lines.Count) { [regex]::Match($lines[$i], '^differences=(\d+)$') } else { [regex]::Match('', 'x') }
     if ($m.Success -and [int]$m.Groups[1].Value -eq 0) { return '' }
-    Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray
-    if ($m.Success) { return " last check: $($m.Groups[1].Value) differences" }
+    if ($m.Success) { Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray; return " last check: $($m.Groups[1].Value) differences" }
     $why = if ($i + 1 -lt $lines.Count) { ([string]$lines[$i + 1]).Trim() } else { '' }
-    if (-not $why) { $why = 'could not check (no readable result)' }
-    if ($why.Length -gt 60) { $why = $why.Substring(0, 57) + '...' }
-    return " last check: $why"
+    if ($why -match '^(superseded|the app did not start)') { return '' }
+    Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray
+    return ' last check failed'
   }
   return ''
+}
+function Add-VerifyNote([string]$gen) {
+  # the last check's note joins the sidebar note INSIDE its 80-character cap (the dashboard shows 200 characters of the last line): the note is cut, the tail stays
+  $vn = Get-LastVerifyNote $gen
+  if (-not $vn) { return }
+  $n = $script:SidebarNote
+  if (($n + $vn).Length -gt 80) { $n = $n.Substring(0, [Math]::Max(0, 80 - $vn.Length - 3)) + '...' }
+  $script:SidebarNote = $n + $vn
 }
 function Remove-OldGens([string]$dir) {
   foreach ($old in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern } | Sort-Object Name -Descending | Select-Object -Skip $SidebarKeep)) {
@@ -807,7 +816,9 @@ function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
     try {
       New-Item -ItemType Directory -Path $gdir -Force | Out-Null
       $r = Join-Path $gdir 'report.txt'
+      # report.txt may already hold other lines (the config outcome is appended before this runs): this line is added unless it is there already
       if (-not (Test-Path -LiteralPath $r)) { Set-Content -LiteralPath $r -Value $reportLine -Encoding UTF8 }
+      elseif (-not ((Get-Content -LiteralPath $r -Raw) -match [regex]::Escape($reportLine))) { Add-Content -LiteralPath $r -Value $reportLine -Encoding UTF8 }
     } catch {}
   }
   $script:SidebarWarn = ($text -notmatch '^Sidebar: (synced \d+ pins\.|nothing to sync\.)$')
@@ -891,7 +902,7 @@ function Invoke-SwitchRelaunch([string]$label) {
         if ($r -eq 'up') { Write-Host "Switch failed; relaunched the Claude app on its old login." -ForegroundColor Red }
         elseif ($r -eq 'blocked') {
           # the dashboard shows only this line: after a failed INSTALL it carries the reason and where the old login is to be restored from (the backup is kept)
-          if ($script:RestoreNote) { Write-Host "Switch failed and the Claude app was NOT reopened: $($script:RestoreNote) Open it from the Start menu once you have restored it." -ForegroundColor Red }
+          if ($script:RestoreNote) { Write-Host "Switch failed, app NOT reopened. $($script:RestoreNote) Then start the app." -ForegroundColor Red }
           else { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because the old login could not be confirmed in place; open it from the Start menu once you have checked." -ForegroundColor Red }
         }
         elseif ($r -eq 'deferred') { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because a history sync is still running; open it from the Start menu once it has finished." -ForegroundColor Red }
@@ -1129,7 +1140,7 @@ function Invoke-Switch([string]$label) {
           Write-Host "REFUSED: could not move the current login ('$failed') aside; everything moved so far was put back. Nothing was switched." -ForegroundColor Red
         } else {
           $script:ProfileIntact = $false
-          $script:RestoreNote = "could not put back $($bad -join ', '). Restore it from $bk."
+          $script:RestoreNote = "Restore the old login from .swap-backups\$(Split-Path $bk -Leaf) (login folders not put back)."
           Write-Host "FAILED: could not move the current login aside and could not put back: $($bad -join ', '). The previous login is in $bk -- restore those folders into $AppDir. The app was not reopened." -ForegroundColor Red
         }
         exit 1
@@ -1141,7 +1152,7 @@ function Invoke-Switch([string]$label) {
           try { Copy-Item "$src\$f" "$AppDir\$f" -Force -ErrorAction Stop }
           catch {
             $script:ProfileIntact = $false
-            $script:RestoreNote = "could not copy $f of seat $label in. Restore the old login from $bk."
+            $script:RestoreNote = "Restore the old login from .swap-backups\$(Split-Path $bk -Leaf) ($f not copied in)."
             Write-Host "FAILED: could not copy the login file $f of seat '$label' in ($($_.Exception.Message)). The previous login is in $bk -- restore it into $AppDir. The app was not reopened." -ForegroundColor Red
             exit 1
           }
@@ -1157,7 +1168,7 @@ function Invoke-Switch([string]$label) {
         else {
           Remove-SidebarDirs
           $script:ProfileIntact = $false
-          $script:RestoreNote = "could not copy the sidebar databases of seat $label in. Restore the old login from $bk."
+          $script:RestoreNote = "Restore the old login from .swap-backups\$(Split-Path $bk -Leaf) (sidebar databases not copied in)."
           Write-Host "FAILED: could not copy the sidebar databases of seat '$label' in. The previous login is in $bk -- restore it into $AppDir. The app was not reopened." -ForegroundColor Red
           exit 1
         }
@@ -1165,7 +1176,7 @@ function Invoke-Switch([string]$label) {
       # a seat that has an owner must now be THAT account's login; anything else is a failed install, like a failed sidebar install
       if ($owner -and (Get-AppAccountUuid) -ne $owner) {
         $script:ProfileIntact = $false
-        $script:RestoreNote = "the app's login is not the account of seat $label after the install. Restore the old login from $bk."
+        $script:RestoreNote = "Restore the old login from .swap-backups\$(Split-Path $bk -Leaf) (login is not seat $label's account)."
         Write-Host "FAILED: after the install the app's login is not the account of seat '$label' (expected $owner, found $(Get-AppAccountUuid)). The previous login is in $bk -- restore it into $AppDir. The app was not reopened." -ForegroundColor Red
         exit 1
       }
@@ -1243,7 +1254,7 @@ function Invoke-Switch([string]$label) {
         elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Add-NotSynced "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
         elseif ($res['status'] -eq 'synced') { Set-SidebarNote (Add-NotSynced "Sidebar: synced $($res['n']) pins." $res) $gdir '' }
         else { Set-SidebarNote (Add-NotSynced 'Sidebar: nothing to sync.' $res) $gdir '' }
-        $script:SidebarNote += (Get-LastVerifyNote $gen)
+        Add-VerifyNote $gen
       }
     }
     Release-SwitchLock

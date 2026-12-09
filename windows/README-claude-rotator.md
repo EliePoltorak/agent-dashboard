@@ -627,7 +627,7 @@ not the lineage already merged is checked against its own pins; an invalid one (
 If the dismissed marker cannot be written, the seat is not mirrored at all: its stash and its old marker stay as they were, and the line says
 `edits on <seat> not synced`. Pending markers are applied in the order of `at`, not seat name. The rotator publishes no state and deletes nothing, but it writes the departing seat's marker (dismissed first, full after the re-capture) before anything is moved, so a refused or failed switch still leaves that marker in place; the seat's next departure replaces it.
 
-**Known limits** (what the marker design does not close; each fails closed or is reported EXCEPT *A drop the check never saw* below, which is silent: when the check did not complete nothing says so, and the pin simply counts as an unpin at the next departure):
+**Known limits** (what the marker design does not close; each fails closed or is reported EXCEPT *A drop the check never saw* below, which is silent: when the check never ran, was superseded, or the app did not start, nothing says so (only a check that ran and found differences, or failed, is shown on the next switch), and the pin simply counts as an unpin at the next departure):
 - *Two visits, one delta.* A seat left, entered again on its own stash, and left again before a stage merged the first departure has one marker, the
   newer; the two visits are merged as one delta at the later timestamp. The rotator says so on the last line (`edits on <seat> from two visits merged; check
   its pins`). Keeping every visit apart would need per-visit records, which the design rules out.
@@ -638,7 +638,9 @@ If the dismissed marker cannot be written, the seat is not mirrored at all: its 
   seat plus an invalid departure.
 - *A drop the check never saw.* The check that takes an app-dropped pin out of the baseline only helps when it completed for that activation. If it did not (the
   app was opened more than 30 minutes after a plain `--switch`, the seat was left within about 75 s, python was missing, the snapshot was unreadable, or the seat lock
-  was busy for 30 s), a pin the app dropped still counts as your unpin at the next departure.
+  was busy for 30 s), a pin the app dropped still counts as your unpin at the next departure. Silent cases: no `verify.txt` written (no baseline was written, or the check is still
+  pending), `superseded`, and `the app did not start`. Not silent: a check that ran shows `last check: N differences` (N > 0) or `last check failed` (it could not check)
+  on the NEXT switch's last line, and the detail stays in `verify.txt` and `report.txt`.
 - *An unpin made within about 75 s of launch* is taken as an app drop: it is not spread, the pin comes back at the seat's next entry, and the check reports it
   (`missing after launch, not treated as unpins`).
 
@@ -663,11 +665,13 @@ box heartbeat is started after the app is up and the lock is released, off the c
 exists, else the publisher detached with its output in `.app-seat-publish.out`. A plain `--switch` publishes synchronously, as before.
 
 **The check after launch.** After every switch that wrote a baseline a detached `sidebar-sync.py --verify` waits for the app to start (up to 30 min),
-waits 75 s, and compares the three pin stores with the pins it installed. It reports (`verify.txt`, and `last check: N differences` on
-the next switch's last line). Its one write: when an installed pin is missing from Local Storage or IndexedDB (the app dropped it at launch), it takes that pin
+waits 75 s, and compares the three pin stores with the pins it installed. It reports (`verify.txt`; the next switch's last line shows `last check: N differences` when N > 0 and `last check failed` when it could not check,
+and says nothing for a clean check, one that is still pending, one that was superseded and one whose app did not start; only the newest earlier switch that started a check
+counts, never an older one). Its one write: when an installed pin is missing from Local Storage or IndexedDB (the app dropped it at launch), it takes that pin
 out of the seat's baseline (`pins`, and `dropped` records it), under the seat lock and only while this install is still the live one, so the next departure does
-not read the drop as your unpin (the departure merge subtracts `dropped` from what it compares against); it names the pin in `verify.txt` and `report.txt`
-as `missing after launch, not treated as unpins`. It never creates a baseline, and when the lock is busy or the install was superseded it writes nothing and says `not narrowed`.
+not read the drop as your unpin (the departure merge subtracts `dropped` from what it compares against, but only at the departure of the activation that produced the drop: `dropped_created` holds
+that install's database creation times, so a later activation of the same lineage does not swallow a pin you re-pinned and then really unpinned); it names the pin in `verify.txt` and `report.txt`
+as `missing after launch, not treated as unpins`. A store whose copy is torn (the app was mid-write) is copied again up to twice; if it is still torn the line says `could not read (snapshot torn while the app wrote)`, it is not counted as a difference and is never used as evidence of a drop. It never creates a baseline, and when the lock is busy or the install was superseded it writes nothing and says `not narrowed`.
 It compares against the install record `<gen>\install.json` (this switch's gen, the installed pair's pins, the databases' creation times), not the baseline, whose gen and
 pins can belong to an older lineage that a stash-pair install continued; it is superseded only when the app is no longer on the seat's login or a later install rewrote the baseline.
 

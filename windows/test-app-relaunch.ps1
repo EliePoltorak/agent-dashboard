@@ -322,19 +322,35 @@ try {
   Check 'Find-SeatByUuid: a seat with no owner file is still found by its meta.txt' ((Find-SeatByUuid 'uuid-l') -eq 'L')
   Check 'Find-SeatByUuid: an owner uuid still finds its seat' ((Find-SeatByUuid 'uuid-a') -eq 'A')
   Check 'Find-SeatByUuid: an unknown uuid finds nothing' ((Find-SeatByUuid 'uuid-x') -eq '')
-  # Get-LastVerifyNote: only the NEWEST earlier generation that has a verify.txt counts, whatever it says
+  # Get-LastVerifyNote: only the newest earlier generation that STARTED a check (has install.json) counts; a pending check says nothing
   $SidebarWorkSaved = $SidebarWork; $SidebarWork = Join-Path $root 'verify-note-work'
-  function Put-Verify([string]$g, $text) { $d = Join-Path $SidebarWork $g; New-Item -ItemType Directory -Path $d -Force | Out-Null; if ($null -ne $text) { Set-Content -LiteralPath (Join-Path $d 'verify.txt') -Value $text } }
+  function Put-Verify([string]$g, $text, [bool]$install = $true) {
+    $d = Join-Path $SidebarWork $g; New-Item -ItemType Directory -Path $d -Force | Out-Null
+    if ($install) { Set-Content -LiteralPath (Join-Path $d 'install.json') -Value '{}' }
+    if ($null -ne $text) { Set-Content -LiteralPath (Join-Path $d 'verify.txt') -Value $text }
+  }
+  $nv = { param($g) Get-LastVerifyNote $g 6>$null }
   Put-Verify '20261101-100000' "seat A`ngen x`ndifferences=3`nLocal Storage: DIFFERS"       # old, with differences
-  Put-Verify '20261102-100000' $null                                                          # a generation with no verify.txt (skipped stage, or the check still running)
+  Put-Verify '20261102-100000' $null $false                                                   # a generation that never started a check (skipped stage): no install.json, passed over
   Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=-`ncould not check (no install record for this switch)"
-  $n = Get-LastVerifyNote '20261104-100000' 6>$null
-  Check 'Get-LastVerifyNote: a newest check that could not check is reported as that, never replaced by an older numeric result' ($n -eq ' last check: could not check (no install record for this switch)') "got '$n'"
+  Check 'Get-LastVerifyNote: a newest check that could not check says " last check failed", never an older numeric result' ((& $nv '20261104-100000') -eq ' last check failed') "got '$(& $nv '20261104-100000')'"
+  Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=-`nsuperseded: the app is no longer on this seat's login from this switch"
+  Check 'Get-LastVerifyNote: a superseded newest check says nothing and does not fall through to older ones' ((& $nv '20261104-100000') -eq '')
+  Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=-`nthe app did not start within 30 s"
+  Check 'Get-LastVerifyNote: "the app did not start" says nothing' ((& $nv '20261104-100000') -eq '')
+  Put-Verify '20261103-100000' $null                                                          # install.json but no verify.txt: the check is still pending
+  Check 'Get-LastVerifyNote: a pending check (install.json, no verify.txt yet) says nothing and never falls through to an older generation' ((& $nv '20261104-100000') -eq '')
   Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=0"
-  Check 'Get-LastVerifyNote: a newest clean check says nothing (no older result is dug up)' ((Get-LastVerifyNote '20261104-100000' 6>$null) -eq '')
+  Check 'Get-LastVerifyNote: a newest clean check says nothing (no older result is dug up)' ((& $nv '20261104-100000') -eq '')
   Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=2`nconfig: DIFFERS"
-  Check 'Get-LastVerifyNote: a newest check with differences is reported with its count' ((Get-LastVerifyNote '20261104-100000' 6>$null) -eq ' last check: 2 differences')
-  Check 'Get-LastVerifyNote: the generation being switched is skipped; the next older one with a verify.txt counts' ((Get-LastVerifyNote '20261103-100000' 6>$null) -eq ' last check: 3 differences')
+  Check 'Get-LastVerifyNote: a newest check with differences is reported with its count' ((& $nv '20261104-100000') -eq ' last check: 2 differences')
+  Check 'Get-LastVerifyNote: the generation being switched is skipped; the next older one with install.json counts (20261102 has none)' ((& $nv '20261103-100000') -eq ' last check: 3 differences')
+  # the verify note joins the sidebar note inside the 80-character cap, so the dashboard's 200 characters still hold the whole last line
+  $script:SidebarNote = 'Sidebar: edits on C, E not synced; partial (config not changed (refused: config not changed (x' * 2; $script:SidebarWarn = $true
+  Add-VerifyNote '20261104-100000' 6>$null
+  $fl = Format-LastLine 'Switched to seat D; reopening deferred: history sync busy, open the app yourself.'
+  Check 'Add-VerifyNote: a long note plus the verify note is cut to 80 characters, keeps the verify tail, and the whole exit-3 last line fits in 200' ($script:SidebarNote.Length -le 80 -and $script:SidebarNote.EndsWith(' last check: 2 differences') -and $script:SidebarNote -match '\.\.\. last check' -and $fl.Length -le 200 -and $fl.EndsWith('open the app yourself.')) "len=$($script:SidebarNote.Length) $fl"
+  $script:SidebarNote = ''; $script:SidebarWarn = $false
   $SeatRoot = $savedSeatRoot; $SidebarWork = $SidebarWorkSaved
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name
@@ -759,6 +775,7 @@ if ($staged -and $env:STUB_STASHCFG) { $sco = 'prepared'; Cfg 'config-stash.json
 if (-not $staged -and $cfgenv) { if ($cfgenv -eq 'refused') { $sco = 'refused: config not changed (boom)' } else { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($cfgenv -eq 'badhash') } }
 $mok = if ($env:STUB_MARKER_REJECTED) { 'false' } else { 'true' }      # the stage's verdict on the target's own departure marker against the installed stash
 ('{"target":"' + $target + '","gen":"' + $gen + '","config":"' + $sco + '","config_pair":"stash","marker_ok":' + $mok + '}') | Set-Content (Join-Path $g 'stash-result.json')
+if ($env:STUB_MODE -eq 'exit1late') { exit 1 }      # fails AFTER the stash files were written
 if ($env:STUB_MODE -eq 'sleep2') { $PID | Set-Content $env:STUB_PIDFILE; Start-Sleep -Seconds 120; exit 0 }
 if ($env:STUB_MODE -eq 'skipstage') {
   ('{"status":"skipped","n":0,"reason":"the sidebar state file is unreadable (test)","target":"' + $target + '","gen":"' + $gen + '","pair":"stash","config":"' + $sco + '","config_pair":"stash"}') | Set-Content (Join-Path $g 'result.json')
@@ -888,19 +905,21 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   Check 'staged copy failed: the staged-pair config is not committed (S74), the note says skipped' ((Rdf "$app\claude_desktop_config.json") -eq '{"old":true}' -and $r.out -match 'Sidebar: skipped \(the staged copy could not be installed') $r.out
   $sc = New-Scenario 's4b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*IndexedDB.new'') { $script:RobocopyRc = 8 } }' + "`nInvoke-SwitchRelaunch 'D'"
-  $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   Check 'both sidebar copies fail: exit nonzero naming the backup, no relaunch' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not copy the sidebar databases' -and $r.out -match 'swap-backups' -and $r.out -notmatch 'LAUNCHED' -and $r.out -match 'NOT reopened') "rc=$($r.rc) $($r.out)"
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
-  Check 'both sidebar copies fail: the LAST unindented line (all the dashboard shows) carries the reason and the backup to restore from, and keeps the refusal to reopen' ($last -match 'NOT reopened' -and $last -match 'could not copy the sidebar databases' -and $last -match 'swap-backups') "last=[$last] len=$($last.Length)"
+  $gn = @(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory)[0].Name       # a real generation name: <stamp>-<8 hex>
+  Check 'both sidebar copies fail: the LAST unindented line fits the dashboard''s 200 characters WHOLE (the test profile path is long), names the backup by generation, the reason, and the refusal to reopen' ($last.Length -le 200 -and $last -match 'NOT reopened' -and $last.Contains(".swap-backups\$gn") -and $last -match 'sidebar databases not copied in' -and $last -notmatch [regex]::Escape($sc)) "last=[$last] len=$($last.Length)"
   $sc = New-Scenario 's4c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = @'
 function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force)
   if ($Destination -like '*AppData\Claude\config.json') { Write-Error 'access denied' } else { Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters } }
 Invoke-SwitchRelaunch 'D'
 '@
-  $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
-  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line names the file, the backup to restore and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last -match 'could not copy config.json of seat D in' -and $last -match 'Restore the old login from .*swap-backups' -and (Test-Path "$sc\.claude-app-seats\.swap-backups")) "rc=$($r.rc) last=[$last] $($r.out)"
+  $gn = @(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory)[0].Name
+  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line (200 characters at most) names the file, the backup generation to restore from and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Length -le 200 -and $last.Contains("Restore the old login from .swap-backups\$gn (config.json not copied in)") -and $last -notmatch [regex]::Escape($sc)) "rc=$($r.rc) last=[$last] len=$($last.Length)"
 
   # 5) stage over its time: that PID is stopped, nothing published, the checkpoint stays; the next switch consumes it (S73)
   $sc = New-Scenario 's5'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $pidf = Join-Path $sc 'stub.pid'
@@ -1240,6 +1259,14 @@ Invoke-Switch 'D'
   $sc = New-Scenario 'r5h'
   $r = Invoke-Scenario $sc "Set-SidebarNote ('Sidebar: partial (' + ('x' * 200) + ')') `$null ''; Write-Host ('NOTELEN=' + `$script:SidebarNote.Length); Write-Host ('WARN=' + `$script:SidebarWarn)" @{}
   Check 'a long sidebar note is cut to 80 characters (and still counts as a warning)' ($r.out -match 'NOTELEN=80' -and $r.out -match 'WARN=True') $r.out
+  # report.txt keeps EVERY line: the config outcome is appended to it before the note's own report line is written
+  $sc = New-Scenario 'r5i'; $gd = "$sc\.claude-app-seats\.sidebar-sync-work\$gen"
+  $r = Invoke-Scenario $sc ("New-Item -ItemType Directory -Path '$gd' -Force | Out-Null; Set-Content '$gd\report.txt' 'config line'; Set-SidebarNote 'Sidebar: skipped (x)' '$gd' 'skipped: the reason'; Set-SidebarNote 'Sidebar: skipped (x)' '$gd' 'skipped: the reason'") @{}
+  Check 'Set-SidebarNote appends its report line to an existing report.txt (once, however often it runs)' (((@(Get-Content "$gd\report.txt")) -join '|') -eq 'config line|skipped: the reason') ((@(Get-Content "$gd\report.txt")) -join '|')
+  $sc = New-Scenario 'r5j'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'exit1late'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = 'badhash' }
+  $rl = @(Get-Content "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt") -join '|'
+  Check 'a stage that fails after its stash files, with a config that cannot be committed: report.txt holds BOTH the config reason and "skipped: the stage failed"' ($rl -match 'config not changed' -and $rl -match 'skipped: the stage failed \(exit 1\)') "$rl  $($r.out)"
   # r6 (1a): the dismissed marker cannot be written -> nothing of the seat is mirrored: its stash and its old marker stay, the line says not synced
   $sc = New-Scenario 'r6a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   '{"dep":"old1","at":1,"baseline":{"gen":"b","pins":["p"],"created":{"ls":1,"idb":2}},"created":{"ls":3,"idb":4}}' | Set-Content "$sc\.claude-app-seats\C\sidebar-departure.json"
