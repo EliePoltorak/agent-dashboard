@@ -311,6 +311,31 @@ try {
     (& $sp 'a "b c" d') -eq 'a|b c|d' -and (& $sp '"note\" --type=example"') -eq 'note" --type=example' -and
     (& $sp 'x\\"y z"') -eq 'x\y z' -and (& $sp 'C:\a\b "C:\p q\"') -eq 'C:\a\b|C:\p q"' -and (& $sp '  ') -eq '' -and (& $sp '""') -eq '' -and (& $sp '"a""b c" d') -eq 'a"b|c d') "got: $(& $sp '"note\" --type=example"') / $(& $sp 'x\\"y z"')"
   Check 'Test-SameSeat: ordinal, ignoring case' ((Test-SameSeat 'b' 'B') -and -not (Test-SameSeat "$([char]0xAD)P" 'P'))
+  # Find-SeatByUuid: the owner uuid decides for an owned seat; meta.txt is only the fallback for a seat that has no owner file
+  $savedSeatRoot = $SeatRoot; $SeatRoot = Join-Path $root 'find-seat'
+  foreach ($m in @(@('A', 'uuid-a', 'uuid=uuid-b label=A'), @('B', 'uuid-b', 'uuid=uuid-b label=B'), @('L', $null, 'uuid=uuid-l label=L'))) {
+    $d = Join-Path $SeatRoot $m[0]; New-Item -ItemType Directory -Path $d -Force | Out-Null
+    if ($m[1]) { Set-Content (Join-Path $d 'owner-uuid.txt') $m[1] }
+    Set-Content (Join-Path $d 'meta.txt') $m[2]
+  }
+  Check 'Find-SeatByUuid: a seat whose meta.txt names the live uuid but whose owner is another account (A) is not the live seat; the owner (B) is' ((Find-SeatByUuid 'uuid-b') -eq 'B') "got $(Find-SeatByUuid 'uuid-b')"
+  Check 'Find-SeatByUuid: a seat with no owner file is still found by its meta.txt' ((Find-SeatByUuid 'uuid-l') -eq 'L')
+  Check 'Find-SeatByUuid: an owner uuid still finds its seat' ((Find-SeatByUuid 'uuid-a') -eq 'A')
+  Check 'Find-SeatByUuid: an unknown uuid finds nothing' ((Find-SeatByUuid 'uuid-x') -eq '')
+  # Get-LastVerifyNote: only the NEWEST earlier generation that has a verify.txt counts, whatever it says
+  $SidebarWorkSaved = $SidebarWork; $SidebarWork = Join-Path $root 'verify-note-work'
+  function Put-Verify([string]$g, $text) { $d = Join-Path $SidebarWork $g; New-Item -ItemType Directory -Path $d -Force | Out-Null; if ($null -ne $text) { Set-Content -LiteralPath (Join-Path $d 'verify.txt') -Value $text } }
+  Put-Verify '20261101-100000' "seat A`ngen x`ndifferences=3`nLocal Storage: DIFFERS"       # old, with differences
+  Put-Verify '20261102-100000' $null                                                          # a generation with no verify.txt (skipped stage, or the check still running)
+  Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=-`ncould not check (no install record for this switch)"
+  $n = Get-LastVerifyNote '20261104-100000' 6>$null
+  Check 'Get-LastVerifyNote: a newest check that could not check is reported as that, never replaced by an older numeric result' ($n -eq ' last check: could not check (no install record for this switch)') "got '$n'"
+  Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=0"
+  Check 'Get-LastVerifyNote: a newest clean check says nothing (no older result is dug up)' ((Get-LastVerifyNote '20261104-100000' 6>$null) -eq '')
+  Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=2`nconfig: DIFFERS"
+  Check 'Get-LastVerifyNote: a newest check with differences is reported with its count' ((Get-LastVerifyNote '20261104-100000' 6>$null) -eq ' last check: 2 differences')
+  Check 'Get-LastVerifyNote: the generation being switched is skipped; the next older one with a verify.txt counts' ((Get-LastVerifyNote '20261103-100000' 6>$null) -eq ' last check: 3 differences')
+  $SeatRoot = $savedSeatRoot; $SidebarWork = $SidebarWorkSaved
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name
   Check 'Test-SeatAlias: a short name that reaches another folder' (Test-SeatAlias 'WORKSE~1')

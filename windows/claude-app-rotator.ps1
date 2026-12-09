@@ -99,8 +99,12 @@ function Find-SeatByUuid([string]$uuid) {
   # ground truth for what's logged in; .active and ~/.claude.json both drift when the
   # user logs in/out manually inside the app.
   if (-not $uuid -or $uuid -eq '(unknown)') { return '' }
-  foreach ($p in Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' }) {
-    if ((Get-SeatOwnerUuid $p.Name) -eq $uuid) { return $p.Name }
+  # An owned seat is identified by its owner uuid alone. meta.txt (rewritten at every re-capture) is only the fallback for a seat captured before owner
+  # files existed, so a seat whose owner is another account is never taken for this one because its meta.txt names this uuid.
+  $seats = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' })
+  foreach ($p in $seats) { if ((Get-SeatOwnerUuid $p.Name) -eq $uuid) { return $p.Name } }
+  foreach ($p in $seats) {
+    if (Get-SeatOwnerUuid $p.Name) { continue }
     $m = Join-Path $p.FullName 'meta.txt'   # fallback for seats captured before owner files
     if ((Test-Path $m) -and ((Get-Content $m -Raw) -match [regex]::Escape("uuid=$uuid"))) { return $p.Name }
   }
@@ -765,16 +769,22 @@ function Start-SidebarVerify([string]$label, [string]$gen) {
   } catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
 }
 function Get-LastVerifyNote([string]$exceptGen) {
-  # the newest earlier check: ' last check: N differences' when it found any; its report path goes on an indented line of its own
+  # the newest earlier generation that has a verify.txt, and only that one (never an older, possibly days-old result from another seat when the newest
+  # check had no number): ' last check: N differences' when it found any, ' last check: <its outcome>' when it could not check (verify.txt says
+  # differences=-, the line after it names why); its report path goes on an indented line of its own. A clean check (differences=0) adds nothing.
   foreach ($g in @(Get-ChildItem -LiteralPath $SidebarWork -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern -and $_.Name -ne $exceptGen } | Sort-Object Name -Descending)) {
     $v = Join-Path $g.FullName 'verify.txt'
-    if (Test-Path -LiteralPath $v) {
-      $m = [regex]::Match((Get-Content -LiteralPath $v -Raw), 'differences=(\d+)')
-      if ($m.Success) {
-        if ([int]$m.Groups[1].Value -gt 0) { Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray; return " last check: $($m.Groups[1].Value) differences" }
-        else { return '' }
-      }
-    }
+    if (-not (Test-Path -LiteralPath $v)) { continue }
+    $lines = @(Get-Content -LiteralPath $v -ErrorAction SilentlyContinue)
+    $i = 0; while ($i -lt $lines.Count -and $lines[$i] -notmatch '^differences=') { $i++ }
+    $m = if ($i -lt $lines.Count) { [regex]::Match($lines[$i], '^differences=(\d+)$') } else { [regex]::Match('', 'x') }
+    if ($m.Success -and [int]$m.Groups[1].Value -eq 0) { return '' }
+    Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray
+    if ($m.Success) { return " last check: $($m.Groups[1].Value) differences" }
+    $why = if ($i + 1 -lt $lines.Count) { ([string]$lines[$i + 1]).Trim() } else { '' }
+    if (-not $why) { $why = 'could not check (no readable result)' }
+    if ($why.Length -gt 60) { $why = $why.Substring(0, 57) + '...' }
+    return " last check: $why"
   }
   return ''
 }
