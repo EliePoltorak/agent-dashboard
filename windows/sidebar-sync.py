@@ -653,17 +653,23 @@ def snapshot_live(app_dir, dest):
     return out[0], out[1]
 
 
+def read_live_account(app_dir):
+    """The account uuid in the live config.json ('' when it names none: logged out). Raises OSError / ValueError / AttributeError when the file cannot be read."""
+    return jread(os.path.join(app_dir, 'config.json')).get('lastKnownAccountUuid') or ''
+
+
 def live_account(app_dir):
     try:
-        return jread(os.path.join(app_dir, 'config.json')).get('lastKnownAccountUuid') or ''
+        return read_live_account(app_dir)
     except (OSError, ValueError, AttributeError):
         return ''
 
 
 def live_created(app_dir):
     """The live leveldb dirs' creation times (Windows file time as an int), what the rotator records in a departure checkpoint.
-    st_birthtime_ns is used when Python has it (3.12+ on Windows); otherwise st_ctime_ns, which ON WINDOWS is the creation time (elsewhere it is the inode change
-    time, so off Windows this only serves the tests). Either is the value Get-LiveCreation's CreationTimeUtc.ToFileTimeUtc() gives."""
+    st_birthtime_ns is used when the os.stat result has it; CPython on Windows documents only st_birthtime (float seconds), so the st_ctime_ns fallback is
+    what is expected to run there today. On Windows st_ctime_ns IS the creation time (elsewhere it is the inode change time, so off Windows this only serves
+    the tests). Either way it is the value Get-LiveCreation's CreationTimeUtc.ToFileTimeUtc() gives."""
     def ft(p):
         st = os.stat(p)
         ns = st.st_birthtime_ns if hasattr(st, 'st_birthtime_ns') else st.st_ctime_ns
@@ -756,21 +762,40 @@ def read_install(a):
     return j if isinstance(j, dict) and j.get('gen') == a.gen and j.get('target') == a.target and isinstance(j.get('pins'), list) else None
 
 
-def _supersession(a, seats, inst):
-    '''None while this install is still the live one, else why it is not (the check is then `superseded`): (1) the app is no longer on the target's login; (2) the
-    baseline on disk is no longer this install's (a later install rewrote it); (3) the live databases' creation times differ from the install's (a later
-    activation of the same seat recreated them, or the app did).'''
+def _supersession(a, seats, inst, sleep=time.sleep):
+    '''None while this install is still the live one, else (kind, text) for verify.txt:
+      ('superseded', ...)  silent at the next switch: (1) the app is no longer on the target's login, or (2) the baseline on disk is no longer this install's (a later
+                           switch rewrote it);
+      ('failed', ...)      a check that could not be made, shown as "last check failed": (3) the login and the baseline are this install's but the live databases'
+                           creation times differ from the install's (the APP recreated a store after this install: the very failure the check exists for); the baseline
+                           or the live state could not be read; the live login could not be read (3 tries, 1 s apart).'''
     login = 'superseded: the app is no longer on this seat\'s login from this switch'
     try:
         b = jread(os.path.join(a.seats, a.target, BASELINE))
-        if not isinstance(b, dict) or b.get('created') != inst.get('created'):
-            return login if live_account(a.app) != seats.get(a.target) else 'superseded: a later switch rewrote this seat\'s baseline'
-        if live_account(a.app) != seats.get(a.target):
-            return login
-        if live_created(a.app) != inst.get('created'):
-            return 'superseded: the live databases were recreated since this install'
-    except (OSError, ValueError):
-        return login
+    except (OSError, ValueError) as e:
+        return 'failed', 'could not check (baseline or live state unreadable: %s)' % e
+    acct, err = None, ''
+    for attempt in range(3):          # an unreadable config.json must not read as "another login"
+        if attempt:
+            sleep(1)
+        try:
+            acct = read_live_account(a.app)
+            break
+        except (OSError, ValueError, AttributeError) as e:
+            err = '%s: %s' % (type(e).__name__, e)
+    if acct is None:
+        return 'failed', 'could not check (the app\'s login could not be read: %s)' % err
+    mine = seats.get(a.target)
+    if not isinstance(b, dict) or b.get('created') != inst.get('created'):
+        return 'superseded', (login if acct != mine else 'superseded: a later switch rewrote this seat\'s baseline')
+    if acct != mine:
+        return 'superseded', login
+    try:
+        lc = live_created(a.app)
+    except OSError as e:
+        return 'failed', 'could not check (baseline or live state unreadable: %s)' % e
+    if lc != inst.get('created'):
+        return 'failed', 'could not check (the live databases were recreated after this install)'
     return None
 
 
@@ -824,8 +849,20 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
     head = ['seat %s' % a.target, 'gen %s' % a.gen]
 
     def done(body, diffs=None):
-        write_text(out + '.tmp', '\n'.join(head + ['differences=%s' % ('-' if diffs is None else diffs)] + body) + '\n')
-        os.replace(out + '.tmp', out)            # atomic: a reader sees no verify.txt or the whole one, never half of it
+        text = '\n'.join(head + ['differences=%s' % ('-' if diffs is None else diffs)] + body) + '\n'
+        try:
+            write_text(out + '.tmp', text)
+            os.replace(out + '.tmp', out)        # atomic: a reader sees no verify.txt or the whole one, never half of it
+        except OSError as e:                     # best effort: a verify.txt that says so beats none (none reads as "still pending" for ever)
+            try:
+                write_text(out, '\n'.join(head + ['differences=-', 'could not check (%s)' % e]) + '\n')
+            except OSError:
+                pass
+        finally:
+            try:
+                os.unlink(out + '.tmp')
+            except OSError:
+                pass
         try:
             with open(os.path.join(gdir, 'report.txt'), 'a', encoding='utf-8', newline='\n') as f:
                 f.write('last check: %s\n' % (body[0] if diffs is None else '%d differences (%s)' % (diffs, '; '.join(body))))
@@ -850,9 +887,9 @@ def _verify(a, pids, sleep, done):
     if not inst:
         return done(['could not check (no install record for this switch)'])
     sleep(a.settle)
-    why = _supersession(a, seats, inst)
+    why = _supersession(a, seats, inst, sleep)
     if why:
-        return done([why])
+        return done([why[1]])
     tmp = tempfile.mkdtemp(prefix='sidebar-verify-')
     try:
         base = set(inst['pins'])
@@ -870,9 +907,9 @@ def _verify(a, pids, sleep, done):
                 cur['ls'] = cur['idb'] = None
                 copy_err[:] = [str(e)]
         recopy()
-        why = _supersession(a, seats, inst)
+        why = _supersession(a, seats, inst, sleep)
         if why:
-            return done([why])
+            return done([why[1]])
 
         def read_store(kind):
             """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied), a store that does not read (missing table, bad block)
@@ -882,9 +919,9 @@ def _verify(a, pids, sleep, done):
                 if attempt:
                     sleep(2)
                     recopy()
-                    gone = _supersession(a, seats, inst)
+                    gone = _supersession(a, seats, inst, sleep)
                     if gone:                 # a switch or a restart happened meanwhile: the same outcome as the first check
-                        raise Superseded(gone)
+                        raise Superseded(gone[1])
                 if cur[kind] is None:
                     why = 'copy failed: %s' % (copy_err[0] if copy_err else '?')
                     continue
@@ -903,15 +940,18 @@ def _verify(a, pids, sleep, done):
                 why = 'snapshot torn while the app wrote'
             raise Unread(why)
         def read_config():
-            """The config's pin list; a read that fails (the app or an editor is writing it) is retried twice after a pause, then the config is unread."""
+            """The config's pin list. A file that cannot be read or parsed (the app or an editor is writing it) is retried twice after a pause, then the config is
+            unread. A readable config WITHOUT the pin key (KeyError / TypeError) is a real difference, not an unread store."""
             why = ''
             for attempt in range(3):
                 if attempt:
                     sleep(1)
                 try:
-                    return jread(os.path.join(a.app, 'claude_desktop_config.json'))['preferences']['epitaxyPrefs'][CFG_PIN]
-                except (OSError, ValueError, KeyError, TypeError) as e:
+                    cfg = jread(os.path.join(a.app, 'claude_desktop_config.json'))
+                except (OSError, ValueError) as e:
                     why = '%s: %s' % (type(e).__name__, e)
+                    continue
+                return cfg['preferences']['epitaxyPrefs'][CFG_PIN]
             raise Unread(why)
         for name, fn in (('Local Storage', lambda: read_store('ls')), ('IndexedDB', lambda: read_store('idb')), ('config', read_config)):
             try:
@@ -930,6 +970,9 @@ def _verify(a, pids, sleep, done):
             if not ok:
                 diffs += 1
             lines.append('%s: %s' % (name, 'OK' if ok else 'DIFFERS (app revert or an edit within %d s)' % a.settle))
+        why = _supersession(a, seats, inst, sleep)          # nothing may have changed while the stores were read: the same outcome as the first check
+        if why:
+            return done([why[1]])
         # a pin the app dropped at launch (in the install, missing from Local Storage or IndexedDB) must not be read at the next departure as the user's unpin
         dropped = set()
         for name in ('Local Storage', 'IndexedDB'):

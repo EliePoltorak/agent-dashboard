@@ -900,7 +900,8 @@ def test_logic(tmp):
     b_['created'] = {'ls': 5, 'idb': 6}
     json.dump(b_, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
-    check('verify: a later install rewrote the baseline (other created) -> superseded', 'superseded' in open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read())
+    vt_ = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('verify: a later install rewrote the baseline (other created) -> superseded, with cause 2\'s own message (the login is still the seat\'s)', "superseded: a later switch rewrote this seat's baseline" in vt_ and 'differences=-' in vt_, vt_)
     # a stash-lineage switch: the baseline keeps an OLDER gen and pins; verification uses this install's own record and is not superseded
     b_.update({'gen': 'old-lineage', 'pins': ['stale'], 'created': {'ls': 111, 'idb': 222}})
     json.dump(b_, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
@@ -1053,7 +1054,8 @@ def test_logic(tmp):
     w, ns = vworld(['local_d1'])
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
     LIVE['idb'] = 222
-    check('verify: the live databases were recreated since the install: its own message', 'superseded: the live databases were recreated since this install' in verify_text(w), verify_text(w))
+    check('verify: the live databases were recreated AFTER this install while the login and the baseline are still this install\'s: a FAILED check (differences=-, could not check), not superseded',
+          'could not check (the live databases were recreated after this install)' in verify_text(w) and 'differences=-' in verify_text(w) and 'superseded' not in verify_text(w), verify_text(w))
     # unstubbed: real directories, an install record written from the REAL live_created, and the verifier compares them with the same function
     SS.live_created = REAL_LIVE_CREATED
     try:
@@ -1071,7 +1073,7 @@ def test_logic(tmp):
         time.sleep(0.05)
         SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
         # (NTFS "tunneling" can give a deleted-and-recreated name its old creation time within seconds, so equal times are tolerated here)
-        check('verify, UNSTUBBED: a recreated database directory is noticed', 'superseded: the live databases were recreated' in verify_text(w) or SS.live_created(w.app) == real_cr, verify_text(w))
+        check('verify, UNSTUBBED: a recreated database directory is noticed', 'could not check (the live databases were recreated after this install)' in verify_text(w) or SS.live_created(w.app) == real_cr, verify_text(w))
     finally:
         SS.live_created = lambda app_dir: dict(LIVE)
 
@@ -1111,7 +1113,63 @@ def test_logic(tmp):
     LIVE['ls'] = 999
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
     LIVE['ls'] = 111
-    check('verify: the live databases were recreated since this install (another activation): superseded, nothing compared, baseline untouched', 'superseded' in verify_text(w) and 'OK' not in verify_text(w), verify_text(w))
+    check('verify: the live databases differ from the install\'s: nothing is compared (no OK line) and it is a failure, not superseded', 'could not check (the live databases were recreated after this install)' in verify_text(w) and 'OK' not in verify_text(w), verify_text(w))
+    # (the same recreated databases are SUPERSEDED, silently, when the login is no longer the seat's or the baseline is no longer this install's)
+    w, ns = vworld(['local_d1'])
+    LIVE['ls'] = 999
+    json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    LIVE['ls'] = 111
+    check('verify: recreated databases AND another login: superseded (cause 1 wins, silent)', 'superseded: the app is no longer on this seat' in verify_text(w), verify_text(w))
+    # the baseline or the live state cannot be read: a failure with its own text, never "superseded" and never blamed on the login
+    w, ns = vworld(['local_d1'])
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: the seat\'s baseline is missing: could not check (baseline or live state unreadable), differences=-, not superseded', 'could not check (baseline or live state unreadable:' in verify_text(w) and 'superseded' not in verify_text(w) and 'differences=-' in verify_text(w), verify_text(w))
+    # an unreadable config.json is retried (3 tries, 1 s apart) before it can read as another login
+    w, ns = vworld(['local_d1'])
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: config.json unreadable for all 3 tries: could not check (the login could not be read), NOT superseded', 'could not check (the app\'s login could not be read:' in verify_text(w) and 'superseded' not in verify_text(w) and sleeps.count(1) == 2, verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w')))
+    check('verify: config.json readable again on a retry: the check goes on normally (differences=0)', 'differences=0' in verify_text(w), verify_text(w))
+    # the install must still be the live one at the END too (after the stores were read)
+    w, ns = vworld(['local_d1'])
+    real_sup, ncall = SS._supersession, [0]
+
+    def late(a_, seats_, inst_, sleep_=None):
+        ncall[0] += 1
+        return real_sup(a_, seats_, inst_, sleep_ or (lambda s_: None)) if ncall[0] < 3 else ('superseded', 'superseded: the app is no longer on this seat\'s login from this switch')
+    SS._supersession = late
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        SS._supersession = real_sup
+    check('verify: superseded between the reads and the result (the third look): superseded, no OK/differences result', 'superseded' in verify_text(w) and 'differences=-' in verify_text(w) and 'OK' not in verify_text(w) and ncall[0] == 3, verify_text(w) + str(ncall))
+    # the config: a readable file WITHOUT the pin key is a real difference, not an unread store
+    w, ns = vworld(['local_d1'])
+    json.dump({'preferences': {'epitaxyPrefs': {}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: a readable config that lacks the pin key: config DIFFERS (differences=1), not unread, and it is not retried', 'config: DIFFERS' in verify_text(w) and 'differences=1' in verify_text(w) and sleeps.count(1) == 0, verify_text(w) + str(sleeps))
+    # done(): when the atomic write cannot be completed, a verify.txt that says so is still written, and no temp file stays
+    w, ns = vworld(['local_d1'])
+    real_replace2 = os.replace
+
+    def bad_replace(src, dst, *a_, **k_):
+        if str(dst).endswith('verify.txt'):
+            raise OSError('access denied')
+        return real_replace2(src, dst, *a_, **k_)
+    os.replace = bad_replace
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        os.replace = real_replace2
+    check('verify: the replace of verify.txt fails: a best-effort verify.txt says could not check (differences=-), and verify.txt.tmp is removed',
+          'could not check (access denied)' in verify_text(w) and 'differences=-' in verify_text(w) and not os.path.exists(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt.tmp')), verify_text(w))
     # nothing escapes: an unexpected error still leaves a verify.txt (no file would read as "pending" for ever)
     w, ns = vworld(['local_d1'])
     json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': [['not', 'hashable']], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
