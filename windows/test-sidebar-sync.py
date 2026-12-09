@@ -1005,12 +1005,54 @@ def test_logic(tmp):
         os.close(lk)
         os.unlink(os.path.join(w.seats, '.seat-write.lock'))
     check('A: the seat lock is held: nothing is written, the line says not narrowed', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in verify_text(w), verify_text(w))
+    pend = os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    check('P2-1: the narrowing could not take the lock: the dropped set is kept in the gen directory (dropped-pending.json) and verify.txt says so', os.path.exists(pend) and json.load(open(pend))['dropped'] == ['local_d1'] and 'kept in dropped-pending.json' in verify_text(w), verify_text(w))
+    check('P2-1: the next departure honours the pending file: the dropped pin is no unpin (it stays)', depart_D(w, []) == {'cli1': True})
+    w2, ns2 = vworld([])
+    SS.NARROW_WAIT = 0
+    lk = os.open(os.path.join(w2.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        SS.run_verify(ns2, pids=lambda: [1], sleep=lambda s: None)
+    finally:
+        os.close(lk)
+        os.unlink(os.path.join(w2.seats, '.seat-write.lock'))
+    os.unlink(os.path.join(w2.seats, SS.WORK, 'v2', SS.PENDING_DROPPED))
+    check('P2-1 (control): without the pending file the same departure reads the pin as an unpin', depart_D(w2, []) == {'cli1': False})
     line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 9, 'idb': 9}}, {'local_d1'})
     check('A: an install that is no longer the live one (checked under the lock): nothing is written', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in line, line)
     os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
     line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
     check('A: an absent baseline is never created', not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and 'not narrowed' in line, line)
-    SS.NARROW_WAIT = 30
+    SS.NARROW_WAIT = 90
+    # P2-1: a sharing error (PermissionError / EACCES / EBUSY / winerror 32) is retried like FileExistsError; any other OSError skips at once
+    real_open, real_sleep = SS.os.open, SS.time.sleep
+    for label_, mk in (('PermissionError', lambda: PermissionError(13, 'denied')), ('EBUSY', lambda: OSError(16, 'busy')), ('winerror 32', lambda: (lambda e: (setattr(e, 'winerror', 32), e)[1])(OSError(5, 'sharing')))):
+        calls = {'n': 0}
+
+        def flaky(path, flags, *r, _mk=mk, _c=calls):
+            if str(path).endswith('flaky.lock') and _c['n'] < 2:
+                _c['n'] += 1
+                raise _mk()
+            return real_open(path, flags, *r)
+        SS.os.open, SS.time.sleep = flaky, lambda s_: None
+        try:
+            lp = os.path.join(w.seats, 'flaky.lock')
+            with SS.Lock(lp, wait=5):
+                got = True
+        except SS.Skip:
+            got = False
+        finally:
+            SS.os.open, SS.time.sleep = real_open, real_sleep
+        check('P2-1: a %s on the lock file is retried and the lock is then taken (%d failures)' % (label_, calls['n']), got and calls['n'] == 2)
+    SS.os.open = lambda path, flags, *r: (_ for _ in ()).throw(OSError(2, 'no such directory'))
+    try:
+        with SS.Lock(os.path.join(w.seats, 'nodir.lock'), wait=5):
+            skipped = False
+    except SS.Skip:
+        skipped = True
+    finally:
+        SS.os.open = real_open
+    check('P2-1: a non-sharing OSError skips at once', skipped)
 
     def tear(w, *stores):
         for st in stores:

@@ -27,6 +27,7 @@ state file records, per seat, the last departure merged or dismissed {dep, base,
 import argparse
 import base64
 import copy
+import errno
 import fnmatch
 import glob
 import hashlib
@@ -342,6 +343,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
         # re-pinned and later really unpins is not swallowed. A baseline without dropped_created (old format) counts as matching.
         if _str_list(base.get('dropped')) and ('dropped_created' not in base or base['dropped_created'] == m.get('created')):
             base_pins -= set(base['dropped'])
+        base_pins -= set(m.get('_pending_dropped') or [])         # drops a verify could not write into the baseline (see save_pending_dropped)
         ch = departure_changes(views[s], base_pins, set(sp.pins), pins)
         pins.update(ch)
         merged[s] = {'dep': m['dep'], 'base': base['gen'], 'observed': list(sp.pins)}
@@ -392,12 +394,15 @@ class Lock:
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_TEMPORARY', 0))
                 return self
-            except FileExistsError:
-                if time.time() >= end:
-                    raise Skip(self.why)
-                time.sleep(0.5)
             except OSError as e:
-                raise Skip('cannot take the sidebar sync lock (%s)' % e)
+                # the lock is held: FileExistsError, and on Windows the sharing errors a just-closed or just-deleted lock file gives (PermissionError / EACCES, EBUSY,
+                # winerror 32 sharing violation, 33 lock violation) are retried until the wait ends; any other OSError cannot get better and skips at once
+                if isinstance(e, FileExistsError) or isinstance(e, PermissionError) or e.errno in (errno.EACCES, errno.EBUSY) or getattr(e, 'winerror', None) in (32, 33):
+                    if time.time() >= end:
+                        raise Skip(self.why)
+                    time.sleep(0.5)
+                else:
+                    raise Skip('cannot take the sidebar sync lock (%s)' % e)
 
     def __exit__(self, *a):
         os.close(self.fd)
@@ -439,12 +444,38 @@ class HistLock:
 
 # ---- inputs from disk ---------------------------------------------------------------------------------------------------------
 
+def load_pending_dropped(seats_root):
+    '''[{target, baseline_gen, created, dropped}]: the drops a verify could not write into a baseline (the seat lock was busy), from every generation directory.'''
+    out = []
+    wd = os.path.join(seats_root, WORK)
+    try:
+        names = sorted(os.listdir(wd))
+    except OSError:
+        return out
+    for n in names:
+        try:
+            j = jread(os.path.join(wd, n, PENDING_DROPPED))
+        except (OSError, ValueError):
+            continue
+        if isinstance(j, dict) and _str_list(j.get('dropped')) and isinstance(j.get('baseline_gen'), str):
+            out.append(j)
+    return out
+
+
 def load_markers(seats_root, seats):
     out = {}
+    pending = None
     for s in seats:
         cp = os.path.join(seats_root, s, DEPARTURE)
         if os.path.exists(cp):
-            out[s] = load_marker(cp)
+            m = load_marker(cp)
+            base = m.get('baseline')
+            if isinstance(base, dict) and isinstance(base.get('gen'), str):
+                if pending is None:
+                    pending = load_pending_dropped(seats_root)
+                # the same activation (the marker's `created`) and the same baseline lineage: those pins were dropped by the app, not unpinned by the user
+                m['_pending_dropped'] = sorted({x for p in pending if p.get('target') == s and p['baseline_gen'] == base['gen'] and p.get('created') == m.get('created') for x in p['dropped']})
+            out[s] = m
     return out
 
 
@@ -885,7 +916,7 @@ def _still_installed(a, seats, inst):
     return _supersession(a, seats, inst, lambda s_: None) is None          # called under the seat lock: never sleeps there
 
 
-NARROW_WAIT = 30
+NARROW_WAIT = 90          # the PowerShell side waits 90 s for the seat lock (a switch can hold it through the copies)
 
 
 def narrow_baseline(a, seats, inst, dropped):
@@ -909,11 +940,29 @@ def narrow_baseline(a, seats, inst, dropped):
             b['dropped_created'] = inst.get('created')
             write_text(bp + '.tmp', jdump(b))
             os.replace(bp + '.tmp', bp)
-    except Skip as e:
-        return 'missing after launch: %s (not narrowed: %s)' % (ids, e)
-    except (OSError, ValueError) as e:
-        return 'missing after launch: %s (not narrowed: %s)' % (ids, e)
+    except (Skip, OSError, ValueError) as e:
+        saved = save_pending_dropped(a, seats, inst, dropped)
+        return 'missing after launch: %s (not narrowed: %s%s)' % (ids, e, '; kept in %s for the next departure' % PENDING_DROPPED if saved else '')
     return 'missing after launch, not treated as unpins: %s' % ids
+
+
+PENDING_DROPPED = 'dropped-pending.json'
+
+
+def save_pending_dropped(a, seats, inst, dropped):
+    '''The narrowing did not happen (the seat lock was not free): the dropped ids are written to <gen>\\dropped-pending.json, with the baseline's gen and the install's creation
+    times, and the next departure's compute treats them as dropped, not unpinned (see load_markers). Never raises; -> True when written.'''
+    try:
+        bgen = None
+        try:
+            b = jread(os.path.join(a.seats, a.target, BASELINE))
+            bgen = b.get('gen') if isinstance(b, dict) and isinstance(b.get('gen'), str) else None
+        except (OSError, ValueError):
+            pass
+        write_text(os.path.join(a.seats, WORK, a.gen, PENDING_DROPPED), jdump({'target': a.target, 'baseline_gen': bgen, 'created': inst.get('created'), 'dropped': sorted(dropped)}))
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 class Superseded(Exception):
