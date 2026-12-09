@@ -434,9 +434,19 @@ def fetch_grok(now):
 MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
 
 
+MUSE_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+MUSE_RELATIVE = re.compile(r"\s*in\s+(?:\d+\s*[dhms]\s*)+", re.I)      # "in 2d 3h": true only at the moment it was read
+
+
+def muse_redact(text):
+    """An account address in the CLI's text never goes into a note (the page and the history are shared)."""
+    return MUSE_EMAIL.sub("<email>", text)
+
+
 def muse_seat(j, now):
     """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
-    *_resets_in_s) becomes the window's reset time; any other reset text it found is free text, so it goes in the note rather than into a timestamp."""
+    *_resets_in_s) becomes the window's reset time; any other reset text it found is free text, so it goes in the note rather than into a timestamp.
+    A relative reset for a window with no value is dropped: it would sit in the note and go stale."""
     if not isinstance(j, dict):
         return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
     if not j.get("ok"):
@@ -450,12 +460,12 @@ def muse_seat(j, now):
             if isinstance(secs, int) and not isinstance(secs, bool) and secs > 0:
                 seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
     if "s" not in seat and "w" not in seat:
-        first = next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), "")[:120]     # what the CLI actually said, so a format change or a login prompt is visible
+        first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
         return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300] + (" | " + first if first else "")}
     if isinstance(j.get("tier"), str) and j["tier"]:
         seat["plan"] = j["tier"][:60]
-    resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "sr"), ("Weekly", "weekly_resets_at", "wr"))
-              if isinstance(j.get(f), str) and j[f] and k not in seat]     # a reset already turned into sr/wr would go stale as "in 46m" text
+    resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "s"), ("Weekly", "weekly_resets_at", "w"))
+              if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and (k in seat or not MUSE_RELATIVE.fullmatch(j[f]))]     # a reset already turned into sr/wr, or a relative one with no value beside it, would go stale as "in 46m" text
     if resets or j.get("parse_notes"):
         seat["note"] = " · ".join(resets + [str(x) for x in j.get("parse_notes") or []])[:400]
     return seat
@@ -465,18 +475,20 @@ def fetch_muse(now):
     """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text; the wrapper makes no network call and reads no credentials itself, `muse usage`
     queries the Muse account with its own login) and reads its JSON from stdout.
     PY (`py -3`), not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden. The script's own --timeout (15 s) is under
-    run_bounded's 30 s, so the script kills the `muse` tree itself and still prints its JSON; run_bounded's limit is only the backstop."""
+    run_bounded's 30 s: the worst case after it (the kill, 5 s + 2 s, and two 2 s reader graces) is ~9 s more, so the script kills the `muse` tree itself and still prints
+    its JSON; run_bounded's limit is only the backstop."""
     if not shutil.which("muse"):
         return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
+    r = None
     try:
         r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "15"], timeout=30, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
         j = json.loads(r.stdout.decode("utf-8", "replace"))
     except subprocess.TimeoutExpired:
         return {"ok": False, "note": "Muse usage unavailable (timed out)"}, None
     except ValueError:
-        applog("muse: the script's output was not JSON; stderr: %s" % (r.stderr or b"").decode("utf-8", "replace")[:300].strip())     # the note stays generic; the reason goes to the log
+        applog("muse: the script's output was not JSON; stderr: %s" % ((r.stderr if r else b"") or b"").decode("utf-8", "replace")[:300].strip())     # the note stays generic; the reason goes to the log
         return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
     except (OSError, subprocess.SubprocessError):
         return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
@@ -1107,6 +1119,8 @@ def sample(now, force=False):
         rec["muse"] = {"muse": seat}
         if seat.get("plan"):
             cache.setdefault("pnote", {})["muse"] = "Plan: " + seat["plan"]
+        elif seat.get("ok") is not False:
+            cache.get("pnote", {}).pop("muse", None)        # a good read that names no plan: the old plan is gone, not still true
     else:
         rec["muse"] = {}        # no `muse` on PATH: an empty map, like Codex's once its homes are gone, so latest_of lets this newest snapshot retire the old account (no tab)
     try:
@@ -3375,6 +3389,11 @@ def selftest():
     assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
     assert muse_seat({"ok": True, "parse_notes": ["x"]}, 1)["ok"] is False and muse_seat(None, 1)["ok"] is False
     assert "Muse usage not recognised: x | Please log in" == muse_seat({"ok": True, "parse_notes": ["x"], "raw": "\n  Please log in  \nmore"}, 1)["note"] and muse_seat({"ok": True, "raw": "y" * 500}, 1)["note"].endswith("| " + "y" * 120)     # the CLI's first line, trimmed, rides along in the note
+    en_ = muse_seat({"ok": True, "raw": "Muse Code usage for elie@example.com\nnothing"}, 1)["note"]
+    assert "<email>" in en_ and "@example.com" not in en_, en_      # the account address never rides along in a note
+    rn_ = muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "in 2d 3h"}, 1)
+    assert "in 2d" not in rn_.get("note", "") and "w" not in rn_, rn_      # a relative reset with no value beside it would go stale in the note
+    assert "Weekly resets Monday" in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday"}, 1)["note"]      # an absolute one stays
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
     globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
     assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
@@ -4259,6 +4278,7 @@ def selftest():
             ev_ = [(rs_["t"] + 600, "B", {"w": (0.2, rs_["t"] + 9999, 10080)})]
             rr_ = rollout_records(ev_, set(), False, [{"t": 1, "codex": {"A": {"ts": 1, "w": 0.1}}}, rs_])
             assert rr_ and all(set(r["codex"]) == {"B"} for r in rr_), rr_
+            assert rs_["muse"] == {}, rs_       # the stubbed fetch_muse found no CLI: an empty map, never a seat
             assert rs_["gemini"]["antigravity"] == {"ok": False, "note": "Antigravity usage unavailable (RuntimeError)"} and "gemini read failed: RuntimeError" in open(APPLOG).read(), rs_
             # a failed Gemini read AFTER a good one is recorded too (ok False): the history shows the outage, which carry_good and the rates need
             try:
@@ -4285,6 +4305,22 @@ def selftest():
                 assert "antigravity" not in load_pcache()["emails"].get("gemini", {}), load_pcache().get("emails")      # read, no address: unknown, not a stale one
             finally:
                 globals().update(stub)
+            # Muse: a good read's plan is cached for the page; a later good read naming no plan removes it; a failed read keeps it
+            keep_muse_ = fetch_muse
+            try:
+                globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini=lambda now_: (None, "x"))
+                globals()["fetch_muse"] = lambda now_: ({"ts": int(now_), "s": 0.1, "plan": "Pro"}, None)
+                rm_ = sample(time.time(), True)
+                assert rm_["muse"]["muse"]["plan"] == "Pro" and load_pcache()["pnote"]["muse"] == "Plan: Pro", (rm_, load_pcache().get("pnote"))
+                globals()["fetch_muse"] = lambda now_: ({"ok": False, "note": "Muse usage unavailable (timed out)"}, None)
+                sample(time.time(), True)
+                assert load_pcache()["pnote"]["muse"] == "Plan: Pro"                                                  # not read: the cached plan stays
+                globals()["fetch_muse"] = lambda now_: ({"ts": int(now_), "s": 0.2}, None)
+                sample(time.time(), True)
+                assert "muse" not in load_pcache().get("pnote", {}), load_pcache().get("pnote")                         # read, no plan: a vanished plan does not linger
+            finally:
+                globals().update(stub)
+                globals()["fetch_muse"] = keep_muse_
             assert cst.codex_reset_clear("A", load_pcache()["codex_pending"]["A"]["id"])["outcome"] == "ok" and load_pcache()["codex_pending"] == {}
             assert cst.codex_reset_clear("A", "")["outcome"] == "error" and "cleared by hand" in open(APPLOG).read()
             r_ = cst.codex_reset("A", "/x", fake)                                                                   # a clear answer: no mark left
