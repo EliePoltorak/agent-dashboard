@@ -85,24 +85,38 @@ def mark_refused(label, code, root=None, tok=None):
     os.replace(tmp, path)
 
 
-# Same shapes as Get-LastExchange's pattern in claude-resume-sessions.ps1: a task notice, or a /compact echo or its output.
-NOT_AN_ANSWER = re.compile(r"\s*(<task-notification>|<local-command-stdout>|<command-(name|message)>/?compact</command-|/compact\s*$)")
+# Twin of Test-NotAnAnswer in claude-resume-sessions.ps1: the two must classify every entry identically. Local-command echoes and their stdout are
+# never stamped, so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
+_REMINDERS = re.compile(r"^(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
+_KEEPER_LEAD = re.compile(r"^The cache-keeper plugin sent a message:\s*")
+_KEEPER_RESENT = re.compile(r"^\[[^\]\n]*message, resent by cache-keeper\]\s*")
+_STDOUT = re.compile(r"^\s*<local-command-stdout>")
+_STDOUT_CANCELLED = re.compile(r"^\s*<local-command-stdout>\s*Automatic continue cancelled")
+_LOCAL_ECHO = re.compile(r"^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)|^\s*<command-(name|message)>/?rate-limit-options</command-")
+_TASK_NOTICE = re.compile(r"^\s*<task-notification>")
 
 
 def _is_not_an_answer(entry):
-    """A harness-written user entry: a background-task notice, a plugin-run /compact echo, or the summary /compact writes."""
+    """A harness-written user entry: the summary /compact writes, a background-task notice, or a local command's echo or output."""
     if entry.get("isCompactSummary") is True:
         return True  # CLI 2.1.335+ writes the summary before the /compact echo, so the walk reaches it first
     origin = entry.get("origin")
     kind = origin.get("kind") if isinstance(origin, dict) else None
+    if not isinstance(kind, str):
+        kind = ""
     if kind == "task-notification":
         return True
-    if kind not in (None, "", "plugin"):
-        return False  # a line stamped as someone else's (e.g. human) is judged by its stamp, not its text
-    content = (entry.get("message") or {}).get("content")
+    message = entry.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, list) and content and isinstance(content[0], dict):
         content = content[0].get("text")
-    return isinstance(content, str) and bool(NOT_AN_ANSWER.match(content))
+    text = content if isinstance(content, str) else ""
+    text = _KEEPER_RESENT.sub("", _KEEPER_LEAD.sub("", _REMINDERS.sub("", text)))
+    if _STDOUT.match(text):
+        return not _STDOUT_CANCELLED.match(text)  # "continue cancelled" is the user choosing to wait: an answer
+    if _LOCAL_ECHO.match(text):
+        return True
+    return kind in ("", "plugin") and bool(_TASK_NOTICE.match(text))
 
 
 def transcript_api_error(path):

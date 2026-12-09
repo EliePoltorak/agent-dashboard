@@ -174,6 +174,19 @@ function Get-SessionFile([int]$pid_) {
   if (-not (Test-Path $f)) { return $null }
   try { Get-Content $f -Raw | ConvertFrom-Json } catch { $null }
 }
+# True for a harness-written user entry (see the comment in Get-LastExchange). stopfailure-rotate.py's _is_not_an_answer is the twin: keep them identical.
+function Test-NotAnAnswer($e) {
+  if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (CLI 2.1.335+ writes it before the echo)
+  $o = $e.origin; $k = if ($o -is [pscustomobject] -and $o.kind -is [string]) { $o.kind } else { '' }
+  if ($k -ceq 'task-notification') { return $true }
+  $m = $e.message; $c = $null; if ($m -is [pscustomobject]) { $c = $m.content }   # not `$c = if ...`: that would unroll a one-element array
+  $t = if ($c -is [string]) { $c } elseif ($c -is [array] -and $c.Count -gt 0 -and $c[0] -is [pscustomobject] -and $c[0].text -is [string]) { $c[0].text } else { '' }
+  $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The cache-keeper plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-keeper\]\s*', ''
+  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is the user choosing to wait: an answer
+  if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return $true }
+  if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return $true }
+  return ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>')
+}
 # The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and
 # bookkeeping lines. $null when it can't be read.
 function Get-LastExchange([string]$sessionId) {
@@ -192,10 +205,9 @@ function Get-LastExchange([string]$sessionId) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
-      # A background-task notice, or a plugin-run /compact echo, is a harness-written user entry, not an answer: look past it to the real last turn.
-      # Current CLIs stamp origin.kind; the text prefix covers unstamped (older) lines and plugin resubmissions.
-      if ($e.type -eq 'user' -and $e.isCompactSummary -eq $true) { continue }   # the summary /compact writes (CLI 2.1.335+ writes it before the echo)
-      if ($e.type -eq 'user') { $k = [string]$e.origin.kind; $c = $e.message.content; $txt = if ($c -is [string]) { $c } else { try { [string]$c[0].text } catch { '' } }; if ($k -eq 'task-notification' -or ($k -in @('', 'plugin') -and $txt -match '^\s*(<task-notification>|<local-command-stdout>|<command-(name|message)>/?compact</command-|/compact\s*$)')) { continue } }
+      # A harness-written user entry is not an answer: look past it to the real last turn. Local-command echoes and their stdout are never
+      # stamped, so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
+      if ($e.type -eq 'user' -and (Test-NotAnAnswer $e)) { continue }
       return $e
     }
   } catch {}

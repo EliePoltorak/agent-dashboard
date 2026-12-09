@@ -119,16 +119,17 @@ def test_transcript_reader():
     for label, origin, content in (
         ("a cache-keeper resubmitted notification", {"kind": "plugin", "name": "cache-keeper", "asUser": True}, "<task-notification></task-notification>"),
         ("a plugin-run /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+        ("an unstamped /compact echo (the real shape)", None, "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
         ("a plugin-written raw /compact", {"kind": "plugin", "name": "cache-keeper"}, "/compact"),
         ("a command-message-first /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-message>compact</command-message>\n<command-name>/compact</command-name>"),
     ):
         with open(path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"type": "user", "origin": origin, "message": {"role": "user", "content": content}}) + "\n")
+            handle.write(json.dumps(dict({"type": "user", "message": {"role": "user", "content": content}}, **({"origin": origin} if origin else {}))) + "\n")
         check(label + " after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
     with open(path, "a", encoding="utf-8") as handle:   # CLI 2.1.335+: the summary comes before the caveat, the echo and its stdout
         for e in ({"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content": "This session is being continued from a previous conversation."}},
                   {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"}},
-                  {"type": "user", "origin": {"kind": "plugin", "name": "compact-early"}, "message": {"role": "user", "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}},
+                  {"type": "user", "message": {"role": "user", "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}},
                   {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Compacted</local-command-stdout>"}}):
             handle.write(json.dumps(e) + "\n")
     check("a compact summary, caveat, echo and stdout after the error do not hide it", hook.transcript_api_error(path) == "rate_limit")
@@ -140,6 +141,43 @@ def test_transcript_reader():
         handle.write(json.dumps(quota) + "\n")
         handle.write(json.dumps({"type": "user", "origin": {"kind": "plugin", "name": "compact-early"}, "message": {"role": "user", "content": "<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}) + "\n")
     check("a plugin-run skill invocation still starts a turn", hook.transcript_api_error(path) == "")
+    # Cases shared with test-resume-last-exchange.ps1 (same names): the two readers must classify every entry identically.
+    def verdict(*entries):
+        with open(path, "w", encoding="utf-8") as handle:
+            for e in (quota,) + entries:
+                handle.write(json.dumps(e) + "\n")
+        return hook.transcript_api_error(path)
+
+    def user(content, kind=None, **extra):
+        e = {"type": "user", "message": {"role": "user", "content": content}}
+        if kind is not None:
+            e["origin"] = {"kind": kind}
+        e.update(extra)
+        return e
+
+    echo = user("<command-name>/rate-limit-options</command-name>\n            <command-message>rate-limit-options</command-message>\n            <command-args></command-args>")
+    armed = user("<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>")
+    cancelled = user("<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>")
+    notice_xml = "<task-notification>\n<status>completed</status>\n</task-notification>"
+    for label, entries, stopped in (
+        ("an armed /rate-limit-options pair", (echo, armed), True),
+        ("a cancelled /rate-limit-options pair is an answer", (echo, cancelled), False),
+        ("an armed pair then an unstamped task-notification", (echo, armed, user(notice_xml)), True),
+        ("an app /compact echo stamped human", (user("<command-message>compact</command-message>\n<command-name>/compact</command-name>\n<command-args></command-args>", "human"),), True),
+        ("a plugin line led by a system-reminder, then a task-notification", (user("<system-reminder>\nx\n</system-reminder>\n\n" + notice_xml, "plugin"),), True),
+        ("a cache-keeper resent task-notification", (user("The cache-keeper plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
+        ("an unstamped line with the tag mid-text is an answer", (user("please look at <task-notification> above"),), False),
+        ("a plugin line with the tag mid-text is an answer", (user("please look at <task-notification> above", "plugin"),), False),
+        ("array content that opens with the tag", (user([{"type": "text", "text": notice_xml}]),), True),
+        ("array content with a non-object first element is an answer", (user(["<task-notification>"]),), False),
+        ("an unstamped /COMPACT is an answer (case-sensitive)", (user("/COMPACT"),), False),
+        ("origin.kind Task-Notification (wrong case) with plain text is an answer", (user("hello", "Task-Notification"),), False),
+        ("isCompactSummary as the string 'true' is an answer", (user("ordinary text", isCompactSummary="true"),), False),
+        ("a human-stamped pasted task-notification is an answer", (user(notice_xml, "human"),), False),
+        ("a non-object message is an answer, not a crash", ({"type": "user", "message": "plain"},), False),
+        ("a non-string origin.kind is read as unstamped", ({"type": "user", "origin": {"kind": 5}, "message": {"role": "user", "content": notice_xml}},), True),
+    ):
+        check(label + " after the error", verdict(*entries) == ("rate_limit" if stopped else ""))
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates

@@ -3,7 +3,7 @@ test-resume-last-exchange.ps1 — self-check for Test-StoppedByLimit in claude-r
 
   pwsh -NoProfile -File test-resume-last-exchange.ps1      (from the rotator folder)
 
-Loads the script's real Get-LastExchange and Test-StoppedByLimit (via the parser, so the
+Loads the script's real Test-NotAnAnswer, Get-LastExchange and Test-StoppedByLimit (via the parser, so the
 script's top-level code does not run) against transcript tails shaped like the two
 2026-12-03 matar stalls.
 #>
@@ -16,7 +16,7 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 
 $src = Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($src, [ref]$null, [ref]$null)
-foreach ($n in 'Get-LastExchange', 'Test-StoppedByLimit') {
+foreach ($n in 'Test-NotAnAnswer', 'Get-LastExchange', 'Test-StoppedByLimit') {
   $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
   if (-not $f) { throw "function $n not found in $src" }
   . ([scriptblock]::Create($f.Extent.Text))
@@ -40,10 +40,22 @@ $resub = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"c
 $peerTag = '{"type":"user","isSidechain":false,"origin":{"kind":"peer"},"timestamp":"2026-12-03T07:34:00.000Z","message":{"role":"user","content":"<task-notification> quoted by a peer"}}'
 $compact = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"compact-early"},"timestamp":"2026-12-03T07:33:40.000Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}'
 $rawCompact = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"cache-keeper"},"timestamp":"2026-12-03T07:33:41.000Z","message":{"role":"user","content":"/compact"}}'
+$compactBare = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:40.500Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}'
 $skill = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"compact-early"},"timestamp":"2026-12-03T07:33:42.000Z","message":{"role":"user","content":"<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}'
 $summary = '{"type":"user","isSidechain":false,"isCompactSummary":true,"isVisibleInTranscriptOnly":true,"timestamp":"2026-12-09T07:33:43.000Z","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}'
 $caveat = '{"type":"user","isSidechain":false,"isMeta":true,"timestamp":"2026-12-09T07:33:43.100Z","message":{"role":"user","content":"<local-command-caveat>Caveat</local-command-caveat>"}}'
 $stdout = '{"type":"user","isSidechain":false,"timestamp":"2026-12-09T07:33:43.200Z","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}'
+# Shared with test-stopfailure-rotate.py (same names): built with ConvertTo-Json so every shape is exact.
+function UserLine($content, $kind = $null, $extra = @{}) {
+  $e = [ordered]@{ type = 'user'; message = [ordered]@{ role = 'user'; content = $content } }
+  if ($null -ne $kind) { $e.origin = [ordered]@{ kind = $kind } }
+  foreach ($k in $extra.Keys) { $e[$k] = $extra[$k] }
+  $e | ConvertTo-Json -Compress -Depth 6
+}
+$noticeXml = "<task-notification>`n<status>completed</status>`n</task-notification>"
+$rlEcho = UserLine "<command-name>/rate-limit-options</command-name>`n            <command-message>rate-limit-options</command-message>`n            <command-args></command-args>"
+$rlArmed = UserLine '<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>'
+$rlCancelled = UserLine '<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>'
 $snap = '{"type":"file-history-snapshot"}'
 $real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
 $answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
@@ -66,9 +78,26 @@ try {
   Check 'another kind (peer) that opens with the tag -> no' ((Verdict @($prompt, $limit, $peerTag)) -eq 'no')
   Check 'a plugin-run /compact echo after the limit -> yes' ((Verdict @($prompt, $limit, $compact)) -eq 'yes')
   Check 'a plugin-written raw /compact after the limit -> yes' ((Verdict @($prompt, $limit, $rawCompact)) -eq 'yes')
-  Check 'CLI 2.1.335+ shape: limit, compact summary, caveat, /compact echo, stdout -> yes' ((Verdict @($prompt, $limit, $summary, $caveat, $compact, $stdout)) -eq 'yes')
-  Check 'a real user message after that compact still counts -> no' ((Verdict @($prompt, $limit, $summary, $caveat, $compact, $stdout, $real)) -eq 'no')
+  Check 'CLI 2.1.335+ shape: limit, compact summary, caveat, unstamped /compact echo, stdout -> yes' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout)) -eq 'yes')
+  Check 'a real user message after that compact still counts -> no' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout, $real)) -eq 'no')
   Check 'a plugin-run skill invocation still starts a turn -> no' ((Verdict @($prompt, $limit, $skill)) -eq 'no')
+  Check 'an unstamped /compact echo (the real shape) after the limit -> yes' ((Verdict @($prompt, $limit, $compactBare)) -eq 'yes')
+  Check 'an armed /rate-limit-options pair after the limit -> yes' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed)) -eq 'yes')
+  Check 'a cancelled /rate-limit-options pair is an answer -> no' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'no')
+  Check 'an armed pair then an unstamped task-notification -> yes' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, (UserLine $noticeXml))) -eq 'yes')
+  Check 'an app /compact echo stamped human -> yes' ((Verdict @($prompt, $limit, (UserLine "<command-message>compact</command-message>`n<command-name>/compact</command-name>`n<command-args></command-args>" 'human'))) -eq 'yes')
+  Check 'a plugin line led by a system-reminder, then a task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("<system-reminder>`nx`n</system-reminder>`n`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a cache-keeper resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-keeper plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'an unstamped line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above'))) -eq 'no')
+  Check 'a plugin line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above' 'plugin'))) -eq 'no')
+  Check 'array content that opens with the tag -> yes' ((Verdict @($prompt, $limit, (UserLine @(@{ type = 'text'; text = $noticeXml })))) -eq 'yes')
+  Check 'array content with a non-object first element is an answer -> no' ((Verdict @($prompt, $limit, (UserLine @('<task-notification>')))) -eq 'no')
+  Check 'an unstamped /COMPACT is an answer (case-sensitive) -> no' ((Verdict @($prompt, $limit, (UserLine '/COMPACT'))) -eq 'no')
+  Check 'origin.kind Task-Notification (wrong case) with plain text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'hello' 'Task-Notification'))) -eq 'no')
+  Check "isCompactSummary as the string 'true' is an answer -> no" ((Verdict @($prompt, $limit, (UserLine 'ordinary text' $null @{ isCompactSummary = 'true' }))) -eq 'no')
+  Check 'a human-stamped pasted task-notification is an answer -> no' ((Verdict @($prompt, $limit, (UserLine $noticeXml 'human'))) -eq 'no')
+  Check 'a non-object message is an answer, not a crash -> no' ((Verdict @($prompt, $limit, '{"type":"user","message":"plain"}')) -eq 'no')
+  Check 'a non-string origin.kind is read as unstamped -> yes' ((Verdict @($prompt, $limit, ('{"type":"user","origin":{"kind":5},"message":{"role":"user","content":' + ($noticeXml | ConvertTo-Json -Compress) + '}}'))) -eq 'yes')
 } finally {
   Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
 }
