@@ -4,7 +4,8 @@ On a seat switch, make the seat switched TO show the Claude Code sessions the se
 desktop app, minus the exclusions below. Each account (seat) has its own bucket of session records under
 %APPDATA%\\Claude\\claude-code-sessions\\<account-uuid>\\<workspace-guid>\\local_<id>.json, and the app lists only its own
 bucket's. sync-app-history.ps1 carries recent, substantive sessions of one folder; this carries the rest of what was on
-screen (sessions with no folder or another folder, older open ones).
+screen (sessions with no folder or another folder, older open ones). The destination's records are read as any *.json (as the
+history sync reads them), the source's as local_*.json; regular files only, names compared ignoring case.
 
 For each session (cliSessionId) with an un-archived record in <from> and NO record in <to>, the newest un-archived record
 is copied into <to>'s bucket under a new record id, un-archived and un-starred, into the workspace folder <to> already uses for
@@ -105,8 +106,9 @@ BIG = ("remoteMcpServersConfig", "promptAppendSnapshot")    # ~137 KB records x 
 
 
 def load(root, acct, unreadable=None, blind=None):
-    """key(cliSessionId) -> [(path, record)] for one account bucket; a record here is slim (BIG values over 256 chars -> None),
-    the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
+    """key(cliSessionId) -> [(path, record)] for one account bucket. Records are the regular files named local_*.json when `blind` is
+    None (the source seat), and any *.json when it is passed (the destination, as the history sync reads), names compared ignoring
+    case. A record here is slim (BIG values over 256 chars -> None), the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
     `unreadable`, so a session whose record there is damaged is not copied in again. A folder that cannot be listed is reported
     and skipped, and added to `blind` as ("folder", path) (what it holds is then unknown); so is a record that cannot be opened
     (OSError; a record that opens but does not parse is only `unreadable`), as ("record", path). The first such entry ends the scan
@@ -135,9 +137,12 @@ def load(root, acct, unreadable=None, blind=None):
                 return out
             continue
         for n in names:
-            if not n.endswith(".json") or not (n.startswith("local_") or blind is not None):      # <to>: every *.json, as the history sync reads (a session under another name is still its)
+            low = n.lower()      # the sync's -Filter ignores case on Windows
+            if not low.endswith(".json") or not (low.startswith("local_") or blind is not None):      # <to>: every *.json, as the history sync reads (a session under another name is still its)
                 continue
             p = os.path.join(d, n)
+            if not os.path.isfile(p):      # regular files only, as the sync's -File (a folder named x.json is no record)
+                continue
             try:
                 r = read_json(p, 3 if blind is not None else 0)     # <to>'s: a locked record is retried before the carry is called blind
             except (OSError, ValueError) as e:
@@ -436,12 +441,21 @@ def selftest_dst_any_json():
         put("K", "W", "other_y.json", {"sessionId": "local_oy", "cliSessionId": "cy2"})                      # <from>: not local_*: not read
         put("M", "W", "other_x.json", {"sessionId": "local_ox", "cliSessionId": "cx"})                      # <to> has cx under another name
         put("M", "W", "local_t.json.mirror-tmp", {"sessionId": "local_t", "cliSessionId": "ct"})            # a leftover temp file is no record
-        assert mirror(t, "K", "M", dry=True) == (2, 0)
-        assert mirror(t, "K", "M") == (2, 0)
+        os.makedirs(os.path.join(t, "M", "W", "x.json"))                                                    # a folder named like a record is none either
+        os.makedirs(os.path.join(t, "K", "W", "local_dir.json"))
+        put("K", "W", "LOCAL_UP.JSON", {"sessionId": "local_up", "cliSessionId": "cup"})                    # names are compared ignoring case
+        put("M", "W", "OTHER_Z.JSON", {"sessionId": "local_oz", "cliSessionId": "cz"})
+        put("K", "W", "local_kz.json", {"sessionId": "local_kz", "cliSessionId": "cz"})                      # <to> has cz under an upper-case name
+        assert mirror(t, "K", "M", dry=True) == (3, 0)
+        assert mirror(t, "K", "M") == (3, 0)
         M = load(t, "M", blind=[])
-        assert set(M) == {"cx", "cy", "ct"} and "cy2" not in M and len(M["cx"]) == 1, set(M)
+        assert set(M) == {"cx", "cy", "ct", "cup", "cz"} and "cy2" not in M and len(M["cx"]) == 1 and len(M["cz"]) == 1, set(M)
         assert not os.path.exists(os.path.join(t, "M", "W", "local_t.json.mirror-tmp"))                     # and the real run cleaned it
         assert mirror(t, "K", "M") == (0, 0)
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert main(["x", "K", "M", "--root", t]) == 0 and "Carried 0 session(s)" in buf.getvalue()      # the folder x.json does not stop the carry
     finally:
         shutil.rmtree(t, ignore_errors=True)
 

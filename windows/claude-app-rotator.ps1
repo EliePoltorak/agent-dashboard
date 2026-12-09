@@ -768,7 +768,7 @@ function Invoke-Switch([string]$label) {
     }
     $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a running history sync (scheduled, hook or manual) held its lock for 3 min already
   }
-  # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones, unless an app side session was started from one: it is then carried with it)
+  # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-shaped records, unless pinned, or an un-archived app side session on the seat you left was started from one: it is then carried with it)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
