@@ -122,14 +122,15 @@ def cli_of(root, sid, cache):
     if sid not in cache:
         cache[sid] = None
         if isinstance(sid, str) and sid.startswith("local_") and os.sep not in sid and "/" not in sid:
-            for acct in os.listdir(root):
-                for ws in (os.listdir(os.path.join(root, acct)) if os.path.isdir(os.path.join(root, acct)) else ()):
+            for acct in sorted(os.listdir(root)):
+                for ws in (sorted(os.listdir(os.path.join(root, acct))) if os.path.isdir(os.path.join(root, acct)) else ()):
                     p = os.path.join(root, acct, ws, sid + ".json")
                     try:
                         with open(p, encoding="utf-8-sig") as fh:
                             c = key(json.load(fh).get("cliSessionId"))
-                        cache[sid] = c if isinstance(c, str) else None
-                        return cache[sid]
+                        if isinstance(c, str) and c:       # a copy of the record that names no session is not the answer: keep looking
+                            cache[sid] = c
+                            return c
                     except (OSError, ValueError, AttributeError):
                         continue
     return cache[sid]
@@ -179,8 +180,8 @@ def mirror(root, src, dst, dry=False):
                         pass
     bad = set()
     S, D = load(root, src), load(root, dst, bad)
-    sid2cli = {r.get("sessionId"): c for c, l in S.items() for _, r in l if isinstance(r.get("sessionId"), str)}
-    sid2cli.update({r.get("sessionId"): c for c, l in D.items() for _, r in l if isinstance(r.get("sessionId"), str)})
+    sid2cli = {r.get("sessionId"): c for c, l in S.items() if c for _, r in l if isinstance(r.get("sessionId"), str)}      # a record with no cliSessionId adds nothing
+    sid2cli.update({r.get("sessionId"): c for c, l in D.items() if c for _, r in l if isinstance(r.get("sessionId"), str)})
     dsid = {}
     for c, l in D.items():
         ids = [x for x in l if isinstance(x[1].get("sessionId"), str)]
@@ -325,7 +326,40 @@ def selftest():
     finally:
         shutil.rmtree(t, ignore_errors=True)
     selftest_more()
+    selftest_links()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_links():
+    """A parent link must resolve through a same-id file that names no session (on <to> or on a third seat) to the one that does."""
+    import tempfile, shutil
+    t = tempfile.mkdtemp()
+    try:
+        def put(acct, ws, rec):
+            os.makedirs(os.path.join(t, acct, ws), exist_ok=True)
+            with open(os.path.join(t, acct, ws, rec["sessionId"] + ".json"), "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+        # (1) the parent is on K and wanted; M holds a record with the SAME sessionId but no cliSessionId, which must not blank K's mapping
+        put("K", "W1", {"sessionId": "local_pl", "cliSessionId": "cpl", "createdAt": "2026-12-01"})
+        put("M", "W1", {"sessionId": "local_pl", "title": "no session named"})
+        put("K", "W1", {"sessionId": "local_k1", "cliSessionId": "ck1", "createdAt": "2026-12-02", "spawnedFrom": {"sessionId": "local_pl"}})
+        # (2) the parent is on a third seat only: Z/A0 (listed first) names no session, Z/A1 does, and M already has that session
+        put("Z", "A0", {"sessionId": "local_far", "title": "no session named"})
+        put("Z", "A1", {"sessionId": "local_far", "cliSessionId": "cfar"})
+        put("M", "W1", {"sessionId": "local_mfar", "cliSessionId": "cfar"})
+        put("K", "W1", {"sessionId": "local_k2", "cliSessionId": "ck2", "spawnedFrom": {"sessionId": "local_far"}})
+        # (3) a link nothing names a session for is left alone
+        put("Z", "A0", {"sessionId": "local_none", "title": "no session named"})
+        put("K", "W1", {"sessionId": "local_k3", "cliSessionId": "ck3", "spawnedFrom": {"sessionId": "local_none"}})
+        assert mirror(t, "K", "M") == (4, 0)
+        M = load(t, "M")
+        assert M["ck1"][0][1]["spawnedFrom"]["sessionId"] == M["cpl"][0][1]["sessionId"] != "local_pl"
+        assert M["ck2"][0][1]["spawnedFrom"]["sessionId"] == "local_mfar"
+        assert M["ck3"][0][1]["spawnedFrom"]["sessionId"] == "local_none"
+        cache = {}
+        assert cli_of(t, "local_far", cache) == "cfar" and cli_of(t, "local_none", cache) is None and cache["local_none"] is None
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_more():
