@@ -369,7 +369,7 @@ try {
     $kw = if ($redo) { 'redo pins made on ' + $lab16 } else { 'pins from ' + $lab16 + ': see report.txt' }
     Check "R12-1: the rendered failed-install pin note ($(if ($redo) { 'redo' } else { 'no redo' })) is at most 80 characters, ends with its key words, and is not cut ('$rn')" ($rn.Length -le 80 -and $rn.Contains($kw) -and $rn -notmatch '\.\.\.$' -and $rn -match 'install failed') "len=$($rn.Length) [$rn]"
   }
-  # R13-4: the length guarantee holds for ANY seat name (30 characters here): the pin note cuts the name, and the combined repair-path note keeps BOTH seats (8 characters each)
+  # R13-4: the length guarantee holds for ANY seat name (30 characters here): the pin note cuts the name, and the combined repair-path note keeps BOTH seats (10 characters each)
   $lab30 = 'abcdefghijklmnopqrstuvwxyz0123'
   foreach ($redo in @($true, $false)) {
     $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @()
@@ -377,7 +377,7 @@ try {
     $rn = $script:SidebarNote
     Check "R13-4: the rendered pin note for a 30-character seat name ($(if ($redo) { 'redo' } else { 'no redo' })) is at most 80 characters, not cut, and still names the seat's start" ($rn.Length -le 80 -and $rn -notmatch '\.\.\.$' -and $rn.Contains('abcdefghijkl') -and $rn -match 'install failed') "len=$($rn.Length) [$rn]"
     $cn = Get-CombinedPinNote $lab30 ($lab30 + 'x') $redo
-    Check "R13-4: the combined repair-path note ($(if ($redo) { 'redo' } else { 'no redo' })), 30-character names: at most 80 characters, both seats named, the redo/pins wording and report.txt kept ('$cn')" ($cn.Length -le 80 -and $cn.StartsWith('Sidebar: edits on abcde... not synced; ') -and ([regex]::Matches($cn, 'abcde\.\.\.')).Count -eq 2 -and $cn -match $(if ($redo) { 'redo pins on' } else { 'pins from' }) -and $cn.EndsWith('see report.txt')) "len=$($cn.Length) [$cn]"
+    Check "R13-4: the combined repair-path note ($(if ($redo) { 'redo' } else { 'no redo' })), 30-character names: at most 80 characters, both seats named, the redo/pins wording and report.txt kept ('$cn')" ($cn.Length -le 80 -and $cn.StartsWith('Sidebar: edits on abcdefg... not synced; ') -and ([regex]::Matches($cn, 'abcdefg\.\.\.')).Count -eq 2 -and $cn -match $(if ($redo) { 'redo pins on' } else { 'pins from' }) -and $cn.EndsWith('see report.txt')) "len=$($cn.Length) [$cn]"
   }
   $cn1 = Get-CombinedPinNote 'D' 'C' $true
   Check 'R13-4: the combined note with short names reads "Sidebar: edits on D not synced; redo pins on C; see report.txt"' ($cn1 -eq 'Sidebar: edits on D not synced; redo pins on C; see report.txt') $cn1

@@ -745,9 +745,9 @@ function Get-ShortSeatName([string]$n, [int]$max = 16) {
   if ($n.Length -le $max) { $n } else { $n.Substring(0, [Math]::Max(1, $max - 3)) + '...' }
 }
 function Get-CombinedPinNote([string]$label, [string]$leaving, [bool]$redo) {
-  # the repair path's note when the entered seat's pending departure was dismissed AND the pin note applies: both seats stay named, each cut to 8 characters so the line is at most 76
-  $a = Get-ShortSeatName $label 8
-  if ($leaving) { $b = Get-ShortSeatName $leaving 8; "Sidebar: edits on $a not synced; $(if ($redo) { 'redo pins on' } else { 'pins from' }) $b; see report.txt" }
+  # the repair path's note when the entered seat's pending departure was dismissed AND the pin note applies: both seats stay named, each cut to 10 characters (Get-ShortSeatName: a longer name keeps its start and ends in ...) so the line is at most 80
+  $a = Get-ShortSeatName $label 10
+  if ($leaving) { $b = Get-ShortSeatName $leaving 10; "Sidebar: edits on $a not synced; $(if ($redo) { 'redo pins on' } else { 'pins from' }) $b; see report.txt" }
   else { "Sidebar: edits on $a not synced; see report.txt" }
 }
 function Get-FailedInstallPinNote([string]$leaving, [bool]$redo) {
