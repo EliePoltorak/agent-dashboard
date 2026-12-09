@@ -729,7 +729,12 @@ Invoke-SwitchRelaunch B
   $script:classAtStart = $null
   Check 'Start-ClaudeApp from an Idle shell: Start-Process runs at Normal' ((Start-ClaudeApp) -and $script:classAtStart -eq 'Normal') "class=$($script:classAtStart)"
   $ndApp = if ($env:SystemRoot) { $env:SystemRoot } else { $env:TEMP }
-  Check 'Start-ClaudeApp starts the app in the neutral folder (SystemRoot, else TEMP)' ($script:appWd -eq $ndApp) "wd=$($script:appWd) nd=$ndApp"
+  Check 'Start-ClaudeApp starts the app in the launcher''s own folder (as a Start-menu shortcut does)' ($script:appWd -eq $sq) "wd=$($script:appWd) sq=$sq"
+  $savedFAL = ${function:Find-AppLauncher}
+  function Find-AppLauncher { @{ file = (Join-Path (Join-Path $root 'no-such-launcher-dir') 'claude.exe'); args = @() } }
+  $script:appWd = 'unset'; [void](Start-ClaudeApp)
+  Set-Item -Path Function:\Find-AppLauncher -Value $savedFAL
+  Check 'Start-ClaudeApp falls back to the neutral folder (SystemRoot, else TEMP) when the launcher''s folder is missing' ($script:appWd -eq $ndApp) "wd=$($script:appWd) nd=$ndApp"
   Check 'Start-ClaudeApp restores Idle afterwards' ("$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory) throw 'no such launcher' }
   Check 'a failed launch returns $false and still restores Idle' ((-not (Start-ClaudeApp 6>$null)) -and "$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')

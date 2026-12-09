@@ -6,6 +6,8 @@ Called by claude-app-rotator.ps1 (which holds the seat lock with the app closed 
                                                           staging copy under <seats>\\.sidebar-sync-work\\<gen>\\ (READ-ONLY elsewhere)
   --verify  --gen <gen> --target <seat>                   after the app starts: compare the three pin stores with the installed pins; report, and take a pin the app
                                                           dropped at launch out of the seat's baseline (`pins`, `dropped`) so it is not later read as an unpin
+                                                          (the dropped set is also recorded in <gen>\\dropped-pending.json BEFORE the seat lock is waited for: honoured at the seat's next
+                                                          departure for the same baseline gen + creation times, and carried across a stash-install continuation; removed with its gen dir)
   --dry-run --target <seat>                               print what a switch to <seat> would change; changes no pin state, baseline or profile (only temp snapshots and, at most, an empty .sync-history.lock), works with the app open
   --forget  <seat>                                        drop a seat's baseline and its departure marker (README reset steps)
   --reset                                                 drop EVERY seat's baseline and marker, then the state file (last), under the seat lock

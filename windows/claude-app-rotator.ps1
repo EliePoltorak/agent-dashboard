@@ -582,10 +582,14 @@ function Start-ClaudeApp {
         if ($v) { Set-Item -LiteralPath "Env:\$n" -Value $v } else { Remove-Item -LiteralPath "Env:\$n" -ErrorAction SilentlyContinue }
       }
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }
-      # the app lives for hours: it starts in a neutral folder, not the caller's (that folder could never be moved or deleted meanwhile)
+      # the app lives for hours and is a user-facing program: it starts in its OWN launcher's folder, as a Start-menu shortcut starts it, not in the caller's folder (that folder could never be
+      # moved or deleted meanwhile). Only when that folder is missing does it fall back to the neutral folder (Get-NeutralDir); the python / cmd children (Start-IdleProcess) always use the neutral one.
       $sp = @{ FilePath = $l.file }
       if ($l.args.Count) { $sp['ArgumentList'] = $l.args }
-      $nd = Get-NeutralDir; if ($nd) { $sp['WorkingDirectory'] = $nd }
+      $wd = $null
+      try { $ld = Split-Path -Parent $l.file; if ($ld -and (Test-Path -LiteralPath $ld -PathType Container)) { $wd = $ld } } catch {}
+      if (-not $wd) { $wd = Get-NeutralDir }
+      if ($wd) { $sp['WorkingDirectory'] = $wd }
       Start-Process @sp
     } finally {
       try { $me.PriorityClass = $was } catch {}
