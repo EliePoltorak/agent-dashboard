@@ -362,8 +362,8 @@ def self_test():
         ("Weekly per-model limit: 90% used\nWeekly usage: 10% used\n", None, None, None),
         ("Weekly: 20% used\nWeekly: 20% used\n", None, 20.0, None),
         ("Weekly: 34% used\nWeekly resets Monday, 34% of limit\n", None, 34.0, None),  # a later unreadable % does not void a found figure
-        ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),
-        ("Weekly usage: 12 of 100%\n", None, None, None),  # a total after "of" is not the figure  # used/left agree despite float rounding
+        ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),  # used/left agree despite float rounding
+        ("Weekly usage: 12 of 100%\n", None, None, None),  # a total after "of" is not the figure
         ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
         ("Weekly (Opus): 5% used\nWeekly: 34% of limit\n", None, None, None),
     ]
