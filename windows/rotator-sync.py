@@ -256,8 +256,8 @@ def roll_back_journal(jpath):
                          " If it stays unreadable, check the live files, delete it by hand, then run --pull\n" % jpath)
         return None
     if update_finished(j):
-        drop_journal(jpath)
-        sys.stderr.write("rotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n")      # say so: the dashboard reads a silent recovery as "there was no journal"
+        if drop_journal(jpath):      # a delete that failed has already said so, and "it was removed" would contradict it
+            sys.stderr.write("rotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n")      # say so: the dashboard reads a silent recovery as "there was no journal"
         return None
     res = roll_back([tuple(e) for e in j.get("files") or []])
     drop_journal(jpath)                                 # one that cannot be deleted stays, with a warning; --pull checks for it
@@ -266,19 +266,20 @@ def roll_back_journal(jpath):
 
 def drop_journal(jpath, tries=3, pause=0.2):
     """Delete a pull's journal, trying `tries` times (a Windows handle without share-delete is usually gone a moment later); one that still cannot be deleted is
-    warned about, never an error (an update that is already in place must still report success)."""
+    warned about, never an error (an update that is already in place must still report success). -> True when the journal is gone, False when it could not be deleted."""
     for n in range(tries):
         try:
             os.remove(jpath)
-            return
+            return True
         except FileNotFoundError:
-            return
+            return True
         except OSError as e:
             err = e
             if n + 1 < tries:
                 time.sleep(pause)
     sys.stderr.write("rotator-sync: warning: could not delete the update journal %s (%s: %s); delete it by hand, or the next --check deletes it, since no swap is left to undo\n"
                      % (jpath, type(err).__name__, err))
+    return False
 
 
 def say_recovered(res):
@@ -305,6 +306,7 @@ def recover(live):
         with state_lock(jpath, wait=0):
             res = roll_back_journal(jpath)
     except TimeoutError:
+        sys.stderr.write("rotator-sync: an update's journal is held by a running update; not recovered\n")      # not silence: "no line" means there was no journal
         return
     say_recovered(res)
 
@@ -609,10 +611,13 @@ def selftest():
         th_ = threading.Thread(target=holder_)
         th_.start()
         held_.wait(5)
-        recover(live)
+        held_err_ = io.StringIO()
+        with contextlib.redirect_stderr(held_err_):
+            recover(live)
         go_.set()
         th_.join()
         check("a running pull's journal is left alone", os.path.exists(journal_path(live)))
+        check("... and recovery says it is held by a running update and not recovered", "held by a running update; not recovered" in held_err_.getvalue())
         cmd_check(repo, live, "HEAD", state, True)
         check("the next --check rolls the interrupted update back", not os.path.exists(journal_path(live))
               and {n: open(os.path.join(live, n), "rb").read() for n in before_} == before_ and not os.path.exists(os.path.join(live, "missing.txt"))
@@ -689,6 +694,23 @@ def selftest():
             res_j = roll_back_journal(jp_)
         check("a journal with no swap left to undo is deleted, nothing is put back, and the output says so",
               res_j is None and not os.path.exists(jp_) and "no swap left to undo" in err_j.getvalue() and os.path.exists(os.path.join(live, "swapped.txt")))
+        # ... but "it was removed" is only said when the delete worked: with one that fails, the warning stands alone
+        write_state(jp_, {"files": [[os.path.join(live, "swapped.txt"), None]]})
+        real_remove_ = os.remove
+        os.remove = lambda path, *a, **k: (_ for _ in ()).throw(PermissionError("locked")) if path == jp_ else real_remove_(path, *a, **k)
+        real_sleep_ = time.sleep
+        time.sleep = lambda s_: None
+        err_j = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err_j):
+                res_j = roll_back_journal(jp_)
+                dj_ = drop_journal(jp_)
+        finally:
+            os.remove, time.sleep = real_remove_, real_sleep_
+        check("a journal that cannot be deleted gets the warning and no \"it was removed\"; drop_journal says False",
+              res_j is None and os.path.exists(jp_) and "could not delete the update journal" in err_j.getvalue() and "it was removed" not in err_j.getvalue() and dj_ is False)
+        check("drop_journal says True when the journal is gone (or never there)", drop_journal(os.path.join(live, "nope.json")) is True)
+        os.remove(jp_)
         os.remove(os.path.join(live, "swapped.txt"))
         err_j = io.StringIO()
         with contextlib.redirect_stderr(err_j):
