@@ -237,20 +237,17 @@ def _find_reset(lines, keys):
                 found.append(got)
     if found:
         return found[0] if len(found) == 1 else None  # (a None entry, another window's reset, keeps the result unknown)  # two labeled resets for the window that differ: unknown, not the first
+    heads = [k for k, ln in enumerate(lines) if re.match(r"\s*resets?\b", ln, re.I)]
+    figs = [k for k, ln in enumerate(lines) if _has_key(ln, ALL_KEYS) or re.search(r"\d\s*%", ln)]
+    if heads and figs and heads[0] < figs[0]:
+        return None  # a reset line before the first window or figure: resets may be printed above their windows, so an unlabelled one is never borrowed
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if i and (_has_key(lines[i - 1], others) or re.search(r"\d\s*%", lines[i - 1])) and not re.search(r"\bresets?\b", lines[i - 1], re.I):
+        if i and (_has_key(lines[i - 1], others) or re.search(r"\d\s*%", lines[i - 1])) and (not re.search(r"\bresets?\b", lines[i - 1], re.I) or re.search(PAST_RESET, lines[i - 1], re.I)):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS) and not re.search(PAST_RESET, nxt, re.I):
-            after = _clean_reset(lines[i + 3]) if i + 3 < len(lines) and re.match(r"\s*resets?\b", lines[i + 3], re.I) else None
-            if i + 2 < len(lines) and (_has_key(lines[i + 2], others) or (re.search(r"\d\s*%", lines[i + 2]) and not re.search(SKIP_LINE, lines[i + 2], re.I))) and not (after and (_reset_seconds(after) is not None or re.match(
-                    r"(?:(?:in|at|on|next|this)\s+)?(?:[~\d]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|today|tomorrow|tonight|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)", after, re.I))
-                    and not (i + 4 < len(lines) and (_has_key(lines[i + 4], ALL_KEYS) or (re.search(r"\d\s*%", lines[i + 4]) and not re.search(SKIP_LINE, lines[i + 4], re.I)))
-                             and not (i + 5 < len(lines) and re.match(r"\s*resets?\b", lines[i + 5], re.I)))):  # a third window with its own reset under it is the resets-below layout
-                found.append(None)  # "Weekly: ..\nResets in 4h\n5-hour: .." with no reset under it: the reset may be printed above its window
-                continue
             got = _clean_reset(nxt)
             if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
                 got = None  # "Weekly: 34% used\nResets in 2h (5-hour)": another window's reset
@@ -562,6 +559,11 @@ def self_test():
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
+        ok = ok and good
+    for t in ("Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n", "Resets in 3d 4h\nWeekly: 34% used\nResets Jan 1\nExtra usage: 5% used\n", "Weekly: 34% used (last reset Dec 5)\n5-hour: 12% used\nResets in 2h\n"):
+        r = parse_usage_text(t)
+        good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
+        print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
         ok = ok and good
     for t, five in (("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\nMonthly: 3% used\nResets in 20d\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets Fri 5:00 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets today at 9pm\n", "in 46m")):
         r = parse_usage_text(t)
