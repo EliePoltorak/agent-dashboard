@@ -586,21 +586,13 @@ def kimi_installed(home=None, which=None):
 
 
 def kimi_token(now, home=None):
-    """-> ("ok", access token) | ("expired", None) | ("none", None): the newest saved login under <home>/credentials/*.json by mtime (Kimi Code's file token store:
-    access_token, refresh_token, expires_at in epoch seconds), and only that one: if it is unreadable, empty (a revoked login) or expired the answer is "none" / "none" /
-    "expired", never an older file's token. Never logged.
+    """-> ("ok", access token) | ("expired", None) | ("none", None): Kimi Code's own saved login, <home>/credentials/kimi-code.json (its file token store:
+    access_token, refresh_token, expires_at in epoch seconds), read by that name and no other file in the folder (a newer *.json there could be another service's token,
+    which must never be sent to Kimi's host): absent, unreadable or empty (a revoked login) is "none", expired is "expired". Never logged.
     shortcut: an expired token is NOT refreshed here. Kimi's refresh replaces the refresh token, so refreshing without writing the file back would sign the CLI out and
     writing the CLI's credential is not this dashboard's job; Kimi Code refreshes it itself the next time it runs. Upgrade only if a stale login turns out common."""
-    files = []
-    for f in glob.glob(os.path.join(home or kimi_home(), "credentials", "*.json")):
-        try:
-            files.append((os.path.getmtime(f), f))
-        except OSError:
-            continue
-    if not files:
-        return "none", None
     try:
-        with open(max(files)[1], encoding="utf-8-sig") as fh:
+        with open(os.path.join(home or kimi_home(), "credentials", "kimi-code.json"), encoding="utf-8-sig") as fh:
             t = json.load(fh)
     except (OSError, ValueError):
         return "none", None
@@ -4566,20 +4558,20 @@ def selftest():
         cd_ = os.path.join(kh_, "credentials")
         os.makedirs(cd_)
         wk_ = lambda name, tok, exp, age=0: (open(os.path.join(cd_, name), "w").write(json.dumps({"access_token": tok, "refresh_token": "r", "expires_at": exp})), os.utime(os.path.join(cd_, name), (time.time() - age,) * 2))
-        aged_ = lambda name, age: os.utime(os.path.join(cd_, name), (time.time() - age,) * 2)
         assert kimi_token(100, kh_) == ("none", None) and not kimi_installed(kh_, lambda n: None)
         wk_("kimi-code.json", "", 0)                                                                    # a revoked login (empty access token)
         assert kimi_token(100, kh_) == ("none", None)
         wk_("kimi-code.json", "T1", 50, age=10)
         assert kimi_token(100, kh_) == ("expired", None) and kimi_token(10, kh_) == ("ok", "T1")        # 30 s of margin
-        wk_("other.json", "T2", 500, age=100)                                                           # an OLDER file with a good token is never used
+        wk_("other.json", "T2", 5000)                                                                    # ANOTHER file, newer and with a good token: only kimi-code.json is Kimi's login, never this one
         assert kimi_token(100, kh_) == ("expired", None) and kimi_token(10, kh_) == ("ok", "T1")
-        open(os.path.join(cd_, "junk.json"), "w").write("not json")                                      # the newest file is unreadable: none, not the older tokens
-        aged_("junk.json", 5)
+        open(os.path.join(cd_, "kimi-code.json"), "w").write("not json")                                 # Kimi's own file is unreadable: none, not another file's token
         assert kimi_token(100, kh_) == ("none", None) and kimi_token(10, kh_) == ("none", None)
-        wk_("kimi-code.json", "", 5000, age=1)                                                          # newest is a revoked login (empty access token)
+        os.remove(os.path.join(cd_, "kimi-code.json"))                                                  # absent: signed out, although other.json holds a good token
+        assert kimi_token(100, kh_) == ("none", None) and kimi_token(10, kh_) == ("none", None)
+        wk_("kimi-code.json", "", 5000, age=1)                                                          # a revoked login (empty access token)
         assert kimi_token(100, kh_) == ("none", None)
-        wk_("kimi-code.json", "T3", 5000)                                                                # the newest login wins
+        wk_("kimi-code.json", "T3", 5000, age=500)                                                      # older than other.json, and still the one that is used
         assert kimi_token(100, kh_) == ("ok", "T3")
         assert kimi_installed(kh_, lambda n: "x") and kimi_base(kh_) == KIMI_BASES["mainland-cn"]
         os.makedirs(os.path.join(kh_, "bin"))                                                           # installed in its own bin folder, so fetch_kimi below does not depend on a real `kimi` on this machine's PATH
