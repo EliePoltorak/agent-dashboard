@@ -442,13 +442,13 @@ def muse_redact(text):
     return MUSE_EMAIL.sub("<email>", text)
 
 
-MUSE_RELATIVE = re.compile(r"(?:in|after|within)\s|\d+(?:[.,]\d+)?\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?)\b", re.I)     # relative reset text: stale as soon as it is written
+MUSE_RELATIVE = re.compile(r"\b(?:in|after|within)\s|\b(?:today|tonight|tomorrow)\b|(?<![\w.,:/-])\d+(?:[.,]\d+)?\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?)\b", re.I)     # relative reset text anywhere in it ("11:40 PM (in 46m)", "3 PM tomorrow"): stale as soon as it is written
 
 
 def muse_seat(j, now):
     """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
-    *_resets_in_s) becomes the window's reset time; any other reset text it found is free text, so it goes in the note rather than into a timestamp.
-    Reset text that is relative (starts with "in ", "after " or "within ", or with a number and a duration unit: "2d 3h") is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
+    *_resets_in_s) becomes the window's reset time; any other absolute reset text it found ("Monday 2 PM") is free text, so it goes in the note rather than into a timestamp.
+    Reset text with anything relative in it ("in "/"after "/"within ", today/tonight/tomorrow, or a number and a duration unit: "2d 3h", "11:40 PM (in 46m)") is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
     (So an unparsed relative reset -- day-only, "ago"/"later", unknown units, over 8 days -- is dropped, not shown as text.)
     The whole note (reset text, parse notes, the script's error) goes through muse_redact."""
     if not isinstance(j, dict):
@@ -469,7 +469,7 @@ def muse_seat(j, now):
     if isinstance(j.get("tier"), str) and j["tier"]:
         seat["plan"] = muse_redact(j["tier"])[:60]       # an address in the tier text never reaches the history or the page note
     resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "s"), ("Weekly", "weekly_resets_at", "w"))
-              if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and not MUSE_RELATIVE.match(j[f].strip())]     # a reset already turned into sr/wr, or any "in ..." (relative) one whether or not the window has a value, would go stale as text
+              if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and not MUSE_RELATIVE.search(j[f])]     # a reset already turned into sr/wr, or any relative one whether or not the window has a value, would go stale as text
     if resets or j.get("parse_notes"):
         seat["note"] = muse_redact(" · ".join(resets + [str(x) for x in j.get("parse_notes") or []]))[:400]     # reset text and parse notes can quote the CLI: redact the whole joined note before the cut
     return seat
@@ -1229,7 +1229,7 @@ def _step(sa_all, sb_all, key, pid="claude"):
         if not sa or w <= 0 or sa.get(key) is None or sb.get(key) is None:
             continue
         ra, rb = sa.get(key + "r") or 0, sb.get(key + "r") or 0
-        # A reset: both resets exist and moved forward >1h (>2h for Muse: its resets come from hour-rounded text ("in 1d 23h"), so two reads a whole number of hours apart can differ by just over an hour with no reset), or the earlier read has none, the later one does and the use fell to under half the earlier use (a small dip is not a reset). A missing earlier reset alone is not one: it can be a read whose reset text did not parse, and counting it faked a whole window of use in one step. So a real reset whose new use is at least half the earlier use, after a read with no reset, is not counted (a deliberate undercount).
+        # A reset: both resets exist and moved forward >1h (>2h for Muse: its resets come from hour-rounded text ("in 1d 23h"), so two reads a whole number of hours apart can differ by up to an hour plus the read delay with no reset), or the earlier read has none, the later one does and the use fell to under half the earlier use (a small dip is not a reset). A missing earlier reset alone is not one: it can be a read whose reset text did not parse, and counting it faked a whole window of use in one step. So a real reset whose new use is at least half the earlier use, after a read with no reset, is not counted (a deliberate undercount).
         gap = 7200 if pid == "muse" else 3600
         if (ra and rb > ra + gap) or (not ra and rb and sb[key] < sa[key] / 2):
             total += w * sb[key]
@@ -3411,7 +3411,7 @@ def selftest():
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
     globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
     assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
-    assert all("resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": t_}, 1).get("note", "") for t_ in ("2d 3h", "after 46m", "within 2h", " 1.5 hours", "In 2 days")) and "Monday 2 PM" in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday 2 PM"}, 1)["note"], "relative reset text (no leading 'in ' too) stays out of the note; an absolute one stays"
+    assert all("resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": t_}, 1).get("note", "") for t_ in ("2d 3h", "after 46m", "within 2h", " 1.5 hours", "In 2 days", "11:40 PM (in 46m)", "Mon 2 PM (in 3d 4h)", "3:00 PM tomorrow")) and all(t_ in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": t_}, 1)["note"] for t_ in ("Monday 2 PM", "3 Dec", "2 May", "Dec 3", "11:00 PM", "2026-12-10 14:00", "Nov 24 at 2:00 PM")), "reset text with anything relative in it stays out of the note; an absolute one stays"
     nr = muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_at": "in 46m", "five_hour_resets_in_s": 2760, "weekly_used_percent": 20.0, "weekly_resets_at": "Monday"}, 1000)
     assert nr["sr"] == 3760 and nr["note"] == "Weekly resets Monday", nr      # a relative reset is the reset time, not stale "in 46m" text in the note
     ma_, mb_ = {"muse": {"ts": 1000, "w": 0.6}}, {"muse": {"ts": 1300, "w": 0.6, "wr": 1300 + 82800}}
