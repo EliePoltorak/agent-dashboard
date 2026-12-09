@@ -486,7 +486,7 @@ def test_logic(tmp):
     # R11-2: the first departure dismissed for want of a baseline is not an error, but the stage records it in result.json `dismissed` so the rotator can say "redo"
     check('R11-2: a first departure dismissed for want of a baseline is listed in result.json `dismissed` (and not in not_synced)', g.result.get('dismissed') == ['C'], str(g.result))
     check('R11-2: a stage with no dismissal writes an empty `dismissed` list', two(fresh()).stage('C', 'D').result.get('dismissed') == [])
-    # R12-2: a {dep}-only marker (no `baseline` key: the departure began and never completed) is NOT a harmless first departure, whatever state holds; a full marker with
+    # R12-2: a STARTED marker {dep} (no `baseline` key: the departure began and never completed) is NOT a harmless first departure, whatever state holds; a full marker with
     # baseline null keeps the first-departure path; a marker the rotator dismissed ON PURPOSE (`dismissed: true`) stays silent
     for label_, st_seats in (('state has never seen the seat', None), ('state knows the seat', {'C': {'dep': 'old'}})):
         w = two(fresh())
@@ -494,7 +494,7 @@ def test_logic(tmp):
         w.set_pins('C', ['local_c1'])
         json.dump({'dep': 'dHalf'}, open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w'))
         g = w.stage('C', 'D')
-        check('R12-2: a {dep}-only marker is reported not synced as started-but-not-completed (%s)' % label_, g.result['not_synced'] == ['C'] and g.result['dismissed'] == [] and 'started but not completed' in g.f('report.txt'), g.f('report.txt') + str(g.result))
+        check('R12-2: a STARTED {dep} marker is reported not synced as started-but-not-completed (%s)' % label_, g.result['not_synced'] == ['C'] and g.result['dismissed'] == [] and 'started but not completed' in g.f('report.txt'), g.f('report.txt') + str(g.result))
     w = two(fresh())
     w.state({'cli1': False})
     w.set_pins('C', ['local_c1'])
@@ -506,7 +506,7 @@ def test_logic(tmp):
     w.set_pins('C', ['local_c1'])
     json.dump({'dep': 'dOnPurpose', 'dismissed': True}, open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w'))
     g = w.stage('C', 'D')
-    check('R12-2: a marker dismissed on purpose (`dismissed: true`) is silent, recorded once as merged', g.result['not_synced'] == [] and g.result['dismissed'] == [] and w.committed()['seats']['C'] == {'dep': 'dOnPurpose'} and w.committed()['pins'] == {'cli1': False}, str(g.result))
+    check('R12-2: a DISMISSED marker {dep, dismissed: true} (on purpose) is silent, recorded once as merged', g.result['not_synced'] == [] and g.result['dismissed'] == [] and w.committed()['seats']['C'] == {'dep': 'dOnPurpose'} and w.committed()['pins'] == {'cli1': False}, str(g.result))
     # R11-5: one seat's unreadable owner file (UTF-16, a lone invalid byte) must not stop the stage: that seat is skipped, the others work
     for label_, raw in (('UTF-16', 'abc'.encode('utf-16')), ('invalid UTF-8', b'\xff\xfe\x00\xc3(')):
         w = two(fresh())

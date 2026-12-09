@@ -1643,10 +1643,15 @@ switch ($mode) {
     # Is the auto-rotate watcher actually alive? A monitor nobody can see the heartbeat of is a
     # monitor you find out has been dead for a week at exactly the wrong moment.
     if (Test-Path $RotateLastCheck) {
-      $ago = [int]((Get-Date) - [datetime]::Parse("$(Get-Content $RotateLastCheck -Raw)".Trim())).TotalMinutes
-      $last = if (Test-Path $RotateLog) { (Get-Content $RotateLog -Tail 1 -EA SilentlyContinue) } else { $null }
-      Write-Host ("Auto-rotate watcher: last checked {0} min ago (session bar {1}%; weekly/fable rotate on CAP only)" -f $ago, $SessionAt) -ForegroundColor $(if ($ago -le 15) { 'DarkGray' } else { 'DarkYellow' })
-      if ($last) { Write-Host "  last event: $last" -ForegroundColor DarkGray }
+      $lcDt = [datetime]::MinValue
+      if ([datetime]::TryParse("$(Get-Content $RotateLastCheck -Raw)".Trim(), [ref]$lcDt)) {
+        $ago = [int]((Get-Date) - $lcDt).TotalMinutes
+        $last = if (Test-Path $RotateLog) { (Get-Content $RotateLog -Tail 1 -EA SilentlyContinue) } else { $null }
+        Write-Host ("Auto-rotate watcher: last checked {0} min ago (session bar {1}%; weekly/fable rotate on CAP only)" -f $ago, $SessionAt) -ForegroundColor $(if ($ago -le 15) { 'DarkGray' } else { 'DarkYellow' })
+        if ($last) { Write-Host "  last event: $last" -ForegroundColor DarkGray }
+      } else {
+        Write-Host "Auto-rotate watcher: last-check file unreadable" -ForegroundColor DarkYellow
+      }
     } else {
       Write-Host "Auto-rotate watcher: never run (see --check-rotate / the 'Claude usage auto-rotate' task)" -ForegroundColor DarkYellow
     }

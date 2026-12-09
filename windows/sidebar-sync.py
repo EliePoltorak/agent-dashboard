@@ -18,7 +18,9 @@ Python's own writes: the global state file (ONE atomic replace, committed after 
 of a seat's baseline by --verify (under the seat lock, temp + replace, never creating the file); --forget and --reset delete files. Every profile, marker and config
 write is the rotator's. Stdlib only. Run as `py -3 -I sidebar-sync.py ...`.
 
-Departure evidence: each seat has ONE marker `sidebar-departure.json` = {dep, at, baseline, created}, replaced at every departure (never appended). The
+Departure evidence: each seat has ONE marker `sidebar-departure.json`, replaced at every departure (never appended), in one of three forms: FULL {dep, at, baseline, created}
+(merged once, or reported when it cannot be read; baseline null = a first departure); STARTED {dep} (the departure began and was never completed: reported as not synced);
+DISMISSED {dep, dismissed: true} (dropped on purpose by the rotator, nothing to sync or already reported: silent). The
 state file records, per seat, the last departure merged or dismissed {dep, base, observed}; a marker is merged once (its `dep` is then in the state), against
 `observed` when its baseline is the lineage already merged, else against the baseline's own pins.
 """
@@ -269,7 +271,7 @@ def check_marker(m, pins):
     if m.get('bad'):
         return 'its departure record is unreadable'
     if 'baseline' not in m:
-        # a {dep}-only marker: the rotator wrote it when the departure began and never completed it (a crash, a failed mirror or a failed full-marker write). A marker the
+        # a STARTED {dep} marker: the rotator wrote it when the departure began and never completed it (a crash, a failed mirror or a failed full-marker write). A marker the
         # rotator dismissed ON PURPOSE carries `dismissed: true` and is handled before this (compute)
         return 'its departure was started but not completed'
     base = m.get('baseline')
@@ -318,7 +320,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
     for at, s, m in pending:
         sp = stash_pins.get(s)
         if m.get('dismissed') is True and not m.get('bad'):
-            # dismissed on purpose by the rotator (nothing to sync: no live databases at the departure, or the repair path already reported the loss): silent
+            # DISMISSED {dep, dismissed: true}, on purpose by the rotator (nothing to sync: no baseline and no live databases at the departure, or the repair path already reported the loss): silent
             merged[s] = {'dep': m['dep']}
             plan.lines.append('departure of %s: dismissed on purpose, nothing to merge' % s)
             continue

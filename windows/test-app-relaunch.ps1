@@ -369,6 +369,19 @@ try {
     $kw = if ($redo) { 'redo pins made on ' + $lab16 } else { 'pins from ' + $lab16 + ': see report.txt' }
     Check "R12-1: the rendered failed-install pin note ($(if ($redo) { 'redo' } else { 'no redo' })) is at most 80 characters, ends with its key words, and is not cut ('$rn')" ($rn.Length -le 80 -and $rn.Contains($kw) -and $rn -notmatch '\.\.\.$' -and $rn -match 'install failed') "len=$($rn.Length) [$rn]"
   }
+  # R13-4: the length guarantee holds for ANY seat name (30 characters here): the pin note cuts the name, and the combined repair-path note keeps BOTH seats (8 characters each)
+  $lab30 = 'abcdefghijklmnopqrstuvwxyz0123'
+  foreach ($redo in @($true, $false)) {
+    $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @()
+    Set-SidebarNote (Get-FailedInstallPinNote $lab30 $redo) '' '' 6>$null
+    $rn = $script:SidebarNote
+    Check "R13-4: the rendered pin note for a 30-character seat name ($(if ($redo) { 'redo' } else { 'no redo' })) is at most 80 characters, not cut, and still names the seat's start" ($rn.Length -le 80 -and $rn -notmatch '\.\.\.$' -and $rn.Contains('abcdefghijkl') -and $rn -match 'install failed') "len=$($rn.Length) [$rn]"
+    $cn = Get-CombinedPinNote $lab30 ($lab30 + 'x') $redo
+    Check "R13-4: the combined repair-path note ($(if ($redo) { 'redo' } else { 'no redo' })), 30-character names: at most 80 characters, both seats named, the redo/pins wording and report.txt kept ('$cn')" ($cn.Length -le 80 -and $cn.StartsWith('Sidebar: edits on abcde... not synced; ') -and ([regex]::Matches($cn, 'abcde\.\.\.')).Count -eq 2 -and $cn -match $(if ($redo) { 'redo pins on' } else { 'pins from' }) -and $cn.EndsWith('see report.txt')) "len=$($cn.Length) [$cn]"
+  }
+  $cn1 = Get-CombinedPinNote 'D' 'C' $true
+  Check 'R13-4: the combined note with short names reads "Sidebar: edits on D not synced; redo pins on C; see report.txt"' ($cn1 -eq 'Sidebar: edits on D not synced; redo pins on C; see report.txt') $cn1
+  $script:LostDepartures = @()
   $script:SidebarNote = ''
   # R11-4: the mark is written only when the FINAL note still carries the verify fragment: a note rewritten by the late-error path, or cut by the 200-character fit, did not show the check
   Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=2`nconfig: DIFFERS"
@@ -944,7 +957,14 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $mk2 = Get-Content "$sc\.claude-app-seats\C\sidebar-departure.json" -Raw | ConvertFrom-Json
-  Check 'no FULL marker when a live sidebar database is missing: only the dismissed form {dep} is left (the stage dismisses and reports it)' ($mk2.dep -and $mk2.PSObject.Properties.Name -notcontains 'baseline') $r.out
+  Check 'no FULL marker when a live sidebar database is missing and the seat has no baseline: the DISMISSED form {dep, dismissed:true} is left (silent)' ($mk2.dep -and $mk2.PSObject.Properties.Name -notcontains 'baseline' -and $mk2.dismissed -eq $true) $r.out
+  # R13-3: the same, but the seat HAS a baseline: its marker stays STARTED {dep} (no dismissed) and the seat is reported as not synced
+  $sc = New-Scenario 's2b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force
+  Set-Content "$sc\.claude-app-seats\C\sidebar-baseline.json" '{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}}'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $mk2 = Get-Content "$sc\.claude-app-seats\C\sidebar-departure.json" -Raw | ConvertFrom-Json
+  Check 'R13-3: a seat WITH a baseline and no live creation times keeps the STARTED marker {dep} (no dismissed) and is reported as not synced' ($mk2.dep -and $mk2.PSObject.Properties.Name -notcontains 'baseline' -and $mk2.PSObject.Properties.Name -notcontains 'dismissed' -and $r.out -match 'Sidebar: edits on C not synced') $r.out
   $sc = New-Scenario 's2b'
   $r = Invoke-Scenario $sc "Write-DepartureMarker 'C' @{ dep = 'g1' }; Write-DepartureMarker 'C' @{ dep = 'g2'; at = 5; baseline = `$null; created = @{ ls = 1; idb = 2 } }" @{}
   $mj = Get-Content "$sc\.claude-app-seats\C\sidebar-departure.json" -Raw | ConvertFrom-Json
@@ -1118,7 +1138,7 @@ Invoke-SwitchRelaunch 'D'
   '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' | Set-Content "$st\D\sidebar-departure.json"
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
-  Check 'entering a seat on the repair path: its unmerged pending marker is dismissed (dep only, no baseline) and its edits are reported as not synced, not later as "merged"' ($r.rc -eq 0 -and $mk.dep -eq $gen -and -not $mk.baseline -and $r.out -match 'Sidebar: edits on D not synced' -and (Rdf "$st\.sidebar-sync-work\$gen\report.txt") -match 'pending departure was dismissed') "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
+  Check 'entering a seat on the repair path: its unmerged pending marker is DISMISSED ({dep, dismissed:true}, no baseline) and its edits are reported as not synced, not later as "merged"' ($r.rc -eq 0 -and $mk.dep -eq $gen -and -not $mk.baseline -and $mk.dismissed -eq $true -and $r.out -match 'Sidebar: edits on D not synced' -and (Rdf "$st\.sidebar-sync-work\$gen\report.txt") -match 'pending departure was dismissed') "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
   # a sentinel that cannot be removed after a COMPLETE install: red line, and the relaunch's last line says so (200 characters at most)
   $sc = New-Scenario 'r9h'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1207,6 +1227,13 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
   Check 'a leaving seat with no owner-uuid.txt: no departure marker, the seat is re-captured, and the edits are reported as not synced (on the line and in report.txt, with the reason)' ($r.rc -eq 0 -and -not (Test-Path "$st\C\sidebar-departure.json") -and $r.out -match 'Sidebar: edits on C not synced' -and $rep -match 'edits on C not synced: the seat has no owner-uuid\.txt') "rc=$($r.rc) report=[$rep] $($r.out)"
+  # R13-2: the FULL marker write fails after a good re-capture: the marker stays STARTED {dep} (not dismissed), and the seat is reported as not synced
+  $sc = New-Scenario 'r13b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''baseline'')) { throw ''disk full'' }; & $orig $seat $marker }' + "`nInvoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'R13-2: the full-marker write fails: the marker stays STARTED {dep} (no baseline, no dismissed) and the seat is reported as not synced' ($mk -and $mk.dep -eq $gen -and $mk.PSObject.Properties.Name -notcontains 'baseline' -and $mk.PSObject.Properties.Name -notcontains 'dismissed' -and $r.out -match 'Sidebar: edits on C not synced') "rc=$($r.rc) marker=[$mk] $($r.out)"
   # R12-3: a leaving seat whose owner-uuid.txt EXISTS but is empty is called "an empty owner-uuid.txt", not "no owner-uuid.txt"
   $sc = New-Scenario 'r12a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1221,7 +1248,7 @@ Invoke-SwitchRelaunch 'D'
   [IO.File]::WriteAllText("$st\E\config.json", '{}'); [IO.File]::WriteAllText("$st\E\owner-uuid.txt", '')
   $r = Invoke-Scenario $sc '$rs = @(Get-RotationSeats); Write-Host ("SEATS=" + ($rs -join ","))' @{}
   Check 'R12-3: Get-RotationSeats leaves out a captured seat whose owner-uuid.txt is empty, with one printed line, and keeps the others' ($r.out -match 'SEATS=C,D\b' -and $r.out -match 'Skipping seat ''E'': its owner-uuid\.txt is empty') "rc=$($r.rc) $($r.out)"
-  # R12-2: a re-capture whose login folders failed to mirror leaves the departure incomplete: the seat is reported as not synced (line and report.txt), and the {dep}-only marker is what the stage later reads as "started but not completed"
+  # R12-2: a re-capture whose login folders failed to mirror leaves the departure incomplete: the seat is reported as not synced (line and report.txt), and the STARTED {dep} marker is what the stage later reads as "started but not completed"
   $sc = New-Scenario 'r12c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
   $body = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*.claude-app-seats*\C\*'') { $script:RobocopyRc = 8 } }' + "`
@@ -1229,7 +1256,7 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
   $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
-  Check 'R12-2: a failed re-capture of the leaving seat: its edits are reported as not synced ("departure record could not be completed") and its marker stays {dep}-only' ($r.out -match 'Sidebar: edits on C not synced' -and $rep -match 'edits on C not synced: its departure record could not be completed' -and $mk -and $mk.dep -eq $gen -and -not ($mk.PSObject.Properties.Name -contains 'baseline')) "rc=$($r.rc) marker=[$mk] report=[$rep] $($r.out)"
+  Check 'R12-2: a failed re-capture of the leaving seat: its edits are reported as not synced ("departure record could not be completed") and its marker stays STARTED {dep}, not dismissed' ($r.out -match 'Sidebar: edits on C not synced' -and $rep -match 'edits on C not synced: its departure record could not be completed' -and $mk -and $mk.dep -eq $gen -and -not ($mk.PSObject.Properties.Name -contains 'baseline') -and $mk.PSObject.Properties.Name -notcontains 'dismissed') "rc=$($r.rc) marker=[$mk] report=[$rep] $($r.out)"
   # a live login that is no captured seat: this visit's edits will not sync, said in report.txt
   $sc = New-Scenario 'r7e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   Set-Content "$sc\AppData\Claude\config.json" '{"lastKnownAccountUuid":"stranger"}'
@@ -1446,6 +1473,13 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_NOTSYNCED = 'C' }
   Check 'F1c/item 7: a departure that was not synced is FIRST on the last line, with no path in it; the report path is on an indented line before it' (@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1] -match '^Sidebar: edits on C not synced; synced 1 pins\. Now reopen the Claude desktop app\.$' -and $r.out -match '(?m)^  sidebar report: .*report\.txt') $r.out
 
+  # R13-1: the SAME seat in the rotator's own list (a leaving seat with no owner file) and in the stage's not_synced: the note names it once
+  $sc = New-Scenario 'r13a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  Remove-Item "$st\C\owner-uuid.txt"; Set-Content "$st\C\meta.txt" 'captured=x account=c uuid=uc label=C'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_NOTSYNCED = 'C' }
+  $ln = @($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]
+  Check 'R13-1: a seat in both the rotator''s lost list and the stage''s not_synced is named ONCE on the last line' ($ln -match 'edits on C not synced' -and ([regex]::Matches($ln, 'edits on')).Count -eq 1 -and ([regex]::Matches($ln, 'not synced')).Count -eq 1) "last=[$ln] $($r.out)"
   # C3: the result is validated ONCE and kept in memory; an outcome the stage did not state is never read as a match
   $sc = New-Scenario 'r3d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = "`$script:rr = 0; `$orig = `${function:Read-JsonFile}; function Read-JsonFile(`$p) { if (`$p -like '*result.json' -and `$p -notlike '*stash-result.json') { `$script:rr++ }; & `$orig `$p }`nInvoke-Switch 'D'; Write-Host ('RESULT_READS=' + `$script:rr)"

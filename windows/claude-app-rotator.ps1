@@ -718,7 +718,7 @@ function Read-InstallFailed {
 }
 function Test-LeavingNeedsRedo($fj) {
   # Do the leaving seat's pin changes need to be REDONE? The stage that handled the leaving seat ran in the FIRST failed attempt, so every gen named in the sentinel's `attempts` (and the
-  # latest gen) is read. $true when any of those result.json lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (a first departure without a
+  # latest gen) is read. $true when any of those result.json lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (the stage's own list of FULL markers with `baseline: null`, a first departure without a
   # baseline: nothing to compare), or when NONE of them could be read (unknown: say redo). $false only when at least one was read and none lists the seat.
   $gens = @()
   foreach ($a in @($fj.attempts)) { try { if ($a -is [System.Collections.IDictionary] -and $a['gen']) { $gens += [string]$a['gen'] } } catch {} }
@@ -736,7 +736,18 @@ function Test-LeavingNeedsRedo($fj) {
   }
   $read -eq 0
 }
+function Get-ShortSeatName([string]$n, [int]$max = 16) {
+  # a seat name as the dashboard's note may carry it: at most $max characters (the end replaced by ...), so the note's length does not depend on how long a seat is called
+  if ($n.Length -le $max) { $n } else { $n.Substring(0, [Math]::Max(1, $max - 3)) + '...' }
+}
+function Get-CombinedPinNote([string]$label, [string]$leaving, [bool]$redo) {
+  # the repair path's note when the entered seat's pending departure was dismissed AND the pin note applies: both seats stay named, each cut to 8 characters so the line is at most 76
+  $a = Get-ShortSeatName $label 8
+  if ($leaving) { $b = Get-ShortSeatName $leaving 8; "Sidebar: edits on $a not synced; $(if ($redo) { 'redo pins on' } else { 'pins from' }) $b; see report.txt" }
+  else { "Sidebar: edits on $a not synced; see report.txt" }
+}
 function Get-FailedInstallPinNote([string]$leaving, [bool]$redo) {
+  $leaving = Get-ShortSeatName $leaving 16
   # The sidebar note a retry shows when seat <leaving> was left by a failed switch. It is what the dashboard shows (80 characters, a longer one is cut at its END, which would drop
   # the part that matters), so it states no promise and fits with a 16-character seat name (the long wording is in report.txt). $redo = the changes must be made again.
   if ($redo) { "Sidebar: skipped (install failed; redo pins made on $leaving)" } else { "Sidebar: skipped (install failed; pins from ${leaving}: see report.txt)" }
@@ -828,8 +839,8 @@ function Undo-DepartureMarker {
   } catch { Write-Host "  (sidebar: could not put back the departure marker of '$($u.seat)': $($_.Exception.Message))" -ForegroundColor DarkYellow }
 }
 function Write-DepartureMarker([string]$seat, $marker) {
-  # <seat>\sidebar-departure.json: ONE object per seat, REPLACED at every departure, never appended. Dismissed form {dep}: the departure is under way (the
-  # mirror below has not finished); full form {dep, at, baseline, created}: the baseline file of that seat verbatim (or null) and the creation times of the
+  # <seat>\sidebar-departure.json: ONE object per seat, REPLACED at every departure, never appended. Three forms: STARTED {dep}: the departure is under way (the
+  # mirror below has not finished) or was never completed, and the stage REPORTS it; DISMISSED {dep, dismissed:true}: dropped on purpose (nothing to sync, or already reported) and SILENT; full form {dep, at, baseline, created}: the baseline file of that seat verbatim (or null) and the creation times of the
   # live sidebar databases at the departure. The stage merges a marker once, by its `dep`, and records that in the state file.
   Write-JsonAtomic (Join-Path (Join-Path $SeatRoot $seat) 'sidebar-departure.json') $marker
 }
@@ -886,8 +897,9 @@ function Read-StageFile([string]$gdir, [string]$name, [string]$label, [string]$g
 function Add-NotSynced([string]$note, $res) {
   # a departure that could not be read is part of the line the dashboard shows, first, not only of report.txt
   $ns = if ($res -and $res['not_synced']) { @($res['not_synced']) } else { @() }
-  if ($ns.Count -eq 0) { return $note }
-  $note -replace '^Sidebar: ', "Sidebar: edits on $($ns -join ', ') not synced; "
+  # ONE list: the stage's seats join the rotator's own (LostDepartures) as a unique set, and Set-SidebarNote adds the single "edits on ... not synced" prefix
+  foreach ($x in $ns) { if ($script:LostDepartures -notcontains [string]$x) { $script:LostDepartures += [string]$x } }
+  $note
 }
 function Commit-SidebarConfig([string]$cf, [string]$pair, [string]$gen) {
   # The shared claude_desktop_config.json carries a third copy of the pin list. Called only after the target's baseline was SAVED, and only when
@@ -975,7 +987,7 @@ function Remove-OldGens([string]$dir) {
 }
 function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
   $pre = @()
-  if ($script:LostDepartures.Count) { $pre += "edits on $($script:LostDepartures -join ', ') not synced" }
+  if ($script:LostDepartures.Count) { $pre += "edits on $(@($script:LostDepartures | Select-Object -Unique) -join ', ') not synced" }
   if ($script:TwoVisits.Count) { $pre += "edits on $($script:TwoVisits -join ', ') from two visits merged; check its pins" }
   if ($pre.Count) { $text = $text -replace '^Sidebar: ', ("Sidebar: " + ($pre -join '; ') + '; ') }
   # one line the dashboard shows, without paths; a reason that has no Python report gets a one-line report of its own, and a note that needs attention
@@ -1229,7 +1241,7 @@ function Invoke-Switch([string]$label) {
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
+  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
   $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1276,7 +1288,7 @@ function Invoke-Switch([string]$label) {
       if ($prev) {
         $created = Get-LiveCreation      # before the re-capture
         $pdst = Join-Path $SeatRoot $prev
-        # 1) the departure marker in its DISMISSED form before anything is mirrored: a crash during the mirror leaves "no merge", never a half-valid marker.
+        # 1) the departure marker in its STARTED form {dep} before anything is mirrored: a crash during the mirror leaves "no merge" (reported by the next stage as started but not completed), never a half-valid marker.
         # If it cannot be written, NOTHING of the seat is mirrored: its stash and its old marker stay as they are (the old marker still describes that stash),
         # and the edits made since are reported as not synced.
         $oldM = Read-JsonFile (Join-Path $pdst 'sidebar-departure.json')
@@ -1325,8 +1337,15 @@ function Invoke-Switch([string]$label) {
           elseif (-not $legacyPrev) {
             if (-not $recapOk) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed (the re-capture of its login folders failed)" }
             else {
-              # no creation times (no live sidebar databases at the departure): there is nothing to sync, and that is said on purpose, so the next stage stays silent about it
-              try { Write-DepartureMarker $prev @{ dep = $gen; dismissed = $true } } catch {}
+              # no creation times (no live sidebar databases at the departure). A seat WITHOUT a baseline has nothing to sync: that is DISMISSED on purpose ({dep, dismissed:true}), and the
+              # next stage stays silent. A seat that HAS a baseline (its file, or a record in the state) did have pins to compare: the marker stays STARTED ({dep}, written above), and the seat
+              # is reported now and again by the stage.
+              $stS = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+              $inState = try { [bool]$stS['seats'][$prev] } catch { $false }
+              if ((Test-Path -LiteralPath (Join-Path $pdst 'sidebar-baseline.json')) -or $inState) {
+                $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure was started but not completed (no live sidebar databases to compare)"
+              }
+              else { try { Write-DepartureMarker $prev @{ dep = $gen; dismissed = $true } } catch {} }
             }
           }
         }
@@ -1345,9 +1364,11 @@ function Invoke-Switch([string]$label) {
           if (Test-LeavingNeedsRedo $fj) {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them"
             Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $true) $gdir $rl
+            $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $true
           } else {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) were handed to the sync by the failed switch; $label gets them at its next switch in unless that sync reports them as not synced"
             Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $false) $gdir $rl
+            $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $false
           }
         } else {
           Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline"
@@ -1452,7 +1473,7 @@ function Invoke-Switch([string]$label) {
       if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed (or switch again), or the next relaunch is refused." -ForegroundColor Red }
       if ($brokenLive) {
         # The seat ENTERED on this repair path gets no baseline. Its pending FULL departure marker, if the state has not merged it, would be replaced at its next departure and
-        # then reported as "merged": it is dismissed instead (only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
+        # then reported as "merged": it is DISMISSED instead ({dep, dismissed:true}; only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
         $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
         if ($tm0 -and $tm0['baseline']) {
           $stt0 = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
@@ -1465,7 +1486,7 @@ function Invoke-Switch([string]$label) {
               # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
               try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
               $nn = $script:SidebarNote -replace '^Sidebar: ', "Sidebar: edits on $label not synced; "
-              if ($nn.Length -gt 80) { $nn = "Sidebar: edits on $label not synced; see report.txt" }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
+              if ($nn.Length -gt 80) { $nn = Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
               $script:SidebarNote = $nn; $script:SidebarWarn = $true
             }
             catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
