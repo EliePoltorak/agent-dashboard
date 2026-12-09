@@ -240,7 +240,7 @@ function Apply-Active {
   param([string]$Label)
   $tf = Profile-TokenFile $Label
   if (-not (Test-Path $tf)) { Write-Host "No token for profile '$Label'. Run --capture $Label (or --import $Label <file>) first." -ForegroundColor Red; return 1 }
-  $tok = (Get-Content $tf -Raw).Trim()
+  $tok = "$(Get-Content $tf -Raw)".Trim()
   if (-not $tok) { Write-Host "Profile '$Label' token.txt is empty." -ForegroundColor Red; return 1 }
   $Label | Set-Content -LiteralPath $Active -Encoding UTF8
   Set-UserEnvFast $EnvName $tok                                   # VS Code + new terminals
@@ -332,7 +332,7 @@ function Probe-Usage {
   }
   $tf = Profile-TokenFile $Label
   if (-not (Test-Path $tf)) { return (New-ProbeUnknownResult $Label 'no token') }
-  $tok = (Get-Content $tf -Raw).Trim()
+  $tok = "$(Get-Content $tf -Raw)".Trim()
   if (-not $tok) { return (New-ProbeUnknownResult $Label 'empty token') }
   # The fable gate rejects UAs older than its minimum, so track the installed CLI; the fallback is only for when `claude` is not runnable.
   $cliVer = Get-CliVersion
@@ -1643,7 +1643,7 @@ switch ($mode) {
     # Is the auto-rotate watcher actually alive? A monitor nobody can see the heartbeat of is a
     # monitor you find out has been dead for a week at exactly the wrong moment.
     if (Test-Path $RotateLastCheck) {
-      $ago = [int]((Get-Date) - [datetime]::Parse((Get-Content $RotateLastCheck -Raw).Trim())).TotalMinutes
+      $ago = [int]((Get-Date) - [datetime]::Parse("$(Get-Content $RotateLastCheck -Raw)".Trim())).TotalMinutes
       $last = if (Test-Path $RotateLog) { (Get-Content $RotateLog -Tail 1 -EA SilentlyContinue) } else { $null }
       Write-Host ("Auto-rotate watcher: last checked {0} min ago (session bar {1}%; weekly/fable rotate on CAP only)" -f $ago, $SessionAt) -ForegroundColor $(if ($ago -le 15) { 'DarkGray' } else { 'DarkYellow' })
       if ($last) { Write-Host "  last event: $last" -ForegroundColor DarkGray }
@@ -1711,7 +1711,7 @@ switch ($mode) {
   'import' {
     if (-not $label -or -not $extra) { Write-Host "Usage: --import <label> <file>" -ForegroundColor Red; exit 1 }
     if (-not (Test-Path -LiteralPath $extra)) { Write-Host "File not found: $extra" -ForegroundColor Red; exit 1 }
-    $tok = (Get-Content -LiteralPath $extra -Raw).Trim()
+    $tok = "$(Get-Content -LiteralPath $extra -Raw)".Trim()
     if (-not $tok) { Write-Host "File is empty: $extra" -ForegroundColor Red; exit 1 }
     if ($tok -notmatch '^sk-ant-[A-Za-z0-9_\-]{20,}$') { Write-Host "File doesn't contain a setup-token (expected sk-ant-...)." -ForegroundColor Red; exit 1 }
     Save-ProfileToken $label $tok $Replace

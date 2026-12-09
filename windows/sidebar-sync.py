@@ -268,6 +268,10 @@ def check_marker(m, pins):
     must equal the creation times of the live databases at the departure (so it belongs to THIS activation's install)."""
     if m.get('bad'):
         return 'its departure record is unreadable'
+    if 'baseline' not in m:
+        # a {dep}-only marker: the rotator wrote it when the departure began and never completed it (a crash, a failed mirror or a failed full-marker write). A marker the
+        # rotator dismissed ON PURPOSE carries `dismissed: true` and is handled before this (compute)
+        return 'its departure was started but not completed'
     base = m.get('baseline')
     if not isinstance(base, dict) or not _str_list(base.get('pins')) or not isinstance(base.get('manifest'), dict) or not isinstance(base.get('gen'), str):
         return 'it has no baseline'
@@ -313,6 +317,11 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
                      key=lambda t: (t[0], t[1]))
     for at, s, m in pending:
         sp = stash_pins.get(s)
+        if m.get('dismissed') is True and not m.get('bad'):
+            # dismissed on purpose by the rotator (nothing to sync: no live databases at the departure, or the repair path already reported the loss): silent
+            merged[s] = {'dep': m['dep']}
+            plan.lines.append('departure of %s: dismissed on purpose, nothing to merge' % s)
+            continue
         why = (sp.why if sp else 'its stash was not read') if (sp is None or not sp.ok) else check_marker(m, sp)
         if why:
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again

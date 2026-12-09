@@ -736,6 +736,11 @@ function Test-LeavingNeedsRedo($fj) {
   }
   $read -eq 0
 }
+function Get-FailedInstallPinNote([string]$leaving, [bool]$redo) {
+  # The sidebar note a retry shows when seat <leaving> was left by a failed switch. It is what the dashboard shows (80 characters, a longer one is cut at its END, which would drop
+  # the part that matters), so it states no promise and fits with a 16-character seat name (the long wording is in report.txt). $redo = the changes must be made again.
+  if ($redo) { "Sidebar: skipped (install failed; redo pins made on $leaving)" } else { "Sidebar: skipped (install failed; pins from ${leaving}: see report.txt)" }
+}
 function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [string]$gen, [string]$bk, [string]$recapFailed = '') {
   # Writes the sentinel (atomically) in `state`. An existing readable one keeps its ORIGINAL `leaving` and `backup` (a second attempt backs up the already broken
   # profile) and gets this attempt added to `attempts` (the same gen is updated, not repeated). `leaving` is only ever a seat whose re-capture SUCCEEDED; a seat whose
@@ -1171,6 +1176,13 @@ function Test-SeatRoot {
   Write-Host "The folder $bad contains [ ] * ? or a backtick, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
   $false
 }
+function Get-RotationSeats {
+  # the seats --rotate cycles through, sorted; each skipped one is said in one line
+  $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-SeatName $_.Name) -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
+  # a seat whose owner-uuid.txt EXISTS but is empty cannot be switched to (Test-SwitchTarget refuses it): left in the cycle, --rotate would stop on it every time
+  $names = @($names | Where-Object { $of = Join-Path (Join-Path $SeatRoot $_) 'owner-uuid.txt'; if ((Test-Path -LiteralPath $of) -and -not (Get-SeatOwnerUuid $_)) { Write-Host "Skipping seat '$_': its owner-uuid.txt is empty (re-capture it: --capture $_ )." -ForegroundColor DarkYellow; $false } else { $true } })
+  $names
+}
 function Test-SwitchTarget([string]$label) {
   # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
@@ -1277,7 +1289,8 @@ function Invoke-Switch([string]$label) {
         $markerOk = $true
         # a seat with no owner-uuid.txt is not read by the sync (list_seats): no marker is written for it, and its edits are reported as not synced
         $legacyPrev = -not (Get-SeatOwnerUuid $prev)
-        if ($legacyPrev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: the seat has no owner-uuid.txt"; Write-Host "  (sidebar: seat '$prev' has no owner-uuid.txt: no departure recorded, its pin edits are not synced)" -ForegroundColor DarkYellow }
+        $ownerWhat = if (Test-Path -LiteralPath (Join-Path $pdst 'owner-uuid.txt')) { 'an empty owner-uuid.txt' } else { 'no owner-uuid.txt' }
+        if ($legacyPrev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: the seat has $ownerWhat"; Write-Host "  (sidebar: seat '$prev' has ${ownerWhat}: no departure recorded, its pin edits are not synced)" -ForegroundColor DarkYellow }
         try { if (-not $legacyPrev) { Write-DepartureMarker $prev @{ dep = $gen } } }
         catch { $markerOk = $false; $script:LostDepartures += $prev; Write-Host "  (sidebar: departure of '$prev' not recorded, its stash is left as it was: $($_.Exception.Message))" -ForegroundColor DarkYellow }
         if ($markerOk) {
@@ -1304,7 +1317,17 @@ function Invoke-Switch([string]$label) {
           if ($recapOk -and $created.ls -and $created.idb -and -not $legacyPrev) {
             # the FULL marker, only after a good mirror: the baseline file of $prev verbatim (it is checked against `created` at the next stage)
             try { Write-DepartureMarker $prev @{ dep = $gen; at = [DateTime]::UtcNow.ToFileTimeUtc(); baseline = (Read-JsonFile (Join-Path $pdst 'sidebar-baseline.json')); created = $created } }
-            catch { Write-Host "  (sidebar: departure of '$prev' not recorded: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+            catch {
+              Write-Host "  (sidebar: departure of '$prev' not recorded: $($_.Exception.Message))" -ForegroundColor DarkYellow
+              $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed"
+            }
+          }
+          elseif (-not $legacyPrev) {
+            if (-not $recapOk) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed (the re-capture of its login folders failed)" }
+            else {
+              # no creation times (no live sidebar databases at the departure): there is nothing to sync, and that is said on purpose, so the next stage stays silent about it
+              try { Write-DepartureMarker $prev @{ dep = $gen; dismissed = $true } } catch {}
+            }
           }
         }
       } else {
@@ -1321,10 +1344,10 @@ function Invoke-Switch([string]$label) {
         if ($fj -and $fj.leaving -and $fj.leaving -ne $label) {
           if (Test-LeavingNeedsRedo $fj) {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them"
-            Set-SidebarNote "Sidebar: skipped (earlier install failed; redo pin changes made on $($fj.leaving))" $gdir $rl
+            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $true) $gdir $rl
           } else {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) were handed to the sync by the failed switch; $label gets them at its next switch in unless that sync reports them as not synced"
-            Set-SidebarNote "Sidebar: skipped (earlier install failed; pins from $($fj.leaving) go to $label at its next switch in, if that sync does not report them)" $gdir $rl
+            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $false) $gdir $rl
           }
         } else {
           Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline"
@@ -1437,12 +1460,12 @@ function Invoke-Switch([string]$label) {
           if ($md0 -ne $tm0['dep']) {
             $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
             try {
-              Write-DepartureMarker $label @{ dep = $gen }
+              Write-DepartureMarker $label @{ dep = $gen; dismissed = $true }
               $script:LostDepartures += $label; $script:LostWhy += $dl
               # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
               try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
               $nn = $script:SidebarNote -replace '^Sidebar: ', "Sidebar: edits on $label not synced; "
-              if ($nn.Length -gt 80) { $nn = $nn.Substring(0, 77) + '...' }
+              if ($nn.Length -gt 80) { $nn = "Sidebar: edits on $label not synced; see report.txt" }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
               $script:SidebarNote = $nn; $script:SidebarWarn = $true
             }
             catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -1738,7 +1761,7 @@ switch ($mode) {
     # current login aside, copies nothing in, and you are logged out mid-session with no warning.
     # --switch <label> still targets an empty seat deliberately, which is how you get the login prompt.
     # (a folder whose name is not a seat name, e.g. one from before the name rule, is skipped: every switch would refuse it)
-    $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-SeatName $_.Name) -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
+    $names = @(Get-RotationSeats)
     if ($names.Count -lt 2) { Write-Host "Need at least 2 CAPTURED profiles to rotate (have $($names.Count)). Seats with no config.json are staged but not captured -- use --switch <label> to log into one." -ForegroundColor Red; exit 1 }
     $cur = if (Test-Path "$SeatRoot\.active") { Resolve-Label "$(Get-Content "$SeatRoot\.active" -Raw)".Trim() } else { '' }
     $idx = [array]::IndexOf($names, $cur)
