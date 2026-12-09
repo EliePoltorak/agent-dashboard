@@ -78,7 +78,8 @@
   side-session-notes\<id>, claude_desktop_config.json). A carried child's spawnedFrom names the parent id, and its startChain the
   chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise copied as is,
   unless this run skipped that session's own copy (its source unreadable, or changed since the scan chose it): then the child
-  waits for the next run too, as the skipped one does.
+  waits for the next run too, as the skipped one does (when the skipped one comes first in the clone order, which follows
+  spawnedFrom only: a chain root that comes later is not waited on, #59).
   A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the
   session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and
   one whose own link is dead keeps it. startChain comes from the same record; when that record has none, the source's own
@@ -101,7 +102,7 @@
 
   USAGE
     pwsh -File sync-app-history.ps1                 # sync the workspace in ~/.claude/history-sync-workspace.txt
-    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive); it still writes the classify cache and the timing line
+    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive); it still writes the classify cache, the run lock file and the timing line
     pwsh -File sync-app-history.ps1 -MaxAgeDays 14  # widen/narrow the window (0 = copy all ages, never auto-archive); it is also the archive age:
                                                     # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
     pwsh -File sync-app-history.ps1 -KeepResumable  # also keep interrupted / died-pre-merge runs
@@ -1242,6 +1243,7 @@ foreach ($acct in $accts) {
   }
 }
 } finally {
+Add-Stage 'idx'   # the archived-list rebuild re-reads every record: its own stage, not pass 2's
 # The app also lists each folder's archived records in archived-sessions.idx. Keep it in step with the records'
 # isArchived (which pass 1.4 set). The app treats the file as a load-order hint (archived sessions load later)
 # and rebuilds it from the records, so the records are the truth; this only keeps a seat's first load right. Entries for records
@@ -1335,14 +1337,14 @@ if (-not $Quiet) {
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
   if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($flagSkip -and @($cliOnly | Where-Object { $pinnedCli.Contains($_) }).Count) { '; the pinned ones among them wait for a run that syncs flags' })$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
-  if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
+  if ($DryRun) { "(dry run -- no session record changed. Re-run without -DryRun to apply.)" }
 }
 } finally {
   try {
     Add-Stage 'end'
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
     $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
-    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB))   # process peak: the whole process's, the rotator's too when it runs this in its own shell
+    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB', (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB)))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
     if ($runLock) {   # trimmed only under the run lock (a run that skipped for the lock only appends), through a temp file
       $tl = @(Get-Content -LiteralPath $tlog)
       if ($tl.Count -gt 2000) { Set-Content -LiteralPath "$tlog.tmp" -Encoding UTF8 -Value $tl[-1000..-1]; [IO.File]::Move("$tlog.tmp", $tlog, $true) }   # back to the newest 1000
