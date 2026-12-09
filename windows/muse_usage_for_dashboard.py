@@ -70,8 +70,9 @@ def _first_percent(line):
     """The first percentage, as USED: its own direction word right after it ("88% remaining", "66% not used") binds to it, not to a later number on the line.
 
     With no word right after the %, a "used" or "left/remain(s|ing)" decides only as a label word before the figure ("5-hour remaining: 88%") or after
-    "of limit/allowance/quota/plan" ("66% of limit remaining"), and only on a line with no other number and not beside a time, a count or a negation; else None.
-    On a "usage" line the only label word that decides is "usage left/remaining" ("5-hour usage remaining: 88%"); any other left/remaining there is unknown; "free"/"available"/"unused" elsewhere are adjectives
+    "of limit/allowance/quota/plan" ("66% of limit remaining"), and only on a line with no other number before a reset word and not beside a time, a count or a negation; else None.
+    On a "usage" line the only word that decides is "usage left/remaining" in the label ("5-hour usage remaining: 88%"); any other left/remaining there is unknown.
+    A word followed by ":" or a number labels the next column ("34%  Remaining: 66%"), not this figure; bound figures that disagree are unknown; "free"/"available"/"unused" elsewhere are adjectives
     ("34% of the free tier") and are ignored, and "not (yet) used" anywhere is ambiguous: None. A bare % with no direction word counts as used only on a "usage" line, else None."""
     m = re.search(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I)
     if not m:
@@ -80,10 +81,15 @@ def _first_percent(line):
         return None  # "12 of 100%", "12/100%", "12 of your 100% allowance": the % is a total, not the figure
     if re.search(r"\((?:limit|total|max(?:imum)?|cap)\s*:?\s*$", line[:m.start()], re.I):
         return None  # "12 of 50 messages (limit 100%)": a limit, not the figure
-    if not m.group(2) and len(re.findall(PCT, line)) > 1:
+    def bound(x):  # a word right after the % that is not the next column's label ("34%  Remaining: 66%")
+        return x.group(2) and not re.match(r"\s*[:=]|\s*\d", line[x.end():])
+    words = [x for x in re.finditer(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I) if bound(x)]
+    if len(words) > 1 and len({round(float(x.group(1).replace(",", ".")) if re.match(r"used", x.group(2), re.I) else 100 - float(x.group(1).replace(",", ".")), 1) for x in words}) > 1:
+        return None  # "Opus 5% used, all models 34% used": bound figures that disagree: unknown
+    if not bound(m) and len(re.findall(PCT, line)) > 1:
         return None  # "Weekly limit 100%: 34% used": two figures and none bound to the first: unknown
     pct = float(m.group(1).replace(",", "."))
-    word = re.sub(r"\s+", " ", (m.group(2) or "").lower())
+    word = re.sub(r"\s+", " ", (m.group(2) or "").lower()) if bound(m) else ""
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
@@ -237,8 +243,10 @@ def _clean_reset(line):
                 break
         c = re.match(r"([A-Za-z][A-Za-z ]*):\s*(.*)$", tail)
         # A counter, not a time: "Weekly reset credits: 2" (label says credit/count/left/remaining, or the value is a bare integer); "Resets Monday: 2 PM" is a time.
+        if not tail:
+            return None  # "Monday 2 PM until reset", a lone "Reset": nothing after the word, never the whole line
         return None if c and (re.search(r"credit|count|left|remaining", c.group(1), re.I) or re.fullmatch(r"\d+", c.group(2).strip())) else tail
-    return line.strip()
+    return None
 
 
 def _find_tier(lines):
@@ -422,6 +430,11 @@ def self_test():
         ("Weekly: a day left · 66%\n", None, None, None),  # a time word before the word: unknown
         ("Monday left 66%\n", None, None, None),
         ("Weekly: nothing left: 34%\n", None, None, None),  # a negated word: unknown
+        ("Weekly  Used: 34%  Remaining: 66%  Resets Monday\n", None, None, None),  # a word that labels the next column is not bound
+        ("5-hour   Remaining 88%   Used 12%\n", None, None, None),
+        ("Weekly: 34%\tRemaining\t66%\n", None, None, None),
+        ("Weekly usage: 34%  free: 66%\n", None, None, None),
+        ("Weekly: Opus 5% used, all models 34% used\n", None, None, None),  # bound figures that disagree: unknown
         ("Weekly: not remaining: 34%\n", None, None, None),
         ("Weekly usage: 34% · remaining: Monday\n", None, None, None),
         ("Weekly: 66% (1,700 of 5,000 tokens used)\n", None, None, None),  # a later "used" about a count: unknown
@@ -462,6 +475,10 @@ def self_test():
     r = parse_usage_text("Weekly usage: 34%\nAccount resets tomorrow\nWeekly limit resets Monday\n")
     good = r["weekly_resets_at"] == "Monday"
     print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly: 34% used, Monday 2 PM until reset\n")
+    good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
+    print(("PASS" if good else "FAIL"), "nothing after the reset word is no reset text, never the whole line ->", r["weekly_resets_at"])
     ok = ok and good
     for raw_, want in (
         ("Tier: Pro\nWindow: 40% used, resets in 46m\nWeekly: 20% used, resets in 1d 23h\n", (40.0, 20.0, 2760, 169200)),  # an assumed shape (not captured from a real `muse usage`)
