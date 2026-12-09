@@ -371,6 +371,130 @@ class TestRemoveRestore(Base):
         self.assertEqual(code, 500)
         self.assertTrue(os.path.isfile(os.path.join(self.root, "B", "token.txt")) and os.path.isfile(os.path.join(self.apps, "B", "config.json")))
 
+    def test_codex_in_use_follows_the_live_login_not_only_the_pointer(self):
+        self.codex_seat("A", "a@x.example")
+        self.codex_seat("B", "b@x.example")
+        put(os.path.join(self.home, ".codex", ".active-account"), "B")                            # the pointer says B ...
+        live = os.path.join(self.home, ".codex", "auth.json")
+        put(live, json.dumps({"tokens": {"id_token": jwt("A@X.example")}}))                       # ... but the live sign-in is A's account (case aside)
+        self.assertEqual(self.do(action="remove", provider="codex", label="A")[0], 400)
+        self.assertEqual(self.do(action="codex.switch", label="A")[0], 400)
+        self.assertEqual(self.do(action="remove", provider="codex", label="B")[0], 400)           # the pointer still counts
+        put(live, "not json")                                                                     # an unreadable live login adds nothing
+        self.assertEqual(self.s.in_use("codex"), {"b"})
+        os.remove(live)
+        self.assertEqual(self.s.in_use("codex"), {"b"})                                           # nor does a missing one
+
+    def test_the_claude_app_pointer_is_only_a_fallback(self):
+        self.claude_seat("A", "a@x.example", app=True)
+        put(os.path.join(self.apps, ".active"), "A")                                              # the app pointer drifts: it says A
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "C", "app": "B"}, "accounts": []}]}      # the reading knows the app is on B
+        self.assertEqual(self.s.in_use("claude"), {"c", "b"})
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "C"}, "accounts": []}]}                  # no app reading: the pointer is all there is
+        self.assertEqual(self.s.in_use("claude"), {"c", "a"})
+        self.assertEqual(self.do(action="remove", provider="claude", label="A")[0], 400)
+        put(os.path.join(self.root, ".active"), "D")                                              # the CLI pointer always counts
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "C", "app": "B"}, "accounts": []}]}
+        self.assertEqual(self.s.in_use("claude"), {"c", "b", "d"})
+
+    def test_codex_duplicate_check_sees_homes_with_any_name(self):
+        self.codex_seat("A1", "one@x.example")                                                    # not a name Settings creates, but a home all the same
+        self.assertEqual(self.do(action="codex.add", label="N")[0], 200)
+        put(os.path.join(self.homes, ".pending", "N", "auth.json"), json.dumps({"tokens": {"id_token": jwt("ONE@x.example")}}))
+        code, r = self.do(action="codex.check", label="N")
+        self.assertEqual(code, 400)
+        self.assertIn("seat A1", r["text"])
+        self.assertFalse(os.path.exists(os.path.join(self.homes, "N")))
+        put(os.path.join(self.homes, ".removed", "M-20260101T000000Z", "auth.json"), json.dumps({"tokens": {"id_token": jwt("one@x.example")}}))
+        code, r = self.do(action="restore", provider="codex", id="M-20260101T000000Z")
+        self.assertEqual(code, 409)
+        self.assertIn("seat A1", r["text"])
+
+    def test_codex_check_waits_for_the_action_lock(self):
+        self.codex_seat("A", "one@x.example")
+        self.assertEqual(self.do(action="codex.add", label="N")[0], 200)
+        pend = os.path.join(self.homes, ".pending", "N")
+        put(os.path.join(pend, "auth.json"), json.dumps({"tokens": {"id_token": jwt("two@x.example")}}))
+        release = self.s.enter()                                                                  # a Remove, Restore or switch is running
+        try:
+            self.assertEqual(self.do(action="codex.check", label="N")[0], 409)
+        finally:
+            release()
+        self.assertTrue(os.path.isfile(os.path.join(pend, "auth.json")) and not os.path.exists(os.path.join(self.homes, "N")))      # nothing moved
+        self.assertEqual(self.do(action="codex.check", label="N")[0], 200)
+
+    def test_a_rollback_that_fails_says_which_folder_is_where(self):
+        self.claude_seat("B", "b@x.example", app=True)
+        real, calls = ds.shutil.move, []
+
+        def broken(a, b):                                                                         # the first move works, the second fails, and so does the move back
+            calls.append(a)
+            if len(calls) >= 2:
+                raise OSError("locked")
+            return real(a, b)
+        ds.shutil.move = broken
+        try:
+            code, r = self.do(action="remove", provider="claude", label="B")
+        finally:
+            ds.shutil.move = real
+        self.assertEqual(code, 500)
+        self.assertIn("Seat B's folder in %s was moved to Removed seats (B-" % self.apps, r["text"])
+        self.assertIn("could not be moved back", r["text"])
+        self.assertTrue(glob.glob(os.path.join(self.apps, ".removed", "B-*")))
+        rid = os.path.basename(glob.glob(os.path.join(self.apps, ".removed", "B-*"))[0])
+        put(os.path.join(self.root, ".removed", rid, "token.txt"), SECRET)                       # the same removal in both stores, to restore
+        os.rename(os.path.join(self.root, "B"), os.path.join(self.root, "B.keep"))
+        calls.clear()
+        ds.shutil.move = broken
+        try:
+            code, r = self.do(action="restore", provider="claude", id=rid)
+        finally:
+            ds.shutil.move = real
+        self.assertEqual(code, 500)
+        self.assertIn("could not be moved back to Removed seats", r["text"])
+
+    def test_a_replace_capture_whose_job_cannot_start_puts_the_old_login_back_and_frees_the_lock(self):
+        self.claude_seat("A", "a@x.example", app=True)
+
+        def nope(*a, **k):
+            raise RuntimeError("cannot start")
+        self.s.job = nope
+        code, r = self.do(action="claude.app.capture", label="A", replace=True)
+        self.assertEqual(code, 500)
+        self.assertEqual(open(os.path.join(self.apps, "A", "owner-uuid.txt")).read(), "u-A")      # back where it was
+        self.assertEqual(glob.glob(os.path.join(self.apps, ".removed", "A-*")), [])
+        self.s.enter()()                                                                          # and the lock is free
+
+    def test_put_back_says_so_when_the_rotator_left_a_partial_folder(self):
+        put(os.path.join(self.apps, ".removed", "A-20260101T000000Z", "config.json"), "{}")
+        put(os.path.join(self.apps, "A", "partial.txt"), "x")                                     # what a failed capture left behind
+        t = self.s.put_back_app("A", "A-20260101T000000Z")
+        self.assertIn("partial app login folder", t)
+        self.assertIn("restore the old login from Removed seats", t)
+
+    def test_a_job_is_running_until_its_lock_is_free(self):
+        gate, inside = threading.Event(), threading.Event()
+
+        def slow_rebuild():
+            inside.set()
+            gate.wait(5)
+        self.s.rebuild = slow_rebuild
+        self.pop.reply = lambda argv: (0, b"Done.")
+        code, r = self.do(action="keepalive.status")
+        self.assertEqual(code, 202)
+        self.assertTrue(inside.wait(5))
+        try:
+            self.assertEqual(self.s.get_job(r["job"])["state"], "running")                        # the command ended, but the lock is still held ...
+            with self.assertRaises(ds.Bad):
+                self.s.enter()
+        finally:
+            gate.set()
+        end = time.time() + 5
+        while self.s.get_job(r["job"])["state"] == "running" and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual(self.s.get_job(r["job"])["state"], "ok")                                 # ... and "ok" only once it is free
+        self.s.enter()()
+
     def test_restore_rejects_bad_ids(self):
         for rid in ("../x", "B", "B-1", None, "B-20260101T000000Z"):
             self.assertIn(self.do(action="restore", provider="claude", id=rid)[0], (404,))

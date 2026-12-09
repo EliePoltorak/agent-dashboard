@@ -189,6 +189,11 @@ class Settings:
     def codex_labels(self):
         return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if os.path.isfile(os.path.join(d, "auth.json")) and NEW_RE.fullmatch(os.path.basename(d)))
 
+    def codex_homes(self):
+        """Every saved Codex home, whatever its name: a folder under homes with an auth.json (not a dot folder). The duplicate checks compare logins across all of these, not only
+        the letters-only names Settings creates."""
+        return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if not os.path.basename(d).startswith(".") and os.path.isfile(os.path.join(d, "auth.json")))
+
     def active_of(self, pid):
         """{role: label} of the seats in use: from the dashboard's own reading when it has one, else the rotators' pointer files."""
         a = dict(self.bprov(pid).get("inUse") or {})
@@ -201,12 +206,20 @@ class Settings:
 
     def in_use(self, pid):
         """Lowercase labels of every seat in use: what the dashboard's last reading says AND what the rotators' pointer files say right now (a rotator may have switched since the
-        reading was built). Used by the guards that refuse to remove or switch to a seat in use; compared without case, as Windows folder names are."""
-        a = [v for v in (self.bprov(pid).get("inUse") or {}).values() if isinstance(v, str)]
+        reading was built). Used by the guards that refuse to remove or switch to a seat in use; compared without case, as Windows folder names are.
+        The Claude app pointer drifts (it is only a fallback), so it counts only when the reading has no app seat; the CLI and Codex pointers always count. Codex also counts the
+        home whose login is the account the live Codex sign-in belongs to, whatever the pointer says."""
+        inuse = self.bprov(pid).get("inUse") or {}
+        a = [v for v in inuse.values() if isinstance(v, str)]
         if pid == "claude":
-            a += [read_text(os.path.join(self.root, ".active")), read_text(os.path.join(self.app_seats, ".active"))]
+            a.append(read_text(os.path.join(self.root, ".active")))
+            if not (isinstance(inuse.get("app"), str) and inuse["app"].strip()):
+                a.append(read_text(os.path.join(self.app_seats, ".active")))
         elif pid == "codex":
             a.append(read_text(os.path.join(self.codex, ".active-account")))
+            live = (self.codex_email(self.codex) or "").lower()                      # an unreadable or missing live login adds nothing
+            if live:
+                a += [o for o in self.codex_homes() if (self.codex_email(os.path.join(self.homes, o)) or "").lower() == live]
         return {v.strip().lower() for v in a if v and v.strip()}
 
     def local_cfg_data(self, strict=False):
@@ -546,10 +559,13 @@ class Settings:
         if self.claude_app_running():
             raise Bad("The Claude app is running. Sign in to the account in the app, then quit the app completely (also from the system tray) and try again.", 409)
         release = self.enter()
+        rid = None
         try:
             rid = self.move_out([(self.app_seats, l)]) if replace else None
             r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release, on_fail=(lambda: self.put_back_app(l, rid)) if replace else None)
         except BaseException:
+            if rid:                                         # the job never started (or failed at once): the old login goes back before the lock is given up
+                self.put_back_app(l, rid)
             release()
             raise
         return dict(r, text=r["text"] + " The old login of seat %s was moved to Removed seats first." % l) if replace else r
@@ -561,6 +577,7 @@ class Settings:
             if not os.path.exists(dst):
                 shutil.move(src, dst)
                 return "The old login of seat %s was put back." % l
+            return "Seat %s has a partial app login folder now; remove it, then restore the old login from Removed seats." % l       # what the rotator left behind
         except OSError:
             pass
         return "The old login of seat %s is in Removed seats; restore it there." % l
@@ -601,17 +618,20 @@ class Settings:
         em = self.codex_email(pend)
         if not em:
             raise Bad("Could not read which account that login is for, so it was not added (it could be a second login of an account that is already a seat). Nothing was changed; sign in again, then press Check login.", 409)
-        other = next((o for o in self.codex_labels() if em and self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
-        if other:
-            self.move_out([(self.homes, l)], ".pending")
-            raise Bad("That account is already seat %s. The new copy was moved to Removed seats (a second login can sign the first out); use seat %s." % (other, other))
-        if os.path.exists(live):
-            raise Bad("Codex seat %s already exists. Pick a new name." % l, 409)
-        try:
-            shutil.move(pend, live)
-        except OSError as e:
-            raise Bad("Could not save the login (%s); is the sign-in window still using it? Nothing was changed." % type(e).__name__, 500)
-        return {"outcome": "ok", "text": "Codex seat %s is ready." % l}
+
+        def go():                                           # the folder moves run under the same lock as Remove, Restore and a switch
+            other = next((o for o in self.codex_homes() if self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
+            if other:
+                self.move_out([(self.homes, l)], ".pending")
+                raise Bad("That account is already seat %s. The new copy was moved to Removed seats (a second login can sign the first out); use seat %s." % (other, other))
+            if os.path.exists(live):
+                raise Bad("Codex seat %s already exists. Pick a new name." % l, 409)
+            try:
+                shutil.move(pend, live)
+            except OSError as e:
+                raise Bad("Could not save the login (%s); is the sign-in window still using it? Nothing was changed." % type(e).__name__, 500)
+            return {"outcome": "ok", "text": "Codex seat %s is ready." % l}
+        return self.sync(go)
 
     def do_codex_switch(self, b):
         l = self.label(b)
@@ -707,8 +727,14 @@ class Settings:
                     shutil.move(src, dst)
                     done.append((src, dst))
         except OSError as e:
+            stuck = []
             for src, dst in reversed(done):
-                shutil.move(dst, src)
+                try:
+                    shutil.move(dst, src)
+                except OSError:
+                    stuck.append("Seat %s's folder in %s was moved to Removed seats (%s) but could not be moved back; restore it there." % (os.path.basename(src), os.path.dirname(src), os.path.basename(dst)))
+            if stuck:
+                raise Bad("Could not move it (%s). %s" % (type(e).__name__, " ".join(stuck)), 500)
             raise Bad("Could not move it (%s); is something still using that seat? Nothing was changed." % type(e).__name__, 500)
         return "%s-%s" % (pairs[0][1], ts)
 
@@ -751,7 +777,7 @@ class Settings:
             em = self.codex_email(os.path.join(self.homes, ".removed", rid))
             if not em:
                 raise Bad("Could not read which account that login is for, so it was not restored (it could be a second login of an account that is already a seat). Nothing was changed.", 409)
-            other = next((o for o in self.codex_labels() if em and self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
+            other = next((o for o in self.codex_homes() if self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
             if other:
                 raise Bad("That login is the same account as seat %s, so it was not restored (a second login can sign the first out)." % other, 409)
 
@@ -762,8 +788,14 @@ class Settings:
                     shutil.move(os.path.join(s, ".removed", rid), os.path.join(s, l))
                     done.append(s)
             except OSError as e:
+                stuck = []
                 for s in reversed(done):
-                    shutil.move(os.path.join(s, l), os.path.join(s, ".removed", rid))
+                    try:
+                        shutil.move(os.path.join(s, l), os.path.join(s, ".removed", rid))
+                    except OSError:
+                        stuck.append("Seat %s's folder in %s was restored but could not be moved back to Removed seats (%s); check both places." % (l, s, rid))
+                if stuck:
+                    raise Bad("Could not restore it (%s). %s" % (type(e).__name__, " ".join(stuck)), 500)
                 raise Bad("Could not restore it (%s). Nothing was changed." % type(e).__name__, 500)
             return {"outcome": "ok", "text": "Restored seat %s." % l}
         return self.sync(go)
