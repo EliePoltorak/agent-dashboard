@@ -4000,6 +4000,11 @@ class NoReuseHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
 
 
+def server_class(os_name=os.name):
+    """The HTTP server class serve() binds with: NoReuseHTTPServer on Windows (see it), the stock threading one elsewhere."""
+    return NoReuseHTTPServer if os_name == "nt" else http.server.ThreadingHTTPServer
+
+
 def serve(port, wait=0, ready_file=None):
     """The app. `wait` (--wait-port): keep trying for the port that many seconds, for a server started to take over from the one that is shutting down. `ready_file` (--ready-file):
     written once the Store and icons are built, just before the bind loop, so the server being replaced knows this one is up."""
@@ -4028,7 +4033,7 @@ def serve(port, wait=0, ready_file=None):
     end = time.time() + wait
     while True:
         try:
-            srv = (NoReuseHTTPServer if os.name == "nt" else http.server.ThreadingHTTPServer)(("127.0.0.1", port), H)
+            srv = server_class()(("127.0.0.1", port), H)
             break
         except OSError as e:
             if time.time() >= end:
@@ -4154,6 +4159,7 @@ def selftest():
             pass
     finally:
         a_srv.server_close()
+    assert server_class("nt") is NoReuseHTTPServer and server_class("posix") is __import__("http.server").server.ThreadingHTTPServer       # Windows must not reuse a port that is in use; serve() binds with this choice
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
     T, R = 1_800_000_000, 1_800_000_000 + 3 * 86400
 
