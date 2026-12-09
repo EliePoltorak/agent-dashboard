@@ -174,8 +174,45 @@ function Get-SessionFile([int]$pid_) {
   if (-not (Test-Path $f)) { return $null }
   try { Get-Content $f -Raw | ConvertFrom-Json } catch { $null }
 }
-# The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and
-# bookkeeping lines. $null when it can't be read.
+# Get-EntryKindText returns @(origin.kind or '', the entry's first text with harness reminder/resend prefixes stripped). The strip applies to every kind on purpose:
+# a human-stamped "<system-reminder>..</system-reminder>\n/compact" is still a /compact, and "...\n\nhello" is still a real message.
+function Get-EntryKindText($e) {
+  $o = $e.origin; $k = if ($o -is [pscustomobject] -and $o.kind -is [string]) { $o.kind } else { '' }
+  $m = $e.message; $c = $null; if ($m -is [pscustomobject]) { $c = $m.content }   # not `$c = if ...`: that would unroll a one-element array
+  $t = if ($c -is [string]) { $c } elseif ($c -is [array] -and $c.Count -gt 0 -and $c[0] -is [pscustomobject] -and $c[0].text -is [string]) { $c[0].text } else { '' }
+  $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The \S+ plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-[a-z-]+\]\s*', ''
+  return @($k, $t)
+}
+# 'cancelled' / 'armed' for the two /rate-limit-options stdouts ("Automatic continue cancelled" / "Claude Code will continue automatically"), else ''.
+# Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override a cancelled automatic continue.
+function Get-LocalStdoutKind($e) {
+  $t = (Get-EntryKindText $e)[1]
+  if ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') { return 'cancelled' }
+  if ($t -cmatch '^\s*<local-command-stdout>\s*Claude Code will continue automatically') { return 'armed' }
+  return ''
+}
+# stopfailure-rotate.py's _is_not_an_answer is the twin of Test-NotAnAnswer: the two classify identically for every shape the CLI writes. Known limits: PowerShell compares the entry `type` case-insensitively; Python's \s also
+# matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB); both split transcript lines only on "\n". Known gap:
+# other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again")
+# are not looked past here; seen after limit stops (cache 'Resume', an auto-continuation resend; replay of the Merge Driver box's transcripts, 2026-12-09),
+# but each started a turn, so counting it as an answer is right.
+# True for a harness-written user entry (see the comment in Get-LastExchange).
+function Test-NotAnAnswer($e) {
+  if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (the CLI writes it before the echo: every version seen, 2.1.273 to 2.1.340)
+  $kt = Get-EntryKindText $e; $k = $kt[0]; $t = $kt[1]
+  if ($k -ceq 'task-notification') { return $true }
+  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94): an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
+  if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return $true }
+  if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return $true }
+  return ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>')
+}
+# The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and bookkeeping lines. It also looks past harness-written
+# user entries (Test-NotAnAnswer), and a newer armed /rate-limit-options choice overrides an older cancel (the armed-seen rule is mirrored in the twin walk,
+# transcript_api_error in stopfailure-rotate.py). A notice-form cancel (system line 'Automatic continue cancelled ...') decides nothing itself: the CLI writes it on a keystroke,
+# on input that follows, and sometimes in several sessions at once with no input. It ends the look-past: entries older than it are read as the old walk read them (the first user or
+# assistant entry is the answer). If the tail holds no real turn, the newest entry it looked past is returned
+# (what the old walk answered), marked _tailOnlyHarness; $null when it can't be read or looked past nothing.
+# (The Python hook does not act on an access-refusal token found behind harness lines; this walk is unchanged there.)
 function Get-LastExchange([string]$sessionId) {
   $t = @(Get-ChildItem $ProjectsDir -Filter "$sessionId.jsonl" -Recurse -Depth 1 -ErrorAction SilentlyContinue | Select-Object -First 1)
   if (-not $t) { return $null }
@@ -188,12 +225,34 @@ function Get-LastExchange([string]$sessionId) {
     } finally { $fs.Dispose() }
     $lines = [Text.Encoding]::UTF8.GetString($buf, 0, $read) -split "`n"
     $first = if ($whole) { 0 } else { 1 }            # a tail read can start mid-line
+    $armedSeen = $false   # a newer armed /rate-limit-options choice overrides an older cancel
+    $lookedPast = $null   # the newest user entry the walk skipped
+    $plainWalk = $false   # a notice-form cancel was met: older entries are read plainly (no look-past)
     for ($i = $lines.Count - 1; $i -ge $first; $i--) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
+      if ($e.type -ceq 'system' -and $e.content -is [string] -and $e.content -clike 'Automatic continue cancelled*') {
+        # A notice decides nothing itself: it ends the look-past. Entries older than it are read plainly, as the old walk read them (the first user or assistant entry is returned as-is).
+        if (-not $e.isMeta -and -not $e.isSidechain) { $plainWalk = $true }
+        continue
+      }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
+      if ($plainWalk) { return $e }
+      # A harness-written user entry is not an answer: look past it to the real last turn. Local-command echoes and their stdout carry no reliable
+      # stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
+      if ($e.type -eq 'user') {
+        $sk = Get-LocalStdoutKind $e
+        if ($sk -eq 'cancelled' -and $armedSeen) { continue }   # an older cancel, overridden by the armed choice made after it
+        if (Test-NotAnAnswer $e) {
+          if ($sk -eq 'armed') { $armedSeen = $true }
+          if (-not $lookedPast) { $lookedPast = $e }
+          continue
+        }
+      }
       return $e
     }
+    if ($lookedPast) { $lookedPast | Add-Member -NotePropertyName _tailOnlyHarness -NotePropertyValue $true -Force }   # the walk ran off the tail: Test-StoppedByLimit says so
+    return $lookedPast
   } catch {}
   return $null
 }
@@ -212,6 +271,8 @@ function Test-StoppedByLimit([int]$pid_) {
   # Only an assistant API-error turn matches. A normal answer that quotes the phrase does not.
   if ($e.type -eq 'assistant' -and $e.isApiErrorMessage -and (($err -in $LimitErrors) -or $accessStop)) { return @('yes', $(if ($err) { $err } else { 'subscription_disabled' })) }
   if ($e.type -eq 'assistant') { return @('no', 'its last turn ended normally (finished, or waiting on a question)') }
+  if ($e.PSObject.Properties['_tailOnlyHarness'] -and $e._tailOnlyHarness -eq $true) { return @('no', 'no turn in the tail (only harness entries)') }
+  if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'automatic continue was cancelled (/rate-limit-options)') }
   return @('no', 'last entry is a user message (already answered or still working)')
 }
 

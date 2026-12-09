@@ -1,0 +1,158 @@
+<#
+test-resume-last-exchange.ps1 — self-check for Test-StoppedByLimit in claude-resume-sessions.ps1.
+
+  pwsh -NoProfile -File test-resume-last-exchange.ps1      (from the rotator folder)
+
+Loads the script's real Get-EntryKindText, Get-LocalStdoutKind, Test-NotAnAnswer, Get-LastExchange and Test-StoppedByLimit (via the parser, so the
+script's top-level code does not run) against transcript tails shaped like the two
+2026-12-03 matar stalls.
+#>
+$ErrorActionPreference = 'Stop'
+$fail = 0
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+  if ($ok) { Write-Host "  PASS  $name" -ForegroundColor Green }
+  else { $script:fail++; Write-Host "  FAIL  $name  $detail" -ForegroundColor Red }
+}
+
+$src = Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($src, [ref]$null, [ref]$null)
+foreach ($n in 'Get-EntryKindText', 'Get-LocalStdoutKind', 'Test-NotAnAnswer', 'Get-LastExchange', 'Test-StoppedByLimit') {
+  $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
+  if (-not $f) { throw "function $n not found in $src" }
+  . ([scriptblock]::Create($f.Extent.Text))
+}
+
+$LimitErrors = @('rate_limit', 'billing_error')
+$ProjectsDir = Join-Path ([IO.Path]::GetTempPath()) ("resume-test-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $ProjectsDir 'proj') | Out-Null
+$script:sessionId = $null
+function Get-SessionFile([int]$p) { [pscustomobject]@{ sessionId = $script:sessionId; status = 'idle' } }
+
+$limit = '{"type":"assistant","isSidechain":false,"isApiErrorMessage":true,"error":"rate_limit","timestamp":"2026-12-03T07:33:32.004Z","message":{"role":"assistant","content":[{"type":"text","text":"You''ve hit your org''s monthly spend limit"}]}}'
+$prompt = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:00.000Z","message":{"role":"user","content":"go on"}}'
+$sys = '{"type":"system","timestamp":"2026-12-03T07:33:32.009Z"}'
+$qop = '{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-03T07:33:37.158Z","content":"<task-notification>\n<task-id>x</task-id>\n</task-notification>"}'
+$notif = '{"type":"user","isSidechain":false,"origin":{"kind":"task-notification","producer":"session-task","runId":"0mx6ailfb-95d32f89"},"timestamp":"2026-12-03T07:33:37.202Z","message":{"role":"user","content":"<task-notification>\n<task-id>a4210f123e08c2576</task-id>\n<status>completed</status>\n</task-notification>"}}'
+$stamped = '{"type":"user","isSidechain":false,"origin":{"kind":"task-notification"},"timestamp":"2026-12-03T07:33:38.000Z","message":{"role":"user","content":"<system-reminder>x</system-reminder>\n<task-notification></task-notification>"}}'
+$typedTag = '{"type":"user","isSidechain":false,"origin":{"kind":"human"},"timestamp":"2026-12-03T07:34:00.000Z","message":{"role":"user","content":"<task-notification> pasted by hand"}}'
+$legacy = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:37.202Z","message":{"role":"user","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}}'
+$resub = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"cache-keeper","asUser":true},"timestamp":"2026-12-03T07:33:39.000Z","message":{"role":"user","content":"<task-notification>\n<status>completed</status>\n</task-notification>"}}'
+$peerTag = '{"type":"user","isSidechain":false,"origin":{"kind":"peer"},"timestamp":"2026-12-03T07:34:00.000Z","message":{"role":"user","content":"<task-notification> quoted by a peer"}}'
+$compact = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"compact-early"},"timestamp":"2026-12-03T07:33:40.000Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}'
+$rawCompact = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"cache-keeper"},"timestamp":"2026-12-03T07:33:41.000Z","message":{"role":"user","content":"/compact"}}'
+$compactBare = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:33:40.500Z","message":{"role":"user","content":"<command-name>/compact</command-name>\n            <command-message>compact</command-message>\n            <command-args></command-args>"}}'
+$skill = '{"type":"user","isSidechain":false,"origin":{"kind":"plugin","name":"compact-early"},"timestamp":"2026-12-03T07:33:42.000Z","message":{"role":"user","content":"<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}'
+$summary = '{"type":"user","isSidechain":false,"isCompactSummary":true,"isVisibleInTranscriptOnly":true,"timestamp":"2026-12-09T07:33:43.000Z","message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}'
+$caveat = '{"type":"user","isSidechain":false,"isMeta":true,"timestamp":"2026-12-09T07:33:43.100Z","message":{"role":"user","content":"<local-command-caveat>Caveat</local-command-caveat>"}}'
+$stdout = '{"type":"user","isSidechain":false,"timestamp":"2026-12-09T07:33:43.200Z","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}'
+# Shared with test-stopfailure-rotate.py (same names): built with ConvertTo-Json so every shape is exact.
+function UserLine($content, $kind = $null, $extra = @{}) {
+  $e = [ordered]@{ type = 'user'; message = [ordered]@{ role = 'user'; content = $content } }
+  if ($null -ne $kind) { $e.origin = [ordered]@{ kind = $kind } }
+  foreach ($k in $extra.Keys) { $e[$k] = $extra[$k] }
+  $e | ConvertTo-Json -Compress -Depth 6
+}
+$noticeXml = "<task-notification>`n<status>completed</status>`n</task-notification>"
+$rlEcho = UserLine "<command-name>/rate-limit-options</command-name>`n            <command-message>rate-limit-options</command-message>`n            <command-args></command-args>"
+$rlArmed = UserLine '<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>'
+$rlCancelled = UserLine '<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>'
+$rlNotice = '{"type":"system","subtype":"informational","level":"notice","isMeta":false,"content":"Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}'
+$ghostNotice = UserLine ("<task-notification>`n<status>completed</status>`n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>`n</task-notification>")
+$rlHookDrop = '{"type":"system","subtype":"informational","level":"info","content":"Prompt dropped by a hook: cache-keeper: compacting first"}'
+$rlSysArm = '{"type":"system","subtype":"informational","level":"info","content":"Usage limit reached \u00b7 set to continue automatically at 3pm"}'
+$snap = '{"type":"file-history-snapshot"}'
+$real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
+$answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
+
+function Verdict([string[]]$lines) {
+  $script:sessionId = [guid]::NewGuid().ToString()
+  Set-Content -Path (Join-Path $ProjectsDir "proj/$($script:sessionId).jsonl") -Value $lines -Encoding utf8
+  (Test-StoppedByLimit 1)[0]
+}
+
+function Reason([string[]]$lines) {
+  $script:sessionId = [guid]::NewGuid().ToString()
+  Set-Content -Path (Join-Path $ProjectsDir "proj/$($script:sessionId).jsonl") -Value $lines -Encoding utf8
+  (Test-StoppedByLimit 1)[1]
+}
+
+try {
+  Check '05:29 shape: limit then queue-operations -> yes' ((Verdict @($prompt, $limit, $qop, $snap, $qop)) -eq 'yes')
+  Check '07:33 shape: limit then a task-notification user entry -> yes' ((Verdict @($prompt, $limit, $sys, $sys, $qop, $qop, $notif, $snap)) -eq 'yes')
+  Check 'a real user message after the limit still counts -> no' ((Verdict @($prompt, $limit, $notif, $real)) -eq 'no')
+  Check 'a notification after a normal finished turn -> no' ((Verdict @($prompt, $answer, $notif)) -eq 'no')
+  Check 'a stamped notification with leading text after the limit -> yes' ((Verdict @($prompt, $limit, $stamped)) -eq 'yes')
+  Check 'a human-stamped line that opens with the tag -> no' ((Verdict @($prompt, $limit, $typedTag)) -eq 'no')
+  Check 'an unstamped (older CLI) notification after the limit -> yes' ((Verdict @($prompt, $limit, $legacy)) -eq 'yes')
+  Check 'a cache-keeper resubmitted notification after the limit -> yes' ((Verdict @($prompt, $limit, $resub)) -eq 'yes')
+  Check 'another kind (peer) that opens with the tag -> no' ((Verdict @($prompt, $limit, $peerTag)) -eq 'no')
+  Check 'a plugin-run /compact echo after the limit -> yes' ((Verdict @($prompt, $limit, $compact)) -eq 'yes')
+  Check 'a plugin-written raw /compact after the limit -> yes' ((Verdict @($prompt, $limit, $rawCompact)) -eq 'yes')
+  Check 'CLI compact shape: limit, compact summary, caveat, unstamped /compact echo, stdout -> yes' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout)) -eq 'yes')
+  Check 'a real user message after that compact still counts -> no' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout, $real)) -eq 'no')
+  Check 'a plugin-run skill invocation still starts a turn -> no' ((Verdict @($prompt, $limit, $skill)) -eq 'no')
+  Check 'an unstamped /compact echo (the real shape) after the limit -> yes' ((Verdict @($prompt, $limit, $compactBare)) -eq 'yes')
+  Check 'an armed /rate-limit-options pair after the limit -> yes' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed)) -eq 'yes')
+  Check 'a cancelled /rate-limit-options pair is an answer -> no' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'no')
+  Check 'an armed pair then an unstamped task-notification -> yes' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, (UserLine $noticeXml))) -eq 'yes')
+  Check 'an app /compact echo stamped human -> yes' ((Verdict @($prompt, $limit, (UserLine "<command-message>compact</command-message>`n<command-name>/compact</command-name>`n<command-args></command-args>" 'human'))) -eq 'yes')
+  Check 'a plugin line led by a system-reminder, then a task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("<system-reminder>`nx`n</system-reminder>`n`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a cache-keeper resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-keeper plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a cache-statusband resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-statusband plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a resend signed by cache-statusband -> yes' ((Verdict @($prompt, $limit, (UserLine ("[task-notification message, resent by cache-statusband]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a lead from a plugin named with digits and underscores -> yes' ((Verdict @($prompt, $limit, (UserLine ("The claude_mem2 plugin sent a message:`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'an unstamped line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above'))) -eq 'no')
+  Check 'a plugin line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above' 'plugin'))) -eq 'no')
+  Check 'array content that opens with the tag -> yes' ((Verdict @($prompt, $limit, (UserLine @(@{ type = 'text'; text = $noticeXml })))) -eq 'yes')
+  Check 'array content with a non-object first element is an answer -> no' ((Verdict @($prompt, $limit, (UserLine @('<task-notification>')))) -eq 'no')
+  Check 'an unstamped /COMPACT is an answer (case-sensitive) -> no' ((Verdict @($prompt, $limit, (UserLine '/COMPACT'))) -eq 'no')
+  Check 'origin.kind Task-Notification (wrong case) with plain text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'hello' 'Task-Notification'))) -eq 'no')
+  Check "isCompactSummary as the string 'true' is an answer -> no" ((Verdict @($prompt, $limit, (UserLine 'ordinary text' $null @{ isCompactSummary = 'true' }))) -eq 'no')
+  Check 'a human-stamped pasted task-notification is an answer -> no' ((Verdict @($prompt, $limit, (UserLine $noticeXml 'human'))) -eq 'no')
+  Check 'a non-object message is an answer, not a crash -> no' ((Verdict @($prompt, $limit, '{"type":"user","message":"plain"}')) -eq 'no')
+  Check 'a non-string origin.kind is read as unstamped -> yes' ((Verdict @($prompt, $limit, ('{"type":"user","origin":{"kind":5},"message":{"role":"user","content":' + ($noticeXml | ConvertTo-Json -Compress) + '}}'))) -eq 'yes')
+  Check 'limit, echo, cancelled, echo, armed -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed)) -eq 'yes')
+  Check 'limit, echo, armed, echo, cancelled -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlEcho, $rlCancelled)) -eq 'no')
+  Check 'limit, echo, cancelled, then a cache-keeper /compact and its stdout -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rawCompact, (UserLine '<local-command-stdout>Compacted. ctrl+o to see full summary</local-command-stdout>'))) -eq 'no')
+  Check 'an unstamped "see <local-command-stdout> above" is an answer' ((Verdict @($prompt, $limit, (UserLine 'see <local-command-stdout> above'))) -eq 'no')
+  Check 'an unstamped "please /compact" is an answer' ((Verdict @($prompt, $limit, (UserLine 'please /compact'))) -eq 'no')
+  Check 'an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer' ((Verdict @($prompt, $limit, (UserLine 'x <command-name>/rate-limit-options</command-name>'))) -eq 'no')
+  Check 'an unstamped "x The cache-keeper plugin sent a message:\n/compact" is an answer' ((Verdict @($prompt, $limit, (UserLine "x The cache-keeper plugin sent a message:`n/compact"))) -eq 'no')
+  Check 'an unstamped "/compact The cache-keeper plugin sent a message:" is an answer' ((Verdict @($prompt, $limit, (UserLine '/compact The cache-keeper plugin sent a message:'))) -eq 'no')
+  Check 'an unstamped "/compact [task-notification message, resent by cache-keeper]" is an answer' ((Verdict @($prompt, $limit, (UserLine '/compact [task-notification message, resent by cache-keeper]'))) -eq 'no')
+  Check 'an unstamped "/compact <system-reminder>x</system-reminder>" is an answer' ((Verdict @($prompt, $limit, (UserLine '/compact <system-reminder>x</system-reminder>'))) -eq 'no')
+  $xCancel = UserLine 'x <local-command-stdout>Automatic continue cancelled' 'human'
+  Check 'limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $xCancel)) -eq 'no')
+  Check 'limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer' ((Verdict @($prompt, $limit, $xCancel, $rlEcho, $rlArmed)) -eq 'no')
+  Check 'limit, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
+  # A notice decides nothing: entries newer than it are looked past, entries older than it are read plainly (the first user/assistant entry is the answer).
+  Check 'limit, echo, armed, notice cancel, /compact -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine '/compact'))) -eq 'no')
+  Check 'limit, echo, armed, notice cancel, task notice -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine $noticeXml))) -eq 'no')
+  Check 'a sidechain notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":false,"isSidechain":true'))) -eq 'yes')
+  Check 'a meta notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":true'))) -eq 'yes')
+  Check 'a system line quoting the cancel mid-text does not end the look-past' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"content":"Automatic', '"content":"x Automatic'))) -eq 'yes')
+  Check 'a lower-case cancel notice does not end the look-past' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"content":"Automatic', '"content":"automatic'))) -eq 'yes')
+  Check 'limit, notice cancel (no armed) -> stopped' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'yes')
+  Check 'limit, sys-arm line, notice cancel, nothing after -> stopped' ((Verdict @($prompt, $limit, $rlSysArm, $rlNotice)) -eq 'yes')
+  Check "limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped" ((Verdict @($prompt, $limit, $rlNotice, $rlHookDrop)) -eq 'yes')
+  Check 'limit, cancelled stdout, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlCancelled, $rlNotice)) -eq 'no')
+  Check 'limit, sys-arm line, task notice, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlSysArm, (UserLine $noticeXml), $rlNotice)) -eq 'no')
+  Check 'limit, sys-arm line, notice cancel, task notice -> stopped' ((Verdict @($prompt, $limit, $rlSysArm, $rlNotice, (UserLine $noticeXml))) -eq 'yes')
+  Check 'limit, echo, armed, notice cancel, echo, armed -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, $rlEcho, $rlArmed)) -eq 'no')
+  Check 'limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
+  Check 'limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $ghostNotice)) -eq 'no')
+  # A walk that runs off the tail answers as the old walk did: the newest entry it looked past (here a lone task notice), so the verdict is 'no', not 'unknown'.
+  Check 'a tail holding only a task notice -> no' ((Verdict @($notif)) -eq 'no')
+  Check 'a tail holding only a task notice gets its own reason' ((Reason @($notif)) -eq 'no turn in the tail (only harness entries)')
+  # The raw U+2028 must sit in the JSON line itself (not as a \u2028 escape): a reader that splits lines on it would cut this line in two.
+  Check 'an unstamped line holding a raw U+2028 is an answer' ((Verdict @($prompt, $limit, ('{"type":"user","message":{"role":"user","content":"please go on' + [char]0x2028 + 'thanks"}}'))) -eq 'no')
+  Check 'a cancelled /rate-limit-options pair gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'automatic continue was cancelled (/rate-limit-options)')
+  Check 'an ordinary user message keeps the generic reason' ((Reason @($prompt, $limit, $real)) -eq 'last entry is a user message (already answered or still working)')
+  Check 'a human-stamped system-reminder then hello is an answer' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n`nhello" 'human'))) -eq 'no')
+  Check 'a human-stamped system-reminder then /compact is skipped' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n/compact" 'human'))) -eq 'yes')
+} finally {
+  Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
+}
+
+if ($fail) { Write-Host "$fail check(s) failed" -ForegroundColor Red; exit 1 }
+Write-Host 'all checks passed' -ForegroundColor Green

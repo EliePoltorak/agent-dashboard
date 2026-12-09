@@ -102,8 +102,146 @@ def test_transcript_reader():
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(quota) + "\n")
     check("a known token is used as it is", hook.transcript_api_error(path) == "rate_limit")
+    notice = {"type": "user", "message": {"role": "user", "content": "<task-notification>\n<status>completed</status>\n</task-notification>"}}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(notice) + "\n")
+    check("a task-notification after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
+    stamped = {"type": "user", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "<system-reminder>x</system-reminder>\n<task-notification></task-notification>"}}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(stamped) + "\n")
+    check("a stamped task-notification with leading text does not hide it", hook.transcript_api_error(path) == "rate_limit")
+    typed = {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "<task-notification> pasted by hand"}}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(typed) + "\n")
+    check("a human-stamped line that opens with the tag is an answer", hook.transcript_api_error(path) == "")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(quota) + "\n")
+    for label, origin, content in (
+        ("a cache-keeper resubmitted notification", {"kind": "plugin", "name": "cache-keeper", "asUser": True}, "<task-notification></task-notification>"),
+        ("a plugin-run /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+        ("an unstamped /compact echo (the real shape)", None, "<command-name>/compact</command-name>\n<command-message>compact</command-message>"),
+        ("a plugin-written raw /compact", {"kind": "plugin", "name": "cache-keeper"}, "/compact"),
+        ("a command-message-first /compact echo", {"kind": "plugin", "name": "compact-early"}, "<command-message>compact</command-message>\n<command-name>/compact</command-name>"),
+    ):
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(dict({"type": "user", "message": {"role": "user", "content": content}}, **({"origin": origin} if origin else {}))) + "\n")
+        check(label + " after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
+    with open(path, "a", encoding="utf-8") as handle:   # the CLI writes the summary before the caveat, the echo and its stdout
+        for e in ({"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content": "This session is being continued from a previous conversation."}},
+                  {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"}},
+                  {"type": "user", "message": {"role": "user", "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}},
+                  {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Compacted</local-command-stdout>"}}):
+            handle.write(json.dumps(e) + "\n")
+    check("a compact summary, caveat, echo and stdout after the error do not hide it", hook.transcript_api_error(path) == "rate_limit")
+    peer = {"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": "<task-notification> quoted by a peer"}}
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(peer) + "\n")
+    check("another kind (peer) that opens with the tag is an answer", hook.transcript_api_error(path) == "")
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(quota) + "\n")
+        handle.write(json.dumps({"type": "user", "origin": {"kind": "plugin", "name": "compact-early"}, "message": {"role": "user", "content": "<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}) + "\n")
+    check("a plugin-run skill invocation still starts a turn", hook.transcript_api_error(path) == "")
+    # Cases shared with test-resume-last-exchange.ps1 (same names): the two readers classify identically for every shape the CLI writes.
+    def verdict(*entries):
+        with open(path, "w", encoding="utf-8") as handle:
+            for e in (quota,) + entries:
+                handle.write(json.dumps(e, ensure_ascii=False) + "\n")   # raw characters: one case needs a literal U+2028 in the JSON line
+        return hook.transcript_api_error(path)
+
+    def user(content, kind=None, **extra):
+        e = {"type": "user", "message": {"role": "user", "content": content}}
+        if kind is not None:
+            e["origin"] = {"kind": kind}
+        e.update(extra)
+        return e
+
+    echo = user("<command-name>/rate-limit-options</command-name>\n            <command-message>rate-limit-options</command-message>\n            <command-args></command-args>")
+    armed = user("<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>")
+    cancelled = user("<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>")
+    notice = {"type": "system", "subtype": "informational", "level": "notice", "isMeta": False, "content": "Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}
+    hook_drop = {"type": "system", "subtype": "informational", "level": "info", "content": "Prompt dropped by a hook: cache-keeper: compacting first"}
+    sys_arm = {"type": "system", "subtype": "informational", "level": "info", "content": "Usage limit reached \u00b7 set to continue automatically at 3pm"}
+    ghost_notice = user("<task-notification>\n<status>completed</status>\n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>\n</task-notification>")
+    notice_xml = "<task-notification>\n<status>completed</status>\n</task-notification>"
+    for label, entries, stopped in (
+        ("an armed /rate-limit-options pair", (echo, armed), True),
+        ("a cancelled /rate-limit-options pair is an answer", (echo, cancelled), False),
+        ("an armed pair then an unstamped task-notification", (echo, armed, user(notice_xml)), True),
+        ("an app /compact echo stamped human", (user("<command-message>compact</command-message>\n<command-name>/compact</command-name>\n<command-args></command-args>", "human"),), True),
+        ("a plugin line led by a system-reminder, then a task-notification", (user("<system-reminder>\nx\n</system-reminder>\n\n" + notice_xml, "plugin"),), True),
+        ("a cache-keeper resent task-notification", (user("The cache-keeper plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
+        ("a cache-statusband resent task-notification", (user("The cache-statusband plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
+        ("a resend signed by cache-statusband", (user("[task-notification message, resent by cache-statusband]\n" + notice_xml, "plugin"),), True),
+        ("a lead from a plugin named with digits and underscores", (user("The claude_mem2 plugin sent a message:\n" + notice_xml, "plugin"),), True),
+        ("an unstamped line with the tag mid-text is an answer", (user("please look at <task-notification> above"),), False),
+        ("a plugin line with the tag mid-text is an answer", (user("please look at <task-notification> above", "plugin"),), False),
+        ("array content that opens with the tag", (user([{"type": "text", "text": notice_xml}]),), True),
+        ("array content with a non-object first element is an answer", (user(["<task-notification>"]),), False),
+        ("an unstamped /COMPACT is an answer (case-sensitive)", (user("/COMPACT"),), False),
+        ("origin.kind Task-Notification (wrong case) with plain text is an answer", (user("hello", "Task-Notification"),), False),
+        ("isCompactSummary as the string 'true' is an answer", (user("ordinary text", isCompactSummary="true"),), False),
+        ("a human-stamped pasted task-notification is an answer", (user(notice_xml, "human"),), False),
+        ("a non-object message is an answer, not a crash", ({"type": "user", "message": "plain"},), False),
+        ("a non-string origin.kind is read as unstamped", ({"type": "user", "origin": {"kind": 5}, "message": {"role": "user", "content": notice_xml}},), True),
+        ("limit, echo, cancelled, echo, armed -> stopped", (echo, cancelled, echo, armed), True),
+        ("limit, echo, armed, echo, cancelled -> answered", (echo, armed, echo, cancelled), False),
+        ("limit, echo, cancelled, then a cache-keeper /compact and its stdout -> answered", (echo, cancelled, user("/compact", "plugin"), user("<local-command-stdout>Compacted. ctrl+o to see full summary</local-command-stdout>")), False),
+        ('an unstamped "see <local-command-stdout> above" is an answer', (user("see <local-command-stdout> above"),), False),
+        ('an unstamped "please /compact" is an answer', (user("please /compact"),), False),
+        ('an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer', (user("x <command-name>/rate-limit-options</command-name>"),), False),
+        ('an unstamped "x The cache-keeper plugin sent a message:\\n/compact" is an answer', (user("x The cache-keeper plugin sent a message:\n/compact"),), False),
+        ('an unstamped "/compact The cache-keeper plugin sent a message:" is an answer', (user("/compact The cache-keeper plugin sent a message:"),), False),
+        ('an unstamped "/compact [task-notification message, resent by cache-keeper]" is an answer', (user("/compact [task-notification message, resent by cache-keeper]"),), False),
+        ('an unstamped "/compact <system-reminder>x</system-reminder>" is an answer', (user("/compact <system-reminder>x</system-reminder>"),), False),
+        ('limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer', (echo, armed, user("x <local-command-stdout>Automatic continue cancelled", "human")), False),
+        ('limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer', (user("x <local-command-stdout>Automatic continue cancelled", "human"), echo, armed), False),
+        ("limit, echo, armed, notice cancel -> answered", (echo, armed, notice), False),
+        ("limit, echo, armed, notice cancel, /compact -> answered", (echo, armed, notice, user("/compact")), False),
+        ("limit, echo, armed, notice cancel, task notice -> answered", (echo, armed, notice, user(notice_xml)), False),
+        ("a sidechain notice cancel is ignored", (echo, armed, dict(notice, isSidechain=True)), True),
+        ("a meta notice cancel is ignored", (echo, armed, dict(notice, isMeta=True)), True),
+        ("a system line quoting the cancel mid-text does not end the look-past", (echo, armed, dict(notice, content="x " + notice["content"])), True),
+        ("a lower-case cancel notice does not end the look-past", (echo, armed, dict(notice, content=notice["content"][0].lower() + notice["content"][1:])), True),
+        ("limit, notice cancel (no armed) -> stopped", (notice,), True),
+        ("limit, sys-arm line, notice cancel, nothing after -> stopped", (sys_arm, notice), True),
+        ("limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped", (notice, hook_drop), True),
+        ("limit, cancelled stdout, notice cancel -> answered", (cancelled, notice), False),
+        ("limit, sys-arm line, task notice, notice cancel -> answered", (sys_arm, user(notice_xml), notice), False),
+        ("limit, sys-arm line, notice cancel, task notice -> stopped", (sys_arm, notice, user(notice_xml)), True),
+        ("limit, echo, armed, notice cancel, echo, armed -> answered", (echo, armed, notice, echo, armed), False),
+        ("limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered", (echo, cancelled, echo, armed, notice), False),
+        ("limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered", (echo, cancelled, ghost_notice), False),
+        ("an unstamped line holding a raw U+2028 is an answer", (user("please go on\u2028thanks"),), False),
+        ("a human-stamped system-reminder then hello is an answer", (user("<system-reminder>\nx\n</system-reminder>\n\nhello", "human"),), False),
+        ("a human-stamped system-reminder then /compact is skipped", (user("<system-reminder>\nx\n</system-reminder>\n/compact", "human"),), True),
+    ):
+        check(label + " after the error", verdict(*entries) == ("rate_limit" if stopped else ""))
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(user(notice_xml)) + "\n")
+    check("a tail holding only a task notice -> no error", hook.transcript_api_error(path) == "")
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
+    # An access-refusal token found behind a harness line may belong to an earlier stop: the hook must not mark a seat refused on it.
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("oauth_org_not_allowed behind a task notice -> ''", hook.transcript_api_error(path) == "")
+    check("... and the hook event does not rotate on it", hook.should_rotate({"transcript_path": path}) is None)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(dict(generic, message={"content": [{"type": "text", "text": "API Error: 403 " + refusals[0]["body"]}]})) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("a generic token showing a refusal behind a task notice -> ''", hook.transcript_api_error(path) == "")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(quota) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("rate_limit behind a task notice is still returned", hook.transcript_api_error(path) == "rate_limit")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n")
+    check("oauth_org_not_allowed as the newest turn -> oauth_org_not_allowed", hook.transcript_api_error(path) == "oauth_org_not_allowed")
+    # The plain walk after a cancel notice keeps the access-token gate: only harness lines NEWER than the notice count as looked past.
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n" + json.dumps(notice) + "\n")
+    check("oauth_org_not_allowed, notice cancel -> oauth_org_not_allowed", hook.transcript_api_error(path) == "oauth_org_not_allowed")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n" + json.dumps(notice) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("oauth_org_not_allowed, notice cancel, task notice -> ''", hook.transcript_api_error(path) == "")
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(generic, message={"content": [{"type": "text", "text": "API Error: 403 " + case["body"]}]})) + "\n")

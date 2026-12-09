@@ -296,7 +296,7 @@ backstop for when the seat caps anyway.
 session, one parked on a question, and one still working all get nothing: a nudge there just
 burns a turn of tokens. `claude-resume-sessions.ps1` reads `~/.claude/sessions/<pid>.json` for the
 session id and status, and pings only an idle session whose newest real exchange is the CLI's
-`rate_limit` / `billing_error` stop. A `busy`, `waiting` or `shell` session is never touched. If the
+`rate_limit` / `billing_error` stop. Harness-written user lines after that stop do not count as an answer: background-task notices, `/compact` and `/rate-limit-options` echoes, local-command output, the compact summary, and cache plugin resends of these. A cancelled automatic continue counts as an answer: the stdout form when it is the newest real entry (harness lines after it are looked past), unless a newer armed one replaced it; the notice form decides nothing itself, but entries older than it are read as before (the first user or assistant entry counts). A `busy`, `waiting` or `shell` session is never touched. If the
 session file or transcript can't be read, it pings anyway (fail-open) and says so. `-All` restores
 the old ping-everyone behaviour. The rotate log counts the skips (`skipped N not stopped by a limit`).
 
@@ -415,7 +415,7 @@ errors, so this usually shows up as a pause, not a failure.
   `~\.claude\settings.json`. When any session stops on `rate_limit` / `billing_error`, or on a
   subscription-disabled 403 (`oauth_org_not_allowed`), it launches `--check-rotate --now` and
   returns at once. If the hook event has no `error` field, it reads only the transcript's newest
-  API-error token. A normal stop does not fire. This is the backstop for sessions that don't go
+  API-error token. An access-refusal token found only behind harness lines is not acted on, since it may belong to an earlier stop. A normal stop does not fire. This is the backstop for sessions that don't go
   through the proxy. On a 403 refusal it first writes the refusal marker (`<seat>\access-disabled.json`,
   as the proxy does) for the seat the stopping session ran on, found by matching its
   `CLAUDE_CODE_OAUTH_TOKEN` against the seats' `token.txt` (never `.active`, which another session may

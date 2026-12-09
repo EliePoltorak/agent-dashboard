@@ -194,8 +194,11 @@ foreach ($case in $fix) {
 }
 # every refusal fixture (the proxy's own reply included), recorded as an API-error turn, is an access stop for the session resumer
 $resAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'), [ref]$null, [ref]$null)
-$tsl = $resAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-StoppedByLimit' }, $true)
-. ([scriptblock]::Create($tsl.Extent.Text))
+# Test-StoppedByLimit calls Get-LocalStdoutKind (which calls Get-EntryKindText) for a user entry, so load those with it.
+foreach ($fn in 'Get-EntryKindText', 'Get-LocalStdoutKind', 'Test-StoppedByLimit') {
+  $tsl = $resAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
+  . ([scriptblock]::Create($tsl.Extent.Text))
+}
 $LimitErrors = @('rate_limit', 'billing_error')
 function Get-SessionFile([int]$p) { [pscustomobject]@{ sessionId = 's'; status = 'idle' } }
 foreach ($case in @($fix | Where-Object { $_.disabled })) {
