@@ -90,7 +90,9 @@ NOT_AN_ANSWER = re.compile(r"\s*(<task-notification>|<local-command-stdout>|<com
 
 
 def _is_not_an_answer(entry):
-    """A harness-written user entry: a background-task notice, or a plugin-run /compact echo."""
+    """A harness-written user entry: a background-task notice, a plugin-run /compact echo, or the summary /compact writes."""
+    if entry.get("isCompactSummary") is True:
+        return True  # CLI 2.1.335+ writes the summary before the /compact echo, so the walk reaches it first
     origin = entry.get("origin")
     kind = origin.get("kind") if isinstance(origin, dict) else None
     if kind == "task-notification":

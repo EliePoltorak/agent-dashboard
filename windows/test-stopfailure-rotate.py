@@ -125,6 +125,13 @@ def test_transcript_reader():
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps({"type": "user", "origin": origin, "message": {"role": "user", "content": content}}) + "\n")
         check(label + " after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
+    with open(path, "a", encoding="utf-8") as handle:   # CLI 2.1.335+: the summary comes before the caveat, the echo and its stdout
+        for e in ({"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content": "This session is being continued from a previous conversation."}},
+                  {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"}},
+                  {"type": "user", "origin": {"kind": "plugin", "name": "compact-early"}, "message": {"role": "user", "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}},
+                  {"type": "user", "message": {"role": "user", "content": "<local-command-stdout>Compacted</local-command-stdout>"}}):
+            handle.write(json.dumps(e) + "\n")
+    check("a compact summary, caveat, echo and stdout after the error do not hide it", hook.transcript_api_error(path) == "rate_limit")
     peer = {"type": "user", "origin": {"kind": "peer"}, "message": {"role": "user", "content": "<task-notification> quoted by a peer"}}
     with open(path, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(peer) + "\n")
