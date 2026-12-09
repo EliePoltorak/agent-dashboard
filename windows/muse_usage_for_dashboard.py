@@ -226,6 +226,10 @@ COUNT_WORD = r"\b(?:used|left|remaining|spent|available|credits?|tokens?|message
 def _not_a_time(got):
     """A reset text that is a counter ("1/3 used") or a cadence ("every 5 hours"), judged on its first part only, so "in 2h (12 left)" stays a time."""
     head = re.split(r"[(\u00b7|;,]|\.\s", got, maxsplit=1)[0]
+    if not head.strip():
+        return True  # "resets (12 left)": nothing before the remark
+    if re.fullmatch(r"\s*\d+\s*/\s*\d+\s*", head) and re.search(COUNT_WORD, got, re.I):
+        return True  # "1/3 (used)": a ratio with a count word after it is a counter, not a date
     return bool(re.search(COUNT_WORD, head, re.I) or re.match(r"\s*every\b", head, re.I))
 
 
@@ -595,7 +599,7 @@ def self_test():
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
         ok = ok and good
-    for t, want in (("5-hour: 12% used \u00b7 resets in 2h (12 left)\n", "in 2h (12 left)"), ("5-hour resets: 1/3 used\n5-hour: 12% used\n", None), ("5-hour: 12% used \u00b7 resets every 5 hours\n", None)):
+    for t, want in (("5-hour: 12% used \u00b7 resets in 2h (12 left)\n", "in 2h (12 left)"), ("5-hour resets: 1/3 used\n5-hour: 12% used\n", None), ("5-hour: 12% used \u00b7 resets: 1/3 (used)\n", None), ("5-hour: 12% used \u00b7 resets (12 left)\n", None), ("5-hour: 12% used \u00b7 resets; 12 left\n", None), ("5-hour: 12% used \u00b7 resets every 5 hours\n", None)):
         got = parse_usage_text(t)["five_hour_resets_at"]
         good = got == want
         print(("PASS" if good else "FAIL"), "a counter or a cadence is no reset time; a counter remark after a time keeps the time ->", repr(t), got)
