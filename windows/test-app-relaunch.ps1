@@ -854,6 +854,7 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   Check 'staged: the rotator publishes and deletes nothing: the marker stays (the stage''s state records that it was merged), no state file of its own' ((Test-Path "$st\C\sidebar-departure.json") -and -not (Test-Path "$st\.sidebar-sync-state.json") -and -not (Test-Path "$st\.sidebar-sync-work\$gen\consumed.txt")) (Get-ChildItem $st -Force | Out-String)
   Check 'staged: config committed by the rotator, preimage saved' ((Rdf "$app\claude_desktop_config.json") -eq '{"new":true}' -and (Rdf "$st\.sidebar-sync-backups\$gen\claude_desktop_config.json") -eq '{"old":true}') (Rdf "$app\claude_desktop_config.json")
   Check 'staged: verify was scheduled for the new gen after a valid baseline' ($r.out -match "VERIFY D $gen")
+  Check 'staged: after the install the full staged copies are removed from the generation; the small files (baseline.json, report.txt, install.json) stay' (-not (Test-Path "$st\.sidebar-sync-work\$gen\Local Storage") -and -not (Test-Path "$st\.sidebar-sync-work\$gen\IndexedDB") -and (Test-Path "$st\.sidebar-sync-work\$gen\baseline.json") -and (Test-Path "$st\.sidebar-sync-work\$gen\report.txt") -and (Test-Path "$st\.sidebar-sync-work\$gen\install.json") -and (Rdf "$app\$ls") -eq 'STAGED') $r.out
   Check 'staged: .active moved, the previous login is backed up' ((Rdf "$st\.active") -eq 'D' -and (Rdf "$st\.swap-backups\$gen\Local Storage\leveldb\marker.txt") -eq 'live-C')
   Check 'staged: the last unindented line carries the sidebar result' ((@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]) -match '^Now reopen the Claude desktop app\. Sidebar: synced 1 pins\.$') $r.out
 
@@ -1014,6 +1015,10 @@ Invoke-SwitchRelaunch 'D'
   $body = "`$orig = `${function:Write-JsonAtomic}; function Write-JsonAtomic(`$path, `$obj) { if (`$path -like '*sidebar-baseline.json' -and `$obj.ContainsKey('pins')) { throw 'disk full' }; & `$orig `$path `$obj }`nInvoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   Check 'the baseline write fails AFTER the config was committed: no baseline, the note says partial (the config and the databases agree; the next departure has no baseline and is reported)' ((Rdf "$sc\AppData\Claude\claude_desktop_config.json") -eq '{"new":true}' -and -not (Test-Path "$sc\.claude-app-seats\D\sidebar-baseline.json") -and $r.out -match 'Sidebar: partial \(the baseline could not be saved\)' -and $r.out -notmatch 'VERIFY') $r.out
+  # the same failed baseline write for the STASH pair (no staged copy was installed): partial too, and the reason is in report.txt
+  $sc = New-Scenario 'r1h2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  Check 'the baseline write fails for the stash pair: no baseline, the note says partial, report.txt names it, no verify' (-not (Test-Path "$sc\.claude-app-seats\D\sidebar-baseline.json") -and $r.out -match 'Sidebar: partial \(the baseline could not be saved\)' -and (Rdf "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt") -match 'the baseline could not be saved: disk full' -and $r.out -notmatch 'VERIFY') $r.out
   $sc = New-Scenario 'r1i'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = 'badhash' }
   Check 'a stash-pair install that needed the config and could not get it: partial, no baseline written' (-not (Test-Path "$sc\.claude-app-seats\D\sidebar-baseline.json") -and $r.out -match 'Sidebar: partial' -and $r.out -notmatch 'VERIFY') $r.out

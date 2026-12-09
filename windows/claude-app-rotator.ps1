@@ -1171,6 +1171,10 @@ function Invoke-Switch([string]$label) {
       }
       $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
       Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
+      # The installed pair is live now, so the full staged copies are dead weight (ten generations are kept): they go; the small files (baseline.json, config
+      # files, install.json, report.txt, verify.txt) stay. Nothing after this reads them: the baseline, the config and the verifier use only those small files and
+      # the live app. A copy that cannot be removed is only said, never fatal.
+      foreach ($d in $SidebarDirs) { if (-not (Remove-DirStrict "$gdir\$d")) { Write-Host "  (sidebar: could not remove the staged $d copy in $gdir)" -ForegroundColor DarkYellow } }
       # 3) the target's baseline and the shared config. The config outcome for the INSTALLED pair (an explicit one from the stage's own validated files, never a
       # default) is settled first (match, prepared -> commit, or refused); the baseline is then written ONCE, atomically, only when that outcome is match or
       # committed. A refused or failed config leaves the stores disagreeing: the old baseline stays, its `created` no longer matches the new databases, so
@@ -1214,16 +1218,26 @@ function Invoke-Switch([string]$label) {
       }
       if ($cfg.why) { try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $cfg.why } catch {} }
       if ($cfg.state -eq 'failed') { $partial = $cfg.why }
+      $baselineFailed = $false
       if ($candidate -and $cfg.state -in @('match', 'committed')) {
         try { Write-JsonAtomic (Join-Path $src 'sidebar-baseline.json') $candidate; $baselineOk = $true }
-        catch { Write-Host "  (sidebar: baseline not written: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+        catch {
+          $baselineFailed = $true
+          Write-Host "  (sidebar: baseline not written: $($_.Exception.Message))" -ForegroundColor DarkYellow
+          try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value "the baseline could not be saved: $($_.Exception.Message)" } catch {}
+        }
       }
-      if ($stage -and $stage.ran -and $pair -eq 'staged' -and -not $baselineOk -and -not $partial) { $partial = 'the baseline could not be saved' }
+      # either pair: a baseline that was prepared and could not be written is partial (the next departure of this seat has nothing to compare); a staged pair
+      # that has no baseline for any other reason is too
+      if (-not $partial -and ($baselineFailed -or ($stage -and $stage.ran -and $pair -eq 'staged' -and -not $baselineOk))) { $partial = 'the baseline could not be saved' }
       # the line the dashboard shows
       if (-not $script:SidebarNote) {
         $res = if ($stage -and $stage.ran) { $stage.result } else { $null }
         $rp = Join-Path $gdir 'report.txt'
-        if (-not $stage.ran) { Set-SidebarNote "Sidebar: skipped ($($stage.reason))" $gdir "skipped: $($stage.reason)" }
+        if (-not $stage.ran) {
+          $nb = if ($baselineFailed) { '; the baseline could not be saved' } else { '' }
+          Set-SidebarNote "Sidebar: skipped ($($stage.reason)$nb)" $gdir "skipped: $($stage.reason)$nb"
+        }
         elseif ($partial) { Set-SidebarNote (Add-NotSynced "Sidebar: partial ($partial)" $res) $gdir '' }
         elseif ($res['status'] -eq 'skipped') { Set-SidebarNote (Add-NotSynced "Sidebar: skipped ($($res['reason']))" $res) $gdir '' }
         elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Add-NotSynced "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }

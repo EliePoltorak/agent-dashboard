@@ -598,7 +598,7 @@ indented `sidebar report:` line just before it, and a note that needs attention 
 **Where things are** (under `~\.claude-app-seats`): `.sidebar-sync-state.json` (the global intent: version 2, `pins`, and per seat the last departure
 merged or dismissed, `{dep, base, observed}`), per seat `sidebar-baseline.json` (its pins as installed, with the creation time of the databases just installed;
 written once, after the install) and `sidebar-departure.json` (ONE marker per seat, replaced every time you leave it),
-`.sidebar-sync-work\<gen>\` (one generation per switch, named `<stamp>-<pid/random>`, allocated under the seat lock; the staging copy, `report.txt`, `verify.txt`; newest 10 kept) and
+`.sidebar-sync-work\<gen>\` (one generation per switch, named `<stamp>-<pid/random>`, allocated under the seat lock; the staging copy, which is removed again once it is installed, `report.txt`, `verify.txt`; newest 10 kept) and
 `.sidebar-sync-backups\<gen>\` (the config as it was before the rotator replaced it; newest 10 kept).
 
 **No first-switch scan.** Pins spread as each seat is entered: the first stage that reads a seat merges that seat's edits into the global intent, so a
