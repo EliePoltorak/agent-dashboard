@@ -525,6 +525,23 @@ def muse_python():
     return shutil.which("python")
 
 
+MUSE_TMP = "muse-read-"      # the prefix of fetch_muse's per-call --out files
+
+
+def sweep_stale(folder, prefix, max_age=3600):
+    """Best effort: delete the files in `folder` whose name starts with `prefix` and that were last written more than `max_age` s ago (a server killed mid-read leaves its temp file)."""
+    try:
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            try:
+                if name.startswith(prefix) and time.time() - os.path.getmtime(path) > max_age:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def fetch_muse(now):
     """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) with --out to a file of its own for this call (so two reads at
     once cannot delete each other's result), and reads its JSON. The interpreter is python.exe, never pythonw (the server runs as pythonw): the child needs working std streams,
@@ -538,7 +555,8 @@ def fetch_muse(now):
         return {"ok": False, "note": "Muse usage unavailable (no python.exe to run the script)"}, None
     out = None
     try:
-        fd, out = tempfile.mkstemp(dir=STATE, suffix=".json")       # a fresh empty file: a child that writes nothing is "could not run", never an old reading
+        sweep_stale(STATE, MUSE_TMP)
+        fd, out = tempfile.mkstemp(dir=STATE, prefix=MUSE_TMP, suffix=".json")       # a fresh empty file: a child that writes nothing is "could not run", never an old reading
         os.close(fd)
         run_bounded([exe, MUSE_SCRIPT, "--out", out, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
         with open(out, encoding="utf-8") as fh:
@@ -4275,8 +4293,12 @@ def selftest():
         shutil.which = lambda *a_, **k_: "x"
         open(os.path.join(mo_, ".muse_usage.json"), "w").write(json.dumps({"ok": True, "five_hour_used_percent": 50.0}))       # an old reading lying about
         outs_ = []
+        for n_, age_ in (("muse-read-old.json", 7200), ("muse-read-new.json", 60), ("other-old.json", 7200)):          # a killed server's leftovers are swept after an hour; nothing else is touched
+            open(os.path.join(mo_, n_), "w").write("{}")
+            os.utime(os.path.join(mo_, n_), (time.time() - age_, time.time() - age_))
         globals().update(STATE=mo_, run_bounded=lambda argv_, *a_, **k_: outs_.append(argv_[argv_.index("--out") + 1]))
-        assert fetch_muse(1)[0]["ok"] is False and not os.path.exists(outs_[0])
+        assert fetch_muse(1)[0]["ok"] is False and not os.path.exists(outs_[0]) and os.path.basename(outs_[0]).startswith(MUSE_TMP)
+        assert sorted(os.listdir(mo_)) == [".muse_usage.json", "muse-read-new.json", "other-old.json"], os.listdir(mo_)
         def wrote_(argv_, *a_, **k_):
             outs_.append(argv_[argv_.index("--out") + 1])
             open(outs_[-1], "w").write(json.dumps({"ok": True, "five_hour_used_percent": 25.0}))
