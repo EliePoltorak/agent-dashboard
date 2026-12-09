@@ -89,7 +89,9 @@ def _first_percent(line):
     if not bound(m) and len(re.findall(PCT, line)) > 1:
         return None  # "Weekly limit 100%: 34% used": two figures and none bound to the first: unknown
     pct = float(m.group(1).replace(",", "."))
-    word = re.sub(r"\s+", " ", (m.group(2) or "").lower()) if bound(m) else ""
+    if m.group(2) and not bound(m):
+        return None  # "34% free 4 hours", "34% used 2 days ago", "34%  Remaining: 66%": the word may not describe this figure: unknown
+    word = re.sub(r"\s+", " ", (m.group(2) or "").lower())
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
@@ -212,7 +214,8 @@ def _find_reset(lines, keys):
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
             head = line[len(_label(line)):re.search(r"\bresets?\b", line, re.I).start()].lower()
-            if any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z])", head) for k in others):
+            if any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", head) for k in others) or re.search(
+                    r"\b(?:\d+|five|seven)\s*-?\s*(?:h|hrs?|hours?|d|days?)\b", head):
                 found.append(None)  # "Weekly: 34% used · 5-hour resets in 46m": another window's reset on this line: unknown
                 continue
             got = _clean_reset(line)
@@ -240,7 +243,7 @@ def _clean_reset(line):
         return None  # "2d until reset, resets Monday": two reset words, no single text
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
-        tail = m.group(1).strip(" .:-")
+        tail = re.split(r"\s*[\u00b7|;]\s*(?=[^\u00b7|;]*\d\s*%)", m.group(1), maxsplit=1)[0].strip(" .:-")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
         depth = 0
         for i, ch in enumerate(tail):  # "5-hour: 12% used (resets in 3h) (approx)": cut at the first unmatched ")", the close of the remark we cut into
             depth += (ch == "(") - (ch == ")")
@@ -440,7 +443,8 @@ def self_test():
         ("5-hour   Remaining 88%   Used 12%\n", None, None, None),
         ("Weekly: 34% used 12 of 35 messages\n", None, 34.0, None),  # a count after the word does not unbind it
         ("Weekly: no usage left: 34%\n", None, None, None),
-        ("Weekly usage 34% remaining 4h\n", None, None, None),  # a word followed by a duration is about time
+        ("Weekly usage 34% remaining 4h\n", None, None, None),
+        ("Weekly usage: 34% free 4 hours\n", None, None, None),  # an unbound word after the %: unknown, never the "usage" default  # a word followed by a duration is about time
         ("Weekly: 34%\tRemaining\t66%\n", None, None, None),
         ("Weekly usage: 34%  free: 66%\n", None, None, None),
         ("Weekly: Opus 5% used, all models 34% used\n", None, None, None),  # bound figures that disagree: unknown
@@ -488,6 +492,10 @@ def self_test():
     r = parse_usage_text("Weekly: 34% used · 5-hour resets in 46m\n")
     good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
     print(("PASS" if good else "FAIL"), "another window's reset on the weekly line is not the weekly reset ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly: 34% used · 5 hours resets in 46m\n5-hour: 12% used · resets in 3h · Weekly: 34% used\n")
+    good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] == "in 3h"
+    print(("PASS" if good else "FAIL"), "a plural window name before the reset; a reset tail stops at the next figure ->", r["weekly_resets_at"], r["five_hour_resets_at"])
     ok = ok and good
     r = parse_usage_text("Weekly: 34% used, 2d until reset, resets Monday\n")
     good = r["weekly_resets_at"] is None
