@@ -3625,11 +3625,12 @@ class Store:
         if self.refresh_running():
             self.refreshing.release()
             return {"outcome": "busy", "text": "A refresh is running; try again in a minute.", "restart": False}
-        UPDATE.update(state="running", text="", attempt=int(time.time() * 1000), restart=False)
-        attempt = UPDATE["attempt"]
-        self.publish_update()
-        restarting, handed, names = False, False, [str(x) for x in read_drift().get("differing") or []]
-        try:
+        restarting, handed, names, attempt = False, False, [], 0
+        try:      # everything from here on is inside it: whatever raises (publishing the state, reading the drift file) must give `refreshing` back and not leave "running"
+            UPDATE.update(state="running", text="", attempt=int(time.time() * 1000), restart=False)
+            attempt = UPDATE["attempt"]
+            self.publish_update()
+            names = [str(x) for x in read_drift().get("differing") or []]
             try:
                 r = run(PY + [script, "--pull", "--state", os.path.join(STATE, ".rotator-drift.json")], 300, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
                 out = (r.stdout or "") + "\n" + (r.stderr or "")
@@ -6389,6 +6390,25 @@ def selftest():
                     pass
                 assert UPDATE["state"] == "failed" and UPDATE["text"] == "The update stopped unexpectedly (KeyError)." and UPDATE["restart"] is False and not us.refreshing.locked()
                 assert us.blob["update"]["state"] == "failed" and us.blob["update"]["text"] == "The update stopped unexpectedly (KeyError)." and us.blob["serverStale"] is False
+                # whatever raises before the pull starts (publishing the state, reading the drift file) is inside the same try: the lock comes back and the banner says failed, not "Updating" for good
+                rd_keep_ = globals()["read_drift"]
+                pu_keep_ = us.publish_update
+                try:
+                    for pu_stub_ in (None, lambda: None):      # read_drift raising inside publish_update (the first call), then at the drift read after it
+                        UPDATE.update(state="idle", text="", restart=False)
+                        globals()["read_drift"] = lambda: 1 / 0
+                        if pu_stub_:
+                            us.publish_update = pu_stub_
+                        try:
+                            us.update(run=fake_run(0, "Already up to date.\n"), delay=0, now=901)
+                            assert False, "the exception must reach the caller"
+                        except ZeroDivisionError:
+                            pass
+                        assert not us.refreshing.locked() and UPDATE["state"] == "failed" and UPDATE["text"] == "The update stopped unexpectedly (ZeroDivisionError)." and UPDATE["restart"] is False, (UPDATE, pu_stub_)
+                finally:
+                    globals()["read_drift"] = rd_keep_
+                    us.publish_update = pu_keep_
+                    del us.publish_update
                 # only the page changed: no restart, the page is rebuilt, the lock is back
                 ub_.clear()
                 res_ = us.update(run=fake_run(0, "replaced usage-sim.js\n"), delay=0)
