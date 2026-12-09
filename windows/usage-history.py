@@ -1196,12 +1196,13 @@ def update_outcome(rc, out):
 
 
 def update_notes(out):
-    """rotator-sync's follow-up lines in its output (restart the proxy, re-run the installer), scrubbed: what an update leaves for the owner to do. The plain status lines are not among them."""
+    """rotator-sync's follow-up lines in its output that tell the owner to act (UPDATE_NOTES: restart the proxy, re-run the installer), scrubbed. Every other line (the plain status lines,
+    a failed fetch, a recovered interrupted update, a journal warning) is not a note; the server logs those itself."""
     lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
-    return [scrub_update(x)[:900] for x in lines if x.startswith("rotator-sync:") and not x.startswith(UPDATE_PLAIN)]
+    return [scrub_update(x)[:900] for x in lines if x.startswith(UPDATE_NOTES)]
 
 
-UPDATE_PLAIN = ("rotator-sync: nothing to pull", "rotator-sync: the usage dashboard's files changed", "rotator-sync: the usage dashboard's page is updated")
+UPDATE_NOTES = ("rotator-sync: the rotate proxy's files changed", "rotator-sync: the dashboard installer changed")      # the start of the two lines rotator-sync --pull prints that ask the owner to do something
 
 
 def scrub_update(t):
@@ -5388,7 +5389,9 @@ def selftest():
             ok_, txt_, rs_ = update_outcome(0, "replaced rotator_access.py\nrotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched\n")
             assert ok_ and txt_ == "Updated 1 file. rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched" and rs_ is False, txt_
             assert update_outcome(0, "replaced usage-sim.js\nrotator-sync: the usage dashboard's page is updated (reload)")[1] == "Updated 1 file."      # the plain status is not repeated
-            assert update_outcome(0, "replaced x.py\nrotator-sync: see a@b.example\n")[1] == "Updated 1 file. rotator-sync: see [email]"
+            assert update_outcome(0, "replaced x.py\nrotator-sync: the rotate proxy's files changed; see a@b.example\n")[1] == "Updated 1 file. rotator-sync: the rotate proxy's files changed; see [email]"
+            assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: recovered an interrupted update: 1 file(s) put back\nrotator-sync: warning: could not delete the update journal\n") == []      # not for the owner to act on
+            assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: the dashboard installer changed; re-run it\nrotator-sync: the rotate proxy's files changed; stop it\n") == ["rotator-sync: the dashboard installer changed; re-run it", "rotator-sync: the rotate proxy's files changed; stop it"]
             assert update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the dashboard installer changed; re-run it\n")[1].endswith("re-run it")
             assert update_outcome(0, "rotator-sync: nothing to pull, live already matches the ref") == (True, "Already up to date.", False)
             ok_, txt_, rs_ = update_outcome(1, "rotator-sync: another update is running; nothing was changed\n")
