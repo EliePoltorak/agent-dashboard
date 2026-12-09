@@ -664,7 +664,8 @@ function Test-SwitchTarget([string]$label) {
 function Copy-SeatSessions([string]$from, [string]$to) {
   # app-seat-mirror.py: the sessions account $from's bucket shows that $to's lacks are copied into $to's. Never fatal to the switch.
   $mirror = Join-Path $PSScriptRoot 'app-seat-mirror.py'
-  if ($from -notmatch '^[0-9a-f-]{36}$' -or $to -notmatch '^[0-9a-f-]{36}$' -or $from -eq $to -or -not (Test-Path $mirror)) { return }
+  if ($from -notmatch '^[0-9a-f-]{36}$' -or $to -notmatch '^[0-9a-f-]{36}$' -or $from -eq $to) { return }
+  if (-not (Test-Path $mirror)) { Write-Host "  (carrying the previous seat's sessions skipped: $mirror is missing)" -ForegroundColor DarkYellow; return }
   [string[]]$py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { 'python' }
   # the history sync's own run lock, so a sync already running (the scheduled one) can't clone a session this also copies
   $lock = $null; $until = (Get-Date).AddMinutes(3)

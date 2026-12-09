@@ -2758,6 +2758,7 @@ class Store:
         what = "%s %s%s" % (provider, role, " " + seat if seat else "")
         argv = switch_argv(provider, role, seat, here)
         self.switching, self.switch_since = what, time.time()
+        self.last_switch = None    # a poll during this switch must not read the previous one's result as this one's
         try:
             res, p = run_switch(argv, popen)
             if p is None:

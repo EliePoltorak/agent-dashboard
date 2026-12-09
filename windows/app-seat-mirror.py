@@ -14,15 +14,40 @@ Run only while the app is closed (the app keeps its records in memory and rewrit
 shortcut: a session <to> has but archived is not changed here (counted); the history sync that follows un-archives it on every
 seat when it was un-archived since its last run, else it stays archived on <to>.
 """
-import json, os, sys, uuid
+import json, os, re, sys, uuid
 
 
 def act(r):
     return r.get("lastActivityAt") or r.get("lastTurnEdgeAt") or r.get("createdAt") or 0
 
 
-def load(root, acct):
-    """cliSessionId -> [(path, record)] for one account bucket; unreadable files are reported and skipped."""
+def key(c):
+    """A session's key: its cliSessionId, letter case aside (the history sync compares them that way too)."""
+    return c.lower() if isinstance(c, str) else c
+
+
+FAB_KEYS = {"sessionId", "cliSessionId", "cwd", "originCwd", "lastFocusedAt", "createdAt", "lastActivityAt", "model", "effort",
+            "isArchived", "title", "titleSource", "permissionMode", "remoteMcpServersConfig", "chromePermissionMode", "completedTurns",
+            "bridgeSessionIds", "alwaysAllowedReasons", "sessionPermissionUpdates", "classifierSummaryEnabled", "spawnSeed"}
+
+
+def fabricated(r):
+    """True for a record in sync-app-history.ps1's Write-Record shape (its Test-Fabricated, kept in step): a session that only
+    ever ran in the terminal, which the sync keeps out of the app, so it is never carried either."""
+    if not (r.get("permissionMode") == "default" and type(r.get("completedTurns")) is int and r.get("completedTurns") == 1
+            and not r.get("lastAssistantUuid") and r.get("effort") == "xhigh" and r.get("titleSource") == "auto"
+            and r.get("chromePermissionMode") == "skip_all_permission_checks"
+            and isinstance(r.get("cwd"), str) and r.get("cwd") == r.get("originCwd") and r.get("classifierSummaryEnabled") is True
+            and r.get("spawnSeed") == {} and isinstance(r.get("spawnSeed"), dict)
+            and all(r.get(k) == [] and isinstance(r.get(k), list)
+                    for k in ("alwaysAllowedReasons", "sessionPermissionUpdates", "bridgeSessionIds", "remoteMcpServersConfig"))):
+        return False
+    return set(r) - {"isStarred", "autoArchiveExempt"} == FAB_KEYS
+
+
+def load(root, acct, unreadable=None):
+    """key(cliSessionId) -> [(path, record)] for one account bucket. An unreadable file is reported and skipped; when it names
+    a cliSessionId it is added to `unreadable`, so a session whose record there is damaged is not copied in again."""
     out = {}
     base = os.path.join(root, acct)
     if not os.path.isdir(base):
@@ -36,13 +61,21 @@ def load(root, acct):
                 continue
             p = os.path.join(d, n)
             try:
-                with open(p, encoding="utf-8") as fh:
+                with open(p, encoding="utf-8-sig") as fh:
                     r = json.load(fh)
             except (OSError, ValueError) as e:
                 print("  (skipped unreadable %s: %s)" % (p, type(e).__name__))
+                if unreadable is not None:
+                    try:
+                        with open(p, encoding="utf-8", errors="replace") as fh:
+                            m = re.search(r'"cliSessionId"\s*:\s*"([^"]+)"', fh.read())
+                        if m:
+                            unreadable.add(key(m.group(1)))
+                    except OSError:
+                        pass
                 continue
             if isinstance(r, dict):
-                out.setdefault(r.get("cliSessionId"), []).append((p, r))
+                out.setdefault(key(r.get("cliSessionId")), []).append((p, r))
     return out
 
 
@@ -56,8 +89,8 @@ def cli_of(root, sid, cache):
                 for ws in (os.listdir(os.path.join(root, acct)) if os.path.isdir(os.path.join(root, acct)) else ()):
                     p = os.path.join(root, acct, ws, sid + ".json")
                     try:
-                        with open(p, encoding="utf-8") as fh:
-                            cache[sid] = json.load(fh).get("cliSessionId")
+                        with open(p, encoding="utf-8-sig") as fh:
+                            cache[sid] = key(json.load(fh).get("cliSessionId"))
                         return cache[sid]
                     except (OSError, ValueError, AttributeError):
                         continue
@@ -66,14 +99,15 @@ def cli_of(root, sid, cache):
 
 def mirror(root, src, dst, dry=False):
     """-> (copied, archived_on_dst) counts."""
-    S, D = load(root, src), load(root, dst)
+    bad = set()
+    S, D = load(root, src), load(root, dst, bad)
     sid2cli = {r.get("sessionId"): c for c, l in S.items() for _, r in l}
     sid2cli.update({r.get("sessionId"): c for c, l in D.items() for _, r in l})
     dsid = {c: max(l, key=lambda x: act(x[1]))[1].get("sessionId") for c, l in D.items() if c}
-    want = [c for c, l in S.items() if c and c not in D and any(not r.get("isArchived") for _, r in l)]
-    archived = sum(1 for c, l in S.items() if c and c in D and any(not r.get("isArchived") for _, r in l)
-                   and all(r.get("isArchived") for _, r in D[c]))
-    pick = {c: max([x for x in S[c] if not x[1].get("isArchived")], key=lambda x: act(x[1])) for c in want}
+    shown = {c: [x for x in l if not x[1].get("isArchived") and not fabricated(x[1])] for c, l in S.items() if c}   # a terminal-only one stays out
+    want = [c for c, l in shown.items() if l and c not in D and c not in bad]
+    archived = sum(1 for c, l in shown.items() if l and c in D and all(r.get("isArchived") for _, r in D[c]))
+    pick = {c: max(shown[c], key=lambda x: act(x[1])) for c in want}
     copied = 0
     for c in sorted(want, key=lambda c: str(pick[c][1].get("createdAt") or "")):     # parents (older) first
         path, r = pick[c]
@@ -93,9 +127,9 @@ def mirror(root, src, dst, dry=False):
             try:
                 os.makedirs(out_dir, exist_ok=True)
                 with open(tmp, "w", encoding="utf-8") as fh:
-                    fh.write(json.dumps(r, ensure_ascii=False, separators=(",", ":")))
+                    fh.write(json.dumps(r, separators=(",", ":")))   # ASCII: a lone surrogate (a title cut mid-emoji) is written escaped
                 os.replace(tmp, out)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 print("  (could not copy %s: %s)" % ((r.get("title") or c)[:60], type(e).__name__))
                 try:
                     os.remove(tmp)
@@ -129,17 +163,35 @@ def selftest():
         os.makedirs(os.path.join(t, "K", "W1", "junk"))
         with open(os.path.join(t, "K", "W1", "local_bad.json"), "w") as fh:
             fh.write("{")
-        assert mirror(t, "K", "M", dry=True) == (4, 1) and len(load(t, "M")) == 2       # a dry run writes nothing
-        assert mirror(t, "K", "M") == (4, 1)
+        fab = {"sessionId": "local_f", "cliSessionId": "cf", "cwd": "C:\\x", "originCwd": "C:\\x", "lastFocusedAt": 1, "createdAt": 1,
+               "lastActivityAt": 1, "model": "m", "effort": "xhigh", "isArchived": False, "title": "t", "titleSource": "auto",
+               "permissionMode": "default", "remoteMcpServersConfig": [], "chromePermissionMode": "skip_all_permission_checks",
+               "completedTurns": 1, "bridgeSessionIds": [], "alwaysAllowedReasons": [], "sessionPermissionUpdates": [],
+               "classifierSummaryEnabled": True, "spawnSeed": {}, "isStarred": True}
+        assert fabricated(fab) and not fabricated(dict(fab, lastAssistantUuid="u")) and not fabricated(dict(fab, completedTurns=True))
+        put("K", "W1", fab)                                                                          # terminal-only: never carried
+        put("K", "W1", {"sessionId": "local_s", "cliSessionId": "cs", "createdAt": "2026-12-04", "title": "cut \ud83d"})  # lone surrogate
+        put("K", "W1", {"sessionId": "local_u", "cliSessionId": "CU-1"})                             # M has it, other letter case
+        put("M", "W1", {"sessionId": "local_mu", "cliSessionId": "cu-1"})
+        put("K", "W1", {"sessionId": "local_t", "cliSessionId": "ct"})                               # M's record of it is damaged
+        with open(os.path.join(t, "M", "W1", "local_mt.json"), "w", encoding="utf-8") as fh:
+            fh.write('{"sessionId":"local_mt","cliSessionId":"ct","tit')
+        put("K", "W1", {"sessionId": "local_b", "cliSessionId": "cb"})                               # a BOM-prefixed record on M
+        with open(os.path.join(t, "M", "W1", "local_mb.json"), "w", encoding="utf-8-sig") as fh:
+            json.dump({"sessionId": "local_mb", "cliSessionId": "cb"}, fh)
+        assert mirror(t, "K", "M", dry=True) == (5, 1) and len(load(t, "M")) == 4       # a dry run writes nothing
+        assert mirror(t, "K", "M") == (5, 1)
         M = load(t, "M")
-        assert set(M) == {"ch", "cz", "cp", "cc", "cn", "c3"}, set(M)
+        assert set(M) == {"ch", "cz", "cp", "cc", "cn", "c3", "cs", "cu-1", "cb"}, set(M)
+        assert len(M["cu-1"]) == 1 and len(M["cb"]) == 1 and "cf" not in M
+        assert M["cs"][0][1]["title"] == "cut \ud83d"
         assert M["c3"][0][1]["spawnedFrom"]["sessionId"] == "local_mh"                   # a parent named by a third seat's record id
         (pp, p), = M["cp"]; (cpth, ch), = M["cc"]; (npth, n), = M["cn"]
         assert ch["spawnedFrom"]["sessionId"] == p["sessionId"] != "local_p"           # the child points at the parent's copy
         assert os.path.basename(os.path.dirname(npth)) == "W2" and not n["isArchived"] and n["cwd"] is None
         assert M["cz"][0][1]["isArchived"] and len(load(t, "K")["cp"]) == 1             # nothing on either seat edited
         assert mirror(t, "K", "M") == (0, 1)                                            # idempotent
-        assert mirror(t, "K", "nobody-yet") == (6, 0)                                   # a seat with no bucket yet
+        assert mirror(t, "K", "nobody-yet") == (10, 0)                                   # a seat with no bucket yet
         assert mirror(t, "missing", "M") == (0, 0)
     finally:
         shutil.rmtree(t, ignore_errors=True)
