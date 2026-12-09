@@ -5840,6 +5840,8 @@ def selftest():
         assert scrub_update("x " + "A" * 45 + " y") == "x [redacted] y" and scrub_update("C:/a/" + BK_[1]) == "C:/a/" + BK_[1] and "[redacted]" in scrub_update("k" * 70 + ".bak-sync-20260102-030405")      # a real token is still redacted; so is one that only ends like a backup's name
         rec_b_ = "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: C:\\Dev\\rot\\usage-history.py (from %s), C:\\Dev\\rot\\dashboard_settings.py (from %s), n.py (added by the update: delete it)" % BK_
         assert update_outcome(1, rec_b_)[1] == "The update failed and some files could not be put back: C:\\Dev\\rot\\usage-history.py (from %s), C:\\Dev\\rot\\dashboard_settings.py (from %s), n.py (added by the update: delete it)" % BK_, update_outcome(1, rec_b_)[1]
+        rf_b_ = restart_failed_text("w", ["usage-history.py", "dashboard_settings.py"], ".bak-sync-20260102-030405")
+        assert scrub_update(rf_b_) == rf_b_ and "usage-history.py and dashboard_settings.py from their .bak-sync-20260102-030405 copies" in rf_b_      # the text that names the backups survives the scrub the other texts go through
         assert update_notes(rec_b_) == [rec_b_] and update_outcome(0, "replaced a.py\n" + rec_b_)[1] == "Updated 1 file. " + rec_b_
         assert update_outcome(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore by hand: usage-history.py (from %s), a.py (added by the update: delete it)\n" % BK_[0])[1] == "The update failed and some files could not be put back: usage-history.py (from %s), a.py (added by the update: delete it)" % BK_[0]
         with tempfile.TemporaryDirectory() as ut_:

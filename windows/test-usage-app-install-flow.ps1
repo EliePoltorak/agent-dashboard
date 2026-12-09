@@ -3,7 +3,7 @@
   test-usage-app-install-flow.ps1 -- the whole of usage-app-install.ps1 run against mocks, so nothing on the machine changes.
   PowerShell prefers a function to a cmdlet of the same name, so the cmdlets the installer calls (Get/Stop/Start/Unregister/Register-ScheduledTask, New-ScheduledTask*, Get-CimInstance, Stop-Process, Wait-Process,
   Get-Process, Get-NetTCPConnection, Start-Sleep, Invoke-WebRequest, New-Object for the shortcut) and `py` are defined here as functions that record what they were asked and answer from a table; the installer
-  runs with & in a child scope, so its own variables stay out of this one. Python is a small script that logs its arguments and exits with a chosen code (an sh script, or a .cmd on Windows).
+  runs with & in a child scope, so its own variables stay out of this one. Python is a small script that logs its arguments and exits with a chosen code (an sh script, or a .cmd on Windows). The .cmd logs %*, which keeps the quotes PowerShell puts around an argument with a space (the state folders here have one on purpose), the sh script drops them: the log is read with double quotes removed, the same on both.
   Cases: a busy port leaves the old task registered and starts it again (the message says so; also when starting it fails, and when there is no old task); a dashboard that will not stop, or a replacement that keeps
   appearing, fails the install and -Uninstall without removing anything; a failed icon run happens before anything is stopped; an explicit -Port beats the task's; the task's port and state folder are reused
   (an old-name task too) without QUOTA_STATE_DIR being touched; a QUOTA_STATE_DIR set by the caller wins and is left as it was; a successful install and -Uninstall.
@@ -105,7 +105,7 @@ function run([hashtable]$Table, [hashtable]$Params = @{}, [int]$IconsRc = 0) {
     Set-Content -LiteralPath $rcFile -Value $IconsRc -NoNewline
     $err = $null; $global:T.out = [Collections.ArrayList]::new()
     try { & $Script @Params *>&1 | ForEach-Object { $global:T.out.Add("$_") | Out-Null } } catch { $err = $_.Exception.Message }
-    [pscustomobject]@{ Error = $err; Out = ($global:T.out -join "`n"); Calls = ($global:T.calls -join "`n"); Python = $(if (Test-Path $calls) { (Get-Content -LiteralPath $calls -Raw) } else { '' }); Registered = $global:T.registered }
+    [pscustomobject]@{ Error = $err; Out = ($global:T.out -join "`n"); Calls = ($global:T.calls -join "`n"); Python = $(if (Test-Path $calls) { (Get-Content -LiteralPath $calls -Raw) -replace '"', '' } else { '' }); Registered = $global:T.registered }
 }
 
 $fail = 0
