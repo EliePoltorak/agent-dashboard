@@ -5785,7 +5785,7 @@ def selftest():
             try:
                 for ts_, kept_ in ((m_["at"] - 5, True), (m_["at"] + 5, False)):
                     globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({"A": {"ts": ts_, "w": 0.1, "banked": 3}}, {}),
-                                     fetch_grok=lambda now_: (None, None), read_gemini=lambda now_: (None, "x"))
+                                     fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"))
                     sample(time.time(), True)
                     assert ("A" in load_pcache()["codex_pending"]) is kept_, (ts_, load_pcache()["codex_pending"])
                 assert "seat A reading after the reset arrived; Apply back on" in open(APPLOG).read()
