@@ -475,7 +475,7 @@ def fetch_grok(now):
     return seat, email
 
 
-MUSE_SCRIPT, MUSE_OUT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), os.path.join(STATE, ".muse_usage.json"), 300
+MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
 
 
 def muse_reset_at(text, now):
@@ -514,24 +514,41 @@ def muse_seat(j, now):
     return seat
 
 
+def muse_python():
+    """The python.exe to run the Muse script with: next to this interpreter on Windows (the server's is usually pythonw.exe), else this interpreter unless it is pythonw, else `python` on PATH."""
+    if os.name == "nt" and sys.executable:
+        beside = os.path.join(os.path.dirname(sys.executable), "python.exe")
+        if os.path.isfile(beside):
+            return beside
+    if sys.executable and os.path.basename(sys.executable).lower() != "pythonw.exe":
+        return sys.executable
+    return shutil.which("python")
+
+
 def fetch_muse(now):
-    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) with --out, and reads its JSON.
-    python.exe, not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden."""
+    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) with --out to a file of its own for this call (so two reads at
+    once cannot delete each other's result), and reads its JSON. The interpreter is python.exe, never pythonw (the server runs as pythonw): the child needs working std streams,
+    and CHILD_FLAGS keeps its console hidden."""
     if not shutil.which("muse"):
         return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
-    exe = shutil.which("python") or sys.executable
+    exe = muse_python()
+    if not exe:
+        return {"ok": False, "note": "Muse usage unavailable (no python.exe to run the script)"}, None
+    out = None
     try:
-        try:
-            os.remove(MUSE_OUT)         # a run that fails before writing must not leave the last run's reading to be stamped fresh
-        except FileNotFoundError:
-            pass
-        run_bounded([exe, MUSE_SCRIPT, "--out", MUSE_OUT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
-        with open(MUSE_OUT, encoding="utf-8") as fh:
+        fd, out = tempfile.mkstemp(dir=STATE, suffix=".json")       # a fresh empty file: a child that writes nothing is "could not run", never an old reading
+        os.close(fd)
+        run_bounded([exe, MUSE_SCRIPT, "--out", out, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+        with open(out, encoding="utf-8") as fh:
             j = json.load(fh)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
+    finally:
+        if out:
+            with contextlib.suppress(OSError):
+                os.remove(out)
     return muse_seat(j, now), None
 
 
@@ -4182,17 +4199,20 @@ def selftest():
     assert (ms["sr"], ms["sp"], ms["wr"], ms["wp"], "note" in ms) == (1000 + 4 * 3600 + 51 * 60, 18000, 1000 + 10 * 3600 + 27 * 60, WEEK, False), ms
     assert muse_reset_at("Nov 24 at 2:00 PM", 0) is None and muse_reset_at("in 2d 3h", 0) == 2 * 86400 + 3 * 3600 and muse_reset_at("in ", 0) is None
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
-    # a child that fails before writing leaves no file: the previous run's reading is not read again as if it were new
+    # a child that writes nothing is "could not run", never an old reading; each call has its own --out file, removed after
     mo_ = tempfile.mkdtemp()
-    keep_mu_, keep_which_ = {k: globals()[k] for k in ("run_bounded", "MUSE_OUT")}, shutil.which
+    keep_mu_, keep_which_ = {k: globals()[k] for k in ("run_bounded", "STATE")}, shutil.which
     try:
         shutil.which = lambda *a_, **k_: "x"
-        mout_ = os.path.join(mo_, "muse.json")
-        open(mout_, "w").write(json.dumps({"ok": True, "five_hour_used_percent": 50.0}))
-        globals().update(MUSE_OUT=mout_, run_bounded=lambda *a_, **k_: None)
-        assert fetch_muse(1)[0]["ok"] is False and not os.path.exists(mout_)
-        globals().update(run_bounded=lambda *a_, **k_: open(mout_, "w").write(json.dumps({"ok": True, "five_hour_used_percent": 25.0})))
-        assert fetch_muse(1)[0]["s"] == 0.25
+        open(os.path.join(mo_, ".muse_usage.json"), "w").write(json.dumps({"ok": True, "five_hour_used_percent": 50.0}))       # an old reading lying about
+        outs_ = []
+        globals().update(STATE=mo_, run_bounded=lambda argv_, *a_, **k_: outs_.append(argv_[argv_.index("--out") + 1]))
+        assert fetch_muse(1)[0]["ok"] is False and not os.path.exists(outs_[0])
+        def wrote_(argv_, *a_, **k_):
+            outs_.append(argv_[argv_.index("--out") + 1])
+            open(outs_[-1], "w").write(json.dumps({"ok": True, "five_hour_used_percent": 25.0}))
+        globals().update(run_bounded=wrote_)
+        assert fetch_muse(1)[0]["s"] == 0.25 and not os.path.exists(outs_[1]) and outs_[0] != outs_[1]
     finally:
         globals().update(keep_mu_)
         shutil.which = keep_which_
