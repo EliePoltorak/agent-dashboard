@@ -5523,11 +5523,11 @@ def selftest():
             assert cst.codex_reset_clear("A", new2)["outcome"] == "ok" and load_pcache()["codex_pending"] == {}
             r_ = cst.codex_reset("A", "/x", lambda argv, **kw: Proc(b"?", 1) if "--confirm" in argv else Proc(json.dumps(dict(rd, rate_limits_before=dict(rd["rate_limits_before"], banked_reset_credits=1))).encode()))
             assert "unconfirmed" in r_["text"] and "A" in load_pcache()["codex_pending"]                              # the read showed 3 -> 1: still marked
-            stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini", "read_gemini_api")}
+            stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini", "read_gemini_api", "fetch_muse", "fetch_kimi")}
             NOAPI_ = lambda now_: (None, None)      # Antigravity's own login is never read here (this PC may have one): the language-server fallback is what the stubs below replace
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({"A": {"ts": int(time.time()) + 5, "w": 0.1, "banked": 0}}, {}),
-                                 fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, read_gemini=lambda now_: (None, "x"))
+                                 fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"))
                 sample(time.time(), True)
             finally:
                 globals().update(stub)
@@ -5537,7 +5537,7 @@ def selftest():
                 raise RuntimeError("boom")
             try:
                 keep_gone0_ = codex_homes_gone
-                globals().update(read_claude=lambda: {"X": {"ts": 1, "w": 0.1}}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=boom_, read_gemini_api=NOAPI_, read_gemini=boom_,
+                globals().update(read_claude=lambda: {"X": {"ts": 1, "w": 0.1}}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=boom_, read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=boom_,
                                  codex_homes_gone=lambda *a_: True)
                 rs_ = sample(time.time(), True)
             finally:
@@ -5567,7 +5567,7 @@ def selftest():
             keep_gone_ = codex_homes_gone
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None),
-                                 read_gemini_api=NOAPI_, read_gemini=lambda now_: (None, "x"), codex_homes_gone=lambda *a_: False)
+                                 read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"), codex_homes_gone=lambda *a_: False)
                 assert "codex" not in sample(time.time(), True)
             finally:
                 globals().update(stub, codex_homes_gone=keep_gone_)
@@ -5579,9 +5579,9 @@ def selftest():
             # a failed Gemini read AFTER a good one is recorded too (ok False): the history shows the outage, which carry_good and the rates need
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None),
-                                 read_gemini_api=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_), "plan": "Pro"}, None))
+                                 read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_), "plan": "Pro"}, None))
                 assert sample(time.time(), True)["gemini"]["antigravity"]["ts"] > 0
-                globals().update(read_gemini_api=NOAPI_, read_gemini=lambda now_: (None, "Antigravity isn't running"))
+                globals().update(read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "Antigravity isn't running"))
                 rg_ = sample(time.time(), True)
             finally:
                 globals().update(stub)
@@ -5589,14 +5589,14 @@ def selftest():
             # the address in Antigravity's own answer is cached for the page and never recorded in the history; a good read naming none removes it; a failed read keeps it
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None),
-                                 read_gemini_api=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_), "email": "ag@x.example"}, None))
+                                 read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_), "email": "ag@x.example"}, None))
                 rg_ = sample(time.time(), True)
                 assert load_pcache()["emails"]["gemini"] == {"antigravity": "ag@x.example"}, load_pcache().get("emails")
                 assert "email" not in rg_["gemini"]["antigravity"] and "ag@x" not in json.dumps(rg_), rg_
-                globals().update(read_gemini_api=NOAPI_, read_gemini=lambda now_: (None, "Antigravity isn't running"))
+                globals().update(read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "Antigravity isn't running"))
                 sample(time.time(), True)
                 assert load_pcache()["emails"]["gemini"] == {"antigravity": "ag@x.example"}                           # not read: the cached address stays
-                globals().update(read_gemini_api=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_)}, None))
+                globals().update(read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_)}, None))
                 sample(time.time(), True)
                 assert "antigravity" not in load_pcache()["emails"].get("gemini", {}), load_pcache().get("emails")      # read, no address: unknown, not a stale one
             finally:
@@ -6753,7 +6753,7 @@ def selftest():
         assert not load_pcache().get("credits_claims")                                           # a seat that cannot send saves no claim
         # B: provider-cache writers never drop what another process saved meanwhile (a pending reset claim): a sample merges only its own
         # changes after its slow provider reads, and a transaction waits for the lock and starts from the file as it then is
-        stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini", "read_gemini_api")}
+        stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini", "read_gemini_api", "fetch_muse", "fetch_kimi")}
         NOAPI_ = lambda now_: (None, None)      # Antigravity's own login is never read here (this PC may have one): the language-server fallback is what the stubs below replace
 
         def mid_sample(now_):           # the server saves a claim while this sample is still reading providers
@@ -6762,7 +6762,7 @@ def selftest():
             save_pcache(o_)
             return None, "not readable"
         try:
-            globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, read_gemini=mid_sample)
+            globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=mid_sample)
             save_pcache({"credits": {"A": dict(ke)}})
             sample(KN, True)
             pc = load_pcache()
