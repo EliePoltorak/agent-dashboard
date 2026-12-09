@@ -199,6 +199,16 @@ class Settings:
             a.setdefault("app", read_text(os.path.join(self.codex, ".active-account")))
         return {k: v for k, v in a.items() if v}
 
+    def in_use(self, pid):
+        """Lowercase labels of every seat in use: what the dashboard's last reading says AND what the rotators' pointer files say right now (a rotator may have switched since the
+        reading was built). Used by the guards that refuse to remove or switch to a seat in use; compared without case, as Windows folder names are."""
+        a = [v for v in (self.bprov(pid).get("inUse") or {}).values() if isinstance(v, str)]
+        if pid == "claude":
+            a += [read_text(os.path.join(self.root, ".active")), read_text(os.path.join(self.app_seats, ".active"))]
+        elif pid == "codex":
+            a.append(read_text(os.path.join(self.codex, ".active-account")))
+        return {v.strip().lower() for v in a if v and v.strip()}
+
     def local_cfg_data(self, strict=False):
         """rotator.local.json as a dict. No file -> {}. A file that is not a JSON object: {} for reading, but `strict` (every writer) refuses, so a typo never makes a save drop the other keys."""
         d = read_json(self.local_cfg)
@@ -389,8 +399,9 @@ class Settings:
         except Exception:    # shortcut: the page re-reads on its own 5-minute tick; a store without rebuild() is fine
             pass
 
-    def job(self, title, argv, release, env=None, cleanup=None):
-        """Run argv in the background (never killed: a rotator killed mid-switch can leave a login moved aside), with the lock held until it ends."""
+    def job(self, title, argv, release, env=None, cleanup=None, on_fail=None):
+        """Run argv in the background (never killed: a rotator killed mid-switch can leave a login moved aside), with the lock held until it ends.
+        `on_fail`, when given, runs if the command did not succeed (before the page is rebuilt and the lock let go); the text it returns is added to the job's text."""
         j = {"id": uuid.uuid4().hex[:12], "title": title, "state": "running", "started": int(self.now()), "text": "Running...", "tail": []}
         with self.jlock:
             self.jobs[j["id"]] = j
@@ -418,12 +429,17 @@ class Settings:
                     last = next((x for x in reversed(lines) if not x[:1].isspace()), lines[-1] if lines else "").strip()
                     j["tail"] = lines[-40:]
                     j["text"] = ("Done" if rc == 0 else "Failed (exit %s)" % rc) + (": " + last[:200] if last else ".")
-                    j["state"] = "ok" if rc == 0 else "error"
-                    j["ended"] = int(self.now())
-                    self.rebuild()
+                    if rc != 0 and on_fail:
+                        try:
+                            j["text"] += " " + str(on_fail() or "")
+                        except Exception:    # shortcut: the failure text above stands; a callback that fails must not hold the lock
+                            pass
                     try:
+                        self.rebuild()
                         release()
                     finally:
+                        j["ended"] = int(self.now())
+                        j["state"] = "ok" if rc == 0 else "error"      # last: the page treats anything but "running" as finished and may start the next action at once, so the lock must be free by now
                         try:
                             self.log("settings: %s -> %s" % (title, j["text"]))   # after the lock is let go: a failing log call cannot hold it
                         except Exception:
@@ -470,10 +486,10 @@ class Settings:
         finally:
             release()
 
-    def job_of(self, title, argv, env=None, cleanup=None):
+    def job_of(self, title, argv, env=None, cleanup=None, on_fail=None):
         release = self.enter()
         try:
-            return self.job(title, argv, release, env, cleanup)
+            return self.job(title, argv, release, env, cleanup, on_fail)
         except BaseException:
             release()
             raise
@@ -531,13 +547,23 @@ class Settings:
             raise Bad("The Claude app is running. Sign in to the account in the app, then quit the app completely (also from the system tray) and try again.", 409)
         release = self.enter()
         try:
-            if replace:
-                self.move_out([(self.app_seats, l)])
-            r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release)
+            rid = self.move_out([(self.app_seats, l)]) if replace else None
+            r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release, on_fail=(lambda: self.put_back_app(l, rid)) if replace else None)
         except BaseException:
             release()
             raise
         return dict(r, text=r["text"] + " The old login of seat %s was moved to Removed seats first." % l) if replace else r
+
+    def put_back_app(self, l, rid):
+        """A Replace capture that failed: the old app login (moved to Removed seats before the capture) goes back to its seat, unless something is there now -> the sentence for the job's text."""
+        src, dst = os.path.join(self.app_seats, ".removed", rid), os.path.join(self.app_seats, l)
+        try:
+            if not os.path.exists(dst):
+                shutil.move(src, dst)
+                return "The old login of seat %s was put back." % l
+        except OSError:
+            pass
+        return "The old login of seat %s is in Removed seats; restore it there." % l
 
     def do_claude_app_switch(self, b):
         l = self.ci(self.label(b), self.claude_labels()[2])
@@ -591,7 +617,7 @@ class Settings:
         l = self.label(b)
         if l not in self.codex_labels():
             raise Bad("Codex seat %s has no saved login." % l)
-        if l in self.active_of("codex").values():
+        if l.lower() in self.in_use("codex"):
             raise Bad("Seat %s is already in use." % l)
         self.need("codex-app-rotator.ps1")
         return self.job_of("Switch Codex to %s" % l, self.ps("codex-app-rotator.ps1", "--switch", l))
@@ -691,16 +717,15 @@ class Settings:
         l = self.claude_label(b) if pid == "claude" else self.label(b)
         if pid == "claude":
             lab, cli, app = self.claude_labels()
-            act = self.active_of("claude")
             if not self.ci(l, lab):
                 raise Bad("There is no Claude seat %s." % l)
-            if any(v.lower() == l.lower() for v in act.values()):    # `a` in use is seat `A` in use
+            if l.lower() in self.in_use("claude"):    # `a` in use is seat `A` in use
                 raise Bad("Seat %s is the one in use. Switch to another seat first." % l)
             pairs = [(self.app_seats, self.ci(l, app) or l), (self.root, self.ci(l, cli) or l)]       # the app seat first: it is the one most likely to be locked
         elif pid == "codex":
             if l not in self.codex_labels():
                 raise Bad("There is no Codex seat %s." % l)
-            if l in self.active_of("codex").values():
+            if l.lower() in self.in_use("codex"):
                 raise Bad("Seat %s is the one in use. Switch to another seat first." % l)
             pairs = [(self.homes, l)]
         else:

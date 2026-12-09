@@ -111,7 +111,7 @@ class Base(unittest.TestCase):
         while time.time() < end:
             j = self.s.get_job(r["job"])
             if j["state"] != "running":
-                time.sleep(0.05)       # the lock is released right after the state flips
+                self.s.enter()()       # the lock is already free when the state flips: a chained next action must not get a 409
                 return j
             time.sleep(0.01)
         self.fail("job did not finish")
@@ -189,6 +189,34 @@ class TestClaudeActions(Base):
         self.assertEqual(self.pop.argvs()[-1], ["pwsh", "-NoProfile", "-File", app, "--capture", "A"])
         self.assertFalse(os.path.exists(os.path.join(self.apps, "A")))                          # the (fake) rotator ran and captured nothing; the old login is aside
         self.assertEqual(len(glob.glob(os.path.join(self.apps, ".removed", "A-*", "owner-uuid.txt"))), 1)
+
+    def test_failed_replace_capture_puts_the_old_app_login_back(self):
+        self.claude_seat("A", "a@x.example", app=True)
+        self.pop.reply = lambda argv: (1, b"capture failed")
+        r = self.wait(self.do(action="claude.app.capture", label="A", replace=True))
+        self.assertEqual(r["state"], "error")
+        self.assertIn("The old login of seat A was put back.", r["text"])
+        self.assertEqual(open(os.path.join(self.apps, "A", "owner-uuid.txt")).read(), "u-A")        # back where it was
+        self.assertEqual(glob.glob(os.path.join(self.apps, ".removed", "A-*")), [])
+        self.claude_seat("A", "a@x.example", app=True)
+        self.clock[0] += 60                                                                       # a new stamp: the second move is not into the first one's folder
+        real = ds.shutil.move
+
+        def locked(src, dst):                                                                     # the old login cannot be moved back (something holds it)
+            if os.path.basename(os.path.dirname(src)) == ".removed":
+                raise OSError("locked")
+            return real(src, dst)
+        ds.shutil.move = locked
+        try:
+            r = self.wait(self.do(action="claude.app.capture", label="A", replace=True))
+        finally:
+            ds.shutil.move = real
+        self.assertIn("The old login of seat A is in Removed seats; restore it there.", r["text"])
+        self.pop.reply = lambda argv: (0, b"Done.")
+        self.claude_seat("B", "b@x.example", app=True)
+        r = self.wait(self.do(action="claude.app.capture", label="B", replace=True))
+        self.assertEqual(r["state"], "ok")
+        self.assertNotIn("put back", r["text"])                                                   # a capture that worked puts nothing back
 
     def test_mixed_case_seat_names_never_split_or_skip_a_guard(self):
         self.claude_seat("X", "x@x.example", cli=True)                                           # CLI seat spelled X ...
@@ -310,6 +338,21 @@ class TestRemoveRestore(Base):
         self.assertEqual(open(os.path.join(self.root, "B", "token.txt")).read(), SECRET + "B")
         self.assertTrue(os.path.isfile(os.path.join(self.apps, "B", "config.json")))
         self.assertEqual(self.provider("claude")["removed"], [])
+
+    def test_remove_guard_trusts_the_live_pointer_files_too(self):
+        self.claude_seat("A", "a@x.example")
+        self.claude_seat("B", "b@x.example")
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"cli": "A"}, "accounts": []}]}      # the last reading says A ...
+        put(os.path.join(self.root, ".active"), "B")                                              # ... but a rotator has switched to B since
+        self.assertEqual(self.do(action="remove", provider="claude", label="B")[0], 400)
+        self.assertEqual(self.do(action="remove", provider="claude", label="A")[0], 400)           # the reading still counts
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "B")))
+        self.codex_seat("A", "cx@x.example")
+        self.store.blob = {"providers": []}
+        put(os.path.join(self.home, ".codex", ".active-account"), "a")                            # the pointer's case differs from the folder's
+        self.assertEqual(self.do(action="remove", provider="codex", label="A")[0], 400)
+        self.assertEqual(self.do(action="codex.switch", label="A")[0], 400)
+        self.assertTrue(os.path.isdir(os.path.join(self.homes, "A")))
 
     def test_a_failed_move_changes_nothing(self):
         self.claude_seat("B", "b@x.example", app=True)
