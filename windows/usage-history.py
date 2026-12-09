@@ -1192,8 +1192,7 @@ def update_outcome(rc, out):
         return False, "The update did not install (%s). Nothing was changed." % why[:200], False
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
     text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
-    if done:       # rotator-sync's follow-up instructions (restart the proxy, re-run the installer): the plain status lines are the page's own business
-        text += "".join(" " + x for x in update_notes(out))
+    text += "".join(" " + x for x in update_notes(out))      # rotator-sync's follow-up instructions (restart the proxy, re-run the installer, restore by hand after a recovered pull), also when no file was replaced: the plain status lines are the page's own business
     return True, text, any(f in done for f in SERVER_FILES)
 
 
@@ -3302,15 +3301,21 @@ class Store:
                 append_lines(new)
                 self.hist = _read_hist()[0] if stale else sorted(self.hist + new, key=lambda h: h["t"])
 
-    def drift_check(self, now, here=None, py=None, force=False):
-        """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); its exit code and output are ignored. `force` (Settings' Check now) also passes --fetch: GitHub is asked, not just the clone as the last fetch left it."""
+    def drift_check(self, now, here=None, py=None, force=False, fetch=False, out=None):
+        """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); its exit code is ignored. `force` ignores the interval (Settings' Check now; the recovery check after a timed-out update). `fetch` (Check now only) also passes --fetch: GitHub is asked, not just the clone as the last fetch left it; an older rotator-sync that does not know --fetch exits 2 (argparse), and the check is run once more without it. `out`, a list, gets rotator-sync's output text (stdout and stderr) appended: the recovery check reads its notes from it."""
         script = os.path.join(here or HERE, "rotator-sync.py")
         with self.lock, pcache_txn() as cache:
             if not os.path.isfile(script) or (not force and now - (cache.get("drift_run") or 0) < DRIFT_EVERY):
                 return False
             cache["drift_run"] = int(now)           # first, so a hang or crash is not retried every sample
         try:
-            run_bounded((py or PY) + [script, "--check", "--quiet"] + (["--fetch"] if force else []) + ["--state", os.path.join(STATE, ".rotator-drift.json")], 120, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            argv = (py or PY) + [script, "--check", "--quiet"]
+            tail = ["--state", os.path.join(STATE, ".rotator-drift.json")]
+            r = run_bounded(argv + (["--fetch"] if fetch else []) + tail, 120, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            if fetch and r.returncode == 2:         # argparse: this rotator-sync is older than the dashboard and has no --fetch
+                r = run_bounded(argv + tail, 120, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            if out is not None:
+                out.append((r.stdout or "") + "\n" + (r.stderr or ""))
         except (OSError, subprocess.SubprocessError):
             pass
         return True
@@ -3335,7 +3340,8 @@ class Store:
         elif done and done.get("sha"):
             sha = str(done["sha"])
         return {"auto": autoupdate_enabled(), "state": UPDATE["state"], "text": UPDATE["text"], "checkout": checkout, "installed": sha, "differing": names,
-                "checked": int(_f(d.get("checked")) or 0) or None, "done": done}
+                "checked": int(_f(d.get("checked")) or 0) or None, "done": done, "fetched": int(_f(d.get("fetched")) or 0) or None,
+                "fetchFailed": d.get("fetchFailed") is True, "fetchError": scrub_update(str(d.get("fetchError") or ""))[:160]}
 
     restart = None      # serve() sets it: a callable that swaps this server for a new one; the selftest's fakes have none
     restart_why = ""    # serve()'s restart sets it when it returns False: why, for the page
@@ -3368,10 +3374,14 @@ class Store:
             except (OSError, subprocess.SubprocessError) as e:
                 ok, text = False, "The update did not run: %s. Nothing was changed." % type(e).__name__
                 if isinstance(e, subprocess.TimeoutExpired):
+                    rec = []
                     try:
-                        self.drift_check(now, force=True)      # the killed --pull may have left a swap half done: this --check runs rotator-sync's journal recovery now, not at the next 6-hourly check
+                        self.drift_check(now, force=True, out=rec)      # the killed --pull may have left a swap half done: this --check runs rotator-sync's journal recovery now, not at the next 6-hourly check
                     except Exception as e2:   # shortcut: best effort, the failure text is already set
                         applog("update: recovery check failed: %s: %s" % (type(e2).__name__, e2))
+                    notes = update_notes("\n".join(rec))
+                    if notes:      # the recovery could not put everything back (restore by hand): the owner needs that sentence, and "Nothing was changed" would be false
+                        text = "The update did not finish (%s). %s" % (type(e).__name__, " ".join(notes))
             applog("update%s: %s" % (" (automatic)" if auto else "", text))
             try:
                 with pcache_txn() as c:
@@ -5210,10 +5220,26 @@ def selftest():
             assert st.drift_check(1000 * DRIFT_EVERY, td, [sys.executable]) and open(mark).read() == "--check --quiet --state " + os.path.join(STATE, ".rotator-drift.json") + chr(10)
             assert not st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY - 1, td, [sys.executable]) and open(mark).read().count("--check") == 1
             assert st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY, td, [sys.executable]) and open(mark).read().count("--check") == 2
-            assert not st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable]) and st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable], force=True)     # Settings' Check now ignores the interval
-            assert open(mark).read().count("--check") == 3
+            assert not st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable]) and st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable], force=True)     # force ignores the interval, and on its own does not fetch (the recovery check after a timed-out update)
+            assert open(mark).read().count("--check") == 3 and "--fetch" not in open(mark).read()
+            assert st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable], force=True, fetch=True)
             runs_ = open(mark).read().splitlines()
-            assert runs_[-1] == "--check --quiet --fetch --state " + os.path.join(STATE, ".rotator-drift.json") and not any("--fetch" in r for r in runs_[:-1])      # Check now makes the check fetch (rotator-sync skips a fetch under 6 h old); the sampler's own check does not
+            assert runs_[-1] == "--check --quiet --fetch --state " + os.path.join(STATE, ".rotator-drift.json") and not any("--fetch" in r for r in runs_[:-1])      # only Check now (fetch=True) makes the check fetch (rotator-sync skips a fetch under 6 h old); the sampler's own check and a bare force do not
+            # an older rotator-sync that does not know --fetch exits 2 (argparse): the check runs again without it, once
+            td2_ = os.path.join(td, "old")
+            os.makedirs(td2_)
+            mark2_ = os.path.join(td, "ran-old.txt")
+            open(os.path.join(td2_, "rotator-sync.py"), "w").write("import sys;a=sys.argv[1:];open(%r,'a').write(' '.join(a) + chr(10));sys.exit(2 if '--fetch' in a else 0)" % mark2_)
+            assert st.drift_check(500 * DRIFT_EVERY, td2_, [sys.executable], force=True, fetch=True)
+            old_runs_ = open(mark2_).read().splitlines()
+            assert len(old_runs_) == 2 and "--fetch" in old_runs_[0] and "--fetch" not in old_runs_[1] and old_runs_[1].startswith("--check --quiet --state "), old_runs_
+            assert st.drift_check(500 * DRIFT_EVERY + 1, td2_, [sys.executable], force=True) and len(open(mark2_).read().splitlines()) == 3      # no --fetch asked: no retry
+            # `out` receives rotator-sync's output, stderr included
+            td3_ = os.path.join(td, "rec")
+            os.makedirs(td3_)
+            open(os.path.join(td3_, "rotator-sync.py"), "w").write("import sys;sys.stderr.write('rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py' + chr(10))")
+            got_ = []
+            assert st.drift_check(500 * DRIFT_EVERY, td3_, [sys.executable], force=True, out=got_) and update_notes(got_[0]) == ["rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py"]
             # update_info: what the Settings page's Updates section shows
             keep_st_, keep_chk_ = globals()["STATE"], globals()["in_checkout"]
             globals()["STATE"], globals()["in_checkout"] = td, lambda here=None: False
@@ -5222,6 +5248,10 @@ def selftest():
                 open(dp_, "w").write(json.dumps({"checked": 1234, "ref": "origin/main abc1234", "differing": []}))
                 ui_ = st.update_info()
                 assert ui_["installed"] == "abc1234" and ui_["differing"] == [] and ui_["checked"] == 1234 and ui_["checkout"] is False and ui_["auto"] is autoupdate_enabled()
+                assert ui_["fetchFailed"] is False and ui_["fetched"] is None and ui_["fetchError"] == ""
+                open(dp_, "w").write(json.dumps({"checked": 1234, "fetched": 1200, "fetchFailed": True, "fetchError": "Could not resolve host: github.com sk-ant-abc123", "ref": "origin/main abc1234", "differing": []}))
+                ui_ = st.update_info()
+                assert ui_["fetchFailed"] is True and ui_["fetched"] == 1200 and ui_["fetchError"] == "Could not resolve host: github.com [redacted]"
                 open(dp_, "w").write(json.dumps({"checked": 5, "ref": "origin/main def5678", "differing": ["a.py", "b.ps1"]}))
                 ui_ = st.update_info()
                 assert ui_["installed"] == "" and ui_["differing"] == ["a.py", "b.ps1"]            # files differ: the matching commit is not known
@@ -5490,6 +5520,8 @@ def selftest():
             assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: the dashboard installer changed; re-run it\nrotator-sync: the rotate proxy's files changed; stop it\n") == ["rotator-sync: the dashboard installer changed; re-run it", "rotator-sync: the rotate proxy's files changed; stop it"]
             assert update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the dashboard installer changed; re-run it\n")[1].endswith("re-run it")
             assert update_outcome(0, "rotator-sync: nothing to pull, live already matches the ref") == (True, "Already up to date.", False)
+            assert update_outcome(0, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n") == (True, "Already up to date. rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py", False)
+            assert update_outcome(0, "rotator-sync: recovered an interrupted update: 1 file(s) put back\n") == (True, "Already up to date.", False)      # a recovery that put everything back asks for nothing
             ok_, txt_, rs_ = update_outcome(1, "rotator-sync: another update is running; nothing was changed\n")
             assert not ok_ and "another update is running" in txt_ and "Nothing was changed" in txt_ and rs_ is False and not update_outcome(2, "")[0]
             # the restart command: same interpreter, script by full path, the arguments as they were, no doubled --wait-port
@@ -5592,12 +5624,23 @@ def selftest():
                 def timed_out_(argv, timeout, **kw):
                     raise subprocess.TimeoutExpired(argv, timeout)
                 dc_ = []
-                us.drift_check = lambda now, here=None, py=None, force=False: dc_.append((now, force))
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None: dc_.append((now, force, fetch))
                 res_ = us.update(run=timed_out_, delay=0, now=777)
-                assert res_["outcome"] == "error" and dc_ == [(777, True)] and not us.refreshing.locked() and UPDATE["state"] == "failed"
+                assert res_["outcome"] == "error" and dc_ == [(777, True, False)] and not us.refreshing.locked() and UPDATE["state"] == "failed"      # forced, but not fetching
+                assert res_["text"] == "The update did not run: TimeoutExpired. Nothing was changed."
                 us.update(run=fake_run(1, "x\n"), delay=0, now=778)
-                assert dc_ == [(777, True)]                                                                  # an ordinary failure does not
-                us.drift_check = lambda now, here=None, py=None, force=False: 1 / 0
+                assert dc_ == [(777, True, False)]                                                           # an ordinary failure does not
+                # the recovery check's output is read: when it could not put every file back, that sentence is in the failure text and "Nothing was changed" is not
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None: out.append("rotator-sync: recovered an interrupted update: 2 file(s) put back; restore by hand: usage-history.py\n")
+                res_ = us.update(run=timed_out_, delay=0, now=780)
+                assert res_["outcome"] == "error" and "restore by hand: usage-history.py" in res_["text"] and "Nothing was changed" not in res_["text"] and UPDATE["text"] == res_["text"], res_
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None: out.append("rotator-sync: recovered an interrupted update: 2 file(s) put back\n")
+                assert us.update(run=timed_out_, delay=0, now=781)["text"].endswith("Nothing was changed.")      # a recovery that put everything back changes nothing the owner must do
+                # a pull that replaced nothing but recovered an earlier one's journal with "restore by hand": the note reaches the answer and the recorded update (the banner)
+                res_ = us.update(run=fake_run(0, "Already up to date.\nrotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n"), delay=0, now=782)
+                assert res_["outcome"] == "ok" and "restore by hand: x.py" in res_["text"] and not res_["restart"], res_
+                assert "restore by hand: x.py" in " ".join(load_pcache()["updated"]["notes"]), load_pcache().get("updated")
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None: 1 / 0
                 assert us.update(run=timed_out_, delay=0, now=779)["outcome"] == "error" and "recovery check failed: ZeroDivisionError" in open(APPLOG).read() and not us.refreshing.locked()      # best effort
                 del us.drift_check
                 us.restart = lambda: 1 / 0

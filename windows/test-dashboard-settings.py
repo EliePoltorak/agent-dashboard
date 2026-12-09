@@ -1044,14 +1044,17 @@ class MuseLogin(Base):
 class FakeUpdateStore:
     """The slice of the dashboard's Store that the Updates section talks to."""
     def __init__(self, checked=100):
-        self.blob, self.checked, self.differing, self.forced, self.rebuilds = {"providers": []}, checked, [], [], 0
+        self.blob, self.checked, self.differing, self.forced, self.fetches, self.rebuilds = {"providers": []}, checked, [], [], [], 0
+        self.fetched, self.fetch_failed = None, False          # what rotator-sync's drift state says about the last fetch
         self.lock = threading.RLock()
 
     def update_info(self):
-        return {"auto": True, "state": "idle", "text": "", "checkout": False, "installed": "abc1234", "differing": list(self.differing), "checked": self.checked, "done": None}
+        return {"auto": True, "state": "idle", "text": "", "checkout": False, "installed": "abc1234", "differing": list(self.differing), "checked": self.checked, "done": None,
+                "fetched": self.fetched, "fetchFailed": self.fetch_failed, "fetchError": "Could not resolve host: github.com" if self.fetch_failed else ""}
 
-    def drift_check(self, now, force=False):
+    def drift_check(self, now, force=False, fetch=False):
         self.forced.append(force)
+        self.fetches.append(fetch)
         self.checked = int(now)
 
     def rebuild(self, now):
@@ -1083,14 +1086,28 @@ class TestUpdates(Base):
         self.clock[0] = 1_800_000_500
         code, r = self.do(action="update.check")
         self.assertEqual((code, r["outcome"], r["text"]), (200, "ok", "Up to date with GitHub."))
-        self.assertEqual(self.us.forced, [True])
+        self.assertEqual((self.us.forced, self.us.fetches), ([True], [True]))                # Check now forces the check and asks GitHub
         self.assertEqual(self.us.rebuilds, 1)                                              # the page's banner is refreshed at once
         self.us.differing = ["a.py", "b.py"]
         self.clock[0] += 5
         self.assertIn("2 files differ from GitHub", self.do(action="update.check")[1]["text"])
 
+    def test_check_now_with_github_unreachable_is_an_error_not_up_to_date(self):
+        self.us.fetch_failed, self.us.fetched = True, 1_800_000_000
+        self.clock[0] = 1_800_000_500
+        code, r = self.do(action="update.check")
+        self.assertEqual((code, r["outcome"]), (200, "error"))
+        self.assertTrue(r["text"].startswith("GitHub could not be reached; compared with the local copy from "), r["text"])
+        self.assertNotIn("Up to date", r["text"])
+        self.us.fetched = None                                                              # never fetched: no time to name
+        self.clock[0] += 5
+        self.assertEqual(self.do(action="update.check")[1]["text"], "GitHub could not be reached; compared with the local copy.")
+        self.us.fetch_failed = False                                                        # reachable again: the plain answer returns
+        self.clock[0] += 5
+        self.assertEqual(self.do(action="update.check")[1], {"outcome": "ok", "text": "Up to date with GitHub."})
+
     def test_a_check_that_did_not_finish_is_an_error(self):
-        self.us.drift_check = lambda now, force=False: None                                   # offline: nothing is recorded
+        self.us.drift_check = lambda now, force=False, fetch=False: None                                   # offline: nothing is recorded
         code, r = self.do(action="update.check")
         self.assertEqual((code, r["outcome"]), (200, "error"))
         self.assertIn("did not finish", r["text"])

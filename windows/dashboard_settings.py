@@ -866,11 +866,14 @@ class Settings:
         before = (self.update_info() or {}).get("checked")
 
         def go():
-            check(self.now(), force=True)
+            check(self.now(), force=True, fetch=True)
             self.rebuild()
             i = self.update_info() or {}
             if not i.get("checked") or i.get("checked") == before:
                 return {"outcome": "error", "text": "The check did not finish (GitHub could not be reached, or the check is missing). Try again in a minute."}
+            if i.get("fetchFailed"):      # the compare ran, but against the clone as the last fetch left it: that is not "up to date with GitHub"
+                f = i.get("fetched")
+                return {"outcome": "error", "text": "GitHub could not be reached; compared with the local copy%s." % (time.strftime(" from %b %d, %H:%M", time.localtime(f)) if f else "")}
             n = len(i.get("differing") or [])
             return {"outcome": "ok", "text": ("%d file%s differ from GitHub. Press Update now to install %s." % (n, "" if n == 1 else "s", "it" if n == 1 else "them")) if n else "Up to date with GitHub."}
         return self.sync(go)

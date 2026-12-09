@@ -247,15 +247,16 @@
       : u.state === 'running' ? 'An update is installing now.'
       : u.state === 'restart_failed' ? u.text      // installed, but the restart could not happen: the server's own sentence says so
       : u.state === 'failed' ? 'The last update did not install: ' + u.text
+      : u.fetchFailed ? 'GitHub could not be reached; compared with the local copy' + (u.fetched ? ' from ' + when(u.fetched) : '') + '.' + (n ? ' ' + n + ' file' + (n === 1 ? '' : 's') + ' differ from it: ' + u.differing.join(', ') + '.' : '')      // the check ran against the clone as the last fetch left it, so it must not say "up to date with GitHub"
       : n ? n + ' file' + (n === 1 ? '' : 's') + ' differ from GitHub: ' + u.differing.join(', ') + '.'
       : u.checked ? 'Up to date with GitHub.' : 'Not checked yet.';
     const notes = u.done && Array.isArray(u.done.notes) ? u.done.notes : [];      // what the last update left to do (restart the proxy, re-run the installer)
     return `<h3>Updates</h3>` +
       `<div class="task"><div>Install updates automatically<small>${u.auto ? 'On: it installs by itself when nothing else is running' : 'Off: the dashboard only offers Update now'}</small></div>` +
       `<label><input type="checkbox" data-up-auto="1"${u.auto ? ' checked' : ''}${d}> On</label></div>` +
-      `<div class="task"><div>Installed commit<small>${u.installed ? `<code>${esc(u.installed)}</code>${u.checkout ? ' (git checkout)' : n ? '' : ' (matches GitHub)'}` : 'Not known yet'}</small></div>` +
+      `<div class="task"><div>Installed commit<small>${u.installed ? `<code>${esc(u.installed)}</code>${u.checkout ? ' (git checkout)' : n ? '' : u.fetchFailed ? ' (matches the local copy)' : ' (matches GitHub)'}` : 'Not known yet'}</small></div>` +
       `<div class="muted" style="text-align:right">Last check<small>${esc(when(u.checked))}</small></div></div>` +
-      `<div class="qs ${u.state === 'failed' || u.state === 'restart_failed' ? 'err' : n ? 'run' : 'ok'}">${esc(status)}</div>` +
+      `<div class="qs ${u.state === 'failed' || u.state === 'restart_failed' || u.fetchFailed ? 'err' : n ? 'run' : 'ok'}">${esc(status)}</div>` +
       (notes.length ? `<div class="qs run">${notes.map(esc).join('<br>')}</div>` : '') +
       `<div class="row"><button data-a="upd-check"${d}>${S.wait === 'check' ? 'Checking…' : 'Check now'}</button>` +
       `<button class="primary" data-a="upd-now"${d}${u.checkout ? ' disabled title="A git checkout is updated with git pull"' : ''}>${S.wait === 'update' ? 'Updating…' : 'Update now'}</button></div>` +

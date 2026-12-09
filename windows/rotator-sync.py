@@ -17,6 +17,7 @@ import fnmatch
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -85,16 +86,34 @@ def is_remote_ref(repo, ref):
     return git(repo, "show-ref", "--verify", "--quiet", "refs/remotes/" + ref, check=False).returncode == 0
 
 
+def short_error(text):
+    """The last line of a git error, short and safe to store and show: credentials in a URL, long token-like runs and control characters removed."""
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    t = re.sub(r"://[^/@\s]+@", "://", lines[-1] if lines else "it gave no reason")
+    t = re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", re.sub(r"[\x00-\x1f\x7f]", " ", t))
+    return t[:160]
+
+
 def maybe_fetch(repo, ref, state, force=False):
+    """Fetch the clone when `ref` is a remote ref and the last fetch is older than FETCH_EVERY (or `force`). A failed fetch leaves the clone as it is; when it was forced
+    (--fetch: the dashboard's Check now) the state says so (fetchFailed, fetchError), so the page does not call the result "up to date with GitHub". A successful fetch clears both."""
     if not is_remote_ref(repo, ref):
         return
     if not force and time.time() - float(load_json(state).get("fetched", 0)) < FETCH_EVERY:
         return
     p = git(repo, "fetch", check=False)
     if p.returncode:  # offline etc.: compare against what the clone already has
-        sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % p.stderr.decode("utf-8", "replace").strip())
+        err = p.stderr.decode("utf-8", "replace").strip()
+        sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % err)
+        if force:
+            update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err)}))
         return
-    update_state(state, lambda st: st.__setitem__("fetched", int(time.time())))
+
+    def ok(st):
+        st["fetched"] = int(time.time())
+        st.pop("fetchFailed", None)
+        st.pop("fetchError", None)
+    update_state(state, ok)
 
 
 def write_state(state, data):
@@ -865,6 +884,24 @@ def selftest():
             check("--check --fetch on the command line forces it", len(fetches) == 2)
             main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
             check("--check alone on the command line still skips it", len(fetches) == 2)
+            # a forced fetch that fails (GitHub unreachable) is written to the state, short and without the URL's credentials; a successful one clears it
+            fail_ = types.SimpleNamespace(returncode=128, stderr=b"fatal: unable to access 'https://user:secrettoken@github.com/x/y.git/': Could not resolve host: github.com\n")
+            globals().update(git=lambda r, *a, **k: fail_ if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            st_x = os.path.join(root, "fetch-fail-state.json")
+            write_state(st_x, {"fetched": 777})
+            with contextlib.redirect_stderr(io.StringIO()):
+                cmd_check(repo, live, "HEAD", st_x, True)                    # an unforced check is not due: no fetch, nothing recorded
+                st0_ = load_json(st_x)
+                cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
+            st1_ = load_json(st_x)
+            check("an unforced --check records no fetch failure", "fetchFailed" not in st0_)
+            check("a failed forced fetch records fetchFailed and a short scrubbed error, and keeps `fetched`",
+                  st1_.get("fetchFailed") is True and "Could not resolve host" in st1_.get("fetchError", "") and "secrettoken" not in st1_["fetchError"] and len(st1_["fetchError"]) <= 160
+                  and st1_["fetched"] == 777 and st1_["checked"] > 0)
+            globals().update(git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
+            st2_ = load_json(st_x)
+            check("a successful fetch clears fetchFailed", "fetchFailed" not in st2_ and "fetchError" not in st2_ and st2_["fetched"] > 777)
         finally:
             globals().update(is_remote_ref=real_remote, git=real_git)
         # roll_back of an added file (backup None) must not remove a relative "None.part" from the working directory
