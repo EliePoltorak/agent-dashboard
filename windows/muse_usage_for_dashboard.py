@@ -258,6 +258,8 @@ def _clean_reset(line):
             if re.search(r"\d\s*%", re.split(r"[\u00b7|;,/(]|\s[-\u2013\u2014]\s|\s{2,}", src[sep.end():], maxsplit=1)[0]):
                 cut = sep.start()
                 break
+        if cut is None and len(m.group(1)) > 300:
+            return None  # a reset text longer than the cap with no cut: unknown, never a countdown cut short
         tail = src[:cut].strip(" .:-|")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
         depth = 0
         for i, ch in enumerate(tail):  # "5-hour: 12% used (resets in 3h) (approx)": cut at the first unmatched ")", the close of the remark we cut into
@@ -286,6 +288,7 @@ def parse_usage_text(raw):
     """Parse `muse usage` text. Returns a dict; unknown fields are None."""
     raw = ANSI.sub("", raw)
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    lines = [ln if len(ln) <= 500 else "\u2026" for ln in lines]  # no usage line is this long: an overlong one reads as a blank placeholder (keeps line adjacency), and bounds every pattern's cost
     notes = []
 
     five = _find_percent(lines, FIVE_HOUR_KEYS)
@@ -522,6 +525,7 @@ def self_test():
     print(("PASS" if good else "FAIL"), "a wide gap inside a countdown is kept ->", r["five_hour_resets_at"], r["five_hour_resets_in_s"])
     ok = ok and good
     t0 = time.time()
+    parse_usage_text("Weekly: reset" + "1" * 100000 + "\n")
     parse_usage_text("Weekly: 34% used, resets in 2h" + " - 1" * 30000 + "\n")
     parse_usage_text("Weekly: 34% used, resets in 2h" + " " * 3000 + "x\n")
     good = time.time() - t0 < 1
