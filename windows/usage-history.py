@@ -191,6 +191,7 @@ PROVIDERS = {
     "codex": ("Codex", [("s", "5-hour", 18000), ("w", "Weekly", WEEK)], [("w", "Weekly")]),
     "grok": ("xAI", [("w", "Weekly", WEEK)], [("w", "Weekly credits")]),
     "gemini": ("Gemini", None, None),      # its windows are whatever the language server reports
+    "muse": ("Muse (Meta)", [("s", "5-hour", 18000), ("w", "Weekly", WEEK)], [("s", "5-hour"), ("w", "Weekly")]),     # Muse Code, the muse terminal CLI (not the muse.ai agent)
 }
 BADGE = {"cli": "CLI", "app": "App"}     # which seat is in use: the key under a provider's "inUse" -> the pill on the seat
 PROVIDER_NOTE = {"grok": "Cursor's Grok usage counts against this same xAI quota."}
@@ -458,6 +459,78 @@ def fetch_grok(now):
         return {"ok": False, "note": "Grok usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, email
     seat["ts"] = int(now)
     return seat, email
+
+
+MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
+
+
+MUSE_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def muse_redact(text):
+    """An account address in the CLI's text never goes into a note (the page and the history are shared)."""
+    return MUSE_EMAIL.sub("<email>", text)
+
+
+MUSE_RELATIVE = re.compile(r"\b(?:in|after|within)\s|\b(?:today|tonight|tomorrow)\b|(?<![\d.,])\d+(?:[.,]\d+)?\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?)(?![a-z])|\b(?:an?|a\s+few|a\s+couple\s+of|less\s+than\s+an?)\s+(?:sec|second|min|minute|hour|day|week)s?\b|\b(?:soon|now|momentarily|shortly|imminently)\b|\b(?:next|this)\s+(?:week|month|hour)\b|\bend\s+of\s+(?:the\s+)?(?:day|week)\b|\b(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:sec|second|min|minute|hour|day|week)s?\b", re.I)     # relative reset text anywhere in it ("11:40 PM (in 46m)", "3 PM tomorrow"): stale as soon as it is written
+
+
+def muse_seat(j, now):
+    """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
+    *_resets_in_s, at most 6 h away for the 5-hour window) becomes the window's reset time; any other absolute reset text it found ("Monday 2 PM") is free text, so it goes in the note rather than into a timestamp.
+    Reset text with anything relative in it ("in "/"after "/"within ", today/tonight/tomorrow, soon/now/momentarily, "a few minutes"/"an hour"/"less than a minute", or a number and a duration unit: "2d 3h", "4h12m", "11:40 PM (in 46m)"; a clock-style "00:46:12" cannot be told from a time and stays) is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
+    (So an unparsed relative reset -- day-only, "ago"/"later", unknown units, over 8 days -- is dropped, not shown as text.)
+    The whole note (reset text, parse notes, the script's error) goes through muse_redact."""
+    if not isinstance(j, dict):
+        return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
+    if not j.get("ok"):
+        return {"ok": False, "note": muse_redact(str(j.get("error") or "Muse usage unavailable"))[:300]}
+    seat = {"ts": int(now)}
+    for key, field in (("s", "five_hour_used_percent"), ("w", "weekly_used_percent")):
+        v = _f(j.get(field))
+        if v is not None and not isinstance(j.get(field), bool) and 0 <= v <= 100:
+            seat[key] = v / 100
+            secs = j.get(field.replace("used_percent", "resets_in_s"))
+            if isinstance(secs, int) and not isinstance(secs, bool) and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):     # a 5-hour reset days away is another window's: unknown
+                seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
+    if "s" not in seat and "w" not in seat:
+        first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
+        return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or []))[:300] + (" | " + first if first else "")}
+    if isinstance(j.get("tier"), str) and j["tier"]:
+        tier = j["tier"] if not MUSE_RELATIVE.search(j["tier"]) else " · ".join(x.strip() for x in re.split(r"[·,;|()]", j["tier"]) if x.strip() and not MUSE_RELATIVE.search(x))      # "Pro · renews in 3 days": a relative part would go stale in the kept plan note
+        if tier:
+            seat["plan"] = muse_redact(tier)[:60]       # an address in the tier text never reaches the history or the page note
+    resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "s"), ("Weekly", "weekly_resets_at", "w"))
+              if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and not MUSE_RELATIVE.search(j[f])]     # a reset already turned into sr/wr, or any relative one whether or not the window has a value, would go stale as text
+    if resets or j.get("parse_notes"):
+        seat["note"] = muse_redact(" · ".join(resets + [str(x) for x in j.get("parse_notes") or []]))[:400]     # reset text and parse notes can quote the CLI: redact the whole joined note before the cut
+    return seat
+
+
+def fetch_muse(now):
+    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text; the wrapper makes no network call and reads no credentials itself, `muse usage`
+    queries the Muse account with its own login) and reads its JSON from stdout.
+    PY (`py -3`), not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden. The script's own --timeout (10 s) is under
+    run_bounded's 25 s: its worst case (10 + kill 5 + wait 2 + one shared 2 s reader grace) is ~19 s, so the script kills the `muse` tree itself and still prints
+    its JSON; run_bounded's limit is only the backstop. The reading is stamped with the time the script returned, not the sample's `now` (a slow run would otherwise
+    back-date it and its reset)."""
+    if not shutil.which("muse"):
+        return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
+    if not os.path.isfile(MUSE_SCRIPT):
+        return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
+    r = None
+    try:
+        r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "10"], timeout=25, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
+        t = time.time()     # the reading is as of now, when the script returned: ts and the relative reset (sr/wr) are anchored to the read, not to the sample's start
+        j = json.loads(r.stdout.decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "note": "Muse usage unavailable (timed out)"}, None
+    except ValueError:
+        applog("muse: the script's output was not JSON; stderr: %s" % ((r.stderr if r else b"") or b"").decode("utf-8", "replace")[:300].strip())     # the note stays generic; the reason goes to the log
+        return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
+    except (OSError, subprocess.SubprocessError):
+        return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
+    return muse_seat(j, t), None
 
 
 LS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
@@ -1076,6 +1149,20 @@ def sample(now, force=False):
     if seat:
         rec["grok"] = {"grok": seat}
     try:
+        seat = read_live("muse", "muse", fetch_muse, MUSE_EVERY, now, force, cache)
+    except Exception as e:
+        applog("sample: muse read failed: %s: %s" % (type(e).__name__, e))
+        seat = {"ok": False, "note": "Muse usage unavailable (%s)" % type(e).__name__}
+    if seat:
+        rec["muse"] = {"muse": seat}
+        if seat.get("plan"):
+            cache.setdefault("pnote", {})["muse"] = "Plan: " + seat["plan"]
+        elif seat.get("ok") is not False:
+            cache.get("pnote", {}).pop("muse", None)        # a good read that names no plan: the old plan is gone, not still true
+    else:
+        rec["muse"] = {}        # no `muse` on PATH: an empty map, like Codex's once its homes are gone, so latest_of lets this newest snapshot retire the old account (no tab)
+        cache.get("pnote", {}).pop("muse", None)        # and its cached plan note goes with it
+    try:
         seat, why = read_gemini(now)        # local call: read on every sample
     except Exception as e:
         applog("sample: gemini read failed: %s: %s" % (type(e).__name__, e))
@@ -1174,7 +1261,9 @@ def _step(sa_all, sb_all, key, pid="claude"):
         if not sa or w <= 0 or sa.get(key) is None or sb.get(key) is None:
             continue
         ra, rb = sa.get(key + "r") or 0, sb.get(key + "r") or 0
-        if rb > ra + 3600:          # the window reset between the two readings
+        # A reset: both resets exist and moved forward >1h (>2h for Muse: its resets come from hour-rounded text ("in 1d 23h"), so two reads a whole number of hours apart can differ by up to an hour with no reset), or the earlier read has none, the later one does and the use fell to under half the earlier use (a small dip is not a reset). A missing earlier reset alone is not one: it can be a read whose reset text did not parse, and counting it faked a whole window of use in one step. So a real reset whose new use is at least half the earlier use, after a read with no reset, is not counted (a deliberate undercount).
+        gap = 7200 if pid == "muse" else 3600
+        if (ra and rb > ra + gap) or (not ra and rb and sb[key] < sa[key] / 2):
             total += w * sb[key]
         else:
             total += w * max(0.0, sb[key] - sa[key])
@@ -1303,7 +1392,7 @@ def latest_of(hist, pid):
     """The newest record carrying provider `pid`, a recorded one in preference to a rebuilt (b) one. A record that carries the provider with no seats
     at all counts: sample() records Claude as an empty map once its last seat is gone (deleted, or moved under .inactive), and that newer snapshot must
     win over the older ones, or the removed seat stays on show until its history expires. Codex is recorded the same way once its last saved home is
-    removed. (Grok and Gemini always record their one seat, a failed read as a note.) A failed read's fallback still looks only at records that have seats."""
+    removed, and Muse as an empty map when the CLI is no longer on PATH. (Grok and Gemini always record their one seat, a failed read as a note.) A failed read's fallback still looks only at records that have seats."""
     key = "s" if pid == "claude" else pid
     rows = [h for h in hist if seats_of(h, pid)]
     present = [h for h in hist if isinstance(h.get(key), dict)]
@@ -1373,6 +1462,8 @@ def build_limit(hist, latest, pid, wid, label, now, dflt):
         r = s.get(wid + "r")
         lim["seats"].append(dict({"used": util_at(s, wid, now), "reset": None if r is None else int(_roll(r, period, now)),
                                   "period": int(period)}, **({"w": w} if w != 1 else {})))
+    if pid == "muse" and any(x["reset"] is None for x in lim["seats"]):
+        lim["noProj"] = True    # a Muse reset left unknown (absolute or day-only text): projecting it as never resetting would show a made-up "Empty" time
     return lim
 
 
@@ -3350,6 +3441,45 @@ def selftest():
     assert g["w"] == 0.22 and g["wp"] == WEEK and g["wr"] - 1_700_000_000 > 0, g
     assert parse_grok({"error": 1}) is None and parse_grok(None) is None
     assert "cursor" not in PROVIDERS and not any(n in globals() for n in ("fetch_cursor", "parse_cursor"))     # A: Cursor is gone
+    # Muse Code: unknown fields stay unknown, a failed read is a note, never a zero
+    ms = muse_seat({"ok": True, "tier": "Power Usage", "five_hour_used_percent": 12.0, "five_hour_resets_at": "11 PM", "weekly_used_percent": None, "weekly_resets_at": None, "parse_notes": ["Weekly usage % not found in text."]}, 50)
+    assert ms["s"] == 0.12 and "w" not in ms and ms["ts"] == 50 and ms["plan"] == "Power Usage" and "5-hour resets 11 PM" in ms["note"], ms
+    assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
+    assert muse_seat({"ok": True, "parse_notes": ["x"]}, 1)["ok"] is False and muse_seat(None, 1)["ok"] is False
+    assert "Muse usage not recognised: x | Please log in" == muse_seat({"ok": True, "parse_notes": ["x"], "raw": "\n  Please log in  \nmore"}, 1)["note"] and muse_seat({"ok": True, "raw": "y" * 500}, 1)["note"].endswith("| " + "y" * 120)     # the CLI's first line, trimmed, rides along in the note
+    en_ = muse_seat({"ok": True, "raw": "Muse Code usage for elie@example.com\nnothing"}, 1)["note"]
+    assert "<email>" in en_ and "@example.com" not in en_, en_      # the account address never rides along in a note
+    rn_ = muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "in 2d 3h"}, 1)
+    assert "in 2d" not in rn_.get("note", "") and "w" not in rn_, rn_      # an "in ..." reset is never put in the note (relative text goes stale), with or without a *_resets_in_s
+    assert "resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "In 2 days (Monday)"}, 1).get("note", "")      # any "in ..." reset, whatever its shape (no seconds given), stays out of the note
+    assert muse_seat({"ok": True, "five_hour_used_percent": 10.0, "tier": "Pro (elie@example.com)"}, 1)["plan"] == "Pro (<email>)"      # an address in the tier text is redacted
+    assert "in 3h" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "five_hour_resets_at": "in 3h (about)"}, 1).get("note", "")      # an "in ..." reset is never in the note, even when its window has a value
+    assert "@example.com" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday (billing: elie@example.com)"}, 1)["note"]      # reset text is redacted too
+    assert "@example.com" not in muse_seat({"ok": False, "error": "login as elie@example.com"}, 1)["note"]      # and the script's error
+    assert "Weekly resets Monday" in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday"}, 1)["note"]      # an absolute one stays
+    assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
+    globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
+    assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
+    assert all("resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": t_}, 1).get("note", "") for t_ in ("2d 3h", "after 46m", "within 2h", " 1.5 hours", "In 2 days", "11:40 PM (in 46m)", "Mon 2 PM (in 3d 4h)", "3:00 PM tomorrow", "2d3h", "4h12m", "1h46m", "(in3h)", "an hour from now", "a day", "Monday (an hour)", "a few minutes", "less than a minute", "soon", "now", "a couple of minutes", "shortly", "next week", "end of the week", "two hours")) and all(t_ in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": t_}, 1)["note"] for t_ in ("Monday 2 PM", "3 Dec", "2 May", "Dec 3", "11:00 PM", "2026-12-10 14:00", "Nov 24 at 2:00 PM", "1st Dec", "2 Sept", "Mon, Dec 8 9:00 AM PST")), "reset text with anything relative in it stays out of the note; an absolute one stays"
+    nr = muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_at": "in 46m", "five_hour_resets_in_s": 2760, "weekly_used_percent": 20.0, "weekly_resets_at": "Monday"}, 1000)
+    assert nr["sr"] == 3760 and nr["note"] == "Weekly resets Monday", nr      # a relative reset is the reset time, not stale "in 46m" text in the note
+    ma_, mb_ = {"muse": {"ts": 1000, "w": 0.6}}, {"muse": {"ts": 1300, "w": 0.6, "wr": 1300 + 82800}}
+    assert _step(ma_, mb_, "w", "muse") == 0 and _step(ma_, ma_, "w", "muse") == 0, "a reset missing on the earlier Muse read is not a window reset"
+    assert _step({"muse": {"ts": 1000, "w": 0.6, "wr": 500000}}, {"muse": {"ts": 4599, "w": 0.6, "wr": 500000 + 3603}}, "w", "muse") == 0, "Muse reset text is hour-rounded: a reset just over an hour later is not a reset"
+    assert _step({"x": {"ts": 1000, "w": 0.6, "wr": 500000}}, {"x": {"ts": 4599, "w": 0.1, "wr": 500000 + 3603}}, "w", "claude") == 0.1, "any other provider: a reset over an hour later still counts"
+    assert _step({"muse": {"ts": 1000, "w": 0.6, "wr": 2000}}, {"muse": {"ts": 1300, "w": 0.1, "wr": 2000 + 604800}}, "w", "muse") == 0.1, "both readings carry a reset and it moved: a real reset still counts"
+    assert _step({"muse": {"ts": 1000, "w": 0.9}}, {"muse": {"ts": 1300, "w": 0.05, "wr": 1300 + 604000}}, "w", "muse") == 0.05, "no earlier reset, use fell to under half: a reset"
+    assert _step({"muse": {"ts": 1000, "w": 0.5}}, {"muse": {"ts": 1300, "w": 0.4999, "wr": 9999}}, "w", "muse") == 0, "no earlier reset and only a small dip in use: not a reset"
+    mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
+    assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
+    assert all(x.get("noProj") for x in mb["limits"]), "a Muse limit whose reset is unknown is not projected (no made-up Empty time)"
+    assert "sr" not in muse_seat({"ok": True, "five_hour_used_percent": 12.0, "five_hour_resets_in_s": 183600}, 1000) and muse_seat({"ok": True, "weekly_used_percent": 12.0, "weekly_resets_in_s": 183600}, 1000)["wr"] == 184600, "a 5-hour reset days away belongs to another window: unknown"
+    assert muse_seat({"ok": True, "weekly_used_percent": 1.0, "tier": "Pro · renews in 3 days"}, 1)["plan"] == "Pro", "a relative renewal in the plan text would go stale in the kept plan note"
+    mr_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "five_hour_resets_in_s": 7200, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
+    assert [bool(x.get("noProj")) for x in mr_["limits"]] == [False, True], "a known reset is projected; only the unknown one is not"
+    tpl_ = open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()
+    assert tpl_.count("quotaProject(") == 1 and re.search(r"if \(!drain && [^|\n]*lim\.seats\.length && !lim\.noProj\) \{[^\n]*\n\s*pr = quotaProject\(", tpl_), "the page must act on noProj: no quotaProject for a limit with an unknown reset"
+    assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
     # A: history lines and the provider cache lose the retired cursor key, on disk
@@ -4250,6 +4380,8 @@ def selftest():
             ev_ = [(rs_["t"] + 600, "B", {"w": (0.2, rs_["t"] + 9999, 10080)})]
             rr_ = rollout_records(ev_, set(), False, [{"t": 1, "codex": {"A": {"ts": 1, "w": 0.1}}}, rs_])
             assert rr_ and all(set(r["codex"]) == {"B"} for r in rr_), rr_
+            assert rs_["muse"] == {}, rs_       # the stubbed fetch_muse found no CLI: an empty map, never a seat
+            assert "muse" not in load_pcache().get("pnote", {}), load_pcache().get("pnote")        # and no plan note for an account that is gone
             assert rs_["gemini"]["antigravity"] == {"ok": False, "note": "Antigravity usage unavailable (RuntimeError)"} and "gemini read failed: RuntimeError" in open(APPLOG).read(), rs_
             # a failed Gemini read AFTER a good one is recorded too (ok False): the history shows the outage, which carry_good and the rates need
             try:
@@ -4276,6 +4408,26 @@ def selftest():
                 assert "antigravity" not in load_pcache()["emails"].get("gemini", {}), load_pcache().get("emails")      # read, no address: unknown, not a stale one
             finally:
                 globals().update(stub)
+            # Muse: a good read's plan is cached for the page; a later good read naming no plan removes it; a failed read keeps it
+            keep_muse_ = fetch_muse
+            try:
+                globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini=lambda now_: (None, "x"))
+                globals()["fetch_muse"] = lambda now_: ({"ts": int(now_), "s": 0.1, "plan": "Pro"}, None)
+                rm_ = sample(time.time(), True)
+                assert rm_["muse"]["muse"]["plan"] == "Pro" and load_pcache()["pnote"]["muse"] == "Plan: Pro", (rm_, load_pcache().get("pnote"))
+                globals()["fetch_muse"] = lambda now_: ({"ok": False, "note": "Muse usage unavailable (timed out)"}, None)
+                sample(time.time(), True)
+                assert load_pcache()["pnote"]["muse"] == "Plan: Pro"                                                  # not read: the cached plan stays
+                globals()["fetch_muse"] = lambda now_: ({"ts": int(now_), "s": 0.2}, None)
+                sample(time.time(), True)
+                assert "muse" not in load_pcache().get("pnote", {}), load_pcache().get("pnote")                         # read, no plan: a vanished plan does not linger
+                globals()["fetch_muse"] = lambda now_: ({"ts": int(now_), "s": 0.1, "plan": "Pro"}, None)
+                sample(time.time(), True)
+                globals()["fetch_muse"] = lambda now_: (None, None)
+                assert sample(time.time(), True)["muse"] == {} and "muse" not in load_pcache().get("pnote", {}), load_pcache().get("pnote")     # muse gone: its cached plan note goes too
+            finally:
+                globals().update(stub)
+                globals()["fetch_muse"] = keep_muse_
             assert cst.codex_reset_clear("A", load_pcache()["codex_pending"]["A"]["id"])["outcome"] == "ok" and load_pcache()["codex_pending"] == {}
             assert cst.codex_reset_clear("A", "")["outcome"] == "error" and "cleared by hand" in open(APPLOG).read()
             r_ = cst.codex_reset("A", "/x", fake)                                                                   # a clear answer: no mark left
