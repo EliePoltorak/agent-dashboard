@@ -76,7 +76,9 @@
   issue #31). Every copy gets a new session id, as before: the same id on two
   seats would share state the app keys by session id for the whole machine (git-worktrees.json leases a worktree to one,
   side-session-notes\<id>, claude_desktop_config.json). A carried child's spawnedFrom names the parent id, and its startChain the
-  chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise copied as is.
+  chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise copied as is,
+  unless this run skipped that session's own copy (its source unreadable, or changed since the scan chose it): then the child
+  waits for the next run too, as the skipped one does.
   A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the
   session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and
   one whose own link is dead keeps it. startChain comes from the same record; when that record has none, the source's own
@@ -99,7 +101,7 @@
 
   USAGE
     pwsh -File sync-app-history.ps1                 # sync the workspace in ~/.claude/history-sync-workspace.txt
-    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive); only its timing line is written
+    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive); it still writes the classify cache and the timing line
     pwsh -File sync-app-history.ps1 -MaxAgeDays 14  # widen/narrow the window (0 = copy all ages, never auto-archive); it is also the archive age:
                                                     # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
     pwsh -File sync-app-history.ps1 -KeepResumable  # also keep interrupted / died-pre-merge runs
@@ -554,6 +556,7 @@ $appUp = Test-AppUp
 # only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
 # The type's name carries a hash of its source: a .NET type can't be unloaded, so a shell that ran an older copy of this script
 # (the rotator runs it in-process) would otherwise keep that copy's reader after an update.
+Add-Stage 'reader'
 $slimCs = @'
 using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web; using System.Collections.Generic;
 public static class SYNC_SLIM_TYPE {
@@ -1138,8 +1141,8 @@ foreach ($acct in $accts) {
 
   # cli -> the session id this seat holds for it (first seen), plus what this pass adds: a carried child's links name these.
   $seatSid = @{}
-  # sessions whose clone was skipped this run (source unreadable or changed): their descendants wait too, so a child is never
-  # cloned linked to a parent id this seat does not hold (its record is never refreshed, so the link would stay broken)
+  # sessions whose clone this run skipped because its source was unreadable or had changed: a clone whose parent chain or chain
+  # root is one of them waits too, so the new skip never leaves a copy linked to an id this seat lacks (a copy is never refreshed)
   $deferred = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   # a record Write-Record just fabricated: its id (the file name it wrote) and presence, so a child cloned later links to it
   function Add-Made([string]$c) { $mr = $madeRecs[$madeRecs.Count - 1]; $seatSid[$c] = [IO.Path]::GetFileNameWithoutExtension($mr.path); [void]$present.Add($c) }
@@ -1149,11 +1152,6 @@ foreach ($acct in $accts) {
   # the app's own AI titles; a blank one as a last resort for repo sessions), else fabricate (never a worktree-only session).
   foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
-    if ($deferred.Count) {   # an ancestor's clone was skipped above: wait for it (clones run parents first)
-      $x = $m.BaseName; $seenA = @{}; $wait = $false
-      while ($cliParent.ContainsKey($x) -and -not $seenA.ContainsKey($x) -and $seenA.Count -lt 50) { $seenA[$x] = $true; $x = $cliParent[$x]; if ($deferred.Contains($x)) { $wait = $true; break } }
-      if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
-    }
     # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
     # (a session pinned as this run resolved it counts as the app's: only the app starts a pin; with flags not synced it waits)
     if (-not ($hasRec.Contains($m.BaseName) -or ($pinnedCli.Contains($m.BaseName) -and $pinResolved.ContainsKey($m.BaseName)))) { [void]$cliOnly.Add($m.BaseName); continue }
@@ -1164,6 +1162,11 @@ foreach ($acct in $accts) {
     if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
       else {
+        if ($deferred.Count) {   # an ancestor's clone was skipped above (clones run parents first): wait for it
+          $x = $m.BaseName; $seenA = @{}; $wait = $false
+          while ($cliParent.ContainsKey($x) -and -not $seenA.ContainsKey($x) -and $seenA.Count -lt 50) { $seenA[$x] = $true; $x = $cliParent[$x]; if ($deferred.Contains($x)) { $wait = $true; break } }
+          if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
+        }
         # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
         try { $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String }   # pass 1 keeps the path, pass 1.5 the text it re-read
         catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; [void]$deferred.Add($m.BaseName); continue }
@@ -1188,6 +1191,10 @@ foreach ($acct in $accts) {
               elseif (-not ($cj.startChain.firstSessionId -and $sidCli.ContainsKey([string]$cj.startChain.firstSessionId) -and $seatSid.ContainsKey($sidCli[[string]$cj.startChain.firstSessionId]))) { $cj.PSObject.Properties.Remove('startChain') }   # keep the source's own chain root only if this seat holds it (ancestors are written first)
             }
           }
+          # the links as they will be written (after the graft): one naming a session whose clone was skipped above (a chain root
+          # off the parent chain, #59, or a grafted parent) waits for it, rather than keep another seat's id for good
+          $lkWait = $false; if ($deferred.Count) { foreach ($ls in @([string]$cj.spawnedFrom.sessionId, [string]$cj.startChain.firstSessionId)) { if ($ls -and $sidCli.ContainsKey($ls) -and $deferred.Contains([string]$sidCli[$ls])) { $lkWait = $true } } }
+          if ($lkWait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for a linked session's copy on $bestSub; retried next run"; continue }
           $cj.sessionId = "local_$([guid]::NewGuid().ToString())"   # always a new id (see the header: ids the app shares per machine)
           $seatSid[$m.BaseName] = [string]$cj.sessionId
           # The parent sits on this seat under its own id (an older copy, or one cloned or fabricated this run): point the links at it.
