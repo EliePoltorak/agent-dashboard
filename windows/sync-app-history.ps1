@@ -107,6 +107,7 @@
     pwsh -File sync-app-history.ps1 -Cwd 'C:\path\to\project'
     -NoPrune is still accepted and does nothing (records are never removed now)
     pwsh -File sync-app-history.ps1 -Quiet          # for the launcher hook / scheduled task
+    pwsh -File sync-app-history.ps1 -NoWait         # do not wait for a running sync's lock (a seat switch that already waited for it)
     pwsh -File sync-app-history.ps1 -AssumeAppRunning   # testing: act as if the app were open (flags not synced)
     pwsh -File sync-app-history.ps1 -AssumeAppClosed    # testing only: skip the app-running check (a sandbox index)
 
@@ -125,8 +126,8 @@
     changed records are backed up to ~/.claude-app-seats\.flag-sync-backups\<ts>\ (newest 10 kept).
     Sidebar groups and the pin list are not synced (claude-rotator issue #10).
   - One run at a time (~/.claude-app-seats\.sync-history.lock): an interactive run waits up to 3 min for it;
-    -Quiet (the scheduled task) skips at once; so does a seat switch that already gave up waiting for the lock (3 min, in its
-    session carry), which runs the sync with -Quiet. The flag step runs only when -Cwd has transcripts.
+    -Quiet (the scheduled task) skips at once; so does -NoWait, which keeps every output line (a seat switch that already gave up
+    waiting for the lock, 3 min in its session carry, runs the sync with it). The flag step runs only when -Cwd has transcripts.
   - Classification is cached in ~/.claude-app-seats\.sync-classify-cache.json keyed by file
     size+mtime, so repeated runs don't re-read every transcript.
 #>
@@ -139,6 +140,7 @@ param(
   [switch]$DryRun,
   [switch]$NoPrune,           # no-op, kept so old invocations still work (records are never removed)
   [switch]$Quiet,
+  [switch]$NoWait,            # do not wait for another run's lock (as -Quiet), but keep all output
   [switch]$AssumeAppRunning,  # for the test: behave as if the desktop app were running
   [switch]$AssumeAppClosed    # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
 )
@@ -223,9 +225,9 @@ function Test-IsWorkspace($recCwd) { $recCwd -is [string] -and [string]::Equals(
 $lockDir = Join-Path $env:USERPROFILE '.claude-app-seats'
 $null = New-Item -ItemType Directory -Path $lockDir -Force
 # Interactive runs (a seat switch, claude-sync-history) wait up to 3 min for a run already in progress, so the
-# user isn't told to reopen the app while it is still writing; -Quiet (the scheduled task) skips at once, and a seat switch
-# that already gave up waiting for the lock (3 min, in its session carry) runs this with -Quiet.
-$lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet) { 0 } else { 3 })); $lockSaid = $false
+# user isn't told to reopen the app while it is still writing; -Quiet (the scheduled task) skips at once, and so does -NoWait
+# (output kept), which a seat switch that already gave up waiting for the lock (3 min, in its session carry) runs this with.
+$lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet -or $NoWait) { 0 } else { 3 })); $lockSaid = $false
 while (-not $runLock) {
   try { $runLock = [IO.File]::Open((Join-Path $lockDir '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
   catch [IO.IOException] {

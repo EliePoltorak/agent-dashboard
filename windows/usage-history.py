@@ -3139,7 +3139,7 @@ def make_handler(store, port):
             try:
                 res = store.switch(*ok)
                 handed = res["outcome"] == "running"            # the rotator outlived the wait: its waiter thread now holds the lock
-                self.js(202 if handed else 200, res)
+                self.js(202 if handed else 200, dict(res, since=store.switch_since))     # the page tells its own switch by since (Store.switch's result is unchanged)
             except Exception as e:   # shortcut: same broad catch as refresh
                 applog("switch error: %s: %s" % (type(e).__name__, e))
                 self.js(500, {"outcome": "error", "text": "The switch did not run: %s." % type(e).__name__})
@@ -5774,7 +5774,11 @@ def selftest():
         globals()["switch_targets"] = lambda *a, **k: tg
         hs = Store.__new__(Store)
         hs.lock, hs.refreshing, hs.blob, hc = threading.RLock(), threading.Lock(), {}, []
-        hs.switch = lambda p, r, s: (hc.append((p, r, s)), {"outcome": "ok", "text": "Done."})[1]
+        def sw_ok(p, r, s):
+            hc.append((p, r, s))
+            hs.switch_since = time.time()      # what Store.switch sets
+            return {"outcome": "ok", "text": "Done."}
+        hs.switch = sw_ok
         srv = ThreadingHTTPServer(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
         port = srv.server_address[1]
         srv.RequestHandlerClass = make_handler(hs, port)
@@ -5808,7 +5812,7 @@ def selftest():
                 assert hq(bad)[0] == 400, bad
             assert not hc
             st_, body_ = hq(ok_)
-            assert st_ == 200 and json.loads(body_) == {"outcome": "ok", "text": "Done."} and hc == [("claude", "app", "B")]
+            assert st_ == 200 and json.loads(body_) == {"outcome": "ok", "text": "Done.", "since": hs.switch_since} and hc == [("claude", "app", "B")]
             assert hq({"provider": "codex", "role": "best", "seat": "A"})[0] == 200 and hc[-1] == ("codex", "best", None)
             hs.refreshing.acquire()
             assert hq(ok_)[0] == 409 and len(hc) == 2                                                       # single flight with refresh and the resets
@@ -5821,10 +5825,13 @@ def selftest():
             p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n", slow=True)
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(p_), here)
             st_, body_ = hq(ok_)
-            assert st_ == 202 and json.loads(body_) == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
+            post_ = json.loads(body_)
+            post_since = post_.pop("since")
+            assert st_ == 202 and post_ == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
             assert hq(ok_)[0] == 409 and hq(ok_)[0] == 409 and not hs.refreshing.acquire(blocking=False) and not rb
             g_ = hg()
             since_ = g_[1].pop("since")
+            assert post_since == since_                                                                      # POST's since is the one GET reports
             assert g_[0] == 200 and abs(since_ - time.time()) < 300 and g_[1] == {"running": True, "what": "claude app B", "result": None}, g_     # the page's poll: still running, and since when
             assert "switch: claude app B -> still running after 240 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
             p_.go.set()
@@ -5840,10 +5847,12 @@ def selftest():
             g_ = hg()
             assert g_[0] == 200 and g_[1]["running"] is False and g_[1]["what"] is None and g_[1]["result"] == {"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B.", "since": since_} and g_[1]["since"] == since_, g_     # the result names the switch it belongs to
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(P_(0, b"ok")), here)
-            assert hq(ok_)[0] == 200 and hs.refreshing.acquire(timeout=5)
+            st_, body_ = hq(ok_)
+            assert st_ == 200 and hs.refreshing.acquire(timeout=5)
             hs.refreshing.release()
             g_ = hg()
             assert g_[1]["running"] is False and g_[1]["since"] >= since_ and g_[1]["result"]["since"] == g_[1]["since"], g_     # the result names the switch that produced it
+            assert json.loads(body_)["since"] == g_[1]["since"] and json.loads(body_)["outcome"] == "ok"                      # and so does the 200 POST
         finally:
             srv.shutdown()
             srv.server_close()

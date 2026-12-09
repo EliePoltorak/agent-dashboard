@@ -565,15 +565,15 @@ Settings → Log out; if you do log in manually, quit and `--capture <label>` it
 
 After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies the sessions the seat
 you left was showing (and the new seat lacks) into the new seat, so the app shows nearly the same list after the switch.
-It does not carry: sessions run only in the terminal (the history sync keeps those out of the app), sessions the new seat has
+It does not carry: sessions run only in the terminal (the history sync keeps those out of the app, unless an app side session was started from one: it is then carried with it), sessions the new seat has
 archived (if the history sync runs next, it un-archives them on every seat if they were un-archived since its last run, otherwise they
 stay archived), sessions with no session id, sessions whose copy fails or that wait for a parent whose copy failed (printed), a
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
-or anything at all when the new seat's folder or a record there can't be read.
+or anything at all when the new seat's folder or a record there can't be listed or opened.
 The carry waits up to 3 min for a running scheduled history sync, then is skipped; the sync that follows is then skipped too if that lock is
 still held. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);
-then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
+then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added, unless an app side session was started from one: it is then carried with it). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
 snapshot; from then on it sticks.) Then reopen the app.

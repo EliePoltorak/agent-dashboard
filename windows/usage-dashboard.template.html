@@ -519,6 +519,7 @@ async function doSwitch() {
       body: JSON.stringify(sw.seat ? { provider: sw.pid, role: sw.role, seat: sw.seat } : { provider: sw.pid, role: sw.role }) });
     const j = await r.json().catch(() => ({}));
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
+    if (j.since != null) mine = j.since;      // the POST names its own switch
   } catch (e) {
     try {      // the POST may have landed: a running switch is waited for, a result this switch just produced is shown, neither is reported failed
       const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
@@ -532,8 +533,8 @@ async function doSwitch() {
   toast(text, outcome, false, true); loadData();
 }
 // A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]. t0: when it started (ms).
-// mine: that switch's `since` (the server's id for it; the reload path knows it, else the first poll that reports running names it). A poll showing a
-// different since, or a result carrying one, is another tab's switch, never reported as this one's.
+// mine: that switch's `since` (the server's id for it: the POST reply and the reload path give it; failing that, the first running poll is taken as mine
+// only if it began with this call). A poll showing a different since, or a result carrying one, is another switch, never reported as this one's.
 async function waitSwitch(what, t0, mine) {
   const at = new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running', true);    // announced again when it is restored after another toast
@@ -543,7 +544,7 @@ async function waitSwitch(what, t0, mine) {
     try {
       const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
       fails = 0;
-      const other = ['Another switch started after yours; check which seat is in use.', 'error'];
+      const other = ['Another switch ran meanwhile; check which seat is in use.', 'error'];
       if (j.running) {
         if (mine == null) { if (j.since != null && j.since * 1000 < t0 - 2000) return other; mine = j.since; }     // the first running poll: only a switch that began with this one is mine (the reload path passes mine)
         else if (j.since !== mine) return other;

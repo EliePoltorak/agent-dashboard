@@ -37,12 +37,13 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   After a successful --switch/--rotate this also copies the sessions the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
   account you land on shows your app sessions from the other seats. Not carried: sessions run
-  only in the terminal; sessions the new seat has archived (if the history sync runs next, it
+  only in the terminal (unless an app side session was started from one: it is then carried
+  with it); sessions the new seat has archived (if the history sync runs next, it
   un-archives them on every seat if they were un-archived since its last run, else they stay
   archived); sessions with no session id; sessions whose copy fails, or that wait for a parent
   whose copy failed (printed); a session whose damaged record on the new seat still names its session id (a damaged record
   that names none does not stop a copy); and the whole
-  carry when the new seat's folder or a record there can't be read. The carry waits up to
+  carry when the new seat's folder or a record there can't be listed or opened. The carry waits up to
   3 min for a running scheduled history sync, then is skipped; the sync that follows is then
   skipped too if that lock is still held.
   Then reopen the app.
@@ -692,7 +693,7 @@ function Copy-SeatSessions([string]$from, [string]$to) {
   $global:LASTEXITCODE = 0
   try {
     & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
-    if ($LASTEXITCODE -eq 3) { Write-Host "  (carrying the previous seat's sessions skipped, not failed: fix or remove the record named above, then switch again)" -ForegroundColor DarkYellow }
+    if ($LASTEXITCODE -eq 3) { Write-Host "  (carrying the previous seat's sessions skipped, not failed: the new seat's folder or record named above could not be read. Close whatever holds it (antivirus, sync tool) or fix its permissions, then switch again. Do not delete it: it is this seat's own data)" -ForegroundColor DarkYellow }
     elseif ($LASTEXITCODE -ne 0) { Write-Host "  (carrying the previous seat's sessions failed: the mirror exited $LASTEXITCODE; see the lines above)" -ForegroundColor DarkYellow }   # a Python traceback above is gray like any output
   }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -756,12 +757,12 @@ function Invoke-Switch([string]$label) {
     }
     $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a scheduled history sync held its lock for 3 min already
   }
-  # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
+  # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones, unless an app side session was started from one: it is then carried with it)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
     if ($syncBusy) { Write-Host "  (a scheduled history sync is running: this one is skipped if it still holds the lock, rather than waiting another 3 min with the app closed)" -ForegroundColor DarkYellow }
-    try { if ($syncBusy) { & $sync -Quiet } else { & $sync } } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+    try { if ($syncBusy) { & $sync -NoWait } else { & $sync } } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
   # 4) tell the box which seat the app is on now (heartbeat issue); never fatal to the switch
   $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'

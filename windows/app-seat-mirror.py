@@ -12,7 +12,7 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out of
-the app, unless a real record names one as its parent: it is then carried with that child, as the history sync treats it);
+the app, unless a real record names one as its parent: it is then carried (as its child's parent), as the history sync treats it);
 sessions <to> has but archived (not changed here, counted: see the shortcut below); a session whose damaged record on <to> still
 names its session id (a damaged record that names none does not stop a copy); a session whose copy fails or is skipped (printed;
 its wanted children wait for it, so the family retries at the next switch from <from> into <to>); every session when a folder of
@@ -87,7 +87,8 @@ FAB_KEYS = {"sessionId", "cliSessionId", "cwd", "originCwd", "lastFocusedAt", "c
 
 def fabricated(r):
     """True for a record in sync-app-history.ps1's Write-Record shape (its Test-Fabricated, kept in step): a session that only
-    ever ran in the terminal, which the sync keeps out of the app, so it is never carried either."""
+    ever ran in the terminal, which the sync keeps out of the app, so it is never carried either (unless an app side session was
+    started from one: mirror() then carries it with that child)."""
     if not (r.get("permissionMode") == "default" and type(r.get("completedTurns")) is int and r.get("completedTurns") == 1
             and not r.get("lastAssistantUuid") and r.get("effort") == "xhigh" and r.get("titleSource") == "auto"
             and r.get("chromePermissionMode") == "skip_all_permission_checks"
@@ -195,7 +196,9 @@ def link_cli(root, v, sid2cli):
     """cliSessionId of the record a parent link `v` names, or None (a link that is not a string names nothing)."""
     if not isinstance(v, str):
         return None
-    return sid2cli[v] if v in sid2cli else cli_of(root, v, sid2cli)
+    if v in sid2cli:       # the cheap lookup first: the disk is read only for an id no loaded record has
+        return sid2cli[v]
+    return cli_of(root, v, sid2cli)
 
 
 LINKS = (("spawnedFrom", "sessionId"), ("startChain", "firstSessionId"))
@@ -251,7 +254,7 @@ def mirror(root, src, dst, dry=False, info=None):
     parentish = set()
     for l in S.values():
         for _, r in l:
-            if not fabricated(r):
+            if not r.get("isArchived") and not fabricated(r):      # only the records that are themselves shown
                 for k, f in LINKS:
                     o = r.get(k)
                     pc = link_cli(root, o.get(f), sid2cli) if isinstance(o, dict) else None
@@ -490,6 +493,8 @@ def selftest_fabricated_parent():
         assert fabricated(fab("local_x", "x"))
         put("K", "W", fab("local_fp", "fp"))                                                                    # fabricated-shape parent
         put("K", "W", {"sessionId": "local_rc", "cliSessionId": "rc", "createdAt": 2, "spawnedFrom": {"sessionId": "local_fp"}})
+        put("K", "W", fab("local_fp2", "fp2"))                                                                  # named only by an ARCHIVED real record: not exempt
+        put("K", "W", {"sessionId": "local_ac", "cliSessionId": "ac", "isArchived": True, "spawnedFrom": {"sessionId": "local_fp2"}})
         put("K", "W", fab("local_lone", "lone"))                                                                # fabricated and named by no real record: stays out
         assert mirror(t, "K", "M") == (2, 0)
         M = load(t, "M")
@@ -700,7 +705,8 @@ def main(argv):
     info = {}
     copied, archived = mirror(root, a[0], a[1], dry, info)
     if info.get("blind"):
-        print("Carry skipped: the new seat's folder or record %s could not be read, so what it already shows is unknown." % info["blind"])
+        print("Carry skipped: the new seat's %s could not be %s, so what it already shows is unknown." % (
+            ("folder %s" % info["blind"], "listed") if os.path.isdir(info["blind"]) else ("record %s" % info["blind"], "opened")))
         return 3
     print("%s %d session(s) the seat left was showing onto this seat%s." % ("Would carry" if dry else "Carried",
         copied, "; %d it showed are archived on this seat" % archived if archived else ""))
