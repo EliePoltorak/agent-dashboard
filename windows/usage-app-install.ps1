@@ -6,7 +6,8 @@
   A QUOTA_STATE_DIR set when this runs is resolved once (against the current folder) and passed to the task as --state-dir,
   since a scheduled task does not inherit this shell's environment.
   A reinstall keeps what the existing task was registered with: -Port, when not given, and the state folder, when QUOTA_STATE_DIR is not set, are read from the task's
-  arguments (--port, --state-dir), so re-running this after a self-update never moves the dashboard to the defaults.
+  arguments (--port, --state-dir), so re-running this after a self-update never moves the dashboard to the defaults (a task still under the app's old name, "Claude usage history", is read when there is none under the new one).
+  QUOTA_STATE_DIR is only read here, never set. Python, pythonw and the icons are checked before anything is stopped; if stopping the running dashboard fails or the port stays taken, the existing task is started again and the message says so.
   PowerShell 7. The task starts at Task Scheduler priority 6 (Normal class; 7, the default, is Below Normal and reportedly lowers disk and memory priority too), and usage-history.py --serve then sets itself to Below Normal
   and starts every child at Below Normal, whatever launched it.
 #>
@@ -74,7 +75,8 @@ function Get-ServerProcesses([int[]]$Ports) {
     }
 }
 
-# Ends them (by pid, never by name), waits up to 10 s for each to be gone, and looks again (a restart in flight may start its replacement just as the old one goes); then removes the pid records.
+# Ends them (by pid, never by name), waits up to 10 s for each to be gone, and looks again (a restart in flight may start its replacement just as the old one goes); throws when one is still
+# there after the last pass; otherwise removes the pid records.
 function Stop-StrayServers([int[]]$Ports, [string[]]$Folders) {
     for ($pass = 0; $pass -lt 5; $pass++) {
         $found = @(Get-ServerProcesses $Ports)
@@ -89,6 +91,8 @@ function Stop-StrayServers([int[]]$Ports, [string[]]$Folders) {
         }
         Start-Sleep -Seconds 1
     }
+    $left = @(Get-ServerProcesses $Ports)      # the last pass may have been followed by one more replacement: a verdict, not a hope
+    if ($left) { throw "could not stop the running dashboard (pid $($left[0].ProcessId)); end it in Task Manager and run this again" }
     foreach ($f in $Folders) { foreach ($port in $Ports) { Remove-Item -LiteralPath (Join-Path $f ".server-pid-$port") -Force -ErrorAction SilentlyContinue } }
 }
 
@@ -103,53 +107,75 @@ function Wait-PortFree([int]$Port) {
 }
 
 # ---- what the existing task was registered with
+# The task this script registered (the new name), else the one the app had before (the old name): either one's --port and --state-dir are what a re-run keeps.
 $tasks = @(@($oldTask, $taskName) | ForEach-Object { Get-ScheduledTask -TaskName $_ -ErrorAction SilentlyContinue } | Where-Object { $_ })
-$existing = $tasks | Where-Object { $_.TaskName -eq $taskName } | Select-Object -First 1
+$existing = @(@($tasks | Where-Object { $_.TaskName -eq $taskName }) + @($tasks | Where-Object { $_.TaskName -eq $oldTask })) | Select-Object -First 1
 $taskArgs = Read-TaskArguments $(if ($existing) { "$($existing.Actions[0].Arguments)" } else { '' })
 $reused = @()
 if (-not $PSBoundParameters.ContainsKey('Port') -and $taskArgs.Port) { $Port = $taskArgs.Port; $reused += "port $Port" }
-if (-not $env:QUOTA_STATE_DIR -and $taskArgs.StateDir) { $env:QUOTA_STATE_DIR = $taskArgs.StateDir; $reused += "state folder $($taskArgs.StateDir)" }
+# the state folder is a local, never written back to QUOTA_STATE_DIR: this may be a caller's own session (run with & or dot-sourced), and a leaked value would steer whatever it runs next
+$stateDir = $env:QUOTA_STATE_DIR
+if (-not $stateDir -and $taskArgs.StateDir) { $stateDir = $taskArgs.StateDir; $reused += "state folder $($taskArgs.StateDir)" }
 if ($reused -and -not $Uninstall) { Write-Host "Reusing the existing task's $($reused -join ' and ')." }
 $url = "http://127.0.0.1:$Port/"
 
 # the state folder: a scheduled task does not inherit this shell's environment, so a QUOTA_STATE_DIR set here (or read from the existing task above) is passed to the server as
 # --state-dir, or the server would write its history and provider cache (pending-reset marks included) to the default folder instead. Resolved
-# once, against PowerShell's current FileSystem folder (not the process's, and not a registry location), and written back so --make-icons below uses the same folder.
+# once, against PowerShell's current FileSystem folder (not the process's, and not a registry location); --make-icons below is given the same folder as --state-dir.
 $stateArg = ''
-if ($env:QUOTA_STATE_DIR) {
-    $env:QUOTA_STATE_DIR = [IO.Path]::GetFullPath($env:QUOTA_STATE_DIR, (Get-Location -PSProvider FileSystem).ProviderPath)
-    $stateArg = ' --state-dir ' + (Quote-Arg $env:QUOTA_STATE_DIR)
+if ($stateDir) {
+    $stateDir = [IO.Path]::GetFullPath($stateDir, (Get-Location -PSProvider FileSystem).ProviderPath)
+    $stateArg = ' --state-dir ' + (Quote-Arg $stateDir)
 }
-$state = if ($env:QUOTA_STATE_DIR) { $env:QUOTA_STATE_DIR } else { Join-Path $HOME '.claude-cli-accounts' }
+$state = if ($stateDir) { $stateDir } else { Join-Path $HOME '.claude-cli-accounts' }
 
 # The dashboard can be running outside the task: after a self-update the old server starts its replacement detached from the task, so Stop-ScheduledTask does not stop it.
-# Stop everything first (the tasks' running instances, then every server process on the port(s) in play) and leave the tasks registered: a failure after this point (the port
-# check below) still leaves the old task in place. The ports: this run's, and the one in the existing task's arguments when it differs. The folders: where the pid records live.
+# Stop everything (the tasks' running instances, then every server process on the port(s) in play) and leave the tasks registered. The ports: this run's, and the one in the existing task's
+# arguments when it differs. The folders: where the pid records live.
 $ports = @(@($Port, $taskArgs.Port) | Where-Object { $_ } | Select-Object -Unique)
 $folders = @(@($state, $taskArgs.StateDir) | Where-Object { $_ } | Select-Object -Unique)
-foreach ($t in $tasks) { Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue }
-Stop-StrayServers $ports $folders
 
 if ($Uninstall) {
+    foreach ($t in $tasks) { Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue }
+    Stop-StrayServers $ports $folders      # throws when one will not stop: the app is then not removed, and the script does not say it was
     foreach ($t in $tasks) { Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false }
     foreach ($l in @($lnk) + $oldLnks) { if (Test-Path $l) { Remove-Item $l } }
     Write-Host 'Agent Dashboard app removed.'
     return
 }
 
+# What can fail for reasons of this machine comes BEFORE anything is stopped (as it always did): no Python, no pythonw, no icons leave the running dashboard alone.
 $py = (py -3 -c 'import sys; print(sys.executable)').Trim()
 $pythonw = Join-Path (Split-Path $py) 'pythonw.exe'
 if (-not (Test-Path $pythonw)) { throw "pythonw.exe not found next to $py" }
 
-& $py $script --make-icons
+$iconArgs = @('--make-icons')
+if ($stateDir) { $iconArgs += '--state-dir', [IO.Path]::TrimEndingDirectorySeparator($stateDir) }      # a trailing backslash before the closing quote would escape it on a native command line; only a drive root keeps its separator, and it has no spaces
+& $py $script @iconArgs
 if ($LASTEXITCODE) { throw 'icon generation failed' }
 
-# Whatever still listens on the port now would keep the new task's server from binding, and its answer would pass the check below. Fail here, before the old task is touched, and name it.
-$holder = @(Wait-PortFree $Port)
-if ($holder) {
-    $hp = $holder[0].OwningProcess
-    $hn = (Get-Process -Id $hp -ErrorAction SilentlyContinue).ProcessName
-    throw "port $Port is still in use by pid $hp ($hn) after 10 s, so the new dashboard could not start; the existing task was not changed. If that is an old dashboard, end it (Stop-Process -Id $hp) and run this again; if it is another program, run this again with -Port <a free port>."
+# Stop the running dashboard, then check the port: whatever still listens on it would keep the new task's server from binding, and its answer would pass the check below. The tasks stay registered until
+# both have worked; if either fails, the task the new one would have replaced is started again, so the old dashboard comes back, and the message says what was done.
+$problem = $null; $advice = ''
+try {
+    foreach ($t in $tasks) { Stop-ScheduledTask -TaskName $t.TaskName -ErrorAction SilentlyContinue }
+    Stop-StrayServers $ports $folders
+    $holder = @(Wait-PortFree $Port)
+    if ($holder) {
+        $hp = $holder[0].OwningProcess
+        $hn = (Get-Process -Id $hp -ErrorAction SilentlyContinue).ProcessName
+        $problem = "port $Port is still in use by pid $hp ($hn) after 10 s, so the new dashboard could not start."
+        $advice = " If that is an old dashboard, end it (Stop-Process -Id $hp) and run this again; if it is another program, run this again with -Port <a free port>."
+    }
+}
+catch { $problem = $_.Exception.Message.TrimEnd('.') + '.' }
+if ($problem) {
+    $kept = ''
+    if ($existing) {
+        try { Start-ScheduledTask -TaskName $existing.TaskName -ErrorAction Stop; $kept = ' The existing task was kept and started again.' }
+        catch { $kept = " The existing task was kept but is stopped; start it with Start-ScheduledTask -TaskName '$($existing.TaskName)' (starting it failed: $($_.Exception.Message.TrimEnd('.')))." }
+    }
+    throw "$problem$kept$advice"
 }
 
 foreach ($t in $tasks) { Unregister-ScheduledTask -TaskName $t.TaskName -Confirm:$false }
