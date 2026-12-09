@@ -111,7 +111,9 @@
     else if (!r.restart) { S.note = { text: r.text, ok: true }; toast(r.text, 'ok'); }
     else {
       S.wait = 'update'; S.note = null; render();
-      for (let i = 0; i < 40; i++) {
+      // How long the server may take to come back: it waits up to RESTART_READY_WAIT (90 s, usage-history.py) for the new server to build, which then takes the port over with --wait-port 40 (new_server_argv), plus 15 s margin.
+      const WAIT_S = 90 + 40 + 15;
+      for (let i = 0; i * 1.5 < WAIT_S; i++) {
         await new Promise(ok => setTimeout(ok, 1500));
         const d = await api('/api/data');
         if (d.build && b0 && d.build !== b0) { location.reload(); return; }
