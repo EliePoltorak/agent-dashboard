@@ -51,9 +51,17 @@ jobs:
           # (`"--x" in sys.argv`, `== ["--x"]`, `add_argument("--x"`), matched case-sensitively in either quote style, so a
           # script that only mentions the flag (help text, a call to another script) is never run in its real mode
           $selfTestPattern = '(["''](?<f>--self-?test)["'']\s+in\s+sys\.argv)|(==\s*\[\s*["''](?<f>--self-?test)["''])|(add_argument\(\s*["''](?<f>--self-?test)["''])'
+          # a file that names the flag but whose handler is written in another shape (`sys.argv[1] == "--x"`, a call wrapped
+          # over two lines) would otherwise drop out silently: it fails the step unless it is listed here as mention-only
+          $mentionOnly = @()
           foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
             $m = Select-String -LiteralPath $f.FullName -Pattern $selfTestPattern -CaseSensitive | Select-Object -First 1
-            if (-not $m) { continue }
+            if (-not $m) {
+              if ((Select-String -LiteralPath $f.FullName -Pattern '["''](--self-?test)["'']' -CaseSensitive -Quiet) -and $f.Name -notin $mentionOnly) {
+                $fail += "$($f.Name): names --selftest/--self-test but discovery did not match a handler (match its shape, or list it in `$mentionOnly)"
+              }
+              continue
+            }
             $flag = $m.Matches[0].Groups['f'].Value
             $selftests++
             Write-Host "::group::$($f.Name) $flag"
@@ -61,13 +69,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $fail += "$($f.Name) $flag" }
             Write-Host '::endgroup::'
           }
-          if (-not $selftests) { throw 'no --selftest scripts found under windows/' }
+          if (-not $selftests) { $fail += 'no --selftest scripts found under windows/' }
           # PowerShell scripts with an offline -SelfTest, listed by name. claude-app-seat-keepalive.ps1 is left out on
           # purpose: its -SelfTest reads the real %APPDATA%\Claude, which a runner does not have.
           foreach ($ps in @('app-login-token.ps1')) {
             Write-Host "::group::$ps -SelfTest"
-            pwsh -NoProfile -File (Join-Path windows $ps) -SelfTest
-            if ($LASTEXITCODE -ne 0) { $fail += "$ps -SelfTest" }
+            # a pass needs the script's own "<name> selftest: ok" line, not only exit 0: a script without the switch would
+            # run its real mode and exit 0
+            $out = pwsh -NoProfile -File (Join-Path windows $ps) -SelfTest | ForEach-Object { Write-Host $_; "$_" }
+            if ($LASTEXITCODE -ne 0 -or @($out) -notcontains "$([IO.Path]::GetFileNameWithoutExtension($ps)) selftest: ok") { $fail += "$ps -SelfTest" }
             Write-Host '::endgroup::'
           }
           if ($fail) { throw "failed: $($fail -join ', ')" }
