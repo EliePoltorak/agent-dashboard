@@ -50,6 +50,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 
 # Keywords that identify the two allowances. Keep them broad on purpose.
 FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window")
@@ -60,7 +61,7 @@ BARE_KEYS = ("session", "window")  # too common in other labels ("Context window
 SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
 ADJ_WORDS = r"(?:not\s+(?:yet\s+)?used|used|left|remain(?:s|ing)?|available|free|unused|to go)"  # right after the %: "unused"/"not used"/"available"/"free" are the left family, never "used"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
-PCT = r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number
+PCT = r"(?<![\d.,+-])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number, and a sign ("-5%", "+5%") is never read as the bare figure
 
 
 def _first_percent(line):
@@ -111,7 +112,7 @@ def _find_percent(lines, keys):
     """% on the first line naming `keys`. A label line with no % borrows the next line only if that line starts with the figure, is not a skip line and names no window.
 
     A line naming both windows is ambiguous and is skipped. A line that names the window and shows a % that cannot be read (ambiguous direction) makes the window
-    unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. A % outside 0..100 is skipped and the search goes on.
+    unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. So is a readable % outside 0..100 ("105% used"), and a signed one ("-5%" never reads as 5).
     """
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
@@ -121,27 +122,33 @@ def _find_percent(lines, keys):
         if not re.search(r"\d\s*%", line) and re.match(r"\s*\d+(?:[.,]\d+)?\s*%", nxt) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             src = nxt  # a label-only header ("5-hour usage"): its figure starts the next line
         pct = _first_percent(src)
-        if pct is None and re.search(r"\d\s*%", src):
-            return None  # the window's own line has a % we cannot read: unknown, not the next line's figure
-        if pct is not None and 0 <= pct <= 100:
-            return pct
+        if pct is None:
+            if re.search(r"\d\s*%", src):
+                return None  # the window's own line has a % we cannot read: unknown, not the next line's figure
+            continue
+        return pct if 0 <= pct <= 100 else None  # out of range (105%): unknown, not a later line's figure
     return None
 
 
+RESET_UNIT = r"(?:days?|hours?|hrs?|minutes?|mins?|seconds?|secs?|d|h|m|s)(?![a-z])"
+RESET_MULT = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
 def _reset_seconds(text):
-    """'in 1d 23h' / 'in 46m' -> seconds; None for anything else (absolute times stay text)."""
-    m = re.fullmatch(r"in\s+((?:\d+\s*[dhms]\s*)+)", (text or "").strip(), re.I)
+    """'in 1d 23h' / 'in 46m' / 'in 2 days' / 'in 1 hour 5 minutes' / 'in 46m (11:40 PM)' -> seconds; None for anything else (absolute times stay text).
+
+    The leading relative part may be followed by a parenthesised remark or, after a comma or space, more text; a further number with its own unknown unit ("in 1d 3 weeks") is None."""
+    m = re.fullmatch(r"in\s+((?:\d+\s*" + RESET_UNIT + r"\s*)+?)(?!\s+\d)(?:\s*\(.*\)|[,\s].*)?", (text or "").strip(), re.I)
     if not m:
         return None
-    mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    return sum(int(n) * mult[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", m.group(1))) or None
+    return sum(int(n) * RESET_MULT[u[0].lower()] for n, u in re.findall(r"(\d+)\s*(" + RESET_UNIT + ")", m.group(1), re.I)) or None
 
 
 def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
-        if _has_key(line, keys) and not _has_key(line, others) and "reset" in line.lower() and not re.search(SKIP_LINE, line, re.I):
+        if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
             return _clean_reset(line)
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
@@ -155,9 +162,10 @@ def _find_reset(lines, keys):
 def _clean_reset(line):
     # "Resets Nov 24 at 2:00 PM" -> "Nov 24 at 2:00 PM"
     # "Weekly limit resets ..." -> keep the tail after 'reset(s)'.
-    m = re.search(r"resets?\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
+    m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
-        return m.group(1).strip(" .:-")
+        tail = m.group(1).strip(" .:-")
+        return None if re.match(r"[A-Za-z][A-Za-z ]*:", tail) else tail  # "Weekly reset credits: 2" is a counter with a label, not a time
     return line.strip()
 
 
@@ -217,7 +225,7 @@ def _redact(text):
 
 def _kill_tree(proc):
     """Kill `muse` and everything it started: on Windows `muse` is a .cmd shim, and killing cmd.exe alone leaves the real CLI running and holding the pipes.
-    Bounded: taskkill 5 s + wait 2 s, so with the 15 s run, the 2 s reader grace twice and this, the worst case is ~15 + 5 + 2 + 2 s, under usage-history's 30 s."""
+    Bounded: taskkill 5 s + wait 2 s, so with the run timeout and the one shared 2 s reader grace the worst case is timeout + 5 + 2 + 2 (10 + 5 + 2 + 2 = 19 s as usage-history calls it), under its 25 s."""
     if os.name == "nt":
         try:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
@@ -234,7 +242,9 @@ def _kill_tree(proc):
 
 
 def run_muse_usage(timeout=60):
-    """Run plain `muse usage`. Returns (returncode, stdout_text, error_message)."""
+    """Run plain `muse usage`. Returns (returncode, stdout_text, error_message).
+
+    Worst case is timeout + 9 s (kill 5 + wait 2 + one shared 2 s reader grace); usage-history passes 10, ~19 s."""
     exe = shutil.which("muse")
     if not exe:
         return None, "", "`muse` was not found on PATH. Install / log in to Muse Code first, then retry."
@@ -261,25 +271,29 @@ def run_muse_usage(timeout=60):
     readers = [threading.Thread(target=_drain, args=(p, b), daemon=True) for p, b in ((proc.stdout, bufs[0]), (proc.stderr, bufs[1]))]
     for t in readers:
         t.start()
+
+    def _join_readers():  # ONE 2 s deadline for both threads, not 2 s each
+        deadline = time.monotonic() + 2
+        for t in readers:
+            t.join(max(0.0, deadline - time.monotonic()))
+
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
-        for t in readers:
-            t.join(2)
+        _join_readers()
         return None, "", "`muse usage` timed out after %d seconds." % timeout
-    for t in readers:
-        t.join(2)
+    _join_readers()
     out, err = (b"".join(b).decode("utf-8", "replace") for b in bufs)
     raw = out + (("\n" + err) if err else "")
     if proc.returncode != 0:
-        first = _redact(next((ln.strip() for ln in ANSI.sub("", raw).splitlines() if ln.strip()), ""))[:120]  # the CLI's own reason ("Please log in") is the useful part; an address in it is redacted
+        first = _redact(next((ln.strip() for text in (err, out) for ln in ANSI.sub("", text).splitlines() if ln.strip()), ""))[:120]  # the CLI's own reason ("Please log in"), stderr's first line before stdout's; an address in it is redacted
         return proc.returncode, raw.strip(), "`muse usage` exited with code %d%s" % (proc.returncode, ": " + first if first else ".")
     return 0, raw.strip(), None
 
 
 def self_test():
-    """Check the parser against illustrative samples (not real output)."""
+    """Check the parser against illustrative samples (not real output); also email redaction and, off Windows, the subprocess timeout and error-line paths with a fake `muse`."""
     samples = [
         (
             "Plan: Power Usage\n5-hour usage: 12% used\nResets at 11:00 PM\nWeekly usage: 34% used\nWeekly limit resets Nov 24 at 2:00 PM\n",
@@ -325,7 +339,7 @@ def self_test():
     print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
     ok = ok and good
     for raw_, want in (
-        ("Tier: Pro\nWindow: 40% used, resets in 46m\nWeekly: 20% used, resets in 1d 23h\n", (40.0, 20.0, 2760, 169200)),  # the live CLI's shape
+        ("Tier: Pro\nWindow: 40% used, resets in 46m\nWeekly: 20% used, resets in 1d 23h\n", (40.0, 20.0, 2760, 169200)),  # an assumed shape (not captured from a real `muse usage`)
         ("5-hour limit: 88% remaining\nWeekly limit: 66% left\n", (12.0, 34.0, None, None)),
         ("Weekly usage: 34% used\nResets in 15h 3m\nOverage budget: 80% used\n", (None, 34.0, None, 54180)),  # the unlabeled reset right under the weekly line is the weekly one
         ("Session ID: abc123\nContext window: 45% used\n", (None, None, None, None)),
@@ -339,7 +353,7 @@ def self_test():
         ("Weekly: 20% used\nOverage budget resets in 2h\n", (None, 20.0, None, None)),  # an adjacent reset about something else
         ("Weekly: 20% used\nAccount resets in 2d\n", (None, 20.0, None, None)),
         ("Last 5 hours: 12% used\nLast 7 days: 30% used\n", (12.0, 30.0, None, None)),  # plural labels
-        ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\n", (12.0, 20.0, 2760, None)),  # a duration on a reset line is not a label
+        ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\n", (12.0, 20.0, 2760, 18000)),  # a duration on a reset line is not a label (and "5 hours" is now a readable duration)
         ("Weekly: 20% used\nResets in 5h 12m\n", (None, 20.0, None, 18720)),
         ("Weekly: 34% (3 days left)\n", (None, None, None, None)),  # "left" about time: unknown, not 66
         ("5-hour: 12% - 4h 12m remaining\n", (None, None, None, None)),
@@ -364,10 +378,33 @@ def self_test():
         ("Weekly usage: 12,5%\n", (None, 12.5, None, None)),  # a comma decimal
         ("Weekly usage: 12.5% used\n", (None, 12.5, None, None)),
         ("Weekly: 88%\nWeekly extra usage: 5% used\n", (None, None, None, None)),  # the window's own line is unreadable: unknown, not a later line's figure
+        ("Weekly usage: 105% used\nWeekly extra usage: 5% used\n", (None, None, None, None)),  # out of range on the window's own line: unknown, not a later line
+        ("5-hour: 102% used, resets in 46m\nSession: 3% used\n", (None, None, 2760, None)),
+        ("Weekly: -5% remaining\n", (None, None, None, None)),  # a signed figure is unreadable, never 5
+        ("Weekly: +5% used\n", (None, None, None, None)),
+        ("Window: 40% used, resets in 46m (11:40 PM)\n", (40.0, None, 2760, None)),
+        ("Weekly: 20% used, resets in 2 days\n", (None, 20.0, None, 172800)),
+        ("Weekly: 20% used, resets in 1 hour 5 minutes\n", (None, 20.0, None, 3900)),
+        ("Weekly: 20% used, resets in 1d 3 weeks\n", (None, 20.0, None, None)),
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
+        ok = ok and got == want
+    for raw_, want in (
+        ("Window: 40% used, resetting in 46m\n", (None, None)),  # "resetting" is not "reset"
+        ("Weekly: 20% used (preset limit)\n", (None, None)),
+        ("Weekly reset credits: 2\nWeekly: 20% used\n", (None, None)),  # a labelled counter is not a reset time
+        ("Window: 40% used, resets in 46m\n", ("in 46m", None)),
+        ("Weekly: 20% used, resets Nov 24 at 2:00 PM\n", (None, "Nov 24 at 2:00 PM")),
+    ):
+        r = parse_usage_text(raw_)
+        got = (r["five_hour_resets_at"], r["weekly_resets_at"])
+        print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "-> reset text", got)
+        ok = ok and got == want
+    for text, want in (("in 46m (11:40 PM)", 2760), ("in 2 days", 172800), ("in 1 hour 5 minutes", 3900), ("in 1d 23h", 169200), ("in 1h30m", 5400), ("in 46m, 11:40 PM", 2760), ("in 2 weeks", None), ("Monday", None), ("in 0m", None), (None, None)):
+        got = _reset_seconds(text)
+        print(("PASS" if got == want else "FAIL"), repr(text), "-> seconds", got)
         ok = ok and got == want
     for raw_, want in (("Tier-2 rate limits apply\n", None), ("Plan: Pro\n", "Pro"), ("Plan - Pro\n", "Pro")):
         got = parse_usage_text(raw_)["tier"]
@@ -399,6 +436,12 @@ def self_test():
             good = res[0] is None and "timed out" in res[2] and time.time() - t0 < 8
             print(("PASS" if good else "FAIL"), "a hung run is killed and reported as timed out ->", res[2], "%.1fs" % (time.time() - t0))
             ok = ok and good
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho "banner on stdout"\necho "" >&2\necho "Please log in as elie@example.com" >&2\nexit 3\n')
+            res = run_muse_usage(timeout=5)
+            good = res[0] == 3 and res[2] == "`muse usage` exited with code 3: Please log in as <email>"
+            print(("PASS" if good else "FAIL"), "a failed run's error line is stderr's first non-empty line, redacted ->", res[2])
+            ok = ok and good
         finally:
             os.environ["PATH"] = keep
             shutil.rmtree(d, ignore_errors=True)
@@ -410,7 +453,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Parse `muse usage` text output into JSON for a quota dashboard.")
     parser.add_argument("--out", help="Write JSON to this file instead of stdout")
     parser.add_argument("--timeout", type=int, default=60, help="Seconds to wait for `muse usage` (default 60)")
-    parser.add_argument("--self-test", action="store_true", help="Run the parser self-test and exit")
+    parser.add_argument("--self-test", action="store_true", help="Run the parser self-test (also redaction and, off Windows, the subprocess timeout paths with a fake `muse`) and exit")
     args = parser.parse_args(argv)
 
     if args.self_test:
