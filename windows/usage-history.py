@@ -84,7 +84,8 @@ IDLE_PRIORITY_CLASS = 0x40
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # --serve only: above the Idle test and build runs agents start, still below the desktop
 THREAD_PRIORITY_NORMAL = 0
 CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority (Below Normal under --serve: raise_priority)
-DETACH_FLAGS = (CHILD_FLAGS | 0x00000008 | 0x00000200) if os.name == "nt" else 0     # the restarted server: CHILD_FLAGS plus DETACHED_PROCESS and CREATE_NEW_PROCESS_GROUP, so it outlives the process (and the scheduled task run) that started it
+DETACH_FLAGS = (CHILD_FLAGS | 0x00000008 | 0x00000200) if os.name == "nt" else 0     # the restarted server: CHILD_FLAGS plus DETACHED_PROCESS and CREATE_NEW_PROCESS_GROUP: it has no console and is not in this process's Ctrl-C group. That does not take it out of a job object
+BREAKAWAY_FLAG = 0x01000000 if os.name == "nt" else 0     # CREATE_BREAKAWAY_FROM_JOB: the one flag that controls job membership. popen_detached adds it; a job that forbids breakaway refuses it (access denied) and the server is started without it
 BOUND_GRACE = 1.0           # run_bounded: how long output still held by a grandchild's copy of the pipe is waited for once the child itself is done
 
 
@@ -1266,6 +1267,20 @@ def new_server_argv(argv=None, exe=None, wait=RESTART_PORT_WAIT, ready_file=None
         else:
             keep.append(a)
     return [exe or sys.executable, os.path.abspath(argv[0])] + keep + ["--wait-port", str(wait)] + (["--ready-file", ready_file] if ready_file else [])
+
+
+def popen_detached(argv, popen=subprocess.Popen):
+    """Start the replacement server: detached from this process (DETACH_FLAGS) and, on Windows, broken away from the job object the scheduled task put this process in (BREAKAWAY_FLAG),
+    so that the task's job ending does not end it. When the job does not allow breakaway CreateProcess fails with an OSError (access denied): it is started again without the flag, and that is logged.
+    Not verified on Windows: whether Task Scheduler ends a job's remaining processes when the task's action process exits, so whether the replacement outlives the task run is not known."""
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=os.name != "nt")
+    if not BREAKAWAY_FLAG:
+        return popen(argv, creationflags=DETACH_FLAGS, **kw)
+    try:
+        return popen(argv, creationflags=DETACH_FLAGS | BREAKAWAY_FLAG, **kw)
+    except OSError as e:
+        applog("update: the new server could not be started outside the task's job (%s); starting it without breakaway" % e)
+        return popen(argv, creationflags=DETACH_FLAGS, **kw)
 
 
 RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
@@ -4108,7 +4123,8 @@ def serve(port, wait=0, ready_file=None):
         """Swap this server for a new one running the files now on disk -> False when it cannot (this server then carries on). The new one is started FIRST and told a ready file
         (--ready-file) to write once its Store and icons are built, just before it binds. This server waits up to RESTART_READY_WAIT s for that file: if the new one ends first (an update
         that does not even load or build) or the time runs out (it is then ended), this server stays up; only when the file appears does this one let go of the port and exit, and the new one
-        takes it over (--wait-port). It is detached from this process, so the Task Scheduler task that started this one ending does not end it.
+        takes it over (--wait-port). It is detached from this process and asks to be broken away from the task's job object (popen_detached); whether it then survives the task run ending has not
+        been checked on Windows.
         shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon."""
         with store.lock:                # the sampler is not in the middle of a save
             ready = os.path.join(STATE, ".server-ready-%d" % os.getpid())
@@ -4118,8 +4134,7 @@ def serve(port, wait=0, ready_file=None):
             except OSError:
                 pass
             try:
-                kid = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-                                       creationflags=DETACH_FLAGS, start_new_session=os.name != "nt")
+                kid = popen_detached(argv)
             except OSError as e:
                 applog("update: could not start the new server: %s" % e)
                 store.restart_why = "the new server could not be started"
@@ -5180,8 +5195,33 @@ def selftest():
     with open(__file__, encoding="utf-8-sig") as fh:     # -sig: a live copy an editor saved with a BOM must still parse below
         own_src = fh.read()
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
-    assert len(flags) >= 6 and set(flags) <= {"CHILD_FLAGS", "DETACH_FLAGS"} and flags.count("DETACH_FLAGS") == 1 and DETACH_FLAGS & CHILD_FLAGS == CHILD_FLAGS, flags
+    assert len(flags) >= 6 and set(flags) <= {"CHILD_FLAGS", "DETACH_FLAGS", "DETACH_FLAGS | BREAKAWAY_FLAG"} and sum(x.startswith("DETACH_FLAGS") for x in flags) == 3 and DETACH_FLAGS & CHILD_FLAGS == CHILD_FLAGS, flags
     assert re.search(r'def serve\(port, wait=0, ready_file=None\):\n    """[^\n]*\n[^\n]*"""\n    note = raise_priority\(\)\n', own_src)      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
+    # popen_detached: the replacement server asks to leave the task's job object; a job that forbids breakaway refuses, and it is started again without the flag
+    bf_, calls_ = BREAKAWAY_FLAG, []
+
+    def fake_popen_(argv, **kw):
+        calls_.append(kw["creationflags"])
+        if kw["creationflags"] & 0x01000000:
+            raise PermissionError("[WinError 5] Access is denied")
+        return "kid"
+    globals()["BREAKAWAY_FLAG"] = 0x01000000
+    try:
+        assert popen_detached(["x"], fake_popen_) == "kid" and calls_ == [DETACH_FLAGS | 0x01000000, DETACH_FLAGS], calls_
+        assert "could not be started outside the task's job (" in open(APPLOG).read() and "Access is denied" in open(APPLOG).read()
+        calls_.clear()
+        assert popen_detached(["x"], lambda argv, **kw: (calls_.append(kw["creationflags"]), "ok")[1]) == "ok" and calls_ == [DETACH_FLAGS | 0x01000000]      # allowed: one start, with the flag
+        try:
+            popen_detached(["x"], lambda argv, **kw: (_ for _ in ()).throw(FileNotFoundError("no python")))
+            assert False
+        except FileNotFoundError:
+            pass                                                                                           # refused both ways: restart() sees the OSError and keeps this server
+        globals()["BREAKAWAY_FLAG"] = 0
+        calls_.clear()
+        assert popen_detached(["x"], fake_popen_) == "kid" and calls_ == [DETACH_FLAGS]                    # no such flag here (not Windows): started once
+    finally:
+        globals()["BREAKAWAY_FLAG"] = bf_
+    assert (BREAKAWAY_FLAG == 0x01000000) == (os.name == "nt")
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
