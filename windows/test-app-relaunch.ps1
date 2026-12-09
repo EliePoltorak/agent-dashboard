@@ -1237,7 +1237,7 @@ Invoke-SwitchRelaunch 'D'
   # R12-3: a leaving seat whose owner-uuid.txt EXISTS but is empty is called "an empty owner-uuid.txt", not "no owner-uuid.txt"
   $sc = New-Scenario 'r12a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
-  [IO.File]::WriteAllText("$st\C\owner-uuid.txt", '')
+  [IO.File]::WriteAllText("$st\C\owner-uuid.txt", ''); Set-Content "$st\C\meta.txt" 'captured=x account=c uuid=uc label=C'          # a seat with an empty owner file is found through meta.txt (Find-SeatByUuid), as a real one is
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
   Check 'R12-3: a leaving seat with an EMPTY owner-uuid.txt: the line and report.txt say "empty owner-uuid.txt", no departure marker' ($r.rc -eq 0 -and $r.out -match 'has an empty owner-uuid\.txt' -and $rep -match 'edits on C not synced: the seat has an empty owner-uuid\.txt' -and -not (Test-Path "$st\C\sidebar-departure.json")) "rc=$($r.rc) report=[$rep] $($r.out)"
