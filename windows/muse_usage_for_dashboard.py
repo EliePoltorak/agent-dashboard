@@ -60,7 +60,7 @@ WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day", "7d")
 BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
-SKIP_LINE = r"\boff\b|discount|threshold|budget|\balert|\b(?:extra|overage|bonus|credits?)\b"  # a line about something else that happens to name a window (extra/overage usage, credits): skipped whole, so a real window line carrying such a remark reads as unknown (the safe side; narrower rules would read extra-credit figures and resets as the window's)
+SKIP_LINE = r"\boff\b|discount|threshold|budget|\balert|\bwarn\w*\s+(?:at|when|above|over|threshold)\b|\b(?:extra|overage|bonus|credits?)\b"  # a line about something else that happens to name a window (extra/overage usage, credits): skipped whole, so a real window line carrying such a remark reads as unknown (the safe side; narrower rules would read extra-credit figures and resets as the window's)
 ADJ_WORDS = r"(?:not\s+(?:yet\s+)?used|used|left|remain(?:s|ing)?|available|free|unused|to go)"  # right after the %: "unused"/"not used"/"available"/"free" are the left family, never "used"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
 PCT = r"(?<![\d.,+-])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number, and a sign ("-5%", "+5%") is never read as the bare figure
@@ -76,6 +76,8 @@ def _first_percent(line):
         return None
     if re.search(r"(?:\bof|/)\s*$", line[:m.start()], re.I) or re.search(r"\d\s+of\b[^\d%]*$", line[:m.start()], re.I):
         return None  # "12 of 100%", "12/100%", "12 of your 100% allowance": the % is a total, not the figure
+    if re.search(r"\((?:limit|total|max(?:imum)?|cap)\s*:?\s*$", line[:m.start()], re.I):
+        return None  # "12 of 50 messages (limit 100%)": a limit, not the figure
     if not m.group(2) and len(re.findall(PCT, line)) > 1:
         return None  # "Weekly limit 100%: 34% used": two figures and none bound to the first: unknown
     pct = float(m.group(1).replace(",", "."))
@@ -84,7 +86,7 @@ def _first_percent(line):
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
-        dur = r"\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)\b"
+        dur = r"(?<![\w.,])(?!(?:5h|7d)\b)\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)\b"  # "5h"/"7d" are window labels, not time
         if left and (re.search(dur + r"\W{0,3}$", line[:left.start()], re.I) or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
                      or re.search(r"(?<!-)\b(?:time|days|hours|minutes)\s*$", line[:left.start()], re.I)):
             left = None  # "(remaining: 4h 12m)", "(2 days left)", "time remaining", "days left: 2": about time, not the allowance
@@ -383,6 +385,10 @@ def self_test():
         ("Weekly usage: 34% — days left: 2\n", None, 34.0, None),
         ("Weekly usage (2 days left): 34%\n", None, 34.0, None),
         ("Weekly: 66% left\n", None, 34.0, None),  # a bound "left" still flips
+        ("7d remaining: 66%\n", None, 34.0, None),  # the "7d" label is not a duration
+        ("5h left: 88%\n", 12.0, None, None),
+        ("Weekly usage warning at 80%\nWeekly: 34% used\n", None, 34.0, None),  # a warning threshold line is skipped
+        ("Weekly usage: 12 of 50 messages (limit 100%)\n", None, None, None),
         ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
         ("Weekly (Opus): 5% used\nWeekly: 34% of limit\n", None, None, None),
     ]
