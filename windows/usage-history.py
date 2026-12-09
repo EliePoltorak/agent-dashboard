@@ -4024,6 +4024,7 @@ def serve(port, wait=0, ready_file=None):
     note = raise_priority()
     if note:
         applog(note)
+    sweep_stale(STATE, ".server-ready-")      # a ready file left by a server that was ended mid-restart
     store = Store()
     H = make_handler(store, port)
 
@@ -4087,6 +4088,10 @@ def serve(port, wait=0, ready_file=None):
                     kid.terminate()
                 except OSError as e:
                     applog("update: could not stop the new server: %s" % e)
+                try:
+                    os.remove(ready)      # it may have written the file between the check and the stop
+                except OSError:
+                    pass
                 return False
             applog("update: restarting (new server pid %s)" % kid.pid)
             srv.shutdown()
