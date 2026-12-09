@@ -632,7 +632,7 @@ Add-Stage 'pass1'
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
 $guidVotes = @{}   # sub  -> total count across accounts (workspace guid vote)
-$recIndex  = @{}   # cliSessionId -> @{ path = the record file (pass 1) or raw = its text (pass 1.5 re-read); good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only); fab = in Write-Record's shape (Test-Fabricated) }
+$recIndex  = @{}   # cliSessionId -> @{ path = the record file (pass 1, or the tip record pass 1.5 chose); good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId; fab = in Write-Record's shape (Test-Fabricated) }
 $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from every record of this repo that carries spawnedFrom (grafted onto a source that has no link, or whose link names a parent id no seat holds)
 # A record of this repo: made in -Cwd itself, or in one of its app worktrees (their cwd differs, originCwd stays the repo).
 # A clone source: a session whose transcript is in the repo folder clones only from cwd = -Cwd records, as before; a
@@ -1028,8 +1028,8 @@ foreach ($cli in @($byCli.Keys)) {
   $cRank = if ($cloneSrc -and ([string]$cloneSrc.j.title).Trim()) { 2 } else { 1 }
   # (a linkless tip record is fine: pass 2 grafts the link another record of the session carries)
   if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].rank -ge 1 -and $cRank -ge $recIndex[$cli].rank) {
-    try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = ($cRank -eq 2); rank = $cRank } }
-    catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the pass-1 source record, read again when copied" }
+    # the path, as pass 1 keeps it: pass 2 reads it again and copies it only if it still is what this pass chose it for
+    $recIndex[$cli] = @{ path = $cloneSrc.file.FullName; good = ($cRank -eq 2); rank = $cRank; sf = [bool]$cloneSrc.j.spawnedFrom.sessionId; fab = (Test-Fabricated $cloneSrc.j) }
   }
  } catch { Write-Warning "could not reconcile session $cli ($($_.Exception.Message)); retried next run" }
 }
@@ -1169,15 +1169,14 @@ foreach ($acct in $accts) {
           if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
         }
         # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
-        try { $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String }   # pass 1 keeps the path, pass 1.5 the text it re-read
+        try { $cj = Get-Content -LiteralPath $src.path -Raw | ConvertFrom-Json -DateKind String }   # the record pass 1 or pass 1.5 chose, read now
         catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; [void]$deferred.Add($m.BaseName); continue }
         if ($cj -isnot [System.Management.Automation.PSCustomObject]) { Write-Warning "the record to clone for $($m.BaseName) is no longer a JSON object; retried next run"; [void]$deferred.Add($m.BaseName); continue }   # emptied or truncated since pass 1: never a stub
-        if ($null -eq $src.raw) {   # read again since pass 1 chose it (the app may have rewritten it): copy it only if it still is what pass 1 chose it for
-          $cTitle = [string]$cj.title; $cGood = [bool]($cTitle.Trim() -and -not ($cTitle -match $DateTitleRx))
-          $cRank2 = if ($cGood) { 2 } elseif (-not ($cTitle -match $DateTitleRx)) { 1 } else { 0 }
-          if (-not (Test-CloneSrc $cj) -or [string]$cj.cliSessionId -ne $m.BaseName -or $cRank2 -lt $src.rank -or ($src.sf -and -not $cj.spawnedFrom.sessionId) -or (-not $src.fab -and (Test-Fabricated $cj))) {
-            Write-Warning "the record to clone for $($m.BaseName) changed since it was chosen; retried next run"; [void]$deferred.Add($m.BaseName); continue }
-        }
+        # read again since pass 1 or 1.5 chose it (the app may have rewritten it): copy it only if it still is what it was chosen for
+        $cTitle = [string]$cj.title; $cGood = [bool]($cTitle.Trim() -and -not ($cTitle -match $DateTitleRx))
+        $cRank2 = if ($cGood) { 2 } elseif (-not ($cTitle -match $DateTitleRx)) { 1 } else { 0 }
+        if (-not (Test-CloneSrc $cj) -or [string]$cj.cliSessionId -ne $m.BaseName -or $cRank2 -lt $src.rank -or ($src.sf -and -not $cj.spawnedFrom.sessionId) -or (-not $src.fab -and (Test-Fabricated $cj))) {
+          Write-Warning "the record to clone for $($m.BaseName) changed since it was chosen; retried next run"; [void]$deferred.Add($m.BaseName); continue }
         try {
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
           # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
@@ -1344,7 +1343,7 @@ if (-not $Quiet) {
     Add-Stage 'end'
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
     $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
-    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB', (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB)))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
+    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB', (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB)))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
     if ($runLock) {   # trimmed only under the run lock (a run that skipped for the lock only appends), through a temp file
       $tl = @(Get-Content -LiteralPath $tlog)
       if ($tl.Count -gt 2000) { Set-Content -LiteralPath "$tlog.tmp" -Encoding UTF8 -Value $tl[-1000..-1]; [IO.File]::Move("$tlog.tmp", $tlog, $true) }   # back to the newest 1000
