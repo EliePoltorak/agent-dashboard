@@ -56,7 +56,7 @@ import time
 
 # Keywords that identify the two allowances. Keep them broad on purpose.
 FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window")
-WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
+WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day", "7d")
 BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
@@ -385,6 +385,9 @@ def self_test():
         ("Last 5 hours: 12% used\nLast 7 days: 30% used\n", (12.0, 30.0, None, None)),  # plural labels
         ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\n", (12.0, 20.0, 2760, 18000)),  # a duration on a reset line is not a label (and "5 hours" is now a readable duration)
         ("Weekly: 20% used\nResets in 5h 12m\n", (None, 20.0, None, 18720)),
+        ("5h: 12% used, resets in 4h 12m\n7d: 30% used, resets in 2d 3h\n", (12.0, 30.0, 15120, 183600)),  # "7d" names the weekly window like "5h" the 5-hour one
+        ("5-hour: 12% used, resets in 7d\n", (12.0, None, None, None)),  # a duration after "resets" is not a label: "7d" there names no window (day-only, so no seconds either)
+        ("17d: 30% used\n", (None, None, None, None)),  # word-bounded: "7d" inside "17d" is not the weekly key
         ("Weekly: 34% (3 days left)\n", (None, None, None, None)),  # "left" about time: unknown, not 66
         ("5-hour: 12% - 4h 12m remaining\n", (None, None, None, None)),
         ("5-hour: 88% unused\n", (12.0, None, None, None)),  # "unused" is never "used"
