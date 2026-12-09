@@ -1208,19 +1208,44 @@ def read_server_sig():
 SERVER_SIG = read_server_sig()
 
 
-def new_server_argv(argv=None, exe=None, wait=40):
+def new_server_argv(argv=None, exe=None, wait=40, ready_file=None):
     """The command that starts this same server again: the same interpreter, the script by its full path, every argument as it was (port, state folder), plus
-    --wait-port so it can take the port over from this one."""
+    --wait-port so it can take the port over from this one, and --ready-file when given (the file the new server writes once it is built, see serve())."""
     argv = list(sys.argv if argv is None else argv)
     keep, skip = [], False
     for a in argv[1:]:
         if skip:
             skip = False
-        elif a == "--wait-port":
+        elif a in ("--wait-port", "--ready-file"):
             skip = True
         else:
             keep.append(a)
-    return [exe or sys.executable, os.path.abspath(argv[0])] + keep + ["--wait-port", str(wait)]
+    return [exe or sys.executable, os.path.abspath(argv[0])] + keep + ["--wait-port", str(wait)] + (["--ready-file", ready_file] if ready_file else [])
+
+
+RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
+
+
+def wait_ready(poll, ready, timeout, clock=time.time, sleep=time.sleep, step=0.25):
+    """Wait for a started server to be ready -> "exited" (poll() says it ended; checked first, so one that wrote its file and then died is not trusted), "ready" (ready() is true) or
+    "timeout" (after `timeout` s of `clock`)."""
+    end = clock() + timeout
+    while True:
+        if poll() is not None:
+            return "exited"
+        if ready():
+            return "ready"
+        if clock() >= end:
+            return "timeout"
+        sleep(step)
+
+
+def write_ready(path):
+    """The new server's signal to the old one: this file appears (all at once: written aside, then renamed) when its Store and icons are built, just before it binds."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(tmp, path)
 
 
 def read_drift():
@@ -3953,8 +3978,9 @@ class NoReuseHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-def serve(port, wait=0):
-    """The app. `wait` (--wait-port): keep trying for the port that many seconds, for a server started to take over from the one that is shutting down."""
+def serve(port, wait=0, ready_file=None):
+    """The app. `wait` (--wait-port): keep trying for the port that many seconds, for a server started to take over from the one that is shutting down. `ready_file` (--ready-file):
+    written once the Store and icons are built, just before the bind loop, so the server being replaced knows this one is up."""
     note = raise_priority()
     if note:
         applog(note)
@@ -3972,6 +3998,11 @@ def serve(port, wait=0):
 
     if not os.path.isfile(os.path.join(ICONS, "icon-512.png")):
         make_icons()
+    if ready_file:
+        try:
+            write_ready(ready_file)
+        except OSError as e:
+            applog("cannot write the ready file %s: %s" % (ready_file, e))        # the old server then times out and keeps itself
     end = time.time() + wait
     while True:
         try:
@@ -3984,23 +4015,39 @@ def serve(port, wait=0):
             time.sleep(0.5)
 
     def restart():
-        """Swap this server for a new one running the files now on disk -> False when it cannot (this server then carries on). The new one is started FIRST and given a few seconds: if
-        it dies at once (an update that does not even load) this server stays up; only then does this one let go of the port and exit, and the new one takes it over (--wait-port).
-        It is detached from this process, so the Task Scheduler task that started this one ending does not end it.
+        """Swap this server for a new one running the files now on disk -> False when it cannot (this server then carries on). The new one is started FIRST and told a ready file
+        (--ready-file) to write once its Store and icons are built, just before it binds. This server waits up to RESTART_READY_WAIT s for that file: if the new one ends first (an update
+        that does not even load or build) or the time runs out (it is then ended), this server stays up; only when the file appears does this one let go of the port and exit, and the new one
+        takes it over (--wait-port). It is detached from this process, so the Task Scheduler task that started this one ending does not end it.
         shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon."""
         with store.lock:                # the sampler is not in the middle of a save
-            argv = new_server_argv()
+            ready = os.path.join(STATE, ".server-ready-%d" % os.getpid())
+            argv = new_server_argv(ready_file=ready)
+            try:
+                os.remove(ready)
+            except OSError:
+                pass
             try:
                 kid = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
                                        creationflags=DETACH_FLAGS, start_new_session=os.name != "nt")
             except OSError as e:
                 applog("update: could not start the new server: %s" % e)
                 return False
-            for _ in range(24):
-                if kid.poll() is not None:
-                    applog("update: the new server stopped at once (exit %s); keeping this one" % kid.returncode)
-                    return False
-                time.sleep(0.25)
+            res = wait_ready(kid.poll, lambda: os.path.exists(ready), RESTART_READY_WAIT)
+            try:
+                os.remove(ready)
+            except OSError:
+                pass
+            if res == "exited":
+                applog("update: the new server stopped before it was ready (exit %s); keeping this one" % kid.returncode)
+                return False
+            if res == "timeout":
+                applog("update: the new server was not ready in %d s; stopping it and keeping this one" % RESTART_READY_WAIT)
+                try:
+                    kid.terminate()
+                except OSError as e:
+                    applog("update: could not stop the new server: %s" % e)
+                return False
             applog("update: restarting (new server pid %s)" % kid.pid)
             srv.shutdown()
             srv.server_close()
@@ -4969,7 +5016,7 @@ def selftest():
         own_src = fh.read()
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) <= {"CHILD_FLAGS", "DETACH_FLAGS"} and flags.count("DETACH_FLAGS") == 1 and DETACH_FLAGS & CHILD_FLAGS == CHILD_FLAGS, flags
-    assert re.search(r'def serve\(port, wait=0\):\n    """[^\n]*"""\n    note = raise_priority\(\)\n', own_src)      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
+    assert re.search(r'def serve\(port, wait=0, ready_file=None\):\n    """[^\n]*\n[^\n]*"""\n    note = raise_priority\(\)\n', own_src)      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
@@ -5293,6 +5340,21 @@ def selftest():
             # the restart command: same interpreter, script by full path, the arguments as they were, no doubled --wait-port
             nsa_ = new_server_argv(["usage-history.py", "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "5"], "pw.exe", 40)
             assert nsa_ == ["pw.exe", os.path.abspath("usage-history.py"), "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "40"], nsa_
+            nsb_ = new_server_argv(["usage-history.py", "--serve", "--ready-file", "old", "--port", "8787", "--wait-port", "5"], "pw.exe", 40, "D:/s/r")     # an old ready file is replaced, never doubled
+            assert nsb_ == ["pw.exe", os.path.abspath("usage-history.py"), "--serve", "--port", "8787", "--wait-port", "40", "--ready-file", "D:/s/r"], nsb_
+            # waiting for the new server: it ends first (keep the old one), writes its file (go ahead) or does neither in time (timeout); a fake clock, no real process
+            clk_ = [0.0]
+            wr_ = lambda poll, ready: wait_ready(poll, ready, 90, clock=lambda: clk_[0], sleep=lambda s: clk_.__setitem__(0, clk_[0] + s))
+            assert wr_(lambda: None, lambda: clk_[0] >= 30) == "ready" and 30 <= clk_[0] < 31
+            clk_[0] = 0.0
+            assert wr_(lambda: 1 if clk_[0] >= 10 else None, lambda: False) == "exited" and clk_[0] < 11
+            clk_[0] = 0.0
+            assert wr_(lambda: None, lambda: False) == "timeout" and 90 <= clk_[0] < 91
+            clk_[0] = 0.0
+            assert wr_(lambda: 0, lambda: True) == "exited"                                                   # a child that wrote its file and is already gone is not trusted
+            rf_ = os.path.join(ut_, "ready-file")
+            write_ready(rf_)
+            assert open(rf_).read() == str(os.getpid()) and not os.path.exists(rf_ + ".tmp")
             # the build id: server code + the page files; it changes with either
             open(os.path.join(ut_, "usage-dashboard.template.html"), "w").write("a")
             open(os.path.join(ut_, "usage-sim.js"), "w").write("b")
@@ -7285,7 +7347,7 @@ def main():
         say(backtest_table(backtest(load()))[0])
         return 0
     if "--serve" in sys.argv:
-        return serve(arg("--port", 8787), arg("--wait-port", 0))
+        return serve(arg("--port", 8787), arg("--wait-port", 0), sys.argv[sys.argv.index("--ready-file") + 1] if "--ready-file" in sys.argv else None)
     now = time.time()
     hist = load() if "--render" in sys.argv else one_shot(now)
     render(build(hist, now, load_emails(), extra=load_extra()))
