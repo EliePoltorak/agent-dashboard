@@ -682,7 +682,11 @@ function Copy-SeatSessions([string]$from, [string]$to) {
     }
     catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
   }
-  try { & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray } }
+  $global:LASTEXITCODE = 0
+  try {
+    & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
+    if ($LASTEXITCODE -ne 0) { Write-Host "  (carrying the previous seat's sessions failed: the mirror exited $LASTEXITCODE; see the lines above)" -ForegroundColor DarkYellow }   # a Python traceback above is gray like any output
+  }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   finally { $lock.Dispose() }
   return $false
@@ -733,7 +737,9 @@ function Invoke-Switch([string]$label) {
     catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }
   }
   # 3) show every session the seat left was showing (the sync below carries only recent, substantive ones of one folder)
-  $syncBusy = [bool](Copy-SeatSessions $liveUuid (Get-SeatOwnerUuid $label))   # true: a scheduled history sync held its lock for 3 min already
+  $toUuid = Get-SeatOwnerUuid $label
+  if (-not $toUuid) { $toUuid = Get-AppAccountUuid }      # a seat captured before owner-uuid.txt existed has none; the swap above already put its config.json live, which names the account
+  $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a scheduled history sync held its lock for 3 min already
   # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
