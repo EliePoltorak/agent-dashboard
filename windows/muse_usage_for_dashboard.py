@@ -217,7 +217,7 @@ def _names_other(text, others):
     return any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", text) for k in others) or bool(re.search(r"\b(?:daily|hourly|monthly|billing)\b", text))
 
 
-FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|\d+(?:[.,]\d+)?\s*(?:[a-z]+\s+){0,2}(?:left|remaining|used|spent)\b|\b(?:left|remaining|used|spent|credits?|tokens?|messages?|requests?|prompts?)\s*:\s*[$\u20ac\u00a3]?\d|\d[\d,.]*\s+(?:credits?|tokens?|messages?|requests?|prompts?)\b"  # a usage figure ("120 left", "Credits left: 120", "12 messages"), not "Plan: Max 5x" or "Updated 12:30 PM"
+FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|(?<!\d)\d{1,9}(?:[.,]\d+)?\s*(?:[a-z]+\s+){0,2}(?:left|remaining|used|spent)\b|\b(?:left|remaining|used|spent|credits?|tokens?|messages?|requests?|prompts?)\s*:\s*[$\u20ac\u00a3]?\d|(?<![\d,.])\d[\d,.]{0,15}\s+(?:credits?|tokens?|messages?|requests?|prompts?)\b"  # a usage figure ("120 left", "Credits left: 120", "12 messages"), not "Plan: Max 5x" or "Updated 12:30 PM"
 
 
 def _find_reset(lines, keys):
