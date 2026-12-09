@@ -135,13 +135,31 @@ RESET_MULT = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
 
 def _reset_seconds(text):
-    """'in 1d 23h' / 'in 46m' / 'in 2 days' / 'in 1 hour 5 minutes' / 'in 46m (11:40 PM)' -> seconds; None for anything else (absolute times stay text).
+    """Relative reset text -> seconds, or None. Absolute times ("Monday 2 PM") and anything doubtful stay text.
 
-    The leading relative part may be followed by a parenthesised remark or, after a comma or space, more text; a further number with its own unknown unit ("in 1d 3 weeks") is None."""
-    m = re.fullmatch(r"in\s+((?:\d+\s*" + RESET_UNIT + r"\s*)+?)(?!\s+\d)(?:\s*\(.*\)|[,\s].*)?", (text or "").strip(), re.I)
+    Rules: starts with "in" + a duration of number+unit parts (d/h/m/s, words ok) joined by space, comma or "and", summed ("in 1 day, 2 hours" 93600, "in 2h and 3m" 7380).
+    None when: no part uses h/m/s (day-only text, e.g. "in 3 days": whole days drift up to a day between reads and would fake a window reset); a part has an unknown unit or
+    bare number ("in 2h, 3 weeks"); the rest starts with "ago"/"later"; the total is 0. A clock time or "(remark)" after the duration is ignored ("in 46m (11:40 PM)" 2760)."""
+    m = re.fullmatch(r"in\s+(.*)", (text or "").strip(), re.I | re.S)
     if not m:
         return None
-    return sum(int(n) * RESET_MULT[u[0].lower()] for n, u in re.findall(r"(\d+)\s*(" + RESET_UNIT + ")", m.group(1), re.I)) or None
+    rest, total, units = m.group(1), 0, set()
+    dur = r"(\d+)\s*(" + RESET_UNIT + ")"
+    while True:
+        d = re.match(dur, rest, re.I)
+        if not d:
+            break
+        total += int(d.group(1)) * RESET_MULT[d.group(2)[0].lower()]
+        units.add(d.group(2)[0].lower())
+        rest = rest[d.end():]
+        nxt = rest[re.match(r"\s*(?:,|\band\b)?\s*", rest, re.I).end():]
+        if re.match(dur, nxt, re.I):
+            rest = nxt
+        elif nxt[:1].isdigit() and not re.match(r"\d{1,2}:\d{2}|\d{1,2}\s*[ap]m\b", nxt, re.I):
+            return None  # a further number with an unknown unit ("3 weeks") or none
+    if not units or not units & set("hms") or total == 0 or (rest and not re.match(r"[,\s(]", rest)) or re.match(r"(?:ago|later)\b", nxt, re.I):
+        return None
+    return total
 
 
 def _find_reset(lines, keys):
@@ -149,7 +167,9 @@ def _find_reset(lines, keys):
     others = [k for k in ALL_KEYS if k not in keys]
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
-            return _clean_reset(line)
+            got = _clean_reset(line)
+            if got is not None:  # a counter line ("Weekly reset credits: 2") is not a time: keep searching
+                return got
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
@@ -165,7 +185,9 @@ def _clean_reset(line):
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
         tail = m.group(1).strip(" .:-")
-        return None if re.match(r"[A-Za-z][A-Za-z ]*:", tail) else tail  # "Weekly reset credits: 2" is a counter with a label, not a time
+        c = re.match(r"([A-Za-z][A-Za-z ]*):\s*(.*)$", tail)
+        # A counter, not a time: "Weekly reset credits: 2" (label says credit/count/left/remaining, or the value is a bare integer); "Resets Monday: 2 PM" is a time.
+        return None if c and (re.search(r"credit|count|left|remaining", c.group(1), re.I) or re.fullmatch(r"\d+", c.group(2).strip())) else tail
     return line.strip()
 
 
@@ -256,7 +278,7 @@ def run_muse_usage(timeout=60):
             stdin=subprocess.DEVNULL,
         )  # bytes, decoded below: a text-mode read(n) holds a partial chunk until n chars or EOF, which would lose the output when a grandchild keeps the pipe open
     except OSError as exc:
-        return None, "", "Could not run `muse usage`: %s" % exc
+        return None, "", "Could not run `muse usage` (%s)" % type(exc).__name__  # the class only: str(exc) carries the user's path
     # Two daemon readers drain the pipes to EOF, so a grandchild that inherited a pipe copy and outlives `muse` cannot turn a finished run into a timeout:
     # on exit we wait only 2 s for EOF and keep whatever was read. communicate() would block until every holder of the pipe closed it.
     bufs = ([], [])
@@ -383,7 +405,9 @@ def self_test():
         ("Weekly: -5% remaining\n", (None, None, None, None)),  # a signed figure is unreadable, never 5
         ("Weekly: +5% used\n", (None, None, None, None)),
         ("Window: 40% used, resets in 46m (11:40 PM)\n", (40.0, None, 2760, None)),
-        ("Weekly: 20% used, resets in 2 days\n", (None, 20.0, None, 172800)),
+        ("Weekly: 20% used, resets in 2 days\n", (None, 20.0, None, None)),  # day-only text is never seconds (changed: was 172800)
+        ("Weekly: 20% used, resets in 1 day, 2 hours\n", (None, 20.0, None, 93600)),
+        ("Weekly: 20% used, resets in 2h, 3 weeks\n", (None, 20.0, None, None)),
         ("Weekly: 20% used, resets in 1 hour 5 minutes\n", (None, 20.0, None, 3900)),
         ("Weekly: 20% used, resets in 1d 3 weeks\n", (None, 20.0, None, None)),
     ):
@@ -395,6 +419,11 @@ def self_test():
         ("Window: 40% used, resetting in 46m\n", (None, None)),  # "resetting" is not "reset"
         ("Weekly: 20% used (preset limit)\n", (None, None)),
         ("Weekly reset credits: 2\nWeekly: 20% used\n", (None, None)),  # a labelled counter is not a reset time
+        ("Weekly reset credits: 2\nWeekly: 20% used\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... and the search goes on to the real reset line
+        ("Weekly: 20% used, resets Monday: 2 PM\n", (None, "Monday: 2 PM")),
+        ("Weekly: 20% used, resets Mon: 14:00\n", (None, "Mon: 14:00")),
+        ("Weekly: 20% used, resets left: 2\n", (None, None)),
+        ("Weekly: 20% used, resets today: 2\n", (None, None)),
         ("Window: 40% used, resets in 46m\n", ("in 46m", None)),
         ("Weekly: 20% used, resets Nov 24 at 2:00 PM\n", (None, "Nov 24 at 2:00 PM")),
     ):
@@ -402,7 +431,7 @@ def self_test():
         got = (r["five_hour_resets_at"], r["weekly_resets_at"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "-> reset text", got)
         ok = ok and got == want
-    for text, want in (("in 46m (11:40 PM)", 2760), ("in 2 days", 172800), ("in 1 hour 5 minutes", 3900), ("in 1d 23h", 169200), ("in 1h30m", 5400), ("in 46m, 11:40 PM", 2760), ("in 2 weeks", None), ("Monday", None), ("in 0m", None), (None, None)):
+    for text, want in (("in 46m (11:40 PM)", 2760), ("in 2 days", None), ("in 6d", None), ("In 2 days (Monday)", None), ("in 1 day, 2 hours", 93600), ("in 2h and 3m", 7380), ("in 2h, 3 weeks", None), ("in 2h ago", None), ("in 2h and ago", None), ("in 3m later", None), ("in 46m 11:40 PM", 2760), ("in 2h 30", None), ("in 2hx", None), ("in 1 hour 5 minutes", 3900), ("in 1d 23h", 169200), ("in 1h30m", 5400), ("in 46m, 11:40 PM", 2760), ("in 2 weeks", None), ("Monday", None), ("in 0m", None), (None, None)):
         got = _reset_seconds(text)
         print(("PASS" if got == want else "FAIL"), repr(text), "-> seconds", got)
         ok = ok and got == want
@@ -441,6 +470,13 @@ def self_test():
             res = run_muse_usage(timeout=5)
             good = res[0] == 3 and res[2] == "`muse usage` exited with code 3: Please log in as <email>"
             print(("PASS" if good else "FAIL"), "a failed run's error line is stderr's first non-empty line, redacted ->", res[2])
+            ok = ok and good
+            os.environ["PATH"] = d  # a `muse` that cannot be started: only the exception class is reported (str(exc) carries the path)
+            with open(fake, "w") as f:
+                f.write("#!/nonexistent/interpreter\n")
+            res = run_muse_usage(timeout=5)
+            good = res == (None, "", "Could not run `muse usage` (FileNotFoundError)") or res == (None, "", "Could not run `muse usage` (PermissionError)")
+            print(("PASS" if good else "FAIL"), "a muse that cannot be run reports only the exception class ->", res[2])
             ok = ok and good
         finally:
             os.environ["PATH"] = keep
