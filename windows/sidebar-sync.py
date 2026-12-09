@@ -773,7 +773,7 @@ def _gen_key(path):
 def _later_gen(a):
     '''The name of a LATER activation of this seat, else None. A generation counts when it is newer than this check's (creation time, then name, the order of the
     rotator's Get-GenDirs) AND (1) its install.json names this check's target seat (a later switch into this seat that went through), or (2) this seat's
-    sidebar-departure.json has a `dep` naming a generation newer than this check's (a switch away from this seat started). An aborted or refused switch, or a
+    sidebar-departure.json has a `dep` naming a generation newer than this check's (a switch away from this seat started; a switch that REFUSES before its move-aside puts back the marker it replaced, so a refused one leaves no such dep). An aborted or refused switch, or a
     switch to another seat, leaves neither and does not count. An entry that cannot be read or stat'ed is skipped.'''
     wd = os.path.join(a.seats, WORK)
     try:
@@ -1083,7 +1083,7 @@ def run_forget(a):
 
 def run_reset(a):
     '''--reset: every seat's baseline and departure marker go, then the state file and its .tmp LAST (a state file deleted alone replays every old marker). Under the
-    seat lock (wait 0); every non-dot seat directory counts, not only those list_seats knows (legacy seats captured without owner-uuid.txt also get markers).'''
+    seat lock (wait 0); every non-dot seat directory counts, not only those list_seats knows (a legacy seat captured without owner-uuid.txt gets no marker any more, but may still hold a baseline or marker from an earlier version).'''
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'):
             for name in sorted(os.listdir(a.seats)):

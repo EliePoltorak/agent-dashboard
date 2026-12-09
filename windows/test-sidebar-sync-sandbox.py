@@ -108,7 +108,7 @@ def build(root):
 def main():
     idle_priority()
     ap = argparse.ArgumentParser()
-    ap.add_argument('--dest', default=r'C:\Dev\Temp\sidebar-sync-sandbox')
+    ap.add_argument('--dest', default=r'C:\Dev\Temp\sidebar-sync-sandbox' if os.name == 'nt' else os.path.join(tempfile.gettempdir(), 'sidebar-sync-sandbox'))      # a Windows drive path is a plain relative name elsewhere
     ap.add_argument('--keep', action='store_true')
     ap.add_argument('--launch-app', action='store_true')
     a = ap.parse_args()

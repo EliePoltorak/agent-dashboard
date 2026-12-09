@@ -2382,7 +2382,7 @@ def run_reset(seat, script, popen=subprocess.Popen):
 
 
 SWITCH_TIMEOUT = 120                                     # s: the Codex usage command, and every rotator call but a Claude app --relaunch
-ROTATOR_TIMEOUT = 240                                    # s: a Claude app --relaunch closes the app (waiting about 60 + 150 s, plus 5 s per window asked, for its own quit), switches and reopens it
+ROTATOR_TIMEOUT = 420                                    # s: a Claude app --relaunch closes the app (about 60 + 150 s, plus 5 s per window asked, for its own quit: ~210 s), waits up to 90 s for the seat lock, runs the sidebar stage (up to 60 s), switches and reopens it (up to 60 s of open retries)
 SWITCH_ROLES = {"claude": ("cli", "app", "best"), "codex": ("both", "best")}     # what /api/switch accepts; Codex's CLI and app share one login
 SEAT_RE = re.compile(r"[A-Za-z]+")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2461,7 +2461,7 @@ def switch_result(p, outs):
 
 
 def switch_timeout(argv):
-    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait about 60 + 150 s, plus 5 s per window asked, for the app to quit), else
+    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait about 60 + 150 s, plus 5 s per window asked, for the app to quit, and up to 90 s for the seat lock, 60 s for the stage and 60 s of open retries), else
     SWITCH_TIMEOUT, so a stalled Codex or CLI switch hands over to the background waiter as soon as before."""
     return ROTATOR_TIMEOUT if "--relaunch" in argv else SWITCH_TIMEOUT
 
@@ -5725,7 +5725,7 @@ def selftest():
         a_ = switch_argv("claude", "app", "B", here)
         p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n")
         assert run_switch(a_, pop(p_)) == ({"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, None) and p_.calls == [("communicate", ROTATOR_TIMEOUT)]
-        assert seen[0][0] == a_ and ROTATOR_TIMEOUT == 240 and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
+        assert seen[0][0] == a_ and ROTATOR_TIMEOUT == 420 and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
         assert seen[0][1]["creationflags"] == (0x08000040 if os.name == "nt" else 0) and "shell" not in seen[0][1] and "timeout" not in seen[0][1]
         assert run_switch(a_, pop(P_(1, b"  \r\n", b"pwsh: boom\r\n"))) == ({"outcome": "error", "text": "Failed (exit 1): pwsh: boom"}, None)
         for o_ in (switch_argv("codex", "both", "B", here), switch_argv("codex", "best", None, here), switch_argv("claude", "cli", "B", here)):
@@ -5825,14 +5825,14 @@ def selftest():
             hs.switch = lambda p, r, s: 1 / 0
             assert hq(ok_)[0] == 500 and hs.refreshing.acquire(timeout=5)                                   # a crash still releases the lock (just after the reply)
             hs.refreshing.release()
-            # a rotator that outlives the 240 s wait: 202 + "still switching", never killed, the lock held (409) until it exits, then logged, rebuilt, released
+            # a rotator that outlives the 420 s wait: 202 + "still switching", never killed, the lock held (409) until it exits, then logged, rebuilt, released
             hs.rebuild, rb = (lambda now: rb.append(now)), []
             p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n", slow=True)
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(p_), here)
             st_, body_ = hq(ok_)
             assert st_ == 202 and json.loads(body_) == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
             assert hq(ok_)[0] == 409 and hq(ok_)[0] == 409 and not hs.refreshing.acquire(blocking=False) and not rb
-            assert "switch: claude app B -> still running after 240 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
+            assert "switch: claude app B -> still running after 420 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
             p_.go.set()
             for _ in range(500):
                 if hs.refreshing.acquire(blocking=False):

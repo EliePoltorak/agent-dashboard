@@ -687,18 +687,23 @@ pins can belong to an older lineage that a stash-pair install continued; it is `
   stash cannot resurrect a pin you removed.
 - *Unreadable seats* (for example a seat whose pin state is not a plain one-byte string) are skipped and reported, never written.
 - Same-seat `--switch X` when X is already the live login now swaps nothing (it used to reload the older stash over the live profile, losing
-  everything since it was captured). The history sync, the heartbeat publish and `.active` still run, so `--rotate` still advances.
-- *A failed install* (the sidebar databases or a login file could not be copied in, or the live login is not the seat's account after the install) leaves the live profile
-  incomplete or foreign. The switch writes `~/.claude-app-seats\.install-failed.json` (seat, leaving seat, gen, backup, time) BEFORE it exits 1. While it exists: "already
-  the live login" does not short-circuit any switch (the next switch installs the target's seat copy in full, which is the repair: run the same switch again), the live profile is
-  saved over NO seat's stash and no departure marker is written (the stash is the good copy; the sidebar note says an earlier install failed), and `--relaunch` does not
-  reopen the app. A complete install removes the file. The FAILED line says: run the same switch again, or restore `.swap-backups\<gen>`.
+  everything since it was captured), unless an earlier install failed (next bullet: it then installs the seat copy in full). The history sync, the heartbeat publish and `.active` still run, so `--rotate` still advances.
+- *A failed install* leaves the live profile incomplete or foreign, and so does a switch that is killed or crashes after its move-aside. The switch therefore WRITES AHEAD:
+  after the login-file backups and immediately before the first folder is moved aside it writes `~/.claude-app-seats\.install-failed.json` (state `in-progress`, seat, leaving seat, gen,
+  backup, attempts, time); if that cannot be written it refuses ("Nothing was switched"). A detected failure (a login file or the sidebar databases not copied in, folders not put back, the
+  live login not the seat's account after the install) sets state `failed` before it exits 1. A refusal after which everything was put back restores the sentinel to what it was before
+  (none: removed). A complete install removes it. A second failed attempt keeps the ORIGINAL `backup` (the old login) and `leaving` seat and adds itself to `attempts`; the FAILED
+  and last lines name the original backup. While the file exists (an unparsable one counts: fail closed): "already the live login" does not short-circuit any switch (the next switch
+  installs the target's seat copy in full), the live profile is saved over NO seat's stash and no departure marker is written (the stashes are the good copies), pin changes made on
+  the seat that was left before the failed switch are NOT applied (the sidebar note and `report.txt` say so: redo them), `--capture` is refused, `--relaunch` does not reopen the app,
+  and `--status` prints it. To repair: run `--switch <leaving seat>` (its stash was re-captured at the first failure) or the same switch again. Someone who put the old login back by hand
+  runs `--clear-install-failed` (it prints what it removes). A switch that stops on an unexpected error before it completes prints FAILED and exits 1; it never reaches the success tail.
 - *A leaving seat with no `owner-uuid.txt`* (captured before owner files existed) is still re-captured, but the sync does not read it: no departure marker is written, and
   the note and `report.txt` say `edits on X not synced: the seat has no owner-uuid.txt`.
 - *A live login that is no captured seat* when you switch: nothing is re-captured, and no baseline is written for the seat you enter, so this visit's edits on it do not sync
   (`report.txt`: `edits made on seat X during this visit will not sync`). At that seat's next departure the old baseline no longer matches and the departure is dismissed with
   the generic reason `its sidebar databases were recreated since the last switch in`, which is wrong for this case (a known limit: the reason text is not specific).
-- The detached children (the stage, the verify, the heartbeat publisher) start in the seat root, not in the folder the switch was run from.
+- The detached children (the stage, the verify, the heartbeat publisher) and the reopened app start in a neutral folder (`%SystemRoot%`, else `%TEMP%`), not in the folder the switch was run from and not in the seat root.
 - The shared `claude_desktop_config.json` is rewritten only if it round-trips byte for byte through JSON with 2-space indent, still has the
   SHA-256 the stage read, and the app is still closed; otherwise it is left alone and the report says why (retried at the next switch).
 
@@ -1139,7 +1144,7 @@ keeps its `request_id` in the provider cache, however old, until a resend settle
 **Switching seats from the dashboard.** In the app, each seat row has a Switch column and each provider header a button; they run the rotators next to
 `usage-history.py`, never a copy of their logic, so every rotator check (integrity gate, seat lock, VM-shared block, re-capture of the seat being left)
 still applies. `POST /api/switch` `{provider, role, seat}` (same Host and `X-Quota-App` guards, one action at a time across Refresh, the resets and the
-switches) runs, with no window. It waits up to 240 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
+switches) runs, with no window. It waits up to 420 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks, up to 90 s for the seat lock, 60 s for the sidebar stage and 60 s of open retries) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
 aside but not replaced): the page is told "Still switching; the dashboard will update when it finishes.", and Refresh, the resets and the switches stay
 refused (409) until it exits, when its outcome is logged and the data rebuilt:
 
