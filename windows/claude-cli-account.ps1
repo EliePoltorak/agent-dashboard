@@ -828,7 +828,7 @@ function Get-AppSeatLabel {
   if ($uuid) {
     foreach ($p in (Get-ChildItem $appRoot -Directory -EA SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' })) {
       $f = Join-Path $p.FullName 'owner-uuid.txt'
-      if ((Test-Path $f) -and ((Get-Content $f -Raw).Trim() -eq $uuid)) { return $p.Name }
+      if ((Test-Path $f) -and ("$(Get-Content $f -Raw)".Trim() -eq $uuid)) { return $p.Name }
       $m = Join-Path $p.FullName 'meta.txt'      # seats captured before owner-uuid.txt existed
       if ((Test-Path $m) -and ((Get-Content $m -Raw) -match [regex]::Escape("uuid=$uuid"))) { return $p.Name }
     }

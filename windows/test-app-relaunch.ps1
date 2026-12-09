@@ -975,7 +975,7 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
   Check 'a retry of the same switch is a FULL install from the seat copy, not "nothing to swap", and the sentinel is removed' ($r.rc -eq 0 -and $r.out -notmatch 'nothing to swap' -and $r.out -match 'FAILED or was cut short and left the live profile incomplete' -and (Rdf "$app\$ls") -eq 'D-stash' -and (Rdf "$app\$idb") -eq 'D-stash' -and (Rdf "$app\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
   Check 'the retry did not save the broken live profile over the seat''s stash (its Network folder is still the good copy) and wrote no departure marker for it' ((Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\D\sidebar-departure.json")) (Rdf "$st\D\Network\marker.txt")
-  Check 'the retry says the sidebar was skipped because an earlier install failed, and names the seat whose pin changes were not applied' ($r.out -match 'Sidebar: skipped \(earlier install failed' -and ((Rdf "$st\.sidebar-sync-work\$(@(Get-ChildItem "$st\.sidebar-sync-work" -Directory | Sort-Object CreationTimeUtc)[-1].Name)\report.txt") -replace '\r?\n', ' ') -match 'pin changes made on C before the failed switch were not applied: redo them') $r.out
+  Check 'the retry says the sidebar was skipped because an earlier install failed, and says the pin changes made on C reach D at its next switch in (not that they were lost)' ($r.out -match 'Sidebar: skipped \(earlier install failed' -and ((Rdf "$st\.sidebar-sync-work\$(@(Get-ChildItem "$st\.sidebar-sync-work" -Directory | Sort-Object CreationTimeUtc)[-1].Name)\report.txt") -replace '\r?\n', ' ') -match 'pin changes made on C are in the state or still pending and reach D at its next switch in') $r.out
   # a switch AWAY from the broken seat does not re-capture it either
   $sc = New-Scenario 'r7b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
@@ -1067,10 +1067,10 @@ Invoke-SwitchRelaunch 'D'
   # an error AFTER the install completed (here while the staged copies are removed): the switch stands, it says which step failed, exits 1, and --relaunch reopens the app on the target
   $sc = New-Scenario 'r9d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
-  $body3 = "`$orig = `${function:Remove-DirStrict}; function Remove-DirStrict(`$p) { if (`$p -like '*sidebar-sync-work*') { `$x = `$null; `$x.Boom() } else { & `$orig `$p } }`nfunction Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nInvoke-SwitchRelaunch 'D'"
+  $body3 = "`$orig = `${function:Remove-DirStrict}; function Remove-DirStrict(`$p) { if (`$p -like '*sidebar-sync-work*') { `$x = `$null; `$x.Boom() } else { & `$orig `$p } }`nfunction Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nfunction Invoke-AppHistorySync { Write-Host 'HISTSYNC-RAN' }`nfunction Start-AppSeatHeartbeat { Write-Host 'HEARTBEAT-STARTED' }`nInvoke-SwitchRelaunch 'D'"
   $r = Invoke-Scenario $sc $body3 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
-  Check 'an error after the install completed: "Switched to seat D; <step> failed: <why>", rc 1, the app IS reopened on the target, .active is D, no sentinel' ($r.rc -eq 1 -and $r.out -match 'Switched to seat D; .* failed: ' -and $r.out -match 'LAUNCHED' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json") -and $last -match 'failed' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
+  Check 'an error after the install completed: "Switched to seat D; <step> failed: <why>", rc 1, the app IS reopened on the target, the history sync and the heartbeat still ran, .active is D, no sentinel' ($r.rc -eq 1 -and $r.out -match 'Switched to seat D; .* failed: ' -and $r.out -match 'LAUNCHED' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json") -and $r.out -match 'HISTSYNC-RAN' -and $r.out -match 'HEARTBEAT-STARTED' -and $last -match 'failed' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
   # an UNREADABLE existing sentinel followed by a failed install: it is kept as .unreadable, the original backup is recorded as UNKNOWN and this attempt's backup is never called the old login
   $sc = New-Scenario 'r9e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1101,6 +1101,45 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc $body5 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   Check 'the sentinel cannot be removed after a complete install: a red line names --clear-install-failed and the relaunch''s last line carries it (200 characters at most)' ($r.out -match 'could not be removed: run --clear-install-failed' -and $last -match '--clear-install-failed' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
+  # the redo note is said ONLY when the failed gen's result.json lists the leaving seat as not synced; otherwise the changes reach the entered seat at its next switch in
+  $sc = New-Scenario 'r10b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $rjp = "$st\.sidebar-sync-work\$gen\result.json"
+  $rj = Get-Content $rjp -Raw | ConvertFrom-Json -AsHashtable; $rj['not_synced'] = @('C'); $rj | ConvertTo-Json -Depth 9 | Set-Content $rjp
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
+  Check 'the failed gen''s result.json lists C as not synced: the retry says "redo pin changes made on C"' ($r.rc -eq 0 -and $r.out -match 'Sidebar: skipped \(earlier install failed; redo pin changes made on C\)') "rc=$($r.rc) $($r.out)"
+  # a repair switch REFUSED after the generation was allocated (the move-aside cannot go through) leaves the target's pending full marker exactly as it was
+  $sc = New-Scenario 'r10a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  @{ state = 'failed'; seat = 'C'; leaving = 'D'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+  $mraw = '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}'
+  Set-Content "$st\D\sidebar-departure.json" $mraw -NoNewline
+  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
+  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  Check 'a repair switch refused at the move-aside: the target''s pending full marker is untouched (the dismissal comes only after the move-aside succeeded)' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$st\D\sidebar-departure.json") -eq $mraw) "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
+  # an unreadable sentinel whose .unreadable copy cannot be made: the write-ahead REFUSES (nothing switched) and the original is never overwritten
+  $sc = New-Scenario 'r10c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  Set-Content "$st\.install-failed.json" 'garbage { original' -NoNewline
+  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force) if (`"`$Destination`" -like '*.unreadable') { throw 'denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+  $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  Check 'the .unreadable copy fails: REFUSED (nothing was switched, live profile untouched) and the unreadable original is still there, unchanged' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not record this switch as in progress' -and (Rdf "$st\.install-failed.json") -eq 'garbage { original' -and (Rdf "$app\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
+  # an EMPTY owner-uuid.txt (and meta.txt, .active) in an unrelated seat must not abort the switch
+  $sc = New-Scenario 'r10d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  New-Item -ItemType Directory -Path "$st\E" -Force | Out-Null
+  [IO.File]::WriteAllText("$st\E\owner-uuid.txt", ''); [IO.File]::WriteAllText("$st\E\meta.txt", ''); [IO.File]::WriteAllText("$st\E\config.json", '{}')
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  Check 'an empty owner-uuid.txt / meta.txt in an unrelated seat: the switch still succeeds (no error from the empty read)' ($r.rc -eq 0 -and $r.out -match 'Switched the Claude app login to profile ''D''' -and $r.out -notmatch 'stopped on an unexpected error') "rc=$($r.rc) $($r.out)"
+  # a late error in a PLAIN --switch: the tail still runs (history sync), the last line carries the note and says what to do, exit 1
+  $sc = New-Scenario 'r10e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  $body6 = "`$orig = `${function:Remove-DirStrict}; function Remove-DirStrict(`$p) { if (`$p -like '*sidebar-sync-work*') { `$x = `$null; `$x.Boom() } else { & `$orig `$p } }`nfunction Invoke-AppHistorySync { Write-Host 'HISTSYNC-RAN' }`nInvoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body6 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'a late error in a plain --switch: exit 1, the post-install tail still ran, and the LAST line carries the note and "Now reopen" (200 characters at most)' ($r.rc -eq 1 -and $r.out -match 'HISTSYNC-RAN' -and $last -match 'failed' -and $last -match 'Now reopen' -and $last.Length -le 200 -and (Rdf "$st\.active") -eq 'D') "rc=$($r.rc) last=[$last] $($r.out)"
   # a leaving seat with no owner-uuid.txt: the sync does not read it, so no departure marker is written and its edits are reported as not synced
   $sc = New-Scenario 'r7d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1114,6 +1153,15 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $rep = Rdf "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt"
   Check 'the live login is no captured seat: report.txt says the edits of this visit will not sync (no baseline is written)' ($rep -match 'edits made on seat D during this visit will not sync') "report=[$rep] $($r.out)"
+  # the last line keeps the ACTION text within 200 characters when LastWarn, a warning note of 80 characters and the deferred / exit-3 message all coincide: the note is the one that is cut
+  foreach ($m in @('Switched to seat Personal; reopening deferred: history sync busy, open the app yourself.', 'Switched to seat Personal, but the Claude app could not be reopened; open it from the Start menu.')) {
+    $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; $script:SidebarNote = 'Sidebar: ' + ('x' * 71); $script:SidebarWarn = $true
+    $ll = Format-LastLine $m
+    Check "Format-LastLine with LastWarn + an 80-character warning note + '$($m.Substring(0, 30))...': at most 200 characters, the action text and --clear-install-failed intact" ($ll.Length -le 200 -and $ll.Contains($m) -and $ll.Contains('--clear-install-failed')) "len=$($ll.Length) [$ll]"
+  }
+  $script:LastWarn = ''; $script:SidebarNote = 'Sidebar: nothing to sync.'; $script:SidebarWarn = $false
+  Check 'Format-LastLine without LastWarn keeps its two forms (a plain note follows the message; a warning note comes first)' ((Format-LastLine 'Done.') -eq 'Done. Sidebar: nothing to sync.')
+  $script:SidebarNote = ''; $script:LastWarn = ''
   # the long-lived detached children (stage, verify, heartbeat) and the app start in a neutral folder: the system folder, else the temp folder (not the caller's, not the seat root)
   $script:startedWd = $null; $savedSP = ${function:Start-Process}
   function Start-Process { param($FilePath, $ArgumentList, $WindowStyle, $WorkingDirectory) $script:startedWd = $WorkingDirectory }

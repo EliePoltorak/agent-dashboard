@@ -625,7 +625,7 @@ The stage merges a marker once, by its `dep`, and the state records that; the st
 BEFORE any staged copy is built, so a stage that is killed afterwards cannot make the next stage merge the same marker again. A marker whose baseline is
 not the lineage already merged is checked against its own pins; an invalid one (databases recreated, no baseline, config refused at entry) is dismissed and reported.
 If the dismissed marker cannot be written, the seat is not mirrored at all: its stash and its old marker stay as they were, and the line says
-`edits on <seat> not synced`. Pending markers are applied in the order of `at`, not seat name. The rotator publishes no state and deletes nothing, but it writes the departing seat's marker (dismissed first, full after the re-capture) before anything is moved, so a refused or failed switch still leaves that marker in place; the seat's next departure replaces it.
+`edits on <seat> not synced`. Pending markers are applied in the order of `at`, not seat name. The rotator publishes no state and deletes nothing, but it writes the departing seat's marker (dismissed first, full after the re-capture) before anything is moved. A refusal because the leaving login file could not be saved (before the re-capture) puts the old marker back (or removes the dismissed one); a refusal or failure AFTER the re-capture and the stage keeps the new marker, because the committed state references its `dep`; the seat's next departure replaces it.
 
 **Known limits** (what the marker design does not close; each fails closed or is reported EXCEPT *A drop the check never saw* below, which is silent: when the check never ran, was superseded, or the app did not start, nothing says so (only a check that ran and found differences, or failed, is shown on the next switch), and the pin simply counts as an unpin at the next departure):
 - *Two visits, one delta.* A seat left, entered again on its own stash, and left again before a stage merged the first departure has one marker, the
@@ -695,19 +695,20 @@ pins can belong to an older lineage that a stash-pair install continued; it is `
   (none: removed). A complete install removes it. A second failed attempt keeps the ORIGINAL `backup` (the old login) and `leaving` seat and adds itself to `attempts`; the FAILED
   and last lines name the original backup. While the file exists (an unparsable one counts: fail closed): "already the live login" does not short-circuit any switch (the next switch
   installs the target's seat copy in full), the live profile is saved over NO seat's stash and no departure marker is written (the stashes are the good copies), pin changes made on
-  the seat that was left before the failed switch are NOT applied (the sidebar note and `report.txt` say so: redo them), `--capture` is refused, `--relaunch` does not reopen the app,
+  the seat that was left are NOT lost: the failed switch's stage committed them to the state (or the marker is still pending), so they reach the seat entered at its next switch in (the note says so; "redo" is said only when the failed gen's `result.json` lists the leaving seat as not synced), `--capture` is refused, `--relaunch` does not reopen the app,
   and `--status` prints it. To repair: run `--switch <leaving seat>` (its stash was re-captured at the first failure) or the same switch again. Someone who put the old login back by hand
   runs `--clear-install-failed` (it prints what it removes).
   Details: `leaving` is recorded only when that seat's re-capture succeeded (otherwise `recaptureFailed`, and the advice says its stash may be stale: use the original backup). An existing
-  UNPARSABLE sentinel is first copied to `.install-failed.json.unreadable` and the new one records the original backup as unknown (`backupUnknown`): it never calls this attempt's backup
+  UNPARSABLE sentinel (read twice, 300 ms apart) is first copied to `.install-failed.json.unreadable`; if that copy cannot be made nothing is written and the write-ahead refuses ("Nothing was switched"); the new one records the original backup as unknown (`backupUnknown`, `unreadableKept`): it never calls this attempt's backup
   the old login, and a put-back refusal does not "restore" an unreadable record as empty. The seat ENTERED on the repair path gets no baseline, so its pending full departure marker, if the
-  state has not merged it, is dismissed at once and reported (`edits on X not synced`) instead of being replaced later and called "merged"; the "redo pin changes made on <leaving>" note is
-  shown only when the seat entered is not the one that was left. The sentinel's removal after a complete install is retried once; if it stays, the last line says
+  state has not merged it, is replaced by a dismissed one (`{dep}`) right after the move-aside succeeded (a refusal before that leaves it untouched) and reported (`edits on X not synced`) instead of being replaced later and called "merged"; the
+  "changes made on <leaving>" note is shown only when the seat entered is not the one that was left. The sentinel's removal after a complete install is retried once; if it stays, the last line says
   `Could not remove .install-failed.json: run --clear-install-failed.`
   Every error that ends a switch early (a statement-terminating error or a `throw`) is caught inside the switch, so the code after it always prints FAILED and exits 1, with or without
   `--relaunch` (the message is collapsed to one line and cut to about 60 characters). Before the install completed that means the in-progress sentinel stays (if the move-aside had begun)
-  and the app is not reopened; AFTER the install completed (login and sidebar databases in, sentinel gone) the line is `Switched to seat X; <step> failed: <why>`, the exit code is 1 and
-  `--relaunch` still reopens the app on the target.
+  and the app is not reopened; AFTER the install completed (login and sidebar databases in, sentinel gone) the line is `Switched to seat X; <step> failed: <why>`, the post-install tail still runs (verify start, pruning, history sync,
+  publish; each step on its own), the exit code is 1 at the very end, and `--relaunch` still reopens the app on the target and starts the heartbeat. The last line (200 characters shown) keeps the action text
+  (the message and the `--clear-install-failed` warning) whole and shortens the sidebar note to fit.
 - *A leaving seat with no `owner-uuid.txt`* (captured before owner files existed) is still re-captured, but the sync does not read it: no departure marker is written, and
   the note and `report.txt` say `edits on X not synced: the seat has no owner-uuid.txt`.
 - *A live login that is no captured seat* when you switch: nothing is re-captured, and no baseline is written for the seat you enter, so this visit's edits on it do not sync
