@@ -220,6 +220,9 @@ def _names_other(text, others):
 FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|(?<!\d)\d{1,9}(?:[.,]\d+)?\s*(?:[a-z]+\s+){0,2}(?:left|remaining|used|spent)\b|\b(?:left|remaining|used|spent|credits?|tokens?|messages?|requests?|prompts?|balance)\b[^:\d]{0,20}:\s*[$\u20ac\u00a3]?\d|(?<![\d,.])\d[\d,.]{0,15}\s*[kmb]?\s+(?:credits?|tokens?|messages?|requests?|prompts?)\b"  # a usage figure ("120 left", "Credits left: 120", "12 messages"), not "Plan: Max 5x" or "Updated 12:30 PM"
 
 
+COUNT_WORD = r"\b(?:used|left|remaining|spent|available|credits?|tokens?|messages?|requests?|prompts?)\b"  # a reset text holding one of these is a counter, not a time
+
+
 def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after one (only when no reset line comes before the first window, and every window line and every later figure line has its own reset, on it or as a "Resets <time>" line under it; a past reset is none). Two that differ (labelled, or unlabelled) are ambiguous: None. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
@@ -233,6 +236,9 @@ def _find_reset(lines, keys):
                 found.append(None)  # "Weekly: 34% used · 5-hour resets in 46m": another window's reset on this line: unknown
                 continue
             got = _clean_reset(line)
+            if got is not None and re.search(COUNT_WORD, got, re.I):
+                found.append(None)  # "Weekly resets: 1/3 used": a counter, not a time
+                continue
             if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
                 got = None  # "resets in 2h (5-hour)": the remark names another window or period
                 found.append(None)
@@ -249,7 +255,7 @@ def _find_reset(lines, keys):
         if not re.match(r"\s*resets?\b", ln, re.I) or re.search(PAST_RESET, ln, re.I):
             return False
         got = _clean_reset(ln)
-        if got and re.search(r"\b(?:used|left|remaining|spent|available|credits?|tokens?|messages?|requests?|prompts?)\b", got, re.I):
+        if got and re.search(COUNT_WORD, got, re.I):
             return False  # "Resets: 1/3 used": a counter, not a time
         return bool(got and re.match(r"(?:in|at|on|by)?\s*(?:(?:about|around|approx\.?|approximately|roughly|under|less than|nearly|almost)\s+)?(?:~?\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|secs?|seconds?|weeks?|wks?)(?![a-z])|(?:an?|a few|a couple of)\s+(?:days?|hours?|minutes?|mins?|weeks?)\b|\d{1,2}(?::\d{2}|\s*[ap]\.?m\b)|\d{1,4}[/.-]\d|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|today|tomorrow|tonight|next\b|midnight|noon)", got.strip(), re.I))
     def _own_reset(k, fig=False):  # the window's figure line (its own, or the next one under a label-only header; `fig`: k itself), then a reset on it or right under it
@@ -591,7 +597,7 @@ def self_test():
               "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: 5% used\nResets 2 days ago\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nReset credits: 2 available\n",
               "Weekly: 30% used\nResets around 9 PM\n5-hour: 12% used\n", "5-hour: 0% used\nResets in 6d 2h\nWeekly: 30% used\nResets in 3d 4h\nCredits left: 120\n",
               "5-hour: 0% used\nResets in 6d 2h\nWeekly: 30% used\nResets in 3d 4h\nTokens used: 12,345\n",
-              "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nOpus: 1.2M tokens\n", "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nCredit balance: 120\n", "5-hour: 12% used\nResets in 2h\nWeekly: 30% used\nResets: 1/3 used\n", "5-hour: 12% used\nResets every 5 hours\nWeekly: 30% used\nResets in 2d\n"):
+              "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nOpus: 1.2M tokens\n", "5-hour: 0% used\nResets in 3h\nWeekly: 30% used\nResets in 3d 4h\nCredit balance: 120\n", "5-hour: 12% used\nResets in 2h\nWeekly: 30% used\nResets: 1/3 used\n", "5-hour: 12% used\nResets every 5 hours\nWeekly: 30% used\nResets in 2d\n", "Weekly: 30% used\nResets in 4h\n5-hour: 12% used\nResets every 5 hours\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
