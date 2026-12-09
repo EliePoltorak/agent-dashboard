@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { quotaProject, quotaWeight, quotaMeasure, quotaFragment, quotaSuggest, quotaSeat, quotaInUse, quotaShare, quotaPointShare, quotaLevel, quotaIn, quotaBankedCell, quotaBankedTotal, quotaBankedChip, QUOTA_RESET_KINDS, QUOTA_SWITCH, quotaSwitchAsks, quotaSwitchBtn, quotaSwitchBtns, quotaBestBtn } = require('./usage-sim.js');
+const { quotaAccounts, quotaTabs, quotaProject, quotaWeight, quotaMeasure, quotaFragment, quotaSuggest, quotaSeat, quotaInUse, quotaShare, quotaPointShare, quotaLevel, quotaIn, quotaBankedCell, quotaBankedTotal, quotaBankedChip, QUOTA_RESET_KINDS, QUOTA_SWITCH, quotaSwitchAsks, quotaSwitchBtn, quotaSwitchBtns, quotaBestBtn } = require('./usage-sim.js');
 const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
 
 // two seats at 50% used, far resets, 50 %/h: 100% left, drains empty after 2 h
@@ -545,5 +545,13 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.ok(line, 'the chart no longer defines sc');
   const sc = new Function('lim', 'quotaPointShare', 'sh', line.trim() + '\nreturn sc;')({ cap: 100 }, quotaPointShare, (v, lim) => quotaShare(v, lim.cap));      // sh: the page's own
   assert.deepStrictEqual(sc([[1, 100, 0, 200], [2, 50, 1, 100], [3, 40]]), [[1, 50, 0, 200], [2, 50, 1, 100], [3, 40]]);
+}
+// a provider with no signed-in account gets no tab (owner 2026-12-08: hide Kimi); it gets one back as soon as it has an account
+{
+  const ps = [{ id: 'claude', total: 3, signed: 3 }, { id: 'kimi', total: 1, signed: 0 }, { id: 'grok', total: 1 }, { id: 'muse', total: 1, signed: 1 }];
+  assert.deepStrictEqual(quotaTabs(ps).map(p => p.id), ['claude', 'grok', 'muse']);
+  assert.strictEqual(quotaAccounts(ps[1]), 0);
+  assert.deepStrictEqual(quotaTabs([{ id: 'kimi', total: 1, signed: 1 }]).map(p => p.id), ['kimi']);
+  assert.deepStrictEqual(quotaTabs(undefined), []);
 }
 console.log('usage-sim tests passed');

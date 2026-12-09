@@ -243,7 +243,10 @@
 
   function render() {
     if (!S.open) return;
-    const ps = S.data ? S.data.providers : [];
+    // A provider the main page hides (no signed-in account; in the owner's case Kimi) loses its tab here too, unless this is where its seats are added.
+    const onMain = id => typeof D === 'undefined' || typeof quotaTabs !== 'function' || quotaTabs(D.providers).some(p => p.id === id);
+    const ps = S.data ? S.data.providers.filter(p => p.kind === 'claude' || p.kind === 'codex' || p.seats.length || onMain(p.id)) : [];
+    if (S.data && S.tab !== 'auto' && S.tab !== 'upd' && !ps.some(p => p.id === S.tab)) S.tab = ps.length ? ps[0].id : 'auto';
     const tabs = ps.map(p => `<button data-tab="${esc(p.id)}" aria-pressed="${S.tab === p.id}">${esc(p.name)}</button>`).join('') +
       `<button data-tab="auto" aria-pressed="${S.tab === 'auto'}">Automation</button><button data-tab="upd" aria-pressed="${S.tab === 'upd'}">Updates</button>`;
     let st = '';

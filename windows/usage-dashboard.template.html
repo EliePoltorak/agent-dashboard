@@ -363,7 +363,7 @@ function panel(p, W) {
 function render() {
   charts = {};
   applyTheme();
-  const ps = D.providers || [];
+  const ps = quotaTabs(D.providers);      // no tab or panel for a provider with no account
   if (ui.tab !== 'all' && !ps.some(p => p.id === ui.tab)) ui.tab = 'all';
   const tot = ps.reduce((a, p) => a + nacc(p), 0), ld = ps.reduce((a, p) => a + p.loaded, 0);
   const app = $('app'), narrow = innerWidth < 600;
