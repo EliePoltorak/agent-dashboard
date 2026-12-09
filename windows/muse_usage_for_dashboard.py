@@ -60,7 +60,7 @@ WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day", "7d")
 BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
-SKIP_LINE = r"\boff\b|discount|threshold|budget|\b(?:extra|overage|bonus|credits?)\b"  # a line about something else that happens to name a window (extra/overage usage, credits): skipped whole, so a real window line carrying such a remark reads as unknown (the safe side; narrower rules would read extra-credit figures and resets as the window's)
+SKIP_LINE = r"\boff\b|discount|threshold|budget|\balert|\bwarn|\b(?:extra|overage|bonus|credits?)\b"  # a line about something else that happens to name a window (extra/overage usage, credits): skipped whole, so a real window line carrying such a remark reads as unknown (the safe side; narrower rules would read extra-credit figures and resets as the window's)
 ADJ_WORDS = r"(?:not\s+(?:yet\s+)?used|used|left|remain(?:s|ing)?|available|free|unused|to go)"  # right after the %: "unused"/"not used"/"available"/"free" are the left family, never "used"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
 PCT = r"(?<![\d.,+-])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number, and a sign ("-5%", "+5%") is never read as the bare figure
@@ -74,8 +74,10 @@ def _first_percent(line):
     m = re.search(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I)
     if not m:
         return None
-    if re.search(r"(?:\bof|/)\s*$", line[:m.start()], re.I):
-        return None  # "12 of 100%", "12/100%": the % is a total, not the figure
+    if re.search(r"(?:\bof|/)\s*$", line[:m.start()], re.I) or re.search(r"\d\s+of\b", line[:m.start()], re.I):
+        return None  # "12 of 100%", "12/100%", "12 of your 100% allowance": the % is a total, not the figure
+    if not m.group(2) and len(re.findall(PCT, line)) > 1:
+        return None  # "Weekly limit 100%: 34% used": two figures and none bound to the first: unknown
     pct = float(m.group(1).replace(",", "."))
     word = re.sub(r"\s+", " ", (m.group(2) or "").lower())
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
@@ -189,6 +191,8 @@ def _find_reset(lines, keys):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if i and _has_key(lines[i - 1], others):
+            continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             got = _clean_reset(nxt)
             if got is not None and got not in found:
@@ -364,6 +368,9 @@ def self_test():
         ("Weekly: 34% used\nWeekly resets Monday, 34% of limit\n", None, 34.0, None),  # a later unreadable % does not void a found figure
         ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),  # used/left agree despite float rounding
         ("Weekly usage: 12 of 100%\n", None, None, None),  # a total after "of" is not the figure
+        ("Weekly: used 12 of your 100% allowance\n", None, None, None),
+        ("Weekly limit 100%: 34% used\n", None, None, None),  # two figures, none bound to the first
+        ("Weekly usage alert at 80%\nWeekly: 34% used\n", None, 34.0, None),  # an alert line is skipped
         ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
         ("Weekly (Opus): 5% used\nWeekly: 34% of limit\n", None, None, None),
     ]
@@ -470,7 +477,8 @@ def self_test():
         ("Weekly: 20% used (preset limit)\n", (None, None)),
         ("Weekly reset credits: 2\nWeekly: 20% used\n", (None, None)),  # a labelled counter is not a reset time
         ("Weekly reset credits: 2\nWeekly: 20% used\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... and the search goes on to the real reset line
-        ("Weekly limit resets in 5h\nWeekly: 20% used, resets in 2d 3h\n", (None, None)),  # two labelled resets for one window disagree: unknown
+        ("Weekly limit resets in 5h\nWeekly: 20% used, resets in 2d 3h\n", (None, None)),
+        ("5-hour: 12% used\nWeekly: 34% used\nResets in 2h 3m\n", (None, None)),  # one reset under a block of window lines belongs to neither  # two labelled resets for one window disagree: unknown
         ("Weekly: 20% used, resets Monday 2 PM\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... equal ones agree
         ("Weekly (Opus): 34% used\nResets in 2h\nWeekly: 34% used\nResets in 3d 2h\n", (None, None)),  # two unlabelled resets that differ: unknown
         ("Weekly: 20% used, resets Monday: 2 PM\n", (None, "Monday: 2 PM")),

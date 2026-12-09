@@ -467,7 +467,9 @@ def muse_seat(j, now):
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
         return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or []))[:300] + (" | " + first if first else "")}
     if isinstance(j.get("tier"), str) and j["tier"]:
-        seat["plan"] = muse_redact(j["tier"])[:60]       # an address in the tier text never reaches the history or the page note
+        tier = j["tier"] if not MUSE_RELATIVE.search(j["tier"]) else " · ".join(x.strip() for x in re.split(r"[·,;|()]", j["tier"]) if x.strip() and not MUSE_RELATIVE.search(x))      # "Pro · renews in 3 days": a relative part would go stale in the kept plan note
+        if tier:
+            seat["plan"] = muse_redact(tier)[:60]       # an address in the tier text never reaches the history or the page note
     resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "s"), ("Weekly", "weekly_resets_at", "w"))
               if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and not MUSE_RELATIVE.search(j[f])]     # a reset already turned into sr/wr, or any relative one whether or not the window has a value, would go stale as text
     if resets or j.get("parse_notes"):
@@ -3427,9 +3429,11 @@ def selftest():
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert all(x.get("noProj") for x in mb["limits"]), "a Muse limit whose reset is unknown is not projected (no made-up Empty time)"
     assert "sr" not in muse_seat({"ok": True, "five_hour_used_percent": 12.0, "five_hour_resets_in_s": 183600}, 1000) and muse_seat({"ok": True, "weekly_used_percent": 12.0, "weekly_resets_in_s": 183600}, 1000)["wr"] == 184600, "a 5-hour reset days away belongs to another window: unknown"
+    assert muse_seat({"ok": True, "weekly_used_percent": 1.0, "tier": "Pro · renews in 3 days"}, 1)["plan"] == "Pro", "a relative renewal in the plan text would go stale in the kept plan note"
     mr_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "five_hour_resets_in_s": 7200, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert [bool(x.get("noProj")) for x in mr_["limits"]] == [False, True], "a known reset is projected; only the unknown one is not"
-    assert re.search(r"if \(![^\n]*lim\.seats\.length && !lim\.noProj\) \{[^\n]*\n\s*pr = quotaProject\(", open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()), "the page must act on noProj: no quotaProject for a limit with an unknown reset"
+    tpl_ = open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()
+    assert tpl_.count("quotaProject(") == 1 and re.search(r"if \(!drain && [^|\n]*lim\.seats\.length && !lim\.noProj\) \{[^\n]*\n\s*pr = quotaProject\(", tpl_), "the page must act on noProj: no quotaProject for a limit with an unknown reset"
     assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
