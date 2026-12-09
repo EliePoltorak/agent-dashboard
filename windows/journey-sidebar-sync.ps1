@@ -61,6 +61,7 @@ function Wait-Verify([string]$seat, [string]$gen) {
   while ((Get-Date) -lt $end) {
     if (Test-Path $v) {
       $t = Get-Content $v -Raw
+      if ($t -notmatch 'differences=') { Start-Sleep -Seconds 2; continue }       # a partial file: the check has not finished writing its result
       $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=0\b') -and ($t -notmatch 'could not read') -and ($t -notmatch 'incomplete')
       return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
     }

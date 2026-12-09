@@ -661,10 +661,13 @@ def live_account(app_dir):
 
 
 def live_created(app_dir):
-    """The live leveldb dirs' creation times (Windows file time as an int), what the rotator records in a departure checkpoint."""
+    """The live leveldb dirs' creation times (Windows file time as an int), what the rotator records in a departure checkpoint.
+    st_birthtime_ns is used when Python has it (3.12+ on Windows); otherwise st_ctime_ns, which ON WINDOWS is the creation time (elsewhere it is the inode change
+    time, so off Windows this only serves the tests). Either is the value Get-LiveCreation's CreationTimeUtc.ToFileTimeUtc() gives."""
     def ft(p):
         st = os.stat(p)
-        return int(getattr(st, 'st_birthtime_ns', st.st_ctime_ns) // 100 + 116444736000000000)
+        ns = st.st_birthtime_ns if hasattr(st, 'st_birthtime_ns') else st.st_ctime_ns
+        return int(ns // 100 + 116444736000000000)
     return {k: ft(os.path.join(app_dir, *rel)) for k, rel in (('ls', LS_DIR), ('idb', IDB_DIR))}
 
 
@@ -753,15 +756,27 @@ def read_install(a):
     return j if isinstance(j, dict) and j.get('gen') == a.gen and j.get('target') == a.target and isinstance(j.get('pins'), list) else None
 
 
-def _still_installed(a, seats, inst):
-    '''The app is on the target's login AND the baseline on disk is still the one written for this install (a later install rewrites it).'''
+def _supersession(a, seats, inst):
+    '''None while this install is still the live one, else why it is not (the check is then `superseded`): (1) the app is no longer on the target's login; (2) the
+    baseline on disk is no longer this install's (a later install rewrote it); (3) the live databases' creation times differ from the install's (a later
+    activation of the same seat recreated them, or the app did).'''
+    login = 'superseded: the app is no longer on this seat\'s login from this switch'
     try:
         b = jread(os.path.join(a.seats, a.target, BASELINE))
-        # the baseline is this install's AND the live databases are still the ones that install made (a later activation of the same seat recreates them)
-        same = isinstance(b, dict) and b.get('created') == inst.get('created') and live_created(a.app) == inst.get('created')
+        if not isinstance(b, dict) or b.get('created') != inst.get('created'):
+            return login if live_account(a.app) != seats.get(a.target) else 'superseded: a later switch rewrote this seat\'s baseline'
+        if live_account(a.app) != seats.get(a.target):
+            return login
+        if live_created(a.app) != inst.get('created'):
+            return 'superseded: the live databases were recreated since this install'
     except (OSError, ValueError):
-        same = False
-    return same and live_account(a.app) == seats.get(a.target)
+        return login
+    return None
+
+
+def _still_installed(a, seats, inst):
+    '''True while this install is still the live one (see _supersession).'''
+    return _supersession(a, seats, inst) is None
 
 
 NARROW_WAIT = 30
@@ -795,6 +810,10 @@ def narrow_baseline(a, seats, inst, dropped):
     return 'missing after launch, not treated as unpins: %s' % ids
 
 
+class Superseded(Exception):
+    '''the install is no longer the live one (raised while a store is being re-copied)'''
+
+
 class Unread(Exception):
     '''a pin store that could not be read cleanly after every re-copy (torn, unreadable, or its copy failed)'''
 
@@ -805,7 +824,8 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
     head = ['seat %s' % a.target, 'gen %s' % a.gen]
 
     def done(body, diffs=None):
-        write_text(out, '\n'.join(head + ['differences=%s' % ('-' if diffs is None else diffs)] + body) + '\n')
+        write_text(out + '.tmp', '\n'.join(head + ['differences=%s' % ('-' if diffs is None else diffs)] + body) + '\n')
+        os.replace(out + '.tmp', out)            # atomic: a reader sees no verify.txt or the whole one, never half of it
         try:
             with open(os.path.join(gdir, 'report.txt'), 'a', encoding='utf-8', newline='\n') as f:
                 f.write('last check: %s\n' % (body[0] if diffs is None else '%d differences (%s)' % (diffs, '; '.join(body))))
@@ -830,8 +850,9 @@ def _verify(a, pids, sleep, done):
     if not inst:
         return done(['could not check (no install record for this switch)'])
     sleep(a.settle)
-    if not _still_installed(a, seats, inst):
-        return done(['superseded: the app is no longer on this seat\'s login from this switch'])
+    why = _supersession(a, seats, inst)
+    if why:
+        return done([why])
     tmp = tempfile.mkdtemp(prefix='sidebar-verify-')
     try:
         base = set(inst['pins'])
@@ -849,8 +870,9 @@ def _verify(a, pids, sleep, done):
                 cur['ls'] = cur['idb'] = None
                 copy_err[:] = [str(e)]
         recopy()
-        if not _still_installed(a, seats, inst):
-            return done(['superseded: the app is no longer on this seat\'s login from this switch'])
+        why = _supersession(a, seats, inst)
+        if why:
+            return done([why])
 
         def read_store(kind):
             """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied), a store that does not read (missing table, bad block)
@@ -860,6 +882,9 @@ def _verify(a, pids, sleep, done):
                 if attempt:
                     sleep(2)
                     recopy()
+                    gone = _supersession(a, seats, inst)
+                    if gone:                 # a switch or a restart happened meanwhile: the same outcome as the first check
+                        raise Superseded(gone)
                 if cur[kind] is None:
                     why = 'copy failed: %s' % (copy_err[0] if copy_err else '?')
                     continue
@@ -877,17 +902,29 @@ def _verify(a, pids, sleep, done):
                     return got
                 why = 'snapshot torn while the app wrote'
             raise Unread(why)
-        for name, fn in (('Local Storage', lambda: read_store('ls')), ('IndexedDB', lambda: read_store('idb')),
-                         ('config', lambda: jread(os.path.join(a.app, 'claude_desktop_config.json'))['preferences']['epitaxyPrefs'][CFG_PIN])):
+        def read_config():
+            """The config's pin list; a read that fails (the app or an editor is writing it) is retried twice after a pause, then the config is unread."""
+            why = ''
+            for attempt in range(3):
+                if attempt:
+                    sleep(1)
+                try:
+                    return jread(os.path.join(a.app, 'claude_desktop_config.json'))['preferences']['epitaxyPrefs'][CFG_PIN]
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    why = '%s: %s' % (type(e).__name__, e)
+            raise Unread(why)
+        for name, fn in (('Local Storage', lambda: read_store('ls')), ('IndexedDB', lambda: read_store('idb')), ('config', read_config)):
             try:
                 got = set(fn())
                 ok = got == base
+            except Superseded as e:
+                return done([str(e)])
             except Unread as e:          # not a difference, never evidence that a pin is missing, but the check is NOT clean
                 reads[name] = None
                 unread += 1
                 lines.append('%s: could not read (%s)' % (name, e))
                 continue
-            except (L.LdbError, OSError, ValueError, KeyError, TypeError):
+            except (L.LdbError, OSError, ValueError, KeyError, TypeError):     # a pin list that is not a list of strings (the stores raise LdbError themselves)
                 ok, got = False, None
             reads[name] = got
             if not ok:
@@ -901,7 +938,7 @@ def _verify(a, pids, sleep, done):
         if dropped:
             lines.append(narrow_baseline(a, seats, inst, dropped))
         if unread:        # a check that did not read every pin store is incomplete, never clean: differences=- (the next switch says "last check failed")
-            return done(['incomplete: %d of the 2 pin stores could not be read (%d differences in what was read)' % (unread, diffs)] + lines)
+            return done(['incomplete: %d of the 3 stores (Local Storage, IndexedDB, config) could not be read (%d differences in what was read)' % (unread, diffs)] + lines)
         return done(lines, diffs)
     except (OSError, ValueError, KeyError, L.LdbError, shutil.Error) as e:
         return done(['could not check (%s)' % e])

@@ -11,6 +11,7 @@ import shutil
 import struct
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -19,6 +20,7 @@ import sidebar_ldb as L  # noqa: E402
 _spec = importlib.util.spec_from_file_location('sidebar_sync', os.path.join(HERE, 'sidebar-sync.py'))
 SS = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(SS)
+REAL_LIVE_CREATED = SS.live_created          # some tests stub it; main() puts it back
 
 FAILS = []
 PASSES = [0]
@@ -872,8 +874,7 @@ def test_logic(tmp):
 
     # ---- verify. The live databases' creation times are stubbed: the verifier only checks a later activation by comparing them with the install's `created`
     LIVE = {'ls': 111, 'idb': 222}
-    real_live_created = SS.live_created
-    SS.live_created = lambda app_dir: dict(LIVE)
+    SS.live_created = lambda app_dir: dict(LIVE)          # (the real one is restored by main's finally)
     w = two(fresh())
     w.state({'cli1': True})
     g = w.stage('C', 'D', 'g7')
@@ -996,7 +997,7 @@ def test_logic(tmp):
     check('A: both stores still torn after two re-copies: neither is evidence of a drop, the baseline is untouched, each says it could not read, and the check is NOT clean (differences=-, incomplete)',
           open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not treated as unpins' not in verify_text(w)
           and 'Local Storage: ' + TORN in verify_text(w) and 'IndexedDB: ' + TORN in verify_text(w) and 'differences=-' in verify_text(w) and 'differences=0' not in verify_text(w)
-          and 'incomplete: 2 of the 2 pin stores' in verify_text(w) and sleeps.count(2) == 4, verify_text(w) + str(sleeps))
+          and 'incomplete: 2 of the 3 stores' in verify_text(w) and sleeps.count(2) == 4, verify_text(w) + str(sleeps))
     w, ns = vworld(['local_d1'])
     tear(w, 'Local Storage', 'IndexedDB')
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
@@ -1010,6 +1011,69 @@ def test_logic(tmp):
     tear(w, 'Local Storage', 'IndexedDB')
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: heal(w))
     check('A: a tear that is gone on the re-copy is read normally (differences=0)', 'differences=0' in verify_text(w) and TORN not in verify_text(w), verify_text(w))
+
+    # the config read: retried twice after a pause; still unreadable -> `config: could not read`, the check incomplete (not a difference)
+    w, ns = vworld(['local_d1'])
+    cfgp = os.path.join(w.app, 'claude_desktop_config.json')
+    good_cfg = open(cfgp, 'rb').read()
+    open(cfgp, 'wb').write(b'{"preferences": {')                                      # half-written
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: a config that stays unreadable after two retries: `config: could not read (<why>)`, not DIFFERS, the check is incomplete (differences=-)',
+          'config: could not read (JSONDecodeError' in verify_text(w) and 'config: DIFFERS' not in verify_text(w) and 'differences=-' in verify_text(w) and 'incomplete: 1 of the 3 stores' in verify_text(w)
+          and sleeps.count(1) == 2 and 'Local Storage: OK' in verify_text(w), verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    open(cfgp, 'wb').write(b'{"preferences": {')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: open(os.path.join(w.app, 'claude_desktop_config.json'), 'wb').write(
+        json.dumps({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_d1']}}}).encode()))
+    check('verify: a config that is complete again on the retry reads normally (differences=0)', 'differences=0' in verify_text(w) and 'could not read' not in verify_text(w), verify_text(w))
+    # verify.txt is written atomically (a temp file, then os.replace), so a reader never meets half of it
+    w, ns = vworld(['local_d1'])
+    real_replace, repl = os.replace, []
+    os.replace = lambda src, dst, *a_, **k_: (repl.append((os.path.basename(src), os.path.basename(dst))), real_replace(src, dst, *a_, **k_))[1]
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        os.replace = real_replace
+    check('verify: verify.txt goes through verify.txt.tmp and os.replace, and no temp file is left', ('verify.txt.tmp', 'verify.txt') in repl and not os.path.exists(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt.tmp')), str(repl))
+    # a switch (the live login changes) while a store is being re-copied: superseded, as at the first check
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+    json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: the three supersession causes are told apart: the login is no longer the seat\'s', 'superseded: the app is no longer on this seat\'s login from this switch' in verify_text(w), verify_text(w))
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+
+    def switch_away(s_):
+        json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=switch_away)
+    check('verify: the app switches to another login while a torn store is being re-copied: superseded (not "could not read")', 'superseded: the app is no longer on this seat\'s login' in verify_text(w) and 'could not read' not in verify_text(w), verify_text(w))
+    LIVE['idb'] = 999
+    w, ns = vworld(['local_d1'])
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    LIVE['idb'] = 222
+    check('verify: the live databases were recreated since the install: its own message', 'superseded: the live databases were recreated since this install' in verify_text(w), verify_text(w))
+    # unstubbed: real directories, an install record written from the REAL live_created, and the verifier compares them with the same function
+    SS.live_created = REAL_LIVE_CREATED
+    try:
+        w, ns = vworld(['local_d1'])
+        real_cr = SS.live_created(w.app)
+        b_ = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        b_['created'] = real_cr
+        json.dump(b_, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+        json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': real_cr}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        check('verify, UNSTUBBED live_created: real directories, the install record written from SS.live_created: all three stores OK, differences=0',
+              'differences=0' in verify_text(w) and 'superseded' not in verify_text(w), verify_text(w))
+        shutil.rmtree(os.path.join(w.app, 'IndexedDB'))
+        shutil.copytree(os.path.join(w.seats, 'D', 'IndexedDB'), os.path.join(w.app, 'IndexedDB'))     # the app recreated a database: a new directory, a new creation time
+        time.sleep(0.05)
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        # (NTFS "tunneling" can give a deleted-and-recreated name its old creation time within seconds, so equal times are tolerated here)
+        check('verify, UNSTUBBED: a recreated database directory is noticed', 'superseded: the live databases were recreated' in verify_text(w) or SS.live_created(w.app) == real_cr, verify_text(w))
+    finally:
+        SS.live_created = lambda app_dir: dict(LIVE)
 
     # a store that does not read (a missing table: LdbError) or a copy that fails is treated like a tear: copied again, then the store is unread and the check incomplete
     w, ns = vworld(['local_d1'])
@@ -1071,6 +1135,8 @@ def test_logic(tmp):
             c.pop('dropped', None)
             c.pop('dropped_created', None)
         elif 'dropped' in c:
+            back = [x for x in c['dropped'] if x in stash_pins]                # re-pinned: no longer dropped, and back in `pins` (narrow_baseline took them out of both)
+            c['pins'] = list(c['pins']) + [x for x in back if x not in c['pins']]
             c['dropped'] = [x for x in c['dropped'] if x not in stash_pins]
             if c['dropped']:
                 c['dropped_created'] = created
@@ -1088,8 +1154,8 @@ def test_logic(tmp):
         g = w.stage('D', 'C', 'dep2')
         return w.committed()['pins'], g.pins()
 
-    def dropped_world():
-        w, ns = vworld([], lineage=True)          # an earlier merge of D observed the pin: the observed path, where a drop matters
+    def dropped_world(lineage=True):
+        w, ns = vworld([], lineage=lineage)       # lineage: an earlier merge of D observed the pin (the observed path); without it compute() compares against base['pins']
         w.set_pins('C', ['local_c1'])
         w.rec('ac', 'local_c1', 'cli1')
         SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
@@ -1111,14 +1177,18 @@ def test_logic(tmp):
         pins_, _ = continued_departure(w, cont, [])
         check('dropped, NOT merged, then continued (%s): %s' % ('dropped_created renewed to the new activation' if renewed else 'CONTROL, stale dropped_created',
               'the drop is still no unpin' if renewed else 'it would be read as an unpin (the finding the renewal guards against)'), pins_ == want, str(pins_))
-    # the user re-pinned X but that departure was never merged: the installed stash holds X, so X is no longer "dropped" (the renewal removes it) and a real unpin later propagates
-    for removed, want in ((True, {'cli1': False}), (False, {'cli1': True})):
-        w, b = dropped_world()
-        w.set_pins('D', ['local_d1'])                                       # the stash the continuation installs holds the re-pinned session
-        cont = rotator_continue(b, False, ['local_d1'], NEW) if removed else dict(b, created=NEW, dropped_created=NEW)
-        pins_, _ = continued_departure(w, cont, [])
-        check('dropped, re-pinned but NOT merged, then continued (%s): %s' % ('the pin the installed stash holds leaves `dropped`' if removed else 'CONTROL, kept in `dropped`',
-              'the later real unpin propagates' if removed else 'it would be swallowed'), pins_ == want and (removed == ('dropped' not in cont)), str(pins_) + str(cont))
+    # the user re-pinned X but that departure was never merged: the installed stash holds X, so X is no longer "dropped" (the renewal removes it, AND puts it back into
+    # `pins`) and a real unpin later propagates; on the observed path (lineage) and on the path that compares against base['pins'] (no merged observed)
+    for lineage in (True, False):
+        for removed, want in ((True, {'cli1': False}), (False, {'cli1': True})):
+            w, b = dropped_world(lineage)
+            w.set_pins('D', ['local_d1'])                                       # the stash the continuation installs holds the re-pinned session
+            cont = rotator_continue(b, False, ['local_d1'], NEW) if removed else dict(b, created=NEW, dropped_created=NEW)
+            pins_, _ = continued_departure(w, cont, [])
+            check('dropped, re-pinned but NOT merged, then continued, %s (%s): %s' % ('observed path' if lineage else 'base[pins] path',
+                  'the pin the installed stash holds leaves `dropped` and returns to `pins`' if removed else 'CONTROL, kept in `dropped`, not back in `pins`',
+                  'the later real unpin propagates' if removed else 'it would be swallowed'),
+                  pins_ == want and (removed == ('dropped' not in cont)) and (removed == ('local_d1' in cont['pins'])), str(pins_) + str(cont))
     # compute()'s own guard (dropped_created must equal the marker's created) also protects a baseline that still carries a stale drop, whoever wrote it
     w, b = dropped_world()
     pins_, _ = continued_departure(w, dict(b, created=NEW), [])
@@ -1183,6 +1253,7 @@ def main():
         test_v8_versions()
         test_logic(tmp)
     finally:
+        SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)
     if FAILS:
         print('%d FAILED: %s' % (len(FAILS), ', '.join(FAILS)))

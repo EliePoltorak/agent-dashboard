@@ -777,7 +777,7 @@ function Get-GenDirs([string]$dir) {
 }
 function Get-LastVerifyNote([string]$exceptGen) {
   # The check of the newest earlier switch that STARTED one (its generation has install.json), and only that one: older generations are never consulted.
-  # No verify.txt there yet = the check is still pending: nothing is said. A clean check, a superseded one, one whose app did not start and one already
+  # No verify.txt there yet, or one with no `differences=` line, = the check is still pending: nothing is said. A clean check, a superseded one, one whose app did not start and one already
   # reported (a `reported` file in its generation, written by Add-VerifyNote) say nothing either.
   # ' last check: N differences' when it found any; ' last check failed' when it could not check or did not read every pin store (the detail stays in
   # verify.txt and report.txt). The report path of a reported note goes on an indented line of its own. Sets $script:VerifyNoteGen to the generation it speaks of.
@@ -789,7 +789,8 @@ function Get-LastVerifyNote([string]$exceptGen) {
     if (Test-Path -LiteralPath (Join-Path $g.FullName 'reported')) { return '' }
     $lines = @(Get-Content -LiteralPath $v -ErrorAction SilentlyContinue)
     $i = 0; while ($i -lt $lines.Count -and $lines[$i] -notmatch '^differences=') { $i++ }
-    $m = if ($i -lt $lines.Count) { [regex]::Match($lines[$i], '^differences=(\d+)$') } else { [regex]::Match('', 'x') }
+    if ($i -ge $lines.Count) { return '' }       # no `differences=` line (not written yet, or a partial file): the check is still pending
+    $m = [regex]::Match($lines[$i], '^differences=(\d+)$')
     if ($m.Success -and [int]$m.Groups[1].Value -eq 0) { return '' }
     if ($m.Success) { $script:VerifyNoteGen = $g.FullName; Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray; return " last check: $($m.Groups[1].Value) differences" }
     $why = if ($i + 1 -lt $lines.Count) { ([string]$lines[$i + 1]).Trim() } else { '' }
@@ -802,13 +803,16 @@ function Get-LastVerifyNote([string]$exceptGen) {
 }
 function Add-VerifyNote([string]$gen) {
   # the last check's note joins the sidebar note INSIDE its 80-character cap (the dashboard shows 200 characters of the last line): the note is cut, the tail stays.
-  # A note that was shown is marked (`reported` in its generation), so a later switch does not repeat it.
+  # A note that was shown is marked (`reported` in its generation, by Set-VerifyNoteReported from Format-LastLine), so a later switch does not repeat it.
   $vn = Get-LastVerifyNote $gen
   if (-not $vn) { return }
   $n = $script:SidebarNote
   if (($n + $vn).Length -gt 80) { $n = $n.Substring(0, [Math]::Max(0, 80 - $vn.Length - 3)) + '...' }
   $script:SidebarNote = $n + $vn
-  if ($script:VerifyNoteGen) { try { Set-Content -LiteralPath (Join-Path $script:VerifyNoteGen 'reported') -Value 'reported' -Encoding UTF8 } catch {} }
+}
+function Set-VerifyNoteReported {
+  # called where the last line is built (Format-LastLine): only a note that is about to be PRINTED counts as shown
+  if ($script:VerifyNoteGen) { try { Set-Content -LiteralPath (Join-Path $script:VerifyNoteGen 'reported') -Value 'reported' -Encoding UTF8 } catch {}; $script:VerifyNoteGen = $null }
 }
 function Remove-OldGens([string]$dir) {
   foreach ($old in @(Get-GenDirs $dir | Select-Object -Skip $SidebarKeep)) {
@@ -839,6 +843,7 @@ function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
 function Format-LastLine([string]$msg) {
   # the line a caller shows: a note that needs attention comes FIRST (a cut at 200 characters must keep it), a plain result follows the message
   if (-not $script:SidebarNote) { return $msg }
+  Set-VerifyNoteReported
   if ($script:SidebarWarn) { return "$($script:SidebarNote) $msg" }
   "$msg $($script:SidebarNote)"
 }
@@ -1037,7 +1042,7 @@ function Invoke-Switch([string]$label) {
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:TwoVisits = @()
+  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:TwoVisits = @()
   $bk = $null; $baselineOk = $false
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1230,7 +1235,12 @@ function Invoke-Switch([string]$label) {
               if ($merged) { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
               elseif ($b0.ContainsKey('dropped')) {
                 # a pin the installed stash already holds is no longer "dropped" (the user re-pinned it, and that departure was never merged): a later real unpin of it must propagate
-                if ($null -ne $installPins) { $b0['dropped'] = @($b0['dropped'] | Where-Object { $installPins -notcontains $_ }) }
+                # (narrow_baseline took them out of `pins` as well, and compute() compares against `pins` when no merged `observed` exists: they go back in, as a set)
+                if ($null -ne $installPins) {
+                  $back = @($b0['dropped'] | Where-Object { $installPins -ccontains $_ })
+                  $b0['dropped'] = @($b0['dropped'] | Where-Object { $installPins -cnotcontains $_ })
+                  foreach ($id in $back) { if (@($b0['pins']) -cnotcontains $id) { $b0['pins'] = @($b0['pins']) + $id } }
+                }
                 if (@($b0['dropped']).Count -gt 0) { $b0['dropped_created'] = $created2 } else { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
               }
             }
@@ -1289,11 +1299,11 @@ function Invoke-Switch([string]$label) {
     catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
   # Retention (owner-approved 2026-10-20): keep the newest 10 swap backups. With no limit this folder
-  # reached 181 copies / 63 GB and filled C:. Only stamp-named dirs are touched, newest first, so the
-  # backup just written above is always kept; a failed delete is reported, never fatal to the switch.
+  # reached 181 copies / 63 GB and filled C:. Only stamp-named dirs are touched, newest first by CREATION time (the names come from the
+  # local clock and break at the DST fall-back; Get-GenDirs), so the backup just written above is always kept; a failed delete is
+  # reported, never fatal to the switch.
   $SwapKeep = 10
-  $swaps = Get-ChildItem -LiteralPath (Join-Path $SeatRoot '.swap-backups') -Directory -ErrorAction SilentlyContinue |
-           Where-Object { $_.Name -match $GenPattern } | Sort-Object Name -Descending
+  $swaps = Get-GenDirs (Join-Path $SeatRoot '.swap-backups')
   foreach ($old in ($swaps | Select-Object -Skip $SwapKeep)) {
     try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop }
     catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }

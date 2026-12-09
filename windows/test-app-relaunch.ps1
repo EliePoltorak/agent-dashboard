@@ -355,8 +355,16 @@ try {
   Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=2`nconfig: DIFFERS"
   Remove-Item (Join-Path $SidebarWork '20261103-100000\reported') -ErrorAction SilentlyContinue
   $script:SidebarNote = 'Sidebar: nothing to sync.'; Add-VerifyNote '20261104-100000' 6>$null; $n1 = $script:SidebarNote
+  $markedBeforePrint = Test-Path (Join-Path $SidebarWork '20261103-100000\reported')
+  $line1 = Format-LastLine 'Now reopen the Claude desktop app.'                                  # the mark is written where the last line is built
   $script:SidebarNote = 'Sidebar: nothing to sync.'; Add-VerifyNote '20261105-100000' 6>$null; $n2 = $script:SidebarNote
-  Check 'Add-VerifyNote: the first switch shows the last check, the next one does not repeat it (and does not fall through to an older generation)' ($n1 -eq 'Sidebar: nothing to sync. last check: 2 differences' -and $n2 -eq 'Sidebar: nothing to sync.' -and (Test-Path (Join-Path $SidebarWork '20261103-100000\reported'))) "n1=[$n1] n2=[$n2]"
+  Check 'Add-VerifyNote: the first switch shows the last check (marked as shown only when its last line is built), the next one does not repeat it (and does not fall through to an older generation)' ($n1 -eq 'Sidebar: nothing to sync. last check: 2 differences' -and -not $markedBeforePrint -and $line1 -match 'last check: 2 differences' -and $n2 -eq 'Sidebar: nothing to sync.' -and (Test-Path (Join-Path $SidebarWork '20261103-100000\reported'))) "n1=[$n1] n2=[$n2] marked=$markedBeforePrint"
+  $script:SidebarNote = ''
+  # a verify.txt with no `differences=` line (half written) is still pending: nothing is said and nothing is marked
+  Put-Verify '20261103-100000' "seat B`ngen y"
+  Remove-Item (Join-Path $SidebarWork '20261103-100000\reported') -ErrorAction SilentlyContinue
+  $script:SidebarNote = 'Sidebar: nothing to sync.'; Add-VerifyNote '20261104-100000' 6>$null
+  Check 'Get-LastVerifyNote: a partial verify.txt (no differences= line) is pending: no note, no reported mark, no fall-through to an older generation' ($script:SidebarNote -eq 'Sidebar: nothing to sync.' -and -not (Test-Path (Join-Path $SidebarWork '20261103-100000\reported'))) $script:SidebarNote
   $script:SidebarNote = ''
   # generations are ordered by CREATION time, not by name (the names come from the local clock: at the DST fall-back a later switch has an EARLIER name)
   $SidebarWork = Join-Path $root 'order-work'
@@ -1257,8 +1265,8 @@ Invoke-Switch 'D'
     '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
     $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
     $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
-    if ($c[0] -eq 'r5n') { Check 'unmerged continuation: a dropped pin that the installed stash holds leaves `dropped`; the other stays, tied to the new activation' ((@($bl.dropped) -join ',') -eq 'gone1' -and $bl.dropped_created.ls -eq $bl.created.ls) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
-    else { Check 'unmerged continuation: when every dropped pin is held by the installed stash, `dropped` and `dropped_created` are removed' ($bl.gen -eq 'bX' -and -not ($bl.PSObject.Properties.Name -contains 'dropped') -and -not ($bl.PSObject.Properties.Name -contains 'dropped_created')) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
+    if ($c[0] -eq 'r5n') { Check 'unmerged continuation: a dropped pin that the installed stash holds leaves `dropped` and goes back into `pins` (once, no duplicate); the other stays, tied to the new activation' ((@($bl.dropped) -join ',') -eq 'gone1' -and $bl.dropped_created.ls -eq $bl.created.ls -and (@($bl.pins) -ccontains 'stash') -and (@($bl.pins) -ccontains 'old') -and @($bl.pins).Count -eq 2) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
+    else { Check 'unmerged continuation: when every dropped pin is held by the installed stash, `dropped` and `dropped_created` are removed' ($bl.gen -eq 'bX' -and -not ($bl.PSObject.Properties.Name -contains 'dropped') -and -not ($bl.PSObject.Properties.Name -contains 'dropped_created') -and (@($bl.pins) -ccontains 'stash')) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
   }
   $sc = New-Scenario 'r5d2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
