@@ -4189,6 +4189,7 @@ def selftest():
     finally:
         a_srv.server_close()
     assert server_class("nt") is NoReuseHTTPServer and server_class("posix") is __import__("http.server").server.ThreadingHTTPServer       # Windows must not reuse a port that is in use; serve() binds with this choice
+    assert "server_class(" in __import__("inspect").getsource(serve)                                  # serve() binds with server_class(), the choice just checked, not a hard-wired class
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
     ic_ = __import__("tempfile").mkdtemp()                                                                  # the icons are written whole or not at all: no temp file is left, and a failed write leaves the old icon
     keep_ic_, keep_say_ = ICONS, say

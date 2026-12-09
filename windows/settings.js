@@ -55,13 +55,18 @@
   const drawer = document.createElement('dialog');
   drawer.id = 'qs-drawer';
   drawer.setAttribute('aria-labelledby', 'qs-title');
-  // The drawer re-renders by replacing `view`'s markup; the live region is made once, outside it, and only its text changes, so a screen reader announces each new status.
+  // The drawer re-renders by replacing `view`'s markup; the two live regions are made once, outside it, and only their text changes, so a screen reader announces each new status:
+  // `live` (polite) for progress and success, `alertEl` (role="alert", assertive) for error text only.
   const view = document.createElement('div');
   const live = document.createElement('div');
   live.className = 'qsr';
   live.setAttribute('role', 'status');
   live.setAttribute('aria-live', 'polite');
-  drawer.append(view, live);
+  const alertEl = document.createElement('div');
+  alertEl.className = 'qsr';
+  alertEl.setAttribute('role', 'alert');
+  let alerted = null;      // the error note alertEl is showing: a new note with the same text is announced again, a re-render of the same note is not
+  drawer.append(view, live, alertEl);
   const cfm = document.createElement('dialog');
   cfm.id = 'qs-cfm';
   cfm.setAttribute('aria-labelledby', 'qs-cfm-t');
@@ -265,9 +270,10 @@
     if (S.job) { say = `Running: ${S.job.title}… This can take a minute. Don't start anything else yet.`; st = `<div class="qs run">${esc(say)}</div>`; }
     else if (S.wait) { say = 'Working…'; st = `<div class="qs run">${say}</div>`; }
     else if (S.note) { say = S.note.text; st = `<div class="qs ${S.note.ok ? 'ok' : 'err'}">${S.note.ok ? '' : '<b>'}${esc(S.note.text)}${S.note.ok ? '' : '</b>'}${(S.note.tail || []).length ? `<pre>${esc(S.note.tail.join('\n'))}</pre>` : ''}</div>`; }
-    const mode = !S.job && !S.wait && S.note && !S.note.ok ? 'assertive' : 'polite';      // an error interrupts; progress and success wait their turn. Set before the text, so the new text is announced in the new mode
-    if (live.getAttribute('aria-live') !== mode) live.setAttribute('aria-live', mode);
-    if (live.textContent !== say) live.textContent = say;                      // textContent: never parsed as markup; unchanged text is not set again, so it is not read out again
+    const err = !S.job && !S.wait && S.note && !S.note.ok ? S.note : null;      // an error interrupts (role="alert"); progress and success wait their turn in the polite region
+    if (err !== alerted) { alertEl.textContent = ''; alerted = err; if (err) alertEl.textContent = err.text; }      // clear, then set: the same text as the last error is announced again. textContent: never parsed as markup
+    const polite = err ? '' : say;
+    if (live.textContent !== polite) live.textContent = polite;                // unchanged text is not set again, so it is not read out again
     const p = ps.find(x => x.id === S.tab);
     view.innerHTML = `<div class="qh"><h2 id="qs-title" tabindex="-1">Settings</h2><button data-a="close" aria-label="Close settings">Close</button></div>` +
       `<div class="qb"><div class="qt" role="group" aria-label="Section">${tabs}</div><div>${st}</div>` +
