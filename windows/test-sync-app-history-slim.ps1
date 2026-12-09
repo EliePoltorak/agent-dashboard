@@ -92,7 +92,7 @@ $baseBig = @{}; foreach ($f in Get-ChildItem -LiteralPath $ccs -Recurse -File -F
 
 $runSync = @'
 $env:APPDATA, $env:USERPROFILE, $scriptPath, $whole = $args
-# the script compiles its helper only when the type is missing: defined here first, every record takes the whole-file parse
+# the script uses a type named SyncSlimRecordWholeParseOnly when one is defined: this one always throws, so every record takes the whole-file parse
 if ($whole -eq '1') { Add-Type -TypeDefinition 'public static class SyncSlimRecordWholeParseOnly { public static string Read(string p) { throw new System.InvalidOperationException("reference run: whole-file parse only"); } }' }
 & $scriptPath -AssumeAppClosed *>&1
 '@
@@ -107,6 +107,10 @@ $newRun = sync "$root\new" $Script
 "under test: $($newRun.out -join ' | ')"
 check 'both runs exit 0' ($refRun.rc -eq 0 -and $newRun.rc -eq 0)
 check 'same output' ((($refRun.out -join "`n") -replace '\d{8}-\d{6}', 'STAMP') -ceq (($newRun.out -join "`n") -replace '\d{8}-\d{6}', 'STAMP'))
+# the run under test really read through the slim reader: its timing line counts fewer whole-parse fallbacks than the reference's
+function fallbacks($dir) { $l = Get-Content -LiteralPath "$dir\home\.claude-app-seats\.sync-timing.log" -ErrorAction SilentlyContinue | Select-Object -Last 1; if ("$l" -match 'slim fallbacks (\d+)') { [int]$Matches[1] } else { $null } }
+$fbNew = fallbacks "$root\new"; $fbRef = fallbacks "$root\ref"
+check "the run under test read through the slim reader (fallbacks: $fbNew, reference $fbRef)" ($null -ne $fbNew -and ($Ref -or ($null -ne $fbRef -and $fbNew -lt $fbRef)))
 
 # normalise: a record either run created gets a stable name from its folder and session; backup folders lose their stamp
 function canon($v) {   # JSON with every object's keys sorted

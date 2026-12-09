@@ -550,7 +550,7 @@ $appUp = Test-AppUp
 # Session records are ~150 KB, ~99% of it two fields this script never reads (remoteMcpServersConfig, promptAppendSnapshot);
 # holding every record parsed whole took 13 GB and kept a seat switch at 19 min. The helper reads and parses the file itself
 # (handing it the text from PowerShell costs as much as parsing it) and nulls those two fields' values when longer than 256
-# bytes, keeping every key (Test-Fabricated counts the keys and reads remoteMcpServersConfig = []). A record is written back
+# characters of JSON, keeping every key (Test-Fabricated counts the keys and reads remoteMcpServersConfig = []). A record is written back
 # only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
 # The type's name carries a hash of its source: a .NET type can't be unloaded, so a shell that ran an older copy of this script
 # (the rotator runs it in-process) would otherwise keep that copy's reader after an update.
@@ -1160,6 +1160,12 @@ foreach ($acct in $accts) {
         try { $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String }   # pass 1 keeps the path, pass 1.5 the text it re-read
         catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; continue }
         if ($cj -isnot [System.Management.Automation.PSCustomObject]) { Write-Warning "the record to clone for $($m.BaseName) is no longer a JSON object; retried next run"; continue }   # emptied or truncated since pass 1: never a stub
+        if ($null -eq $src.raw) {   # read again since pass 1 chose it (the app may have rewritten it): copy it only if it still is what pass 1 chose it for
+          $cTitle = [string]$cj.title; $cGood = [bool]($cTitle.Trim() -and -not ($cTitle -match $DateTitleRx))
+          $cRank2 = if ($cGood) { 2 } elseif (-not ($cTitle -match $DateTitleRx)) { 1 } else { 0 }
+          if (-not (Test-CloneSrc $cj) -or [string]$cj.cliSessionId -ne $m.BaseName -or $cRank2 -lt $src.rank -or ($src.sf -and -not $cj.spawnedFrom.sessionId) -or (-not $src.fab -and (Test-Fabricated $cj))) {
+            Write-Warning "the record to clone for $($m.BaseName) changed since it was chosen; retried next run"; continue }
+        }
         try {
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
           # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
