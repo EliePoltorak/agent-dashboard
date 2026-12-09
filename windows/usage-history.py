@@ -1071,11 +1071,11 @@ def save_pcache(c):
 
 
 @contextlib.contextmanager
-def pcache_txn():
-    """A read-modify-write of the provider cache (the app, a one-shot sample and --backfill all write it): under pcache_lock(), the
+def pcache_txn(wait=None):
+    """A read-modify-write of the provider cache (the app, a one-shot sample and --backfill all write it): under pcache_lock() (`wait` s at most, LOCK_WAIT when None), the
     file as it is now, then saved. Keep the body short and off the network; a long read uses pcache_merge() instead. A cache that exists but cannot be
     parsed raises PcacheError here (nothing is saved): see load_pcache."""
-    with pcache_lock():
+    with pcache_lock(LOCK_WAIT if wait is None else wait):
         c = load_pcache(strict=True)
         yield c
         save_pcache(c)
@@ -1153,14 +1153,14 @@ UPDATE = {"state": "idle", "text": "", "attempt": 0, "restart": False}     # in 
 
 
 def drift_blobs(drift):
-    """The git blob ids of the server files at the commit a drift state was compared with (its `serverBlobs`, rotator-sync's server_blobs; an update_try record carries the same key) -> {name: id or None}, None when it has none (an older rotator-sync wrote it) or when it has no id at all (a git failure: a real commit holds the server files, so all-None means unknown, and the commit compare decides)."""
+    """The git blob ids of the server files at the commit a drift state was compared with (its `serverBlobs`, rotator-sync's server_blobs; the update_hold record, update_hold_of, carries the same key) -> {name: id or None}, None when it has none (an older rotator-sync wrote it) or when it has no id at all (a git failure: a real commit holds the server files, so all-None means unknown, and the commit compare decides)."""
     b = (drift or {}).get("serverBlobs")
     got = {str(k): (str(v) if v else None) for k, v in b.items()} if isinstance(b, dict) and b else None
     return got if got and any(got.values()) else None
 
 
 def update_hold_of(cache):
-    """The hold in a provider cache (`update_hold`: {at, sig, sha, serverBlobs, files, stamp, code}, written when an update installed server code that crashed at start), or None. An update_try an older build wrote with
+    """The hold in a provider cache (`update_hold`: {at, sig, sha, serverBlobs, code}, written when an update installed server code that crashed at start), or None. An update_try an older build wrote with
     restartFailed in it is read as the hold it was (migrate_hold moves it, under the lock)."""
     cache = cache if isinstance(cache, dict) else {}
     h = cache.get("update_hold")
@@ -1168,27 +1168,32 @@ def update_hold_of(cache):
         return h
     t = cache.get("update_try")
     if isinstance(t, dict) and t.get("restartFailed") and not t.get("ok"):
-        return {k: t[k] for k in ("at", "sig", "sha", "serverBlobs", "files", "stamp") if k in t}
+        return {k: t[k] for k in ("at", "sig", "sha", "serverBlobs") if k in t}
     return None
 
 
 def migrate_hold(c):
-    """Inside pcache_txn: move a hold an older build kept in update_try (restartFailed) into update_hold, and leave update_try as the plain last attempt. -> the hold, or None."""
+    """Inside pcache_txn: move a hold an older build kept in update_try (restartFailed) into update_hold, and leave update_try as the plain last attempt. That record has no `code`: when the server files it replaced
+    (its `files`) are exactly the ones whose content on disk is not what this server loaded, the code on disk is the held code, and its id (the formula of server_build_id) is set, so a server running it clears the hold;
+    otherwise it is left without one (clear_update_hold never clears it; an update that installs different server files does). -> the hold, or None."""
     h = update_hold_of(c)
     if h is not None and not isinstance(c.get("update_hold"), dict):
-        c["update_hold"] = h
         t = c.get("update_try")
+        legacy = [str(x) for x in (t.get("files") if isinstance(t, dict) else None) or [] if isinstance(x, str)]
+        if legacy and sorted(legacy) == sorted(changed_server_files()):
+            h["code"] = hashlib.sha1(read_server_sig()).hexdigest()[:10]
+        c["update_hold"] = h
         if isinstance(t, dict) and t.get("restartFailed"):
             c["update_try"] = {"at": t.get("at"), "ok": False, "sig": t.get("sig")}
     return h
 
 
-def clear_update_hold():
-    """Called once the server is up: the hold (update_hold) goes when its `code` is the code this process runs (server_build_id), i.e. a restart into the held code worked after all. Not on a crash (the process never gets here),
-    not on a restart that was only slow (the old server is still the one running)."""
+def clear_update_hold(wait=3):
+    """Called once the server is up (serve), and again by every auto_update (so a clear that could not take the lock then is retried): the hold (update_hold) goes when its `code` is the code this process runs (server_build_id),
+    i.e. a restart into the held code worked after all. Not on a crash (the process never gets here), not on a restart that was only slow (the old server is still the one running). Waits at most `wait` s for the cache lock."""
     try:
         if str((load_pcache().get("update_hold") or {}).get("code")) == server_build_id():      # a cheap look first: the lock and a rewrite only when it is going to change
-            with pcache_txn() as c:
+            with pcache_txn(wait) as c:
                 if str((c.get("update_hold") or {}).get("code")) == server_build_id():
                     c.pop("update_hold", None)
                     return True
@@ -1245,12 +1250,12 @@ def ref_sha(drift):
 
 
 def held_state(drift, cache):
-    """The hold the page tells the owner about, {"at": when the new code failed to start (epoch s, None when not known), "files": the server files that update replaced, "stamp": the .bak-sync-<stamp> of their backups ("" when not known)},
+    """The hold the page tells the owner about, {"at": when the new code failed to start (epoch s, None when not known)},
     or None: the drift state (`drift`) shows files differing from GitHub and the provider cache's update_hold (`cache`) is a held-back update (hold_applies) of what GitHub has now."""
     drift, tried = drift if isinstance(drift, dict) else {}, update_hold_of(cache)
     if not drift.get("differing") or not hold_applies(tried, [str(x) for x in drift.get("differing") or []], ref_sha(drift), drift_blobs(drift)):
         return None
-    return {"at": int(_f(tried.get("at")) or 0) or None, "files": [str(x) for x in tried.get("files") or [] if isinstance(x, str)], "stamp": str(tried.get("stamp") or "")}
+    return {"at": int(_f(tried.get("at")) or 0) or None}
 
 
 def in_checkout(here=None):
@@ -1281,24 +1286,43 @@ def update_outcome(rc, out):
     return True, text, any(f in done for f in SERVER_FILES)
 
 
-def pull_backups(out):
-    """rotator-sync --pull's output -> (the server files (SERVER_FILES) this pull replaced, so backed up, in that order; the stamp of their backups, ".bak-sync-<stamp>", "" when the pull printed none)."""
-    lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
-    done = [x.split(None, 1)[1] for x in lines if x.startswith("replaced ")]
-    stamp = next((m.group(1) for x in lines for m in [re.match(r"rotator-sync: replaced files were backed up as <name>(\.bak-sync-[\w-]+)$", x)] if m), "")
-    return [f for f in SERVER_FILES if f in done], stamp
+def server_backup_for_running(name):
+    """The `<name>.bak-sync-*` copy in the live folder (HERE) whose bytes are what this process loaded of the server file `name` (SERVER_SIGS), the newest such, as a file name; None when there is none. rotator-sync keeps the
+    copy of every file an update replaces and never prunes them, so the running code's own copy is there unless the owner removed it. The candidates are read whole (the files are small), after a cheap size check."""
+    want = SERVER_SIGS.get(name)
+    if not want:
+        return None
+    try:
+        names = sorted((x for x in os.listdir(HERE) if x.startswith(name + ".bak-sync-")), reverse=True)      # the stamp is YYYYMMDD-HHMMSS: the name sorts by time
+    except OSError:
+        return None
+    for n in names:
+        try:
+            p = os.path.join(HERE, n)
+            if os.path.getsize(p) == len(want):
+                with open(p, "rb") as fh:
+                    if fh.read() == want:
+                        return n
+        except OSError:
+            continue
+    return None
 
 
-def restart_failed_text(why, files, stamp, changed=None):
+def restart_failed_text(why, changed=None):
     """The page's sentence when an update installed but the new server code crashed at start (RESTART_EXITED): why, that the old server carries on and automatic updates skip this version, that the next sign-in would start the
-    crashing code, and how to go back: the server files this pull replaced (`files`) from the backups with this pull's `stamp`; without them (nothing was replaced by this pull, or it printed no stamp) the newest copies of the
-    server files whose content on disk differs from what this server loaded (`changed`, changed_server_files() when None), else of the server files."""
-    if files and stamp:
-        back = "restore %s from %s %s %s" % (" and ".join(files), "their" if len(files) > 1 else "its", stamp, "copies" if len(files) > 1 else "copy")
-    else:
-        changed = changed_server_files() if changed is None else changed
-        back = "restore %s from %s newest .bak-sync cop%s" % (" and ".join(changed) if changed else "the server files", "their" if len(changed) != 1 else "its", "ies" if len(changed) != 1 else "y")
-    return "Installed, but the new dashboard code did not start: %s. The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, %s." % (why, back)
+    crashing code, and how to go back. The way back is per server file whose content on disk is not what this server loaded (`changed`, changed_server_files() when None; the server files when none differ): the backup that holds
+    the RUNNING code (server_backup_for_running), not the newest one, which after a second crashing update is a copy of the first crashing code. A file with no such backup is told to be reinstalled from GitHub's previous commit."""
+    changed = changed_server_files() if changed is None else changed
+    got, lost = [], []
+    for f in changed or SERVER_FILES:
+        b = server_backup_for_running(f)
+        (got.append("%s from %s" % (f, b)) if b else lost.append(f))
+    steps = []
+    if got:
+        steps.append("restore " + " and ".join(got))
+    if lost:
+        steps.append("no saved copy matches the running %s; reinstall %s from GitHub's previous commit" % (" and ".join(lost), "it" if len(lost) == 1 else "them"))
+    return "Installed, but the new dashboard code did not start: %s. The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, %s." % (why, "; ".join(steps))
 
 
 def restart_slow_text():
@@ -3572,12 +3596,13 @@ class Store:
         with self.lock:
             b = getattr(self, "blob", None)
             if isinstance(b, dict) and isinstance(b.get("update"), dict):
-                b["update"] = dict(b["update"], state=UPDATE["state"], text=UPDATE["text"], attempt=UPDATE["attempt"], restart=UPDATE["restart"], held=held_state(read_drift(), load_pcache()))      # restart: a restart is on its way, so another page does not offer Update now meanwhile; held: a failed restart has just been recorded, or a retry has cleared it
+                b["update"] = dict(b["update"], state=UPDATE["state"], text=UPDATE["text"], attempt=UPDATE["attempt"], restart=UPDATE["restart"], held=held_state(read_drift(), load_pcache()))      # restart: a restart is on its way, so another page does not offer Update now meanwhile; held: a failed restart has just been recorded, or the hold has been cleared (update_hold: by an update that installed different server files, or by a server running the held code once it has started)
                 if "serverStale" in b:
                     b["serverStale"] = server_stale()
 
     restart = None      # serve() sets it: a callable that swaps this server for a new one; the selftest's fakes have none
     restart_why = ""    # serve()'s restart sets it when it returns False: why, for the page
+    wait_logged = 0.0   # auto_update: when it last logged that the provider cache cannot be read (epoch s)
 
     def update(self, auto=False, run=run_bounded, delay=0.0, now=None):
         """Install what GitHub has: rotator-sync --pull (all or nothing, with its journal and backups: it is not reimplemented here), then, when a server file (usage-history.py or dashboard_settings.py) was replaced,
@@ -3634,7 +3659,7 @@ class Store:
             UPDATE.update(state="idle" if ok else "failed", text="" if ok else text, restart=restarting)
             self.publish_update()
             if restarting:
-                threading.Thread(target=self.restart_job, args=(delay, "|".join(sorted(names)), sha, pull_backups(out), blobs), daemon=True).start()
+                threading.Thread(target=self.restart_job, args=(delay, "|".join(sorted(names)), sha, blobs), daemon=True).start()
                 handed = True
             else:
                 try:
@@ -3655,11 +3680,12 @@ class Store:
                     applog("update: could not publish the update state: %s: %s" % (type(e3).__name__, e3))
                 self.refreshing.release()
 
-    def restart_job(self, delay, sig="", sha="", backups=([], ""), blobs=None):
-        """The restart after an update. Never returns when it works (the process is replaced); when it cannot, the old server carries on and says so. `sig`, `sha`, `backups`, `blobs`: the files that differed, the commit installed,
-        pull_backups of the pull's output (a retry that replaced nothing keeps the existing hold's) and drift_blobs of that commit. When the new code crashed at start (RESTART_EXITED), the update is recorded as a held-back bad one
+    def restart_job(self, delay, sig="", sha="", blobs=None):
+        """The restart after an update. Never returns when it works (the process is replaced); when it cannot, the old server carries on and says so. `sig`, `sha`, `blobs`: the files that differed, the commit installed,
+        and drift_blobs of that commit. When the new code crashed at start (RESTART_EXITED), the update is recorded as a held-back bad one
         (update_hold, with those server files' blob ids and the code's id), so auto_update does not install that code again; a server that was only not ready in time (RESTART_NOT_READY) is not held, and a hold already there is left as it is.
-        The hold is cleared by the new server that runs the held code once it is up (serve), or by an update that installs different server files (update)."""
+        The way back the page names is worked out from the files on disk (restart_failed_text), not stored. The hold is cleared by an update that installs different server files (update), and by a server running the held code once it
+        has started (a retry that works, or the next sign-in: serve, then every auto_update, clear_update_hold); a retry that does not start keeps it."""
         time.sleep(delay)
         why = ""
         try:
@@ -3673,13 +3699,10 @@ class Store:
             if why.startswith(RESTART_EXITED):      # the new code crashed at start: re-running the installer would stop the working server and start that code again, and the next automatic update would do the same; going back is the way out
                 try:
                     with pcache_txn() as c:
-                        prev = migrate_hold(c)
-                        if not backups[0] and prev and prev.get("files") and prev.get("stamp"):      # a retry of the restart: the pull replaced nothing, so the way back is the first failure's
-                            backups = ([f for f in SERVER_FILES if f in prev["files"]], str(prev["stamp"]))
-                        c["update_hold"] = {"at": int(time.time()), "sig": sig, "sha": sha, "serverBlobs": blobs, "files": list(backups[0]), "stamp": backups[1], "code": hashlib.sha1(read_server_sig()).hexdigest()[:10]}
+                        c["update_hold"] = {"at": int(time.time()), "sig": sig, "sha": sha, "serverBlobs": blobs, "code": hashlib.sha1(read_server_sig()).hexdigest()[:10]}
                 except (PcacheError, OSError, TimeoutError) as e:
                     applog("update: could not record the failed restart: %s" % e)
-                text = restart_failed_text(why, *backups)
+                text = restart_failed_text(why)
             elif why.startswith(RESTART_NOT_READY):      # not ready in time: new code that hangs, or a slow start; the old server carries on and Update now tries again, nothing is held back
                 text = restart_slow_text()
             else:
@@ -3692,17 +3715,25 @@ class Store:
 
     def auto_update(self, now, cfg=None):
         """The sampler's share: install what GitHub has once the drift check has found something, unless autoUpdate is off, anything else is running, or the same files
-        failed less than UPDATE_RETRY ago, or an update installed server files that would not start and GitHub still has those files. -> what update_decision said."""
+        failed less than UPDATE_RETRY ago, or an update installed server files that would not start and GitHub still has those files. -> what update_decision said. Every call first retries clear_update_hold (a clear that could not take the
+        cache lock at the server's start): this server may be running the held code."""
         if in_checkout():
             return "checkout"
-        names = [str(x) for x in read_drift().get("differing") or []]
+        clear_update_hold(3)
         drift = read_drift()
+        names = [str(x) for x in drift.get("differing") or []]
+        auto, busy, ref, blobs = autoupdate_enabled(cfg), self.refreshing.locked() or self.refresh_running(), ref_sha(drift), drift_blobs(drift)
+        act = update_decision(names, auto, busy, None, now, ref, blobs, None)      # nothing differs, autoUpdate is off, something else is running: decided without the cache
+        if act != "apply":
+            return act
         try:
             c = load_pcache(strict=True)      # a cache that cannot be read is not "no hold": wait, do not install code that may be held
         except PcacheError as e:
-            applog("update: not decided, the provider cache cannot be read: %s" % e)
+            if time.time() - self.wait_logged >= 3600:      # the cache stays broken until the owner repairs it: said once an hour, not at every sample
+                self.wait_logged = time.time()
+                applog("update: not decided, the provider cache cannot be read: %s" % e)
             return "wait"
-        act = update_decision(names, autoupdate_enabled(cfg), self.refreshing.locked() or self.refresh_running(), c.get("update_try"), now, ref_sha(drift), drift_blobs(drift), update_hold_of(c))
+        act = update_decision(names, auto, busy, c.get("update_try"), now, ref, blobs, update_hold_of(c))
         if act == "apply":
             self.update(auto=True, now=now)
         return act
@@ -5518,6 +5549,8 @@ def selftest():
             os.replace, time.sleep = real_replace_, real_sleep_
     srv_src_ = __import__("inspect").getsource(serve)
     assert srv_src_.index("srv = server_class()") < srv_src_.index("write_server_pid(port)") < srv_src_.index("srv.serve_forever()") < srv_src_.index("        clear_server_pid(port)"), "serve(): record after the bind, remove on exit"
+    assert srv_src_.index("write_server_pid(port)") < srv_src_.index("clear_update_hold()") < srv_src_.index("threading.Thread(target=sampler"), "serve(): the update hold is cleared once the server is up (bound and recorded), before the sampler starts"
+    assert "clear_update_hold(3)" in __import__("inspect").getsource(Store.auto_update), "the sampler's auto_update retries the clear, with a short lock wait"
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
@@ -5882,17 +5915,35 @@ def selftest():
         NB_ = drift_blobs({"serverBlobs": {"usage-history.py": None, "dashboard_settings.py": None}})      # a git failure at record time wrote nothing but nulls: unknown, so the commit decides
         assert NB_ is None and update_decision(D_, True, False, None, 101, "abc1234def", NB_, hold=RB_) == "hold" and update_decision(D_, True, False, None, 101, "fff9999aaa", NB_, hold=RB_) == "apply"
         # what the page says about the way back: the crash text, with the sign-in warning; the slow-start text has no roll-back advice and no hold
-        assert restart_failed_text("w", [], "", changed=["usage-history.py"]).endswith("Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from its newest .bak-sync copy.")
-        assert restart_failed_text("w", [], "", changed=["usage-history.py", "dashboard_settings.py"]).endswith("To go back, restore usage-history.py and dashboard_settings.py from their newest .bak-sync copies.")
-        assert restart_failed_text("w", [], "", changed=[]).endswith("To go back, restore the server files from their newest .bak-sync copies.")
-        assert restart_failed_text("w", ["dashboard_settings.py"], ".bak-sync-S").endswith("To go back, restore dashboard_settings.py from its .bak-sync-S copy.")
+        TAIL_ = "Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, "
         assert changed_server_files() == [] and "usage-history.py" in read_server_sigs() and b"".join(read_server_sigs().values()) == read_server_sig() == SERVER_SIG      # this process runs the files on disk
-        sigs_keep_ = SERVER_SIGS
-        try:
-            globals()["SERVER_SIGS"] = dict(SERVER_SIGS, **{"dashboard_settings.py": b"older"})
-            assert changed_server_files() == ["dashboard_settings.py"] and restart_failed_text("w", [], "").endswith("To go back, restore dashboard_settings.py from its newest .bak-sync copy.")      # only the file whose content differs from what was loaded
-        finally:
-            globals()["SERVER_SIGS"] = sigs_keep_
+        with tempfile.TemporaryDirectory() as bk_:      # the way back names the backup that holds the code this process loaded: found by its bytes in the live folder (HERE), not by its name or date
+            here_keep_, sigs_keep_ = HERE, SERVER_SIGS
+            try:
+                globals().update(HERE=bk_, SERVER_SIGS={"usage-history.py": b"running O", "dashboard_settings.py": b"settings O"})
+                NOMATCH_ = "no saved copy matches the running usage-history.py; reinstall it from GitHub's previous commit"
+                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + NOMATCH_ + ".")      # no backup at all
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260101-000000"), "wb").write(b"running O")        # S1: what a pull of X saved (O, the running code)
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260102-000000"), "wb").write(b"crashing X")       # S2: what the next pull (of Y) saved over the disk: X, which crashes too
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260103-000000"), "wb").write(b"running OO")       # the same size as nothing else; and not the running code
+                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000.")      # two crashing updates in a row: the copy of O, not X's and not the newest
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260104-000000"), "wb").write(b"running O")        # a later copy of the same bytes: the newest that matches
+                assert server_backup_for_running("usage-history.py") == "usage-history.py.bak-sync-20260104-000000" and server_backup_for_running("dashboard_settings.py") is None
+                os.remove(os.path.join(bk_, "usage-history.py.bak-sync-20260104-000000"))
+                open(os.path.join(bk_, "dashboard_settings.py.bak-sync-20260101-000000"), "wb").write(b"settings O")
+                rf_both_ = restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"])
+                assert rf_both_.endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000 and dashboard_settings.py from dashboard_settings.py.bak-sync-20260101-000000.")
+                os.remove(os.path.join(bk_, "dashboard_settings.py.bak-sync-20260101-000000"))
+                assert restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000; no saved copy matches the running dashboard_settings.py; reinstall it from GitHub's previous commit.")      # one file with a copy, one without
+                assert restart_failed_text("w", changed=[]) == restart_failed_text("w", changed=list(SERVER_FILES))      # nothing differs on disk (not expected after a crash): every server file is looked at
+                globals()["SERVER_SIGS"] = dict(SERVER_SIGS, **{"dashboard_settings.py": b"older"})
+                globals()["read_server_sigs"], rss_keep_ = (lambda: {"usage-history.py": b"running O", "dashboard_settings.py": b"newer"}), read_server_sigs
+                try:
+                    assert changed_server_files() == ["dashboard_settings.py"] and restart_failed_text("w").endswith("To go back, no saved copy matches the running dashboard_settings.py; reinstall it from GitHub's previous commit.")      # only the file whose content differs from what was loaded
+                finally:
+                    globals()["read_server_sigs"] = rss_keep_
+            finally:
+                globals().update(HERE=here_keep_, SERVER_SIGS=sigs_keep_)
         assert restart_slow_text() == "Installed, but the new dashboard did not become ready in %d s (new code, or a slow start on a busy PC); the old one is still running. See .usage-app-log.txt; Update now tries the restart again." % RESTART_READY_WAIT
         # a backup's name is not a token: the long names of the server files stay readable in what the owner is told to restore
         BK_ = "usage-history.py.bak-sync-20260102-030405", "dashboard_settings.py.bak-sync-20260102-030405"
@@ -5900,8 +5951,7 @@ def selftest():
         assert scrub_update("x " + "A" * 45 + " y") == "x [redacted] y" and scrub_update("C:/a/" + BK_[1]) == "C:/a/" + BK_[1] and "[redacted]" in scrub_update("k" * 70 + ".bak-sync-20260102-030405")      # a real token is still redacted; so is one that only ends like a backup's name
         rec_b_ = "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: C:\\Dev\\rot\\usage-history.py (from %s), C:\\Dev\\rot\\dashboard_settings.py (from %s), n.py (added by the update: delete it)" % BK_
         assert update_outcome(1, rec_b_)[1] == "The update failed and some files could not be put back: C:\\Dev\\rot\\usage-history.py (from %s), C:\\Dev\\rot\\dashboard_settings.py (from %s), n.py (added by the update: delete it)" % BK_, update_outcome(1, rec_b_)[1]
-        rf_b_ = restart_failed_text("w", ["usage-history.py", "dashboard_settings.py"], ".bak-sync-20260102-030405")
-        assert scrub_update(rf_b_) == rf_b_ and "usage-history.py and dashboard_settings.py from their .bak-sync-20260102-030405 copies" in rf_b_      # the text that names the backups survives the scrub the other texts go through
+        assert scrub_update(rf_both_) == rf_both_ and "dashboard_settings.py from dashboard_settings.py.bak-sync-20260101-000000" in rf_both_      # the text that names the backups survives the scrub the other texts go through
         assert update_notes(rec_b_) == [rec_b_] and update_outcome(0, "replaced a.py\n" + rec_b_)[1] == "Updated 1 file. " + rec_b_
         assert update_outcome(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore by hand: usage-history.py (from %s), a.py (added by the update: delete it)\n" % BK_[0])[1] == "The update failed and some files could not be put back: usage-history.py (from %s), a.py (added by the update: delete it)" % BK_[0]
         with tempfile.TemporaryDirectory() as ut_:
@@ -5943,8 +5993,6 @@ def selftest():
             assert update_outcome(1, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n")[1] == "The update failed and some files could not be put back: x.py"
             rec_s_ = "rotator-sync: recovered an interrupted update: 0 file(s) put back; restore by hand: a.py (from a.py.bak-sync-S1), b.py (added by the update: delete it)\n"      # the list carries each file's own backup: the stamp is not stated a second time
             assert update_outcome(1, rec_s_)[1] == "The update failed and some files could not be put back: a.py (from a.py.bak-sync-S1), b.py (added by the update: delete it)" and update_outcome(1, rec_s_)[1].count("bak-sync") == 1
-            assert pull_backups("replaced a.ps1\nreplaced dashboard_settings.py\nadded   usage-history.py\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n") == (["dashboard_settings.py"], ".bak-sync-20260102-030405")
-            assert pull_backups("replaced usage-history.py\n") == (["usage-history.py"], "") and pull_backups("added   usage-history.py\n") == ([], "") and pull_backups(None) == ([], "")
             # the restart command: same interpreter, script by full path, the arguments as they were, no doubled --wait-port
             nsa_ = new_server_argv(["usage-history.py", "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "5"], "pw.exe", 40)
             assert nsa_ == ["pw.exe", os.path.abspath("usage-history.py"), "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "40"], nsa_
@@ -6088,35 +6136,41 @@ def selftest():
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from its newest .bak-sync copy.", UPDATE["text"]
-                globals()["read_server_sigs"] = lambda: SERVER_SIGS
+                assert UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, no saved copy matches the running usage-history.py; reinstall it from GitHub's previous commit.", UPDATE["text"]
                 us.restart_why = RESTART_EXITED + " (exit 1)"      # the new code crashed: no "re-run the installer" (it would stop the working server and start the crashing one)
+                BKO_ = "usage-history.py.bak-sync-20260102-030405", "dashboard_settings.py.bak-sync-20260102-030405"      # the pull saved the running code O (what the disk held) under these names
+                open(os.path.join(ut_, BKO_[0]), "wb").write(SERVER_SIGS["usage-history.py"])
                 pull_ = "replaced usage-history.py\nadded   other.ps1\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n"
                 us.update(run=fake_run(0, pull_), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from its .bak-sync-20260102-030405 copy." and "Re-run" not in UPDATE["text"] and "((" not in UPDATE["text"], UPDATE["text"]
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from usage-history.py.bak-sync-20260102-030405." and "Re-run" not in UPDATE["text"] and "((" not in UPDATE["text"], UPDATE["text"]
                 tried_ = load_pcache()["update_hold"]
                 assert load_pcache()["update_try"]["ok"] is True and "restartFailed" not in load_pcache()["update_try"]      # the last attempt is its own record: the hold is not in it
                 assert tried_["sha"] == "abc1234def" and tried_["sig"] == "usage-history.py" and tried_["code"] == hashlib.sha1(read_server_sig()).hexdigest()[:10]      # the server files' content (blob ids) of the commit the pull installed is what the hold is keyed on, and what the way back needs; `code`: the held code, which clears it when a server running it is up
-                assert tried_["serverBlobs"] == {"usage-history.py": "b1", "dashboard_settings.py": None} and tried_["files"] == ["usage-history.py"] and tried_["stamp"] == ".bak-sync-20260102-030405", tried_
+                assert tried_["serverBlobs"] == {"usage-history.py": "b1", "dashboard_settings.py": None} and "files" not in tried_ and "stamp" not in tried_, tried_      # the way back is not stored: it is worked out from the files on disk when it is told
                 assert update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 10 * UPDATE_RETRY, ref_sha(read_drift()), drift_blobs(read_drift()), tried_) == "hold"      # after the crash-restart the same server files are not installed again, however long after ...
                 assert update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 1, "0000000newer", {"usage-history.py": "b2", "dashboard_settings.py": None}, tried_) == "apply"      # ... and a commit that changes a server file is new code
-                us.update(run=fake_run(0, "replaced usage-history.py\nreplaced dashboard_settings.py\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n"), delay=0)
+                # two crashing updates in a row over the running code O: the disk holds X (not what runs) and the next pull (of Y) saved X as the newest backup; the advice still names O's copy, the one that holds what is running
+                open(os.path.join(ut_, BKO_[1]), "wb").write(SERVER_SIGS["dashboard_settings.py"])
+                open(os.path.join(ut_, "usage-history.py.bak-sync-20260102-040405"), "wb").write(b"newer")      # X
+                globals()["read_server_sigs"] = lambda: dict(SERVER_SIGS, **{"usage-history.py": b"newer", "dashboard_settings.py": b"newer too"})
+                us.update(run=fake_run(0, "replaced usage-history.py\nreplaced dashboard_settings.py\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-040405\n"), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["text"].endswith("To go back, restore usage-history.py and dashboard_settings.py from their .bak-sync-20260102-030405 copies."), UPDATE["text"]
-                # Update now retries the restart and the new code crashes again: this pull replaced nothing, so the way back is the first failure's files and stamp, not a guess
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s." % BKO_), UPDATE["text"]
+                # Update now retries the restart and the new code crashes again: this pull replaced nothing, the way back is still the backups that hold the running code
                 globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
                 us.update(run=fake_run(0, "Already up to date.\n"), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["text"].endswith("To go back, restore usage-history.py and dashboard_settings.py from their .bak-sync-20260102-030405 copies."), UPDATE["text"]
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s." % BKO_), UPDATE["text"]
                 tried_ = load_pcache()["update_hold"]
-                assert tried_["files"] == ["usage-history.py", "dashboard_settings.py"] and tried_["stamp"] == ".bak-sync-20260102-030405" and tried_["serverBlobs"] == drift_blobs(read_drift()), tried_      # carried to the next retry too
+                assert tried_["serverBlobs"] == drift_blobs(read_drift()) and "files" not in tried_, tried_
+                globals()["read_server_sigs"] = lambda: SERVER_SIGS
                 # a manual Update now whose pull fails keeps the hold, and records the failed attempt next to it
                 us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=4242)
                 kept_ = load_pcache()["update_hold"]
@@ -6151,7 +6205,7 @@ def selftest():
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert load_pcache()["update_hold"]["serverBlobs"] == tried_["serverBlobs"] and load_pcache()["update_hold"]["files"] == tried_["files"], load_pcache()      # the retried crash refreshed the hold, same files and stamp
+                assert load_pcache()["update_hold"]["serverBlobs"] == tried_["serverBlobs"], load_pcache()      # the retried crash refreshed the hold, same blobs
                 # the server that runs the held code and is up clears it; one that runs other code (the old server) does not
                 assert tried_["code"] != server_build_id() and clear_update_hold() is False and "update_hold" in load_pcache()
                 c_ = load_pcache()
@@ -6163,11 +6217,24 @@ def selftest():
                 tried_ = load_pcache()["update_hold"]
                 # a hold an older build kept inside update_try (restartFailed) is read as a hold, and the next write moves it
                 c_ = load_pcache()
-                legacy_ = {k: tried_[k] for k in ("at", "sig", "sha", "serverBlobs", "files", "stamp")}
+                legacy_ = {k: tried_[k] for k in ("at", "sig", "sha", "serverBlobs")}
                 c_.pop("update_hold")
-                c_["update_try"] = dict(legacy_, ok=False, restartFailed=True)
+                c_["update_try"] = dict(legacy_, files=["usage-history.py", "dashboard_settings.py"], stamp=".bak-sync-20260102-030405", ok=False, restartFailed=True)
                 save_pcache(c_)
-                assert update_hold_of(load_pcache()) == legacy_ and held_state(read_drift(), load_pcache())["stamp"] == tried_["stamp"]
+                assert update_hold_of(load_pcache()) == legacy_ and held_state(read_drift(), load_pcache()) == {"at": tried_["at"]}
+                # the migrated hold has a `code` when the files it replaced are exactly the ones that differ on disk from what this server loaded (the code on disk is then the held code); otherwise it has none
+                rs_keep_ = read_server_sigs
+                globals()["read_server_sigs"] = lambda: dict(SERVER_SIGS, **{"usage-history.py": b"newer", "dashboard_settings.py": b"newer too"})
+                try:
+                    mig_ = {"update_try": dict(c_["update_try"])}
+                    assert migrate_hold(mig_) == dict(legacy_, code=hashlib.sha1(read_server_sig()).hexdigest()[:10]) and mig_["update_hold"] == dict(legacy_, code=hashlib.sha1(read_server_sig()).hexdigest()[:10]) and mig_["update_try"] == {"at": legacy_["at"], "ok": False, "sig": legacy_["sig"]}, mig_
+                    mig_ = {"update_try": dict(c_["update_try"], files=["usage-history.py"])}      # only one of the two changed files was in the held update: the disk is not known to hold the held code
+                    assert "code" not in migrate_hold(mig_) and "code" not in mig_["update_hold"], mig_
+                    mig_ = {"update_try": {k: v for k, v in c_["update_try"].items() if k != "files"}}      # an older record with no files
+                    assert "code" not in migrate_hold(mig_), mig_
+                finally:
+                    globals()["read_server_sigs"] = rs_keep_
+                assert "code" not in migrate_hold({"update_try": dict(c_["update_try"])})      # the disk is what this server loaded: nothing to say about the held code
                 us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=7000)
                 assert load_pcache()["update_hold"] == legacy_ and load_pcache()["update_try"] == {"at": 7000, "ok": False, "sig": "usage-history.py"}, load_pcache()
                 # a pull that installs different server files clears the hold (nothing left to hold back)
@@ -6183,8 +6250,8 @@ def selftest():
                 save_pcache(c_)
                 assert hold_superseded(legacy_, "abc1234def", dict(B1_)) is False and hold_superseded(legacy_, "", {"usage-history.py": "b2", "dashboard_settings.py": None}) is True and hold_superseded(legacy_, "abc1234def", None) is False and hold_superseded(legacy_, "other", None) is True and hold_superseded(None, "x", B1_) is False
                 tried_ = load_pcache()["update_hold"]
-                # what the page is told: the hold, with its date and files (the served blob follows the update, and so does Settings)
-                held_ = {"at": tried_["at"], "files": ["usage-history.py", "dashboard_settings.py"], "stamp": ".bak-sync-20260102-030405"}
+                # what the page is told: the hold, with its date (the served blob follows the update, and so does Settings)
+                held_ = {"at": tried_["at"]}
                 us.publish_update()
                 assert held_state(read_drift(), load_pcache()) == held_ and us.update_info()["held"] == held_ and us.blob["update"]["held"] == held_, (us.update_info()["held"], us.blob["update"])
                 assert held_state(dict(read_drift(), serverBlobs={"usage-history.py": "b2", "dashboard_settings.py": None}), load_pcache()) is None and held_state(dict(read_drift(), differing=[]), load_pcache()) is None      # new server code, or nothing differs: not held
@@ -6203,6 +6270,42 @@ def selftest():
                 open(PCACHE, "wb").write(b"{not json")      # a cache that cannot be parsed is not "no hold": nothing is installed
                 auto_ran_.clear()
                 assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "wait" and auto_ran_ == []
+                # ... and says so once an hour, not at every sample; the outcomes that need no cache (nothing differs, autoUpdate off, something else running) are not "wait" and log nothing
+                logs_, applog_keep_ = [], applog
+                globals()["applog"] = lambda m: logs_.append(m)
+                try:
+                    us.wait_logged = 0.0
+                    for _ in range(3):
+                        assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "wait"
+                    assert len(logs_) == 1 and "cannot be read" in logs_[0], logs_
+                    us.wait_logged = time.time() - 3601
+                    assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "wait" and len(logs_) == 2, logs_
+                    open(os.path.join(ut_, "off.json"), "w").write('{"autoUpdate": false}')
+                    us.wait_logged = 0.0
+                    assert us.auto_update(1, cfg=os.path.join(ut_, "off.json")) == "manual"
+                    us.refreshing.acquire()
+                    assert us.auto_update(1, cfg=os.path.join(ut_, "none.json")) == "wait"
+                    us.refreshing.release()
+                    drift_now_ = open(os.path.join(sd_, ".rotator-drift.json")).read()
+                    open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": []}))
+                    assert us.auto_update(1, cfg=os.path.join(ut_, "none.json")) == "none"
+                    open(os.path.join(sd_, ".rotator-drift.json"), "w").write(drift_now_)
+                    assert len(logs_) == 2 and us.wait_logged == 0.0, logs_      # decided without reading the cache: no complaint about it
+                finally:
+                    globals()["applog"] = applog_keep_
+                open(PCACHE, "wb").write(good_pc_)
+                # a clear that could not take the cache lock at the server's start is retried by the sampler's next auto_update (lock wait: 3 s)
+                hcc_ = json.loads(good_pc_)
+                hcc_["update_hold"] = dict(hcc_["update_hold"], code=server_build_id())      # the hold is on the code this very process runs
+                save_pcache(hcc_)
+                waits_, lock_keep_ = [], pcache_lock
+                globals()["pcache_lock"] = lambda wait=None: (waits_.append(wait), (_ for _ in ()).throw(TimeoutError("busy")))[1]
+                try:
+                    assert clear_update_hold() is False and "update_hold" in load_pcache() and waits_ == [3], waits_
+                finally:
+                    globals()["pcache_lock"] = lock_keep_
+                us.auto_update(time.time(), cfg=os.path.join(ut_, "none.json"))
+                assert "update_hold" not in load_pcache(), load_pcache()
                 open(PCACHE, "wb").write(good_pc_)
                 del us.update
                 globals()["read_server_sig"] = lambda: SERVER_SIG
