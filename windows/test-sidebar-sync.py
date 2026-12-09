@@ -1004,8 +1004,8 @@ def test_logic(tmp):
     finally:
         os.close(lk)
         os.unlink(os.path.join(w.seats, '.seat-write.lock'))
-    check('A: the seat lock is held: nothing is written, the line says not narrowed', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in verify_text(w), verify_text(w))
     pend = os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    check('A: the seat lock is held: the baseline is not written (the pending record IS), the line says not narrowed', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in verify_text(w) and os.path.exists(pend), verify_text(w))
     check('P2-1: the narrowing could not take the lock: the dropped set is recorded in the gen directory (dropped-pending.json) and verify.txt says it was recorded and the baseline not narrowed', os.path.exists(pend) and json.load(open(pend))['dropped'] == ['local_d1'] and 'recorded in dropped-pending.json for the next departure' in verify_text(w) and 'baseline not narrowed' in verify_text(w), verify_text(w))
     check('P2-1: the next departure honours the pending file: the dropped pin is no unpin (it stays)', depart_D(w, []) == {'cli1': True})
     w2, ns2 = vworld([])
@@ -1019,7 +1019,23 @@ def test_logic(tmp):
     os.unlink(os.path.join(w2.seats, SS.WORK, 'v2', SS.PENDING_DROPPED))
     check('P2-1 (control): without the pending file the same departure reads the pin as an unpin', depart_D(w2, []) == {'cli1': False})
     line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 9, 'idb': 9}}, {'local_d1'})
-    check('A: an install that is no longer the live one (checked under the lock): nothing is written', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in line, line)
+    check('A: an install that is no longer the live one (checked under the lock): the baseline is not written (the pending record is)', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in line and os.path.exists(pend), line)
+    # item 2 (R16): the install is no longer live AND its departure was already merged: the line must not promise the record helps
+    for merged_ in (True, False):
+        w4, ns4 = vworld([])
+        b4 = json.load(open(os.path.join(w4.seats, 'D', SS.BASELINE)))
+        w4.marker('D', b4, dep='dm', created=(111, 222))
+        b4['created'] = {'ls': 7, 'idb': 7}                                  # a later switch rewrote the seat's baseline: this install is no longer the live one
+        json.dump(b4, open(os.path.join(w4.seats, 'D', SS.BASELINE), 'w'))
+        w4.state({'cli1': True}, seats={'D': {'dep': 'dm'}} if merged_ else None)
+        line4 = SS.narrow_baseline(ns4, SS.list_seats(w4.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+        check('R16-2: no longer live, departure %s: the line %s' % ('already merged' if merged_ else 'not merged', 'says the drop may have been read as an unpin and does not say recorded' if merged_ else 'says recorded for the next departure'),
+              ('already merged' in line4 and 'may have been read as an unpin' in line4 and 'recorded in' not in line4) if merged_ else ('recorded in dropped-pending.json for the next departure' in line4 and 'already merged' not in line4), line4)
+    # item 1 (R16): the pending record is written atomically (no .tmp left behind) and the loader never reads a stray .tmp
+    check('R16-1: dropped-pending.json is written through a .tmp that is gone afterwards', os.path.exists(pend) and not os.path.exists(pend + '.tmp'))
+    json.dump({'target': 'D', 'baseline_gen': 'bTMP', 'created': {'ls': 1, 'idb': 1}, 'dropped': ['stray']}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED + '.tmp'), 'w'))
+    check('R16-1: the loader ignores a stray dropped-pending.json.tmp', all(p_['baseline_gen'] != 'bTMP' for p_ in SS.load_pending_dropped(w.seats)))
+    os.unlink(os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED + '.tmp'))
     os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
     line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
     check('A: an absent baseline is never created', not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and 'not narrowed' in line, line)

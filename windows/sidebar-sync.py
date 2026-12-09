@@ -345,7 +345,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
         # re-pinned and later really unpins is not swallowed. A baseline without dropped_created (old format) counts as matching.
         if _str_list(base.get('dropped')) and ('dropped_created' not in base or base['dropped_created'] == m.get('created')):
             base_pins -= set(base['dropped'])
-        base_pins -= set(m.get('_pending_dropped') or [])         # drops a verify could not write into the baseline (see save_pending_dropped)
+        base_pins -= set(m.get('_pending_dropped') or [])         # drops a verify recorded in <gen>\\dropped-pending.json, before it waited for the seat lock (see save_pending_dropped)
         ch = departure_changes(views[s], base_pins, set(sp.pins), pins)
         pins.update(ch)
         merged[s] = {'dep': m['dep'], 'base': base['gen'], 'observed': list(sp.pins)}
@@ -447,7 +447,7 @@ class HistLock:
 # ---- inputs from disk ---------------------------------------------------------------------------------------------------------
 
 def load_pending_dropped(seats_root):
-    '''[{target, baseline_gen, created, dropped}]: the drops a verify could not write into a baseline (the seat lock was busy), from every generation directory.'''
+    '''[{target, baseline_gen, created, dropped}]: the drops a verify recorded (whenever it found any, before it waited for the seat lock), from every generation directory.'''
     out = []
     wd = os.path.join(seats_root, WORK)
     try:
@@ -939,6 +939,14 @@ def narrow_baseline(a, seats, inst, dropped):
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
             if not _still_installed(a, seats, inst):
+                # a departure of this very activation may already have been merged (the seat was left before this verify got the lock): the record can no longer help it
+                try:
+                    mk = jread(os.path.join(a.seats, a.target, DEPARTURE))
+                    stt = load_state(os.path.join(a.seats, STATE))
+                    if isinstance(mk, dict) and mk.get('created') == inst.get('created') and stt['seats'].get(a.target, {}).get('dep') == mk.get('dep'):
+                        return 'missing after launch: %s (baseline not narrowed: this install is no longer the live one; the departure was already merged, the drop may have been read as an unpin)' % ids
+                except (Skip, OSError, ValueError, KeyError, TypeError, AttributeError):
+                    pass
                 return 'missing after launch: %s (baseline not narrowed: this install is no longer the live one%s)' % (ids, rec)
             bp = os.path.join(a.seats, a.target, BASELINE)
             b = jread(bp)
@@ -973,7 +981,9 @@ def save_pending_dropped(a, seats, inst, dropped):
             pass
         if bgen is None:
             return False
-        write_text(os.path.join(a.seats, WORK, a.gen, PENDING_DROPPED), jdump({'target': a.target, 'baseline_gen': bgen, 'created': inst.get('created'), 'dropped': sorted(dropped)}))
+        pp = os.path.join(a.seats, WORK, a.gen, PENDING_DROPPED)
+        write_text(pp + '.tmp', jdump({'target': a.target, 'baseline_gen': bgen, 'created': inst.get('created'), 'dropped': sorted(dropped)}))
+        os.replace(pp + '.tmp', pp)             # atomic, like verify.txt: the loader reads dropped-pending.json only, never a half-written .tmp
         return True
     except (OSError, ValueError):
         return False
