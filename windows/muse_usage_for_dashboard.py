@@ -70,7 +70,8 @@ def _first_percent(line):
     """The first percentage, as USED: its own direction word right after it ("88% remaining", "66% not used") binds to it, not to a later number on the line.
 
     With no word right after the %, a "used" or "left/remain(s|ing)" decides only as a label word before the figure ("5-hour remaining: 88%") or after
-    "of limit/allowance/quota/plan" ("66% of limit remaining"), and only on a line with no other number and not beside a time or a count; else None; "free"/"available"/"unused" elsewhere are adjectives
+    "of limit/allowance/quota/plan" ("66% of limit remaining"), and only on a line with no other number and not beside a time, a count or a negation; else None.
+    On a "usage" line the only label word that decides is "usage left/remaining" ("5-hour usage remaining: 88%"); any other left/remaining there is unknown; "free"/"available"/"unused" elsewhere are adjectives
     ("34% of the free tier") and are ignored, and "not (yet) used" anywhere is ambiguous: None. A bare % with no direction word counts as used only on a "usage" line, else None."""
     m = re.search(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I)
     if not m:
@@ -103,7 +104,8 @@ def _first_percent(line):
         if before and not line[:before.start()].strip() and re.fullmatch(r"(?:5h|7d)\s*", before.group(0), re.I):
             before = None  # "5h left: 88%", "7d remaining: 66%": the window label at the start of the line, not a time
         if left and (before or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
-                     or re.search(r"(?<!-)\b(?:time|days|hours|minutes)\s*$", line[:left.start()], re.I)):
+                     or re.search(r"(?<!-)\b(?:time|days|hours|minutes|day|hour|minute|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\s*$", line[:left.start()], re.I)
+                     or re.search(r"\b(?:nothing|none|not|no)\s*$", line[:left.start()], re.I)):
             return None  # "(remaining: 4h 12m)", "(2 days left)", "days left: 2": the word may be about time (or a window named "last 7 days"): unknown, never flipped or guessed
         if used and left:
             return None
@@ -416,12 +418,16 @@ def self_test():
         ("5h left, usage 12%\n", None, None, None),
         ("Weekly: 66% · one day left\n", None, None, None),
         ("Weekly: 66% of limit remaining\n", None, 34.0, None),
-        ("5-hour usage remaining: 88%\n", 12.0, None, None),
+        ("5-hour usage remaining: 88%\n", 12.0, None, None),  # "usage remaining" in the label is the allowance
+        ("Weekly: a day left · 66%\n", None, None, None),  # a time word before the word: unknown
+        ("Monday left 66%\n", None, None, None),
+        ("Weekly: nothing left: 34%\n", None, None, None),  # a negated word: unknown
+        ("Weekly: not remaining: 34%\n", None, None, None),
         ("Weekly usage: 34% · remaining: Monday\n", None, None, None),
         ("Weekly: 66% (1,700 of 5,000 tokens used)\n", None, None, None),  # a later "used" about a count: unknown
         ("5-hour: 88% · 4 prompts used\n", None, None, None),
         ("Weekly used: 34%\n", None, 34.0, None),
-        ("Weekly: 34% of limit used\n", None, 34.0, None),  # "usage remaining" in the label is the allowance
+        ("Weekly: 34% of limit used\n", None, 34.0, None),
         ("5-hour remaining: 88% (resets in 4h 12m)\n", 12.0, None, None),  # text after a reset word does not count
         ("5-hour usage: 12% (remaining: 5h)\n", None, None, None),  # "5h" after the word is time, not the label
         ("Weekly usage: 34% (remaining: 7d)\n", None, None, None),
