@@ -56,6 +56,8 @@ $noticeXml = "<task-notification>`n<status>completed</status>`n</task-notificati
 $rlEcho = UserLine "<command-name>/rate-limit-options</command-name>`n            <command-message>rate-limit-options</command-message>`n            <command-args></command-args>"
 $rlArmed = UserLine '<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>'
 $rlCancelled = UserLine '<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>'
+$rlNotice = '{"type":"system","subtype":"informational","level":"notice","isMeta":false,"content":"Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}'
+$ghostNotice = UserLine ("<task-notification>`n<status>completed</status>`n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>`n</task-notification>")
 $snap = '{"type":"file-history-snapshot"}'
 $real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
 $answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
@@ -120,6 +122,14 @@ try {
   $xCancel = UserLine 'x <local-command-stdout>Automatic continue cancelled' 'human'
   Check 'limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $xCancel)) -eq 'no')
   Check 'limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer' ((Verdict @($prompt, $limit, $xCancel, $rlEcho, $rlArmed)) -eq 'no')
+  Check 'limit, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
+  Check 'limit, notice cancel (no armed) -> stopped' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'yes')
+  Check 'limit, echo, armed, notice cancel, echo, armed -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, $rlEcho, $rlArmed)) -eq 'yes')
+  Check 'limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
+  Check 'limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $ghostNotice)) -eq 'no')
+  # A walk that runs off the tail answers as the old walk did: the newest entry it looked past (here a lone task notice), so the verdict is 'no', not 'unknown'.
+  Check 'a tail holding only a task notice -> no, last entry is a user message' ((Verdict @($notif)) -eq 'no')
+  Check 'a tail holding only a task notice gives the generic user-message reason' ((Reason @($notif)) -eq 'last entry is a user message (already answered or still working)')
   # The raw U+2028 must sit in the JSON line itself (not as a \u2028 escape): a reader that splits lines on it would cut this line in two.
   Check 'an unstamped line holding a raw U+2028 is an answer' ((Verdict @($prompt, $limit, ('{"type":"user","message":{"role":"user","content":"please go on' + [char]0x2028 + 'thanks"}}'))) -eq 'no')
   Check 'a cancelled /rate-limit-options pair gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'the user cancelled automatic continue (/rate-limit-options)')

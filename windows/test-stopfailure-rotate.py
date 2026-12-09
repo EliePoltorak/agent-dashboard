@@ -158,6 +158,8 @@ def test_transcript_reader():
     echo = user("<command-name>/rate-limit-options</command-name>\n            <command-message>rate-limit-options</command-message>\n            <command-args></command-args>")
     armed = user("<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>")
     cancelled = user("<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>")
+    notice = {"type": "system", "subtype": "informational", "level": "notice", "isMeta": False, "content": "Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}
+    ghost_notice = user("<task-notification>\n<status>completed</status>\n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>\n</task-notification>")
     notice_xml = "<task-notification>\n<status>completed</status>\n</task-notification>"
     for label, entries, stopped in (
         ("an armed /rate-limit-options pair", (echo, armed), True),
@@ -191,6 +193,11 @@ def test_transcript_reader():
         ('an unstamped "/compact <system-reminder>x</system-reminder>" is an answer', (user("/compact <system-reminder>x</system-reminder>"),), False),
         ('limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer', (echo, armed, user("x <local-command-stdout>Automatic continue cancelled", "human")), False),
         ('limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer', (user("x <local-command-stdout>Automatic continue cancelled", "human"), echo, armed), False),
+        ("limit, echo, armed, notice cancel -> answered", (echo, armed, notice), False),
+        ("limit, notice cancel (no armed) -> stopped", (notice,), True),
+        ("limit, echo, armed, notice cancel, echo, armed -> stopped", (echo, armed, notice, echo, armed), True),
+        ("limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered", (echo, cancelled, echo, armed, notice), False),
+        ("limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered", (echo, cancelled, ghost_notice), False),
         ("an unstamped line holding a raw U+2028 is an answer", (user("please go on\u2028thanks"),), False),
         ("a human-stamped system-reminder then hello is an answer", (user("<system-reminder>\nx\n</system-reminder>\n\nhello", "human"),), False),
         ("a human-stamped system-reminder then /compact is skipped", (user("<system-reminder>\nx\n</system-reminder>\n/compact", "human"),), True),
