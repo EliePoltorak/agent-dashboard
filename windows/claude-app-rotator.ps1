@@ -1310,12 +1310,14 @@ function Invoke-Switch([string]$label) {
         if ($legacyPrev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: the seat has $ownerWhat"; Write-Host "  (sidebar: seat '$prev' has ${ownerWhat}: no departure recorded, its pin edits are not synced)" -ForegroundColor DarkYellow }
         try { if (-not $legacyPrev) { Write-DepartureMarker $prev @{ dep = $gen } } }
         catch { $markerOk = $false; $script:LostDepartures += $prev; Write-Host "  (sidebar: departure of '$prev' not recorded, its stash is left as it was: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+        $twoVisitCand = $false; $fullWritten = $false
         if ($markerOk) {
-          # a FULL marker the state has not merged yet is replaced: the two visits become one delta (per-visit records were ruled out), so say so
+          # a FULL marker the state has not merged yet is replaced: the two visits become one delta (per-visit records were ruled out). Said ("from two visits merged") only once the
+          # re-capture succeeded AND the new FULL marker was written; when the old marker was replaced and the new one was not, those edits are reported as lost instead (below)
           if ($oldM -and $oldM['baseline']) {
             $stt = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
             $mergedDep = try { $stt['seats'][$prev]['dep'] } catch { $null }
-            if ($mergedDep -ne $oldM['dep']) { $script:TwoVisits += $prev }
+            if ($mergedDep -ne $oldM['dep']) { $twoVisitCand = $true }
           }
           # the login file is copied FIRST and must succeed: a failed copy here followed by the /MIR below would overwrite the stash of $prev with another login
           foreach ($f in $LoginFiles) {
@@ -1333,7 +1335,7 @@ function Invoke-Switch([string]$label) {
           Write-Host "Re-captured '$prev' (kept its login fresh -- no re-sign-in when you switch back)." -ForegroundColor DarkGray
           if ($recapOk -and $created.ls -and $created.idb -and -not $legacyPrev) {
             # the FULL marker, only after a good mirror: the baseline file of $prev verbatim (it is checked against `created` at the next stage)
-            try { Write-DepartureMarker $prev @{ dep = $gen; at = [DateTime]::UtcNow.ToFileTimeUtc(); baseline = (Read-JsonFile (Join-Path $pdst 'sidebar-baseline.json')); created = $created } }
+            try { Write-DepartureMarker $prev @{ dep = $gen; at = [DateTime]::UtcNow.ToFileTimeUtc(); baseline = (Read-JsonFile (Join-Path $pdst 'sidebar-baseline.json')); created = $created }; $fullWritten = $true }
             catch {
               Write-Host "  (sidebar: departure of '$prev' not recorded: $($_.Exception.Message))" -ForegroundColor DarkYellow
               $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed"
@@ -1343,15 +1345,29 @@ function Invoke-Switch([string]$label) {
             if (-not $recapOk) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed (the re-capture of its login folders failed)" }
             else {
               # no creation times (no live sidebar databases at the departure). A seat WITHOUT a baseline has nothing to sync: that is DISMISSED on purpose ({dep, dismissed:true}), and the
-              # next stage stays silent. A seat that HAS a baseline (its file, or a record in the state) did have pins to compare: the marker stays STARTED ({dep}, written above), and the seat
-              # is reported now and again by the stage.
-              $stS = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
-              $inState = try { [bool]$stS['seats'][$prev] } catch { $false }
+              # next stage stays silent. A seat that HAS a baseline (its file, or a record in the state) did have pins to compare: the marker stays STARTED ({dep}, written above) and the seat
+              # is reported in THIS switch's note and report.txt; the next switch's stage then reads the STARTED marker once and lists the seat in its own not_synced (one more report, after
+              # which the state records the dep). A state file that exists but cannot be read counts as "has a record" (fail toward reporting). Note that a past dismissal also creates a
+              # state record ({dep}) for the seat, so a LATER departure of that seat with no live databases is reported, not dismissed: said on purpose, never a silent loss.
+              $stPath = Join-Path $SeatRoot '.sidebar-sync-state.json'
+              $stS = Read-JsonFile $stPath
+              $inState = if ($stS -is [System.Collections.IDictionary]) { try { [bool]$stS['seats'][$prev] } catch { $false } } else { Test-Path -LiteralPath $stPath }
               if ((Test-Path -LiteralPath (Join-Path $pdst 'sidebar-baseline.json')) -or $inState) {
                 $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure was started but not completed (no live sidebar databases to compare)"
               }
-              else { try { Write-DepartureMarker $prev @{ dep = $gen; dismissed = $true } } catch {} }
+              else {
+                try { Write-DepartureMarker $prev @{ dep = $gen; dismissed = $true } }
+                catch {
+                  # the dismissed form could not be written: the STARTED marker is removed instead (no baseline = nothing to merge, so no marker is the same as dismissed)
+                  try { Remove-Item -LiteralPath (Join-Path $pdst 'sidebar-departure.json') -Force -ErrorAction Stop }
+                  catch { Write-Host "  (sidebar: could not record or remove the departure marker of '$prev': $($_.Exception.Message))" -ForegroundColor DarkYellow }
+                }
+              }
             }
+          }
+          if ($twoVisitCand) {
+            if ($fullWritten) { $script:TwoVisits += $prev }
+            elseif ($script:LostDepartures -notcontains $prev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its earlier departure was replaced by a record that was not completed" }
           }
         }
       } else {

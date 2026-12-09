@@ -1239,6 +1239,28 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
   Check 'R13-2: the full-marker write fails: the marker stays STARTED {dep} (no baseline, no dismissed) and the seat is reported as not synced' ($mk -and $mk.dep -eq $gen -and $mk.PSObject.Properties.Name -notcontains 'baseline' -and $mk.PSObject.Properties.Name -notcontains 'dismissed' -and $r.out -match 'Sidebar: edits on C not synced') "rc=$($r.rc) marker=[$mk] $($r.out)"
+  # P3-3: the DISMISSED marker cannot be written (no live databases, no baseline): the STARTED marker is removed instead (no baseline = nothing to merge)
+  $sc = New-Scenario 'r14a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force
+  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''dismissed'')) { throw ''disk full'' }; & $orig $seat $marker }' + "`nInvoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  Check 'P3-3: the dismissed marker write fails: the STARTED marker is removed, nothing is reported as lost' (-not (Test-Path "$st\C\sidebar-departure.json") -and $r.out -notmatch 'Sidebar: edits on C not synced') "rc=$($r.rc) $($r.out)"
+  # item 9: the state file exists but cannot be read: the seat counts as having a record, so it is reported, never silently dismissed
+  $sc = New-Scenario 'r14b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force
+  Set-Content "$st\.sidebar-sync-state.json" 'garbage {' -NoNewline
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'item 9: an unreadable state file: no silent dismissed marker, the seat is reported as not synced' ($mk -and $mk.PSObject.Properties.Name -notcontains 'dismissed' -and $r.out -match 'Sidebar: edits on C not synced') "rc=$($r.rc) marker=[$mk] $($r.out)"
+  # P3-4: an old unmerged FULL marker is replaced, the new FULL marker cannot be written: reported as lost, NOT "from two visits merged"
+  $sc = New-Scenario 'r14c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  Set-Content "$st\C\sidebar-departure.json" '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' -NoNewline
+  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''baseline'')) { throw ''disk full'' }; & $orig $seat $marker }' + "`nInvoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  Check 'P3-4: the old unmerged marker was replaced and the new FULL marker was not written: C is reported as not synced, and "two visits merged" is NOT said' ($r.out -match 'Sidebar: edits on C not synced' -and $r.out -notmatch 'two visits merged') "rc=$($r.rc) $($r.out)"
   # R12-3: a leaving seat whose owner-uuid.txt EXISTS but is empty is called "an empty owner-uuid.txt", not "no owner-uuid.txt"
   $sc = New-Scenario 'r12a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
