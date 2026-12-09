@@ -446,6 +446,7 @@ def muse_seat(j, now):
     """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
     *_resets_in_s) becomes the window's reset time; any other reset text it found is free text, so it goes in the note rather than into a timestamp.
     Reset text starting with "in " is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
+    (So an unparsed relative reset -- day-only, "ago"/"later", unknown units, over 8 days -- is dropped, not shown as text.)
     The whole note (reset text, parse notes, the script's error) goes through muse_redact."""
     if not isinstance(j, dict):
         return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
@@ -461,7 +462,7 @@ def muse_seat(j, now):
                 seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
-        return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300]) + (" | " + first if first else "")}
+        return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or []))[:300] + (" | " + first if first else "")}
     if isinstance(j.get("tier"), str) and j["tier"]:
         seat["plan"] = muse_redact(j["tier"])[:60]       # an address in the tier text never reaches the history or the page note
     resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "s"), ("Weekly", "weekly_resets_at", "w"))
@@ -1225,7 +1226,7 @@ def _step(sa_all, sb_all, key, pid="claude"):
         if not sa or w <= 0 or sa.get(key) is None or sb.get(key) is None:
             continue
         ra, rb = sa.get(key + "r") or 0, sb.get(key + "r") or 0
-        if rb > ra + 3600:          # the window reset between the two readings
+        if ra and rb > ra + 3600:   # the window reset between the two readings; needs BOTH resets: a Muse reading's reset can be missing on one read and present on the next, which is no reset
             total += w * sb[key]
         else:
             total += w * max(0.0, sb[key] - sa[key])
@@ -3395,8 +3396,8 @@ def selftest():
     en_ = muse_seat({"ok": True, "raw": "Muse Code usage for elie@example.com\nnothing"}, 1)["note"]
     assert "<email>" in en_ and "@example.com" not in en_, en_      # the account address never rides along in a note
     rn_ = muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "in 2d 3h"}, 1)
-    assert "in 2d" not in rn_.get("note", "") and "w" not in rn_, rn_      # a relative reset with no value beside it would go stale in the note
-    assert "resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "In 2 days (Monday)"}, 1).get("note", "")      # any "in ..." reset with no value beside it, whatever its shape
+    assert "in 2d" not in rn_.get("note", "") and "w" not in rn_, rn_      # an "in ..." reset is never put in the note (relative text goes stale), with or without a *_resets_in_s
+    assert "resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "In 2 days (Monday)"}, 1).get("note", "")      # any "in ..." reset, whatever its shape (no seconds given), stays out of the note
     assert muse_seat({"ok": True, "five_hour_used_percent": 10.0, "tier": "Pro (elie@example.com)"}, 1)["plan"] == "Pro (<email>)"      # an address in the tier text is redacted
     assert "in 3h" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "five_hour_resets_at": "in 3h (about)"}, 1).get("note", "")      # an "in ..." reset is never in the note, even when its window has a value
     assert "@example.com" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday (billing: elie@example.com)"}, 1)["note"]      # reset text is redacted too
@@ -3407,6 +3408,9 @@ def selftest():
     assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
     nr = muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_at": "in 46m", "five_hour_resets_in_s": 2760, "weekly_used_percent": 20.0, "weekly_resets_at": "Monday"}, 1000)
     assert nr["sr"] == 3760 and nr["note"] == "Weekly resets Monday", nr      # a relative reset is the reset time, not stale "in 46m" text in the note
+    ma_, mb_ = {"muse": {"ts": 1000, "w": 0.6}}, {"muse": {"ts": 1300, "w": 0.6, "wr": 1300 + 82800}}
+    assert _step(ma_, mb_, "w", "muse") == 0 and _step(ma_, ma_, "w", "muse") == 0, "a reset missing on the earlier Muse read is not a window reset"
+    assert _step({"muse": {"ts": 1000, "w": 0.6, "wr": 2000}}, {"muse": {"ts": 1300, "w": 0.1, "wr": 2000 + 604800}}, "w", "muse") == 0.1, "both readings carry a reset and it moved: a real reset still counts"
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"

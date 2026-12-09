@@ -28,7 +28,9 @@ Output (stdout, or the --out file) is JSON like:
     }
 
 A `*_resets_in_s` is set only for a relative reset ("in 1d 23h"); an
-absolute one stays text in `*_resets_at`.
+absolute one stays text in `*_resets_at`. It stays null too for day-only
+text ("in 3 days"), "ago"/"later", a part with an unknown unit ("3 weeks"),
+a zero total and a total over 8 days (no window is longer than a week).
 Fields are null when the text does not contain them. `raw` is always
 included, so the dashboard can fall back to it, and so a format change
 in `muse usage` is visible instead of silently producing wrong numbers.
