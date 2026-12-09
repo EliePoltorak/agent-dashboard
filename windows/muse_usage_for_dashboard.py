@@ -95,6 +95,8 @@ def _first_percent(line):
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
+        if re.search(r"\b(?:available|unused|free)\b(?!\s+(?:tier|plan|trial|models?|soon)\b)", line, re.I):
+            return None  # "Weekly usage: 66% of limit available", "(unused)": the left family away from the %: unknown, never the "usage" default
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
         if left and not used and ((re.search(r"\busage\b", line, re.I) and not (left.start() < m.start() and re.search(r"\busage\s+$", line[:left.start()], re.I))) or (left.start() > m.end() and not re.fullmatch(
                 r"\s*of\s+(?:the\s+|your\s+)?(?:limit|allowance|quota|plan)\s*", line[m.end():left.start()], re.I))):
@@ -218,6 +220,8 @@ def _find_reset(lines, keys):
     found = []
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
+            if re.search(r"\b(?:last|previous|prior|since)\s+(?:the\s+)?resets?\b", line, re.I):
+                continue  # "(last reset Dec 5)": a past reset, not the next one
             head = line[len(_label(line)):re.search(r"\bresets?\b", line, re.I).start()].lower()
             if _names_other(head, others) or re.search(r"\b(?:\d+|five|seven)\s*-?\s*(?:h|hrs?|hours?|d|days?)\b", head):
                 found.append(None)  # "Weekly: 34% used · 5-hour resets in 46m": another window's reset on this line: unknown
@@ -237,6 +241,9 @@ def _find_reset(lines, keys):
         if i and (_has_key(lines[i - 1], others) or re.search(r"\d\s*%", lines[i - 1])) and not re.search(r"\bresets?\b", lines[i - 1], re.I):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
+            if i + 2 < len(lines) and _has_key(lines[i + 2], others) and not (i + 3 < len(lines) and re.match(r"\s*resets?\b", lines[i + 3], re.I)):
+                found.append(None)  # "Weekly: ..\nResets in 4h\n5-hour: .." with no reset under it: the reset may be printed above its window
+                continue
             got = _clean_reset(nxt)
             if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
                 got = None  # "Weekly: 34% used\nResets in 2h (5-hour)": another window's reset
@@ -396,7 +403,7 @@ def run_muse_usage(timeout=60):
     if proc.returncode != 0:
         first = _redact(next((ln.strip() for text in (err, out) for ln in ANSI.sub("", text).splitlines() if ln.strip()), ""))[:120]  # the CLI's own reason ("Please log in"), stderr's first line before stdout's; an address in it is redacted
         return proc.returncode, raw.strip(), "`muse usage` exited with code %d%s" % (proc.returncode, ": " + first if first else ".")
-    return 0, raw.strip(), None
+    return 0, out.strip(), None  # a clean run is parsed from stdout only: a stderr banner or warning is never read as a figure or a reset
 
 
 def self_test():
@@ -462,7 +469,10 @@ def self_test():
         ("Weekly: 34% used 12 of 35 messages\n", None, 34.0, None),  # a count after the word does not unbind it
         ("Weekly: no usage left: 34%\n", None, None, None),
         ("Weekly usage 34% remaining 4h\n", None, None, None),
-        ("Weekly usage: 34% free 4 hours\n", None, None, None),  # an unbound word after the %: unknown, never the "usage" default  # a word followed by a duration is about time
+        ("Weekly usage: 34% free 4 hours\n", None, None, None),
+        ("Weekly usage: 66% of limit available\n", None, None, None),  # the left family away from the %: unknown
+        ("Weekly usage available: 66%\n", None, None, None),
+        ("Weekly usage: 66% (unused)\n", None, None, None),  # an unbound word after the %: unknown, never the "usage" default  # a word followed by a duration is about time
         ("Weekly: 34%\tRemaining\t66%\n", None, None, None),
         ("Weekly usage: 34%  free: 66%\n", None, None, None),
         ("Weekly: Opus 5% used, all models 34% used\n", None, None, None),  # bound figures that disagree: unknown
@@ -530,6 +540,14 @@ def self_test():
     parse_usage_text("Weekly: 34% used, resets in 2h" + " " * 3000 + "x\n")
     good = time.time() - t0 < 1
     print(("PASS" if good else "FAIL"), "a padded reset line parses in linear time ->", round(time.time() - t0, 3))
+    ok = ok and good
+    r = parse_usage_text("Resets in 3d 4h\nWeekly usage: 34% used\nResets in 4h 12m\n5-hour usage: 12% used\n")
+    good = r["weekly_resets_at"] is None
+    print(("PASS" if good else "FAIL"), "a reset printed above the next window is not this window's ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly usage: 34% used (last reset Dec 5)\n")
+    good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
+    print(("PASS" if good else "FAIL"), "a past reset is not the next one ->", r["weekly_resets_at"])
     ok = ok and good
     r = parse_usage_text("5-hour: 12% used · resets in 3h, Weekly: 34% used\n")
     good = r["five_hour_resets_at"] == "in 3h"
