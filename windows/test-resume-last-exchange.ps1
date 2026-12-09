@@ -123,13 +123,18 @@ try {
   Check 'limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $xCancel)) -eq 'no')
   Check 'limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer' ((Verdict @($prompt, $limit, $xCancel, $rlEcho, $rlArmed)) -eq 'no')
   Check 'limit, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
+  # The CLI writes the notice because input cancelled the pending continue: it counts only when nothing was submitted after it.
+  Check 'limit, echo, armed, notice cancel, /compact -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine '/compact'))) -eq 'yes')
+  Check 'limit, echo, armed, notice cancel, task notice -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine $noticeXml))) -eq 'yes')
+  Check 'a sidechain notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":false,"isSidechain":true'))) -eq 'yes')
   Check 'limit, notice cancel (no armed) -> stopped' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'yes')
   Check 'limit, echo, armed, notice cancel, echo, armed -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, $rlEcho, $rlArmed)) -eq 'yes')
   Check 'limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
   Check 'limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $ghostNotice)) -eq 'no')
   # A walk that runs off the tail answers as the old walk did: the newest entry it looked past (here a lone task notice), so the verdict is 'no', not 'unknown'.
   Check 'a tail holding only a task notice -> no, last entry is a user message' ((Verdict @($notif)) -eq 'no')
-  Check 'a tail holding only a task notice gives the generic user-message reason' ((Reason @($notif)) -eq 'last entry is a user message (already answered or still working)')
+  Check 'a tail holding only a task notice gets its own reason' ((Reason @($notif)) -eq 'no turn in the tail (only harness entries)')
+  Check 'an armed pair cancelled by the newest notice gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice)) -eq 'automatic continue was cancelled (notice)')
   # The raw U+2028 must sit in the JSON line itself (not as a \u2028 escape): a reader that splits lines on it would cut this line in two.
   Check 'an unstamped line holding a raw U+2028 is an answer' ((Verdict @($prompt, $limit, ('{"type":"user","message":{"role":"user","content":"please go on' + [char]0x2028 + 'thanks"}}'))) -eq 'no')
   Check 'a cancelled /rate-limit-options pair gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'the user cancelled automatic continue (/rate-limit-options)')

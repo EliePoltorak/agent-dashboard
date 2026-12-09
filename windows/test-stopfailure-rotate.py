@@ -194,6 +194,9 @@ def test_transcript_reader():
         ('limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer', (echo, armed, user("x <local-command-stdout>Automatic continue cancelled", "human")), False),
         ('limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer', (user("x <local-command-stdout>Automatic continue cancelled", "human"), echo, armed), False),
         ("limit, echo, armed, notice cancel -> answered", (echo, armed, notice), False),
+        ("limit, echo, armed, notice cancel, /compact -> stopped", (echo, armed, notice, user("/compact")), True),
+        ("limit, echo, armed, notice cancel, task notice -> stopped", (echo, armed, notice, user(notice_xml)), True),
+        ("a sidechain notice cancel is ignored", (echo, armed, dict(notice, isSidechain=True)), True),
         ("limit, notice cancel (no armed) -> stopped", (notice,), True),
         ("limit, echo, armed, notice cancel, echo, armed -> stopped", (echo, armed, notice, echo, armed), True),
         ("limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered", (echo, cancelled, echo, armed, notice), False),
@@ -203,6 +206,9 @@ def test_transcript_reader():
         ("a human-stamped system-reminder then /compact is skipped", (user("<system-reminder>\nx\n</system-reminder>\n/compact", "human"),), True),
     ):
         check(label + " after the error", verdict(*entries) == ("rate_limit" if stopped else ""))
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(user(notice_xml)) + "\n")
+    check("a tail holding only a task notice -> no error", hook.transcript_api_error(path) == "")
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates

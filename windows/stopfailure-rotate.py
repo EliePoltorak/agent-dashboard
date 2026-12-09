@@ -147,7 +147,7 @@ def transcript_api_error(path):
     Only isApiErrorMessage entries count. User text is never returned, and the raw line
     is not logged. The armed-seen rule below (a newer armed /rate-limit-options choice overrides an older cancel)
     is mirrored in the twin walk, Get-LastExchange in claude-resume-sessions.ps1. A notice-form cancel (a system line "Automatic continue cancelled ...")
-    newer than an armed choice cancels it.
+    that is the newest entry (nothing submitted after it) and newer than an armed choice cancels it.
     """
     if not path or not os.path.isfile(path):
         return ""
@@ -162,7 +162,8 @@ def transcript_api_error(path):
     if size > 65536 and lines:
         lines = lines[1:]  # a tail read can start mid-line
     armed_seen = False  # a newer armed /rate-limit-options choice overrides an older cancel
-    notice_cancel = False  # a notice-form cancel (system line) newer than any armed choice passed so far: it cancels the next armed choice met
+    notice_cancel = False  # a notice-form cancel (system line) that is the newest entry, with nothing submitted after it: it cancels the next armed choice met
+    looked_past = False  # the walk has skipped a user entry
     for line in reversed(lines):
         line = line.strip()
         if not line:
@@ -175,19 +176,23 @@ def transcript_api_error(path):
             continue
         content = entry.get("content")
         if entry.get("type") == "system" and isinstance(content, str) and content.startswith("Automatic continue cancelled"):
-            notice_cancel = notice_cancel or not armed_seen
+            # The CLI writes this notice because input cancelled the pending continue (every one of 178 real notices has a submitted user entry after it), so it only counts when nothing was submitted after it.
+            if not entry.get("isMeta") and not entry.get("isSidechain") and not looked_past:
+                notice_cancel = True
             continue
         if entry.get("type") not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
             continue
         if entry.get("type") == "user":
             stdout_kind = _local_stdout_kind(entry)
             if stdout_kind == "cancelled" and armed_seen:
+                looked_past = True
                 continue  # an older cancel, overridden by the armed choice made after it
             if _is_not_an_answer(entry):
                 if stdout_kind == "armed":
                     if notice_cancel:
                         return ""  # an armed choice a newer notice-form cancel cancelled is an answer
                     armed_seen = True
+                looked_past = True
                 continue  # look past it to the real last turn
         if entry.get("type") == "assistant" and entry.get("isApiErrorMessage"):
             err = entry.get("error")
@@ -203,7 +208,7 @@ def transcript_api_error(path):
                 return err[:500]
             return ((err + " " + text) if err else text)[:500]
         return ""
-    return ""  # a walk that runs off the tail fails safe; the PS twin returns the newest entry it looked past, which also reads as no stop
+    return ""  # a walk that runs off the tail fails safe; the PS twin returns the newest looked-past entry (reason "no turn in the tail") or $null/unknown if it looked past nothing
 
 
 def should_rotate(event):
