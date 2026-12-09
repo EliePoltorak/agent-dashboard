@@ -27,7 +27,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
                                              # is still running 150 s after it was asked to quit, or at once if a window
                                              # refuses or does not answer, if the quit helper fails, or if the app started this run;
                                              # each app window first gets up to 5 s to answer), switch, reopen the app;
-                                             # exit 3 if the switch stood but the app could not be reopened
+                                             # exit 3 if the switch stood but the app could not be reopened;
+                                             # exit 1 after a late error (a step AFTER the install failed): the switch stands, the app is still reopened on the target
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
   claude-app-rotator.ps1 --capture <label>   # save the CURRENT login as profile <label>
   claude-app-rotator.ps1 --clear-install-failed  # forget a failed-install record after repairing the profile by hand
@@ -715,6 +716,26 @@ function Read-InstallFailed {
   try { $o.unreadableKept = [bool]$j['unreadableKept'] } catch {}
   $o
 }
+function Test-LeavingNeedsRedo($fj) {
+  # Do the leaving seat's pin changes need to be REDONE? The stage that handled the leaving seat ran in the FIRST failed attempt, so every gen named in the sentinel's `attempts` (and the
+  # latest gen) is read. $true when any of those result.json lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (a first departure without a
+  # baseline: nothing to compare), or when NONE of them could be read (unknown: say redo). $false only when at least one was read and none lists the seat.
+  $gens = @()
+  foreach ($a in @($fj.attempts)) { try { if ($a -is [System.Collections.IDictionary] -and $a['gen']) { $gens += [string]$a['gen'] } } catch {} }
+  if ($fj.gen) { $gens += [string]$fj.gen }
+  $gens = @($gens | Select-Object -Unique)
+  $read = 0
+  foreach ($g in $gens) {
+    $rj = Read-JsonFile (Join-Path (Join-Path $SidebarWork $g) 'result.json')
+    if ($rj -isnot [System.Collections.IDictionary]) { continue }
+    $read++
+    foreach ($k in @('not_synced', 'dismissed')) {
+      $l = @(try { $rj[$k] } catch { @() })
+      if ($l -contains $fj.leaving) { return $true }
+    }
+  }
+  $read -eq 0
+}
 function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [string]$gen, [string]$bk, [string]$recapFailed = '') {
   # Writes the sentinel (atomically) in `state`. An existing readable one keeps its ORIGINAL `leaving` and `backup` (a second attempt backs up the already broken
   # profile) and gets this attempt added to `attempts` (the same gen is updated, not repeated). `leaving` is only ever a seat whose re-capture SUCCEEDED; a seat whose
@@ -936,9 +957,10 @@ function Add-VerifyNote([string]$gen) {
   $n = $script:SidebarNote
   if (($n + $vn).Length -gt 80) { $n = $n.Substring(0, [Math]::Max(0, 80 - $vn.Length - 3)) + '...' }
   $script:SidebarNote = $n + $vn
+  $script:VerifyFragment = $vn          # what Format-LastLine must still find in the final note before it counts as shown
 }
 function Set-VerifyNoteReported {
-  # called where the last line is built (Format-LastLine): only a note that is about to be PRINTED counts as shown
+  # called where the last line is built (Format-LastLine), and only when the final note still carries the verify fragment: only a note that is about to be PRINTED counts as shown
   if ($script:VerifyNoteGen) { try { Set-Content -LiteralPath (Join-Path $script:VerifyNoteGen 'reported') -Value 'reported' -Encoding UTF8 } catch {}; $script:VerifyNoteGen = $null }
 }
 function Remove-OldGens([string]$dir) {
@@ -980,7 +1002,7 @@ function Format-LastLine([string]$msg) {
     $room = 200 - $msg.Length - 1
     $note = if ($room -ge 24) { $note.Substring(0, $room - 3) + '...' } else { '' }
   }
-  if ($note) { Set-VerifyNoteReported }
+  if ($note -and $script:VerifyFragment -and $note.Contains($script:VerifyFragment)) { Set-VerifyNoteReported }          # a note that was rewritten, cut or dropped did not show the check
   if (-not $note) { return $msg }
   if ($script:SidebarWarn) { return "$note $msg" }
   "$msg $note"
@@ -1011,6 +1033,7 @@ function Invoke-SwitchRelaunch([string]$label) {
   # is reopened (S68, S75, S76): a switched seat reopens only on the target's own login (a legacy capture without owner-uuid.txt, or an empty seat
   # chosen to reach the sign-in prompt, keeps today's behaviour); a refused one only when the old profile is verified back in place, still the
   # live login, and no failed-install sentinel (.install-failed.json) exists. The wait for the app is bounded; the lock is released in finally. Exit 3: switched, but the app did not come up.
+  # Exit 1 after a late error (the install was complete, a later step failed): the switch stands, the app IS reopened on the target and the heartbeat started, and the script exits 1 at the very end.
   # the switch's own refusals that need no closed app come first: a mistyped or poisoned seat must never close the app
   if (-not (Test-SwitchTarget $label)) { exit 1 }
   $lk = Try-EnterSeatLock
@@ -1163,6 +1186,12 @@ function Test-SwitchTarget([string]$label) {
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
   $owner = Get-SeatOwnerUuid $label
+  if (-not $owner -and (Test-Path -LiteralPath (Join-Path $src 'owner-uuid.txt'))) {
+    # the file EXISTS but holds nothing (an interrupted write): that is not a legacy seat without an owner, and no login can be checked against it
+    Write-Host "REFUSED: seat '$label' has an owner-uuid.txt that is empty, so its account cannot be checked." -ForegroundColor Red
+    Write-Host "owner-uuid.txt is empty: log into the right account in the app, quit, then re-run --capture $label." -ForegroundColor Yellow
+    return $false
+  }
   if ($owner) {
     $snapUuid = try { (Get-Content (Join-Path $src 'config.json') -Raw | ConvertFrom-Json -AsHashtable)['lastKnownAccountUuid'] } catch { '' }
     if ($snapUuid -and $snapUuid -ne $owner) {
@@ -1188,7 +1217,7 @@ function Invoke-Switch([string]$label) {
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
+  $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
   $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1286,17 +1315,16 @@ function Invoke-Switch([string]$label) {
       }
       if (-not $prev -and $brokenLive) {
         # A's departure was merged by the failed switch's stage (the state is committed BEFORE the install), or A's marker is still pending and the next stage merges it: those
-        # pin changes reach THIS seat at its next switch in. "Redo" is said only when the failed gen's result.json lists the leaving seat as not synced. Nothing at all when the
+        # pin changes are applied to THIS seat at its next switch in. "Redo" is said when ANY failed attempt's result.json lists the leaving seat as not synced or dismissed, or when none
+        # could be read (Test-LeavingNeedsRedo); otherwise the note promises nothing (the later sync can still report them). Nothing at all when the
         # seat entered IS the one that was left (its stash holds them).
         if ($fj -and $fj.leaving -and $fj.leaving -ne $label) {
-          $rj = if ($fj.gen) { Read-JsonFile (Join-Path (Join-Path $SidebarWork $fj.gen) 'result.json') } else { $null }
-          $nsl = @(try { $rj['not_synced'] } catch { @() })
-          if ($nsl -contains $fj.leaving) {
+          if (Test-LeavingNeedsRedo $fj) {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them"
             Set-SidebarNote "Sidebar: skipped (earlier install failed; redo pin changes made on $($fj.leaving))" $gdir $rl
           } else {
-            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) are in the state or still pending and reach $label at its next switch in"
-            Set-SidebarNote "Sidebar: skipped (earlier install failed; pins from $($fj.leaving) reach $label at its next switch in)" $gdir $rl
+            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) were handed to the sync by the failed switch; $label gets them at its next switch in unless that sync reports them as not synced"
+            Set-SidebarNote "Sidebar: skipped (earlier install failed; pins from $($fj.leaving) go to $label at its next switch in, if that sync does not report them)" $gdir $rl
           }
         } else {
           Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline"
@@ -1357,29 +1385,7 @@ function Invoke-Switch([string]$label) {
         }
         exit 1
       }
-      if ($brokenLive) {
-        # The seat ENTERED on this repair path gets no baseline. Its pending FULL departure marker, if the state has not merged it, would be replaced at its next departure and
-        # then reported as "merged": it is dismissed instead (after the move-aside went through: a refusal before that leaves it as it was), and said (the safer of the two honest options: nothing is later claimed merged that was not).
-        $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
-        if ($tm0 -and $tm0['baseline']) {
-          $stt0 = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
-          $md0 = try { $stt0['seats'][$label]['dep'] } catch { $null }
-          if ($md0 -ne $tm0['dep']) {
-            $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
-            try {
-              Write-DepartureMarker $label @{ dep = $gen }
-              $script:LostDepartures += $label; $script:LostWhy += $dl
-              # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
-              try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
-              $nn = $script:SidebarNote -replace '^Sidebar: ', "Sidebar: edits on $label not synced; "
-              if ($nn.Length -gt 80) { $nn = $nn.Substring(0, 77) + '...' }
-              $script:SidebarNote = $nn; $script:SidebarWarn = $true
-            }
-            catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
-          }
-        }
-      }
-      $script:MarkerUndo = $null           # (already null since the re-capture began; stated again here: from the move-aside on, the switch stands and the finally never undoes a marker)
+      $script:MarkerUndo = $null           # null already once the mirror began; still SET only when the marker write itself failed (nothing was replaced then). From the move-aside on, the switch stands and the finally never undoes a marker, so it is cleared here at the latest
       # 2) apply the chosen profile. The two sidebar dirs come from the staging gen when it built them, else from the stash; if either staged copy
       # fails both are removed (this copy created them in now-empty paths) and the stash pair goes in (S51, S63); if that fails too, stop (no relaunch).
       foreach ($f in $LoginFiles) {
@@ -1421,6 +1427,28 @@ function Invoke-Switch([string]$label) {
       Clear-InstallFailed          # a complete install: the live profile is whole again
       $installed = $true; $step = 'the sidebar baseline and config'
       if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed (or switch again), or the next relaunch is refused." -ForegroundColor Red }
+      if ($brokenLive) {
+        # The seat ENTERED on this repair path gets no baseline. Its pending FULL departure marker, if the state has not merged it, would be replaced at its next departure and
+        # then reported as "merged": it is dismissed instead (only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
+        $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
+        if ($tm0 -and $tm0['baseline']) {
+          $stt0 = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+          $md0 = try { $stt0['seats'][$label]['dep'] } catch { $null }
+          if ($md0 -ne $tm0['dep']) {
+            $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
+            try {
+              Write-DepartureMarker $label @{ dep = $gen }
+              $script:LostDepartures += $label; $script:LostWhy += $dl
+              # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
+              try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
+              $nn = $script:SidebarNote -replace '^Sidebar: ', "Sidebar: edits on $label not synced; "
+              if ($nn.Length -gt 80) { $nn = $nn.Substring(0, 77) + '...' }
+              $script:SidebarNote = $nn; $script:SidebarWarn = $true
+            }
+            catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
+          }
+        }
+      }
       $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
       Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
       # The installed pair is live now, so the full staged copies are dead weight (ten generations are kept): they go; the small files (baseline.json, config
@@ -1535,6 +1563,7 @@ function Invoke-Switch([string]$label) {
       # the install was complete (the login and the sidebar databases are in, the sentinel is gone): only a later step failed. The switch STANDS: the post-install tail below
       # (verify, retention, history sync, publish) still runs, each step on its own, the app may be reopened on the target, and the exit code is 1 at the very end
       Write-Host "Switched to seat $label; $step failed: $why." -ForegroundColor Red
+      if ($bk) { Write-Host "Previous login backed up at: $bk" -ForegroundColor DarkGray }          # the normal path prints it at the end of the try, which this error cut short
       $script:SidebarNote = "Sidebar: $step failed: $why"; if ($script:SidebarNote.Length -gt 80) { $script:SidebarNote = $script:SidebarNote.Substring(0, 77) + '...' }
       $script:SidebarWarn = $true
       $script:SwitchFailedLate = $true

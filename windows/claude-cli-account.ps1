@@ -55,10 +55,10 @@ function Get-Candidates { @(Get-ChildItem $Root -Directory -ErrorAction Silently
 function Resolve-Label { param([string]$l); if (-not $l) { return $null }
   $hit = Get-ChildItem $Root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $l } | Select-Object -First 1
   if ($hit) { $hit.Name } else { $l } }
-function Profile-Email { param([string]$l); $f = Join-Path (Join-Path $Root $l) 'email.txt'; if (Test-Path $f) { (Get-Content $f -Raw).Trim() } else { '(no email)' } }
+function Profile-Email { param([string]$l); $f = Join-Path (Join-Path $Root $l) 'email.txt'; if (Test-Path $f) { "$(Get-Content $f -Raw)".Trim() } else { '(no email)' } }
 function Profile-TokenFile { param([string]$l); Join-Path (Join-Path $Root $l) 'token.txt' }
-function Profile-TokenHash { param([string]$l); $f = Profile-TokenFile $l; if (Test-Path $f) { ShortHash (Get-Content $f -Raw).Trim() } else { '(none)' } }
-function Get-ActiveLabel { if (Test-Path $Active) { (Get-Content $Active -Raw).Trim() } else { $null } }
+function Profile-TokenHash { param([string]$l); $f = Profile-TokenFile $l; if (Test-Path $f) { ShortHash ("$(Get-Content $f -Raw)".Trim()) } else { '(none)' } }
+function Get-ActiveLabel { if (Test-Path $Active) { "$(Get-Content $Active -Raw)".Trim() } else { $null } }
 
 # A subscription-disabled 403 is an explicit access refusal. It is not a quota 429 and not a
 # network failure. The phrases are the API's own (oauth_org_not_allowed / the Claude Code text).
@@ -786,7 +786,7 @@ function Sync-AppSeatFromLaptop {
   if (Test-Path $conf) { try { $j = Get-Content $conf -Raw | ConvertFrom-Json; foreach ($k in @($c.Keys)) { if ($null -ne $j.$k) { $c[$k] = $j.$k } } } catch {} }
   $save = { try { $c | ConvertTo-Json | Set-Content -LiteralPath $conf -Encoding UTF8 } catch {} }
   if ([string]$c.repo -ne $hbRepo) { $c.repo = $hbRepo; $c.issue = 0; $c.unconfLogged = $false; $c.staleLogged = $false; $c.lastSeen = ''; $c.lastUpdated = ''; & $save }   # the configured heartbeat repo always wins over the cache: another repo's issue number and logged-once flags mean nothing here
-  $known = if (Test-Path $act) { (Get-Content $act -Raw).Trim() } else { '' }
+  $known = if (Test-Path $act) { "$(Get-Content $act -Raw)".Trim() } else { '' }
   $gh = { param([string]$path, [string]$jq) $o = & timeout 15 gh api $path --jq $jq 2>$null; if ($LASTEXITCODE -ne 0) { return $null }; $o }
   if (-not [int]$c.issue) {
     $n = & $gh "repos/$($c.repo)/issues?state=open&per_page=100" (".[] | select(.title == `"$AppSeatSyncTitle`") | .number")
@@ -834,7 +834,7 @@ function Get-AppSeatLabel {
     }
   }
   $act = Join-Path $appRoot '.active'
-  if (Test-Path $act) { return (Get-Content $act -Raw).Trim() }
+  if (Test-Path $act) { return "$(Get-Content $act -Raw)".Trim() }
   return ''
 }
 
@@ -1522,13 +1522,13 @@ function Ping-ActiveSessions {
 function Save-ProfileToken {
   param([string]$Label, [string]$Tok, [bool]$Replace = $false)
   foreach ($l in Get-Candidates) {
-    if ($l -ne $Label -and ((Get-Content (Profile-TokenFile $l) -Raw).Trim()) -eq $Tok) {
+    if ($l -ne $Label -and ("$(Get-Content (Profile-TokenFile $l) -Raw)".Trim()) -eq $Tok) {
       Write-Host "Refusing: that token is already stored as '$l'. Two labels for one account would make rotating between them a no-op." -ForegroundColor Red; exit 1
     }
   }
   $dst = Join-Path $Root $Label; $tf = Join-Path $dst 'token.txt'
-  $changed = -not (Test-Path $tf) -or ((Get-Content $tf -Raw).Trim()) -ne $Tok
-  if ((Test-Path $tf) -and ((Get-Content $tf -Raw).Trim()) -ne $Tok) {
+  $changed = -not (Test-Path $tf) -or ("$(Get-Content $tf -Raw)".Trim()) -ne $Tok
+  if ((Test-Path $tf) -and ("$(Get-Content $tf -Raw)".Trim()) -ne $Tok) {
     if (-not $Replace) { Write-Host "Refusing: '$Label' already holds a different token (fingerprint $(Profile-TokenHash $Label)). Pass --replace to overwrite it (the old one is backed up)." -ForegroundColor Red; exit 1 }
     Copy-Item $tf (Join-Path $dst ("token.txt.bak-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))) -Force
   }

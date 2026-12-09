@@ -96,7 +96,11 @@ def list_seats(seats_root):
         d = os.path.join(seats_root, n)
         f = os.path.join(d, 'owner-uuid.txt')
         if not n.startswith('.') and os.path.isdir(d) and os.path.isfile(f):
-            u = open(f, encoding='utf-8-sig').read().strip()
+            try:
+                with open(f, encoding='utf-8-sig') as fh:
+                    u = fh.read().strip()
+            except (OSError, ValueError, UnicodeDecodeError):
+                continue                                    # one seat's unreadable owner file (UnicodeDecodeError is a ValueError) must not stop the whole stage
             if u:
                 out[n] = u
     return out
@@ -291,6 +295,7 @@ class Plan:
         self.unknown = 0
         self.not_synced = []         # lines
         self.not_synced_seats = []   # seats whose departure was not read
+        self.dismissed_seats = []    # seats whose FIRST departure was dismissed for want of a baseline (not an error, but their edits were not applied either)
         self.skips = []              # reasons staging did not happen
         self.lines = []              # report lines
         self.target_pins = None      # Pins of the target's stash
@@ -312,6 +317,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
         if why:
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again
             if why == 'it has no baseline' and s not in state['seats']:
+                plan.dismissed_seats.append(s)
                 plan.lines.append('first departure of %s: it has no baseline yet (it was never entered through this sync), so there is nothing to compare' % s)
             else:
                 plan.not_synced_seats.append(s)
@@ -623,7 +629,8 @@ def run_stage(a):
     text = report_text(plan, a.target, a.leaving) if plan else ''
     write_text(os.path.join(gdir, 'report.txt'), text)
     # the rotator installs a staged pair only when this names ITS target, ITS generation and the pair that exists
-    res.update({'config': config_outcome, 'config_pair': config_pair, 'not_synced': sorted(set(plan.not_synced_seats)) if plan else []})
+    res.update({'config': config_outcome, 'config_pair': config_pair, 'not_synced': sorted(set(plan.not_synced_seats)) if plan else [],
+                'dismissed': sorted(set(plan.dismissed_seats)) if plan else []})
     res.update({'target': a.target, 'gen': gen, 'pair': 'staged' if (os.path.isdir(os.path.join(gdir, LS_DIR[0])) and os.path.isdir(os.path.join(gdir, IDB_DIR[0]))
                                                                       and os.path.exists(os.path.join(gdir, 'baseline.json'))) else 'stash'})
     write_text(os.path.join(gdir, 'result.json'), jdump(res))

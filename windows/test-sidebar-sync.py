@@ -483,6 +483,19 @@ def test_logic(tmp):
     w.marker('C', None, dep='dFirst')
     g = w.stage('C', 'D')
     check('the FIRST departure of a seat the state has never seen, with no baseline yet: nothing to compare, not a warning', g.result['not_synced'] == [] and 'first departure of C' in g.f('report.txt') and w.committed()['pins'] == {'cli1': False}, g.f('report.txt'))
+    # R11-2: the first departure dismissed for want of a baseline is not an error, but the stage records it in result.json `dismissed` so the rotator can say "redo"
+    check('R11-2: a first departure dismissed for want of a baseline is listed in result.json `dismissed` (and not in not_synced)', g.result.get('dismissed') == ['C'], str(g.result))
+    check('R11-2: a stage with no dismissal writes an empty `dismissed` list', two(fresh()).stage('C', 'D').result.get('dismissed') == [])
+    # R11-5: one seat's unreadable owner file (UTF-16, a lone invalid byte) must not stop the stage: that seat is skipped, the others work
+    for label_, raw in (('UTF-16', 'abc'.encode('utf-16')), ('invalid UTF-8', b'\xff\xfe\x00\xc3(')):
+        w = two(fresh())
+        w.state({'cli1': True})
+        os.makedirs(os.path.join(w.seats, 'X'))
+        open(os.path.join(w.seats, 'X', 'owner-uuid.txt'), 'wb').write(raw)
+        seats_ = SS.list_seats(w.seats)
+        g = w.stage('C', 'D')
+        check('R11-5: an unreadable owner-uuid.txt (%s) in an unrelated seat: that seat is skipped, the stage still works' % label_,
+              'X' not in seats_ and set(seats_) == {'C', 'D'} and g.result['status'] in ('nothing', 'synced'), str(seats_) + g.out)
     w = two(fresh())
     w.state({'cli1': False})
     open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w').write('{"dep"')
