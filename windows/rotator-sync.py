@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rotator-sync: keep the running rotator folder identical to this repo's windows/ folder.
 
-  --check [--quiet]   compare every file under windows/ at the ref with the live folder
+  --check [--quiet] [--fetch]   compare every file under windows/ at the ref with the live folder (--fetch: fetch first even when it did so recently)
   --pull              copy differing / missing files from the ref into the live folder (backs up first)
   --selftest          run the built-in checks
 
@@ -279,9 +279,9 @@ def recover(live):
     say_recovered(res)
 
 
-def cmd_check(repo, live, ref, state, quiet):
+def cmd_check(repo, live, ref, state, quiet, fetch=False):
     recover(live)
-    maybe_fetch(repo, ref, state)
+    maybe_fetch(repo, ref, state, force=fetch)       # --fetch: the dashboard's "Check now" must look at GitHub, not at a fetch from under FETCH_EVERY ago
     differing, missing, sha = record(repo, live, ref, state)
     if not quiet:
         if not (differing or missing):
@@ -849,6 +849,24 @@ def selftest():
         th.join()
         st = load_json(state)
         check("an overlapping --check neither loses the other run's write nor its own result", st["fetched"] == 12345 and st["checked"] > 0 and st["ref"].startswith("HEAD "))
+        # --check normally skips a fetch made less than FETCH_EVERY ago; --fetch (the dashboard's Check now) fetches regardless
+        import types
+        fetches, real_git, real_remote = [], git, is_remote_ref
+        globals().update(is_remote_ref=lambda r, ref: True,
+                         git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+        try:
+            st_f = os.path.join(root, "fetch-state.json")
+            write_state(st_f, {"fetched": int(time.time())})                 # fetched just now
+            cmd_check(repo, live, "HEAD", st_f, True)
+            check("an unforced --check skips the fetch made a moment ago", fetches == [])
+            cmd_check(repo, live, "HEAD", st_f, True, fetch=True)
+            check("a forced --check fetches even so", fetches == [("fetch",)])
+            main(["--check", "--quiet", "--fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
+            check("--check --fetch on the command line forces it", len(fetches) == 2)
+            main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
+            check("--check alone on the command line still skips it", len(fetches) == 2)
+        finally:
+            globals().update(is_remote_ref=real_remote, git=real_git)
         # roll_back of an added file (backup None) must not remove a relative "None.part" from the working directory
         cwd_, nd = os.getcwd(), os.path.join(root, "nonepart")
         write(os.path.join(nd, "None.part"), b"unrelated")
@@ -1020,6 +1038,7 @@ def main(argv=None):
     g.add_argument("--pull", action="store_true")
     g.add_argument("--selftest", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="with --check: print nothing")
+    ap.add_argument("--fetch", action="store_true", help="with --check: fetch even when the last fetch was less than %d hours ago" % (FETCH_EVERY // 3600))
     ap.add_argument("--repo", help="local clone of the repo (default: repoClone in rotator.local.json)")
     ap.add_argument("--live", help="the rotator folder (default: liveDir in rotator.local.json, else this script's folder)")
     ap.add_argument("--ref", default="origin/main")
@@ -1042,7 +1061,7 @@ def main(argv=None):
             (sys.stdout if a.check else sys.stderr).write((IN_REPO % (live, repo)) + "\n")
         return 0 if a.check else 1
     if a.check:
-        return cmd_check(repo, live, a.ref, a.state, a.quiet)
+        return cmd_check(repo, live, a.ref, a.state, a.quiet, a.fetch)
     return cmd_pull(repo, live, a.ref, a.state)
 
 

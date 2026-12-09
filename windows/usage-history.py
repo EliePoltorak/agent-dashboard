@@ -3292,14 +3292,14 @@ class Store:
                 self.hist = _read_hist()[0] if stale else sorted(self.hist + new, key=lambda h: h["t"])
 
     def drift_check(self, now, here=None, py=None, force=False):
-        """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); its exit code and output are ignored."""
+        """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); its exit code and output are ignored. `force` (Settings' Check now) also passes --fetch: GitHub is asked, not just the clone as the last fetch left it."""
         script = os.path.join(here or HERE, "rotator-sync.py")
         with self.lock, pcache_txn() as cache:
             if not os.path.isfile(script) or (not force and now - (cache.get("drift_run") or 0) < DRIFT_EVERY):
                 return False
             cache["drift_run"] = int(now)           # first, so a hang or crash is not retried every sample
         try:
-            run_bounded((py or PY) + [script, "--check", "--quiet", "--state", os.path.join(STATE, ".rotator-drift.json")], 120, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            run_bounded((py or PY) + [script, "--check", "--quiet"] + (["--fetch"] if force else []) + ["--state", os.path.join(STATE, ".rotator-drift.json")], 120, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
         except (OSError, subprocess.SubprocessError):
             pass
         return True
@@ -5161,6 +5161,8 @@ def selftest():
             assert st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY, td, [sys.executable]) and open(mark).read().count("--check") == 2
             assert not st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable]) and st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable], force=True)     # Settings' Check now ignores the interval
             assert open(mark).read().count("--check") == 3
+            runs_ = open(mark).read().splitlines()
+            assert runs_[-1] == "--check --quiet --fetch --state " + os.path.join(STATE, ".rotator-drift.json") and not any("--fetch" in r for r in runs_[:-1])      # Check now makes the check fetch (rotator-sync skips a fetch under 6 h old); the sampler's own check does not
             # update_info: what the Settings page's Updates section shows
             keep_st_, keep_chk_ = globals()["STATE"], globals()["in_checkout"]
             globals()["STATE"], globals()["in_checkout"] = td, lambda here=None: False
