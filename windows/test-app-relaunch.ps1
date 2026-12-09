@@ -1614,6 +1614,17 @@ Invoke-Switch 'D'
   $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
   Check 'stash install with a matching pending marker: the lineage continues (gen, pins, manifest kept, `created` renewed) and the verifier''s `dropped` list is carried while the marker is unmerged' ($bl.gen -eq 'bX' -and $bl.pins -contains 'old' -and $bl.manifest.ls -eq 7 -and $bl.created.ls -gt 6 -and @($bl.dropped) -contains 'gone1') (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
   Check 'continuation, the marker NOT merged (no state file: stage skipped or killed): `dropped` stays and is tied to THIS activation (dropped_created = the new created), so its departure still subtracts it' ($bl.dropped_created.ls -eq $bl.created.ls -and $bl.dropped_created.idb -eq $bl.created.idb -and $bl.dropped_created.ls -gt 6) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+  # R15-3: a drop recorded in dropped-pending.json (verify could not narrow the baseline) is carried across a stash-install continuation like `dropped`: into the list, out of `pins`
+  $sc = New-Scenario 'r15a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  '{"gen":"bX","pins":["old","gone2"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-baseline.json"
+  '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old","gone2"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-departure.json"
+  New-Item -ItemType Directory -Path "$st\.sidebar-sync-work\vold" -Force | Out-Null
+  '{"target":"D","baseline_gen":"bX","created":{"ls":5,"idb":6},"dropped":["gone2"]}' | Set-Content "$st\.sidebar-sync-work\vold\dropped-pending.json"
+  '{"target":"D","baseline_gen":"bOTHER","created":{"ls":5,"idb":6},"dropped":["old"]}' | Set-Content "$st\.sidebar-sync-work\vold\other-pending.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
+  Check 'R15-3: a pending drop of the same target + baseline gen + created is carried into `dropped` and out of `pins` at a lineage continuation, tied to the new activation' ($bl.gen -eq 'bX' -and @($bl.dropped) -contains 'gone2' -and @($bl.pins) -notcontains 'gone2' -and @($bl.pins) -contains 'old' -and $bl.dropped_created.ls -eq $bl.created.ls) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
   # a state that records the target's marker (same dep, same baseline gen) as merged: the merge consumed the drop, both fields go
   foreach ($c in @(@('r5k', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0","base":"bX","observed":["old"]}}}', $true), @('r5l', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"older","base":"bX","observed":["old"]}}}', $false), @('r5m', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0"}}}', $false))) {
     $sc = New-Scenario $c[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'

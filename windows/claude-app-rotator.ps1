@@ -1556,7 +1556,19 @@ function Invoke-Switch([string]$label) {
               $ms = try { $sst['seats'][$label] } catch { $null }
               $merged = [bool]($ms -and $tm['dep'] -and $ms['dep'] -eq $tm['dep'] -and $ms['base'] -eq $tmb['gen'])
               if ($merged) { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
-              elseif ($b0.ContainsKey('dropped')) {
+              else {
+                # drops a verify recorded in <gen>\dropped-pending.json (the seat lock was busy, or in any case before it waited): the same target, the same baseline gen and the creation
+                # times of the activation the marker belongs to. They are carried exactly like `dropped`: into the list, out of `pins`, tied below to THIS activation
+                foreach ($pf in @(Get-ChildItem -LiteralPath $SidebarWork -Directory -ErrorAction SilentlyContinue)) {
+                  $pj = Read-JsonFile (Join-Path $pf.FullName 'dropped-pending.json')
+                  if ($pj -is [System.Collections.IDictionary] -and $pj['target'] -eq $label -and $pj['baseline_gen'] -eq $cur['gen'] -and $pj['created'] -and $pj['created']['ls'] -eq $tm['created']['ls'] -and $pj['created']['idb'] -eq $tm['created']['idb']) {
+                    $pids = @($pj['dropped'] | ForEach-Object { [string]$_ } | Where-Object { $_ })
+                    $b0['dropped'] = @(@($b0['dropped']) + $pids | Where-Object { $_ } | Select-Object -Unique)
+                    $b0['pins'] = @($b0['pins'] | Where-Object { $pids -cnotcontains $_ })
+                  }
+                }
+              }
+              if (-not $merged -and $b0.ContainsKey('dropped')) {
                 # a pin the installed stash already holds is no longer "dropped" (the user re-pinned it, and that departure was never merged): a later real unpin of it must propagate
                 # (narrow_baseline took them out of `pins` as well, and compute() compares against `pins` when no merged `observed` exists: they go back in, as a set)
                 if ($null -ne $installPins) {
