@@ -60,13 +60,7 @@ WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
 BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
-SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
-LABEL_SKIP = r"\b(?:extra|overage|bonus|credits?)\b"  # the same, but only in the label (text before the first %): "Weekly: 30% used, credit 2 left" is still weekly
-
-
-def _skip(line):
-    return bool(re.search(SKIP_LINE, line, re.I) or re.search(LABEL_SKIP, line.split("%", 1)[0], re.I))
-
+SKIP_LINE = r"\boff\b|discount|threshold|budget|\b(?:extra|overage|bonus|credits?)\b"  # a line about something else that happens to name a window (extra/overage usage, credits): skipped whole, so a real window line carrying such a remark reads as unknown (the safe side; narrower rules would read extra-credit figures and resets as the window's)
 ADJ_WORDS = r"(?:not\s+(?:yet\s+)?used|used|left|remain(?:s|ing)?|available|free|unused|to go)"  # right after the %: "unused"/"not used"/"available"/"free" are the left family, never "used"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
 PCT = r"(?<![\d.,+-])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number, and a sign ("-5%", "+5%") is never read as the bare figure
@@ -123,11 +117,11 @@ def _find_percent(lines, keys):
     unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. So is a readable % outside 0..100 ("105% used"), and a signed one ("-5%" never reads as 5).
     """
     for i, line in enumerate(lines):
-        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or _skip(line):
+        if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
             continue
         src = line
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if not re.search(r"\d\s*%", line) and re.match(r"\s*\d+(?:[.,]\d+)?\s*%", nxt) and not _skip(nxt) and not _has_key(nxt, ALL_KEYS):
+        if not re.search(r"\d\s*%", line) and re.match(r"\s*\d+(?:[.,]\d+)?\s*%", nxt) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             src = nxt  # a label-only header ("5-hour usage"): its figure starts the next line
         pct = _first_percent(src)
         if pct is None:
@@ -174,15 +168,15 @@ def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
-        if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not _skip(line):
+        if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
             got = _clean_reset(line)
             if got is not None:  # a counter line ("Weekly reset credits: 2") is not a time: keep searching
                 return got
     for i, line in enumerate(lines):
-        if not _has_key(line, keys) or _has_key(line, others) or _skip(line):
+        if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if re.match(r"\s*resets?\b", nxt, re.I) and not _skip(nxt) and not _has_key(nxt, ALL_KEYS):
+        if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             return _clean_reset(nxt)
     return None
 
@@ -431,8 +425,13 @@ def self_test():
         ("Weekly: 20% used, resets in 99999h\n", (None, 20.0, None, None)),  # over the 8-day cap (a week plus a day of slack)
         ("Weekly: 20% used, resets in 6d 23h\n", (None, 20.0, None, 604800 - 3600)),
         ("5-hour: 12% used (resets in 3h) (approx)\n", (12.0, None, 10800, None)),  # text is cut at the first unmatched ")"
-        ("Weekly: 30% used, credit 2 left\n", (None, 30.0, None, None)),  # extra/overage/bonus/credit only disqualify a line when in its label
-        ("Weekly: 30% used (bonus applied)\n", (None, 30.0, None, None)),
+        ("Weekly: 30% used, credit 2 left\n", (None, None, None, None)),  # a line naming extra/overage/bonus/credit anywhere is skipped: unknown, the safe side
+        ("Weekly: 30% used (bonus applied)\n", (None, None, None, None)),
+        ("Weekly: 5% extra usage\nWeekly usage: 40%\n", (None, 40.0, None, None)),
+        ("Weekly: 5% of extra credits used\nWeekly: 40% used\n", (None, 40.0, None, None)),
+        ("Weekly: 10% bonus used\nWeekly: 40% used\n", (None, 40.0, None, None)),
+        ("Weekly usage\n30% of extra credits used\n", (None, None, None, None)),
+        ("Weekly: 20% used, extra usage resets in 3h\n", (None, None, None, None)),  # the whole line is skipped: no figure and no reset
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
@@ -453,6 +452,7 @@ def self_test():
         ("5-hour: 12% used (resets in 3h) (approx)\n", ("in 3h", None)),
         ("Weekly: 20% used (resets Monday 2 PM) (approx)\n", (None, "Monday 2 PM")),
         ("Weekly: 20% used (resets Monday (2 PM))\n", (None, "Monday (2 PM)")),  # a matched pair is kept
+        ("Weekly: 20% used, extra usage resets in 3h\n", (None, None)),  # a skipped line gives no reset text either
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_resets_at"], r["weekly_resets_at"])
