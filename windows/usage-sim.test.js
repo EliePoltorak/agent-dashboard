@@ -405,6 +405,16 @@ assert.strictEqual(quotaShare(600, 600), 100);
     && two.includes('installs by itself when nothing else is running') && !/rotator-sync|terminal/.test(two), two);
   assert.ok(driftRow({ n: 1, names: ['a.ps1'] }, null, { app: true }).includes('(1 file differs)'));
   assert.ok(driftRow(d2, { auto: false }, { app: true }).includes('Automatic updates are off.'));
+  // a held-back update (its new dashboard code did not start): the page says automatic updates skip it, with the date, and does not promise that it installs by itself; Update now stays
+  const heldAt = 1767225600, heldDay = new Date(heldAt * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+  const hold = driftRow(d2, { auto: true, state: 'idle', held: { at: heldAt, files: ['usage-history.py'], stamp: '.bak-sync-20260102-030405' } }, { app: true, now: 100 });
+  assert.ok(hold.includes('Automatic updates skip this version: its new dashboard code did not start on ' + heldDay + '. Update now installs it anyway.') && !hold.includes('installs by itself') && hold.includes('data-a="update"'), hold);
+  assert.ok(driftRow(d2, { auto: true, state: 'idle', held: { at: null } }, { app: true }).includes('did not start. Update now installs it anyway.'));                    // no date known: no "on"
+  assert.ok(driftRow(d2, { auto: false, held: { at: heldAt } }, { app: true }).includes('Automatic updates are off.') && !driftRow(d2, { auto: false, held: { at: heldAt } }, { app: true }).includes('skip this version'));
+  assert.ok(driftRow(d2, { auto: true, state: 'idle', held: null }, { app: true }).includes('installs by itself when nothing else is running'));
+  // Settings > Updates says the same, and does not call the held commit installed
+  const sjs = require('fs').readFileSync(require('path').join(__dirname, 'settings.js'), 'utf8');
+  assert.ok(sjs.includes("'Automatic updates skip this version: its new dashboard code did not start'") && sjs.includes("'. Update now installs it anyway.'") && sjs.includes("'Last installed (did not start)'"));
   assert.ok(!driftRow(d2, { auto: true }, { app: false }).includes('data-a="update"'));                           // the page opened from its file has no server to ask
   // a git checkout is updated with git: no Update now button, and no promise that it installs by itself
   const co = driftRow(d2, { auto: true, state: 'idle', checkout: true }, { app: true, now: 100 });

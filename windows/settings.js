@@ -253,10 +253,11 @@
       : n ? n + ' file' + (n === 1 ? '' : 's') + ' differ from GitHub: ' + u.differing.join(', ') + '.'
       : u.checked ? 'Up to date with GitHub.' : 'Not checked yet.';
     const notes = u.done && Array.isArray(u.done.notes) ? u.done.notes : [];      // what the last update left to do (restart the proxy, re-run the installer)
+    const held = u.held && !u.checkout ? 'Automatic updates skip this version: its new dashboard code did not start' + (u.held.at ? ' on ' + new Date(u.held.at * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : '') + '. Update now installs it anyway.' : '';      // the hold is on the server files' content: it outlives the server's own memory of why
     return `<h3>Updates</h3>` +
-      `<div class="task"><div>Install updates automatically<small>${u.auto ? 'On: it installs by itself when nothing else is running' : 'Off: the dashboard only offers Update now'}</small></div>` +
+      `<div class="task"><div>Install updates automatically<small>${u.auto ? (held || 'On: it installs by itself when nothing else is running') : 'Off: the dashboard only offers Update now'}</small></div>` +
       `<label><input type="checkbox" data-up-auto="1"${u.auto ? ' checked' : ''}${d}> On</label></div>` +
-      `<div class="task"><div>Installed commit<small>${u.installed ? `<code>${esc(u.installed)}</code>${u.checkout ? ' (git checkout)' : n ? '' : u.fetchFailed ? ' (matches the local copy)' : ' (matches GitHub)'}` : 'Not known yet'}</small></div>` +
+      `<div class="task"><div>${u.held && !u.checkout ? 'Last installed (did not start)' : 'Installed commit'}<small>${u.installed ? `<code>${esc(u.installed)}</code>${u.checkout ? ' (git checkout)' : n ? '' : u.fetchFailed ? ' (matches the local copy)' : ' (matches GitHub)'}` : 'Not known yet'}</small></div>` +
       `<div class="muted" style="text-align:right">Last check<small>${esc(when(u.checked))}</small></div></div>` +
       `<div class="qs ${u.state === 'failed' || u.state === 'restart_failed' || u.fetchFailed ? 'err' : n ? 'run' : 'ok'}">${esc(status)}</div>` +
       (notes.length ? `<div class="qs run">${notes.map(esc).join('<br>')}</div>` : '') +
