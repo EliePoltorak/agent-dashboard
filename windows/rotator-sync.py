@@ -189,22 +189,34 @@ def resolve(repo, ref):
 
 
 def server_blobs(repo, ref):
-    """The git blob id of each dashboard server file (SERVER_FILES) at `ref`, {name: id}, null for one the commit does not have. The dashboard keys its hold on a commit whose new server code would not start
+    """The git blob id of each dashboard server file (SERVER_FILES) at `ref`, {name: id}, null for one the commit does not have (git answered, and the path is not in the commit); None when git itself failed for any of them
+    (not known: the caller leaves serverBlobs out, and the dashboard falls back to comparing commits). The dashboard keys its hold on a commit whose new server code would not start
     on these: a later commit that leaves the server files as they are is still the same code."""
     out = {}
     for name in SERVER_FILES:
-        p = git(repo, "rev-parse", "--verify", "%s:%s%s" % (ref, PREFIX, name), check=False)
-        out[name] = p.stdout.decode().strip() or None if p.returncode == 0 else None
+        p = git(repo, "ls-tree", ref, "--", PREFIX + name, check=False)
+        if p.returncode:
+            return None
+        parts = p.stdout.decode().split()      # "<mode> blob <id>\t<path>", or nothing when the commit has no such path
+        out[name] = parts[2] if len(parts) >= 3 and parts[1] == "blob" else None
     return out
 
 
 def record(repo, live, ref, state, at=None):
-    """Compare live with `at` (a resolved commit; default `ref`) and write the drift state, labelled with `ref`; `serverBlobs`: server_blobs of that commit."""
-    differing, missing = compare(repo, live, at or ref)
-    sha = git(repo, "rev-parse", "--short", at or ref).stdout.decode().strip()
-    blobs = server_blobs(repo, at or ref)
-    update_state(state, lambda st: st.update({"checked": int(time.time()), "ref": "%s %s" % (ref, sha), "differing": sorted(differing + missing),
-                                              "missingLive": missing, "serverBlobs": blobs}))
+    """Compare live with `at` (a resolved commit; default: `ref` resolved here, once, for the compare, the short sha and the blobs alike) and write the drift state, labelled with `ref`;
+    `serverBlobs`: server_blobs of that commit, left out (and any older one removed) when git failed to give them."""
+    at = at or resolve(repo, ref)
+    differing, missing = compare(repo, live, at)
+    sha = git(repo, "rev-parse", "--short", at).stdout.decode().strip()
+    blobs = server_blobs(repo, at)
+
+    def change(st):
+        st.update({"checked": int(time.time()), "ref": "%s %s" % (ref, sha), "differing": sorted(differing + missing), "missingLive": missing})
+        if blobs is None:
+            st.pop("serverBlobs", None)
+        else:
+            st["serverBlobs"] = blobs
+    update_state(state, change)
     return differing, missing, sha
 
 
@@ -1173,6 +1185,15 @@ def selftest():
         git(repo2, "add", "--", "windows/usage-history.py")
         git(repo2, "commit", "-q", "-m", "server changes")
         check("... one that changes a server file has a different id for it", server_blobs(repo2, "HEAD")["usage-history.py"] != bl_["usage-history.py"] and server_blobs(repo2, "HEAD")["dashboard_settings.py"] == bl_["dashboard_settings.py"])
+        check("a git failure is not 'path not in commit': server_blobs gives None for an unknown ref", server_blobs(repo2, "no-such-ref") is None)
+        write(st2 + ".fail", json.dumps({"serverBlobs": {"usage-history.py": "old"}}).encode())
+        real_blobs_ = server_blobs
+        globals()["server_blobs"] = lambda repo_, ref_: None
+        try:
+            record(repo2, live2, "HEAD", st2 + ".fail")
+        finally:
+            globals()["server_blobs"] = real_blobs_
+        check("record() leaves serverBlobs out (and drops an older one) when git failed", "serverBlobs" not in load_json(st2 + ".fail") and "differing" in load_json(st2 + ".fail"))
         check("a check records them (--check)", cmd_check(repo2, live2, "HEAD", st2, True) in (0, 1) and load_json(st2)["serverBlobs"] == server_blobs(repo2, "HEAD"))
         # a failed pull whose rollback fails too lists each file like the recovered line: a replaced file with the backup to restore it from, an added one to be deleted
         repo3, live3, st3 = (os.path.join(root, n) for n in ("repo3", "live3", "state3.json"))
