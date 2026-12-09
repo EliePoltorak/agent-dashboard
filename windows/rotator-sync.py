@@ -188,12 +188,23 @@ def resolve(repo, ref):
     return git(repo, "rev-parse", "--verify", ref + "^{commit}").stdout.decode().strip()
 
 
+def server_blobs(repo, ref):
+    """The git blob id of each dashboard server file (SERVER_FILES) at `ref`, {name: id}, null for one the commit does not have. The dashboard keys its hold on a commit whose new server code would not start
+    on these: a later commit that leaves the server files as they are is still the same code."""
+    out = {}
+    for name in SERVER_FILES:
+        p = git(repo, "rev-parse", "--verify", "%s:%s%s" % (ref, PREFIX, name), check=False)
+        out[name] = p.stdout.decode().strip() or None if p.returncode == 0 else None
+    return out
+
+
 def record(repo, live, ref, state, at=None):
-    """Compare live with `at` (a resolved commit; default `ref`) and write the drift state, labelled with `ref`."""
+    """Compare live with `at` (a resolved commit; default `ref`) and write the drift state, labelled with `ref`; `serverBlobs`: server_blobs of that commit."""
     differing, missing = compare(repo, live, at or ref)
     sha = git(repo, "rev-parse", "--short", at or ref).stdout.decode().strip()
+    blobs = server_blobs(repo, at or ref)
     update_state(state, lambda st: st.update({"checked": int(time.time()), "ref": "%s %s" % (ref, sha), "differing": sorted(differing + missing),
-                                              "missingLive": missing}))
+                                              "missingLive": missing, "serverBlobs": blobs}))
     return differing, missing, sha
 
 
@@ -423,7 +434,7 @@ def pull_locked(repo, live, ref, state, jpath):
     if err:
         e = err
         sys.stderr.write("rotator-sync: the update failed (%s: %s); %s\n" % (type(e).__name__, e, "every file was put back as it was" if not bad else
-                         "these could not be put back, restore them from their .bak-sync-%s copies: %s" % (stamp, ", ".join(bad))))
+                         "these could not be put back, restore by hand: %s" % ", ".join(restore_note(d, {dest: bak for dest, bak in plan}) for d in bad)))
         record(repo, live, ref, state, at)
         return 1
     for rel, _ in staged:
@@ -1150,6 +1161,61 @@ def selftest():
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
         check("... and one that replaces only settings.js says to reload, not to restart", "reload any open dashboard windows" in buf.getvalue() and "restart it now" not in buf.getvalue())
+        # the drift state carries the git blob ids of the server files at the commit it was compared with (the dashboard keys its hold on a commit whose server code would not start on them)
+        bl_ = {n_: git(repo2, "rev-parse", "HEAD:windows/" + n_).stdout.decode().strip() for n_ in SERVER_FILES}
+        check("the drift state records the blob ids of the server files at the ref", load_json(st2).get("serverBlobs") == bl_ and all(re.fullmatch(r"[0-9a-f]{40}", v_) for v_ in bl_.values()))
+        check("... null for a server file the commit does not have", server_blobs(repo2, "HEAD~2") == {"usage-history.py": bl_["usage-history.py"], "dashboard_settings.py": None})
+        write(os.path.join(repo2, "windows", "other.ps1"), b"o2\n")
+        git(repo2, "add", "--", "windows/other.ps1")
+        git(repo2, "commit", "-q", "-m", "other only")
+        check("a commit that leaves the server files alone has the same blob ids", server_blobs(repo2, "HEAD") == bl_)
+        write(os.path.join(repo2, "windows", "usage-history.py"), b"newer\n")
+        git(repo2, "add", "--", "windows/usage-history.py")
+        git(repo2, "commit", "-q", "-m", "server changes")
+        check("... one that changes a server file has a different id for it", server_blobs(repo2, "HEAD")["usage-history.py"] != bl_["usage-history.py"] and server_blobs(repo2, "HEAD")["dashboard_settings.py"] == bl_["dashboard_settings.py"])
+        check("a check records them (--check)", cmd_check(repo2, live2, "HEAD", st2, True) in (0, 1) and load_json(st2)["serverBlobs"] == server_blobs(repo2, "HEAD"))
+        # a failed pull whose rollback fails too lists each file like the recovered line: a replaced file with the backup to restore it from, an added one to be deleted
+        repo3, live3, st3 = (os.path.join(root, n) for n in ("repo3", "live3", "state3.json"))
+        os.makedirs(repo3)
+        git(repo3, "init", "-q")
+        for k_, v_ in (("user.name", "Self Test"), ("user.email", "selftest@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+            git(repo3, "config", k_, v_)
+        for n_ in ("a.py", "usage-history.py", "y.py"):
+            write(os.path.join(repo3, "windows", n_), b"new\n")
+        git(repo3, "add", "--", "windows/a.py", "windows/usage-history.py", "windows/y.py")
+        git(repo3, "commit", "-q", "-m", "init")
+        for n_ in ("usage-history.py", "y.py"):
+            write(os.path.join(live3, n_), b"old\n")
+        real_replace3, real_copy3, real_remove3, n_sw_ = os.replace, shutil.copy2, os.remove, []
+
+        def replace3(src, dst):
+            if str(src).endswith(".tmp-sync"):
+                n_sw_.append(dst)
+                if len(n_sw_) == 3:
+                    raise PermissionError("in use")
+            return real_replace3(src, dst)
+
+        def copy3(src, dst, *a, **k):
+            if str(dst).endswith(".restore-sync"):
+                raise PermissionError("locked")
+            return real_copy3(src, dst, *a, **k)
+
+        def remove3(path, *a, **k):
+            if os.path.basename(str(path)) == "a.py":
+                raise PermissionError("locked")
+            return real_remove3(path, *a, **k)
+        os.replace, shutil.copy2, os.remove = replace3, copy3, remove3
+        err3 = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err3):
+                rc_f = cmd_pull(repo3, live3, "HEAD", st3)
+        finally:
+            os.replace, shutil.copy2, os.remove = real_replace3, real_copy3, real_remove3
+        line3 = [x for x in err3.getvalue().splitlines() if "could not be put back" in x]
+        bak3 = [n_ for n_ in os.listdir(live3) if n_.startswith("usage-history.py.bak-sync-")]
+        check("a failed pull's list of files it could not put back names each file's backup (and an added file's deletion), not one stamp for all",
+              rc_f == 1 and len(line3) == 1 and len(bak3) == 1 and "restore by hand: " in line3[0] and "copies" not in line3[0]
+              and "usage-history.py (from %s)" % bak3[0] in line3[0] and "a.py (added by the update: delete it)" in line3[0])
         # Idle priority. No test process is ever raised above Idle (this selftest runs at Idle, as main() lowered it, and so does every child it starts), so nothing is started at Normal
         # here: lower_priority is checked by what it asks Windows for (the calls mocked), and by a real call leaving this process at Idle; the profile's rotator-sync function is run
         # from an Idle shell (a copy of the function runs a stand-in script that prints its own class) and must start the script at Idle and leave the shell's class as it found it
