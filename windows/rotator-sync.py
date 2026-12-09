@@ -257,6 +257,7 @@ def roll_back_journal(jpath):
         return None
     if update_finished(j):
         drop_journal(jpath)
+        sys.stderr.write("rotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n")      # say so: the dashboard reads a silent recovery as "there was no journal"
         return None
     res = roll_back([tuple(e) for e in j.get("files") or []])
     drop_journal(jpath)                                 # one that cannot be deleted stays, with a warning; --pull checks for it
@@ -679,6 +680,19 @@ def selftest():
         check("an unreadable journal is left in place, not deleted as finished", roll_back_journal(jp_) is None and os.path.exists(jp_))
         check("... and a --pull stops on it", cmd_pull(repo, live, "HEAD", state) == 1 and os.path.exists(jp_))
         os.remove(jp_)
+        # a journal whose swaps all happened (no .tmp-sync left) is only deleted, and says so: silence means there was no journal
+        write(os.path.join(live, "swapped.txt"), b"already in place\n")
+        write_state(jp_, {"files": [[os.path.join(live, "swapped.txt"), None]]})
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            res_j = roll_back_journal(jp_)
+        check("a journal with no swap left to undo is deleted, nothing is put back, and the output says so",
+              res_j is None and not os.path.exists(jp_) and "no swap left to undo" in err_j.getvalue() and os.path.exists(os.path.join(live, "swapped.txt")))
+        os.remove(os.path.join(live, "swapped.txt"))
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            recover(live)
+        check("recovery with no journal at all prints nothing", err_j.getvalue() == "")
         # a stale journal is rolled back by a --pull itself, under the lock that pull already holds (the lock is not re-entrant)
         write(os.path.join(live, "stale-added.txt"), b"added by a killed pull\n")
         write_state(jp_, {"files": [[os.path.join(live, "stale-added.txt"), None], [os.path.join(live, "pending.txt"), None]]})   # the second was never swapped
@@ -732,7 +746,7 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
             recover(live)
-        check("the next --check deletes that journal, restores nothing and keeps the user's edit", not os.path.exists(jp_) and buf.getvalue() == ""
+        check("the next --check deletes that journal, restores nothing and keeps the user's edit", not os.path.exists(jp_) and "no swap left to undo" in buf.getvalue() and "put back" not in buf.getvalue()
               and {n: open(os.path.join(live, n), "rb").read() for n in os.listdir(live) if os.path.isfile(os.path.join(live, n)) and not n.startswith(".rotator-sync.pull-journal")} == live_before_)
         # a journal that recovery cannot delete stops the next --pull before it stages anything (a new journal would be written over it)
         write_state(jp_, {"files": [[os.path.join(live, "b.py"), None]]})
