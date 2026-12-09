@@ -701,7 +701,7 @@ function Copy-SeatSessions([string]$from, [string]$to) {
     }
     try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}     # the mirror prints UTF-8 (a title may not be ASCII)
     & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
-    if ($LASTEXITCODE -eq 3) { Write-Host "  (carrying the previous seat's sessions skipped, not failed: the new seat's folder or record named above could not be read. Close whatever holds it (antivirus, sync tool) or fix its permissions, then switch again. Do not delete it: it is this seat's own data)" -ForegroundColor DarkYellow }
+    if ($LASTEXITCODE -eq 3) { Write-Host "  (carrying the previous seat's sessions skipped, not failed: the new seat's folder or record named above could not be read. Close whatever holds it (antivirus, sync tool) or fix its permissions (a broken link named like a record can be removed), then switch again. Do not delete a real record or folder: it is this seat's own data)" -ForegroundColor DarkYellow }
     elseif ($LASTEXITCODE -ne 0) { Write-Host "  (carrying the previous seat's sessions failed: the mirror exited $LASTEXITCODE; see the lines above)" -ForegroundColor DarkYellow }   # a Python traceback above is gray like any output
   }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -768,7 +768,7 @@ function Invoke-Switch([string]$label) {
     }
     $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a running history sync (scheduled, hook or manual) held its lock for 3 min already
   }
-  # 3b) make this account's app history show the app sessions recorded on the other seats (the sync adds a terminal-shaped record only for a pin it has resolved, or when a real record on any seat, archived or not, names it as a parent: see "WHAT IS COPIED" in its header)
+  # 3b) make this account's app history show the app sessions recorded on the other seats (the sync adds a terminal-shaped record only for a pin it has resolved, or when a real record on any seat, archived or not, names it as a parent or chain root: see the sync's header and its FAMILIES section)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray

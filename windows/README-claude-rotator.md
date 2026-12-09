@@ -573,7 +573,7 @@ or anything at all when the new seat's folder or a record there can't be listed 
 The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
 still held. The carry is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken), or, with its message printed, if checking for the app fails. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);
-then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (the sync adds a record in the shape it writes for terminal-only sessions only for a pin it has resolved, or when a real record on any seat, archived or not, names it as a parent; see "WHAT IS COPIED" in its header). It also **re-captures the login you're
+then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (the sync adds a record in the shape it writes for terminal-only sessions only for a pin it has resolved, or when a real record on any seat, archived or not, names it as a parent or chain root; see the sync's header and its FAMILIES section). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
 snapshot; from then on it sticks.) Then reopen the app.

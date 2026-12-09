@@ -13,8 +13,8 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: records in the shape sync-app-history.ps1's Write-Record writes for terminal-only sessions (the history sync keeps those out
-of the app), unless pinned (isStarred) or an un-archived real record on <from> names one as its parent (it is then carried, as its child's
-parent; that is narrower than the history sync, which counts any seat's real records, archived ones too, and only a resolved pin); sessions <to> has but archived (not
+of the app), unless pinned (isStarred) or an un-archived real record on <from> names one as its parent or chain root (it is then carried, as its
+child's parent or chain root; that is narrower than the history sync, which counts any seat's real records, archived ones too, and only a resolved pin); sessions <to> has but archived (not
 changed here, counted: see the shortcut below); a session whose damaged record on <to> still names its session id (a damaged
 record that names none does not stop a copy); a session whose copy fails or is skipped (printed; its wanted children wait for
 it, so the family retries at the next switch from <from> into <to>); every session when a folder of <to> cannot be listed or a
@@ -257,7 +257,7 @@ def mirror(root, src, dst, dry=False, info=None):
         ids = [x for x in l if isinstance(x[1].get("sessionId"), str)]
         if c and ids:
             dsid[c] = max(ids, key=lambda x: act(x[1]))[1]["sessionId"]
-    # a terminal-only (fabricated-shape) session stays out, unless it is pinned, or an un-archived real record names it as a parent: it is then
+    # a terminal-only (fabricated-shape) session stays out, unless it is pinned, or an un-archived real record names it as a parent or chain root: it is then
     # carried as that child's parent (the history sync's FAMILIES section counts more: any seat's real records, archived ones too)
     parentish = set()
     for l in S.values():
@@ -422,7 +422,38 @@ def selftest():
     selftest_output()
     selftest_blind_stops()
     selftest_dst_any_json()
+    selftest_stat_fails()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_stat_fails():
+    """Only folders are skipped as records: a <to> entry whose stat fails (neither a folder nor a file to os.path) is read, and when it
+    cannot be opened the carry goes blind. (Were load() to skip what is not isfile, this entry would vanish and its session be copied again.)"""
+    import builtins, tempfile, shutil
+    t = tempfile.mkdtemp()
+    real_open, real_isdir, real_isfile = builtins.open, os.path.isdir, os.path.isfile
+    try:
+        os.makedirs(os.path.join(t, "K", "W"))
+        os.makedirs(os.path.join(t, "M", "W"))
+        target = os.path.join(t, "M", "W", "local_m.json")
+        json.dump({"sessionId": "local_k", "cliSessionId": "dup"}, real_open(os.path.join(t, "K", "W", "local_k.json"), "w", encoding="utf-8"))
+        json.dump({"sessionId": "local_m", "cliSessionId": "dup"}, real_open(target, "w", encoding="utf-8"))
+        def fake_open(p, *a, **k):
+            if p == target:
+                raise OSError(5, "I/O error")
+            return real_open(p, *a, **k)
+        builtins.open = fake_open
+        os.path.isdir = lambda p: False if p == target else real_isdir(p)       # its stat fails: it is neither
+        os.path.isfile = lambda p: False if p == target else real_isfile(p)
+        try:
+            info = {}
+            assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == ("record", target), info
+        finally:
+            builtins.open, os.path.isdir, os.path.isfile = real_open, real_isdir, real_isfile
+        assert sorted(os.listdir(os.path.join(t, "M", "W"))) == ["local_m.json"]       # nothing was copied
+    finally:
+        builtins.open, os.path.isdir, os.path.isfile = real_open, real_isdir, real_isfile
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_dst_any_json():
