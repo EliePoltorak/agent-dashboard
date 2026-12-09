@@ -184,6 +184,7 @@ def launch(root, gdir, target):
         print('  SKIP  --launch-app: the Squirrel launcher was not found')
         return
     prof = os.path.join(root, 'launch-profile')
+    expected = SS.read_ls_pins(os.path.join(gdir, *SS.LS_DIR))[0]['value']          # the pins the STAGED store holds, read before the app ever sees it
     shutil.copytree(os.path.join(gdir, 'Local Storage'), os.path.join(prof, 'Local Storage'))
     p = subprocess.Popen([launcher, '--user-data-dir=' + prof, '--proxy-server=http://127.0.0.1:9'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     try:
@@ -193,7 +194,8 @@ def launch(root, gdir, target):
     time.sleep(3)
     try:
         ls = SS.read_ls_pins(os.path.join(prof, *SS.LS_DIR))[0]
-        check('the app reopened the staged Local Storage: readable, pin list intact', isinstance(ls['value'], list))
+        check('the app reopened the staged Local Storage: readable, and its pin list is exactly the staged one (no pin lost, none invented)',
+              ls['value'] == expected and bool(expected), 'expected %s, found %s' % (expected, ls['value']))
     except (L.LdbError, OSError, ValueError) as e:
         check('the app reopened the staged Local Storage: readable, pin list intact', False, e)
 

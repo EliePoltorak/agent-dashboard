@@ -1008,7 +1008,13 @@ Invoke-SwitchRelaunch 'D'
   Check 'the target snapshot check is repeated under the lock, before anything is re-captured or staged' ($r.rc -eq 1 -and $r.out -match 'REFUSED-UNDER-LOCK' -and -not (Test-Path $env:STUB_LOG) -and (Rdf "$sc\.claude-app-seats\C\Local Storage\leveldb\marker.txt") -eq 'C-stash') "rc=$($r.rc) $($r.out)"
   $sc = New-Scenario 'r1g'
   $r = Invoke-Scenario $sc "function Assert-Closed { Write-Host 'app is running'; exit 1 }`nInvoke-SwitchRelaunch 'D'" @{}
-  Check 'relaunch: a lock that cannot be taken is reported before the app is touched' ($r.rc -eq 1 -and $r.out -match 'app is running' -and -not (Test-Path "$sc\.claude-app-seats\.seat-write.lock")) $r.out
+  Check 'relaunch: the app-closed check made inside the acquired lock refuses the switch, and the lock is released afterwards' ($r.rc -eq 1 -and $r.out -match 'app is running' -and -not (Test-Path "$sc\.claude-app-seats\.seat-write.lock")) $r.out
+  # the lock itself cannot be acquired (Try-EnterSeatLock returns $null): BLOCKED, exit 1, and the app is neither closed, switched nor launched
+  $sc = New-Scenario 'r1g2'
+  $body = "function Try-EnterSeatLock { `$null }`nfunction Close-AppGracefully { Write-Host 'CLOSE-CALLED'; `$true }`nfunction Invoke-Switch { Write-Host 'SWITCH-CALLED' }`n" +
+          "function Start-ClaudeApp { Write-Host 'LAUNCH-CALLED'; `$true }`nfunction Open-ClaudeAppLocked { Write-Host 'LAUNCH-CALLED'; 'up' }`nInvoke-SwitchRelaunch 'D'"
+  $r = Invoke-Scenario $sc $body @{}
+  Check 'relaunch: a seat lock that cannot be acquired refuses at once (BLOCKED, exit 1): the app is not closed, nothing is switched, nothing is launched, the live login is untouched' ($r.rc -eq 1 -and $r.out -match 'BLOCKED: .*seat-write\.lock.* is held' -and $r.out -notmatch 'CLOSE-CALLED|SWITCH-CALLED|LAUNCH-CALLED|LAUNCHED' -and (Rdf "$sc\AppData\Claude\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
 
   # partial installs: the config is settled first; the baseline is written ONCE, last, only after a match or a committed config
   $sc = New-Scenario 'r1h'; $env:STUB_LOG = Join-Path $sc 'stub.log'
