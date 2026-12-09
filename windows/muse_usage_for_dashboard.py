@@ -173,7 +173,7 @@ def _reset_seconds(text):
 
 
 def _find_reset(lines, keys):
-    """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
+    """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after one. Two that differ (labelled, or unlabelled) are ambiguous: None. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
     found = []
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
@@ -188,8 +188,10 @@ def _find_reset(lines, keys):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
-            return _clean_reset(nxt)
-    return None
+            got = _clean_reset(nxt)
+            if got is not None and got not in found:
+                found.append(got)
+    return found[0] if len(found) == 1 else None  # two unlabelled resets under the window's lines that differ: unknown, not the first
 
 
 def _clean_reset(line):
@@ -467,6 +469,7 @@ def self_test():
         ("Weekly reset credits: 2\nWeekly: 20% used\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... and the search goes on to the real reset line
         ("Weekly limit resets in 5h\nWeekly: 20% used, resets in 2d 3h\n", (None, None)),  # two labelled resets for one window disagree: unknown
         ("Weekly: 20% used, resets Monday 2 PM\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... equal ones agree
+        ("Weekly (Opus): 34% used\nResets in 2h\nWeekly: 34% used\nResets in 3d 2h\n", (None, None)),  # two unlabelled resets that differ: unknown
         ("Weekly: 20% used, resets Monday: 2 PM\n", (None, "Monday: 2 PM")),
         ("Weekly: 20% used, resets Mon: 14:00\n", (None, "Mon: 14:00")),
         ("Weekly: 20% used, resets left: 2\n", (None, None)),

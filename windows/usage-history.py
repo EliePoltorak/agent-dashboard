@@ -1430,6 +1430,8 @@ def build_limit(hist, latest, pid, wid, label, now, dflt):
         r = s.get(wid + "r")
         lim["seats"].append(dict({"used": util_at(s, wid, now), "reset": None if r is None else int(_roll(r, period, now)),
                                   "period": int(period)}, **({"w": w} if w != 1 else {})))
+    if pid == "muse" and any(x["reset"] is None for x in lim["seats"]):
+        lim["noProj"] = True    # a Muse reset left unknown (absolute or day-only text): projecting it as never resetting would show a made-up "Empty" time
     return lim
 
 
@@ -3423,6 +3425,9 @@ def selftest():
     assert _step({"muse": {"ts": 1000, "w": 0.5}}, {"muse": {"ts": 1300, "w": 0.4999, "wr": 9999}}, "w", "muse") == 0, "no earlier reset and only a small dip in use: not a reset"
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
+    assert all(x.get("noProj") for x in mb["limits"]), "a Muse limit whose reset is unknown is not projected (no made-up Empty time)"
+    mr_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "five_hour_resets_in_s": 7200, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
+    assert [bool(x.get("noProj")) for x in mr_["limits"]] == [False, True], "a known reset is projected; only the unknown one is not"
     assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
