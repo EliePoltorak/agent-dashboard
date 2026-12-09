@@ -284,7 +284,7 @@ class World:
         self.set_pins(name, pins, manifest)
         return d
 
-    def set_pins(self, name, pins, manifest=(1, 1), idb_key=True):
+    def set_pins(self, name, pins, manifest=(1, 1), idb_key=True, idb_extra=None):
         d = os.path.join(self.seats, name)
         ls = os.path.join(d, 'Local Storage', 'leveldb')
         idb = os.path.join(d, 'IndexedDB', 'https_claude.ai_0.indexeddb.leveldb')
@@ -292,8 +292,8 @@ class World:
             shutil.rmtree(x, ignore_errors=True)
         lsval = SS.jdump({'value': pins, 'tabId': 't1', 'timestamp': 1})
         make_db(ls, logs={3: [batch(5, [(L.ls_key(SS.LS_PIN_NAME), L.ls_encode(lsval)), (L.ls_key('other'), L.ls_encode('{"keep":1}'))])]}, log_number=3, last_seq=5, manifest=manifest[0])
-        idbval = SS.jdump({'state': {'starredIds': pins}, 'version': 0, 'updatedAt': 1})
-        v = b'\xc8K\xff\x15\xfe' + b'\x00' * 12 + b'\xff\x10"' + L.uvarint(len(idbval)) + idbval.encode()
+        idbval = SS.jdump({'state': dict({'starredIds': pins}, **(idb_extra or {})), 'version': 0, 'updatedAt': 1}).encode('latin-1')      # a one-byte V8 string is Latin-1
+        v = b'\xc8K\xff\x15\xfe' + b'\x00' * 12 + b'\xff\x10"' + L.uvarint(len(idbval)) + idbval
         puts = [(IDB_KEY, v)] if idb_key else []
         make_db(idb, logs={3: [batch(5, puts + [(b'\x00\x05\x01\x01\x01\x04abcd', b'x')])]}, log_number=3, last_seq=5, manifest=manifest[1])
 
@@ -688,6 +688,58 @@ def test_logic(tmp):
     w.marker('D', w.baseline('D', ['local_d1'], manifest=(2, 2), gen='bm'), dep='dm', at=5, created=(999, 999))
     check('a marker whose creation times differ from its baseline\'s: marker_ok is false', w.stage('C', 'D', 'gm3').f('stash-result.json')['marker_ok'] is False)
 
+    # ---- a copy that fails part-way leaves no half-made directory behind (each destination is registered before it is copied)
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    gd = os.path.join(w.seats, SS.WORK, 'gpart')
+    os.makedirs(gd)
+    real_copytree, calls = shutil.copytree, []
+
+    def half_copytree(src, dst, *a, **k):
+        calls.append(dst)
+        if len(calls) == 1:                      # the top-level copy starts (copytree recurses through this name for sub-directories) ...
+            os.makedirs(dst)
+            open(os.path.join(dst, 'partial.bin'), 'w').write('x')
+            raise OSError('disk full')           # ... and fails after creating its destination
+        return real_copytree(src, dst, *a, **k)
+    shutil.copytree = half_copytree
+    try:
+        refused = raises(lambda: SS.stage_databases(w.seats, 'D', gd, ['local_d1', 'x'], ['local_d1']), SS.Skip)
+    finally:
+        shutil.copytree = real_copytree
+    check('stage_databases: a copytree that fails part-way is refused and the partially created directory is removed with the rest',
+          refused and not os.path.exists(os.path.join(gd, 'Local Storage')) and not os.path.exists(os.path.join(gd, 'IndexedDB')), str(os.listdir(gd)))
+
+    # ---- IndexedDB text is ASCII-escaped: a non-ASCII value in the pin state stages instead of being refused
+    w = two(fresh())
+    w.state({'cli1': True})
+    w.set_pins('D', [], idb_extra={'label': 'caf\xe9'})
+    g = w.stage('C', 'D', 'gascii')
+    ij = SS.read_idb_pins(os.path.join(g.dir, *SS.IDB_DIR))[0] if g.staged else None
+    check('a non-ASCII value (caf\u00e9) in the IndexedDB pin state is staged (escaped as \\u00e9), read back intact, and the pin is added',
+          g.result['status'] == 'synced' and g.staged and ij and ij['state']['label'] == 'caf\xe9' and ij['state']['starredIds'] == ['local_d1'] and g.pins() == ['local_d1'], str(g.result))
+
+    # ---- dry run: when the live snapshot of the leaving seat fails, that seat's OLD marker is not previewed as this departure
+    def dry_world():
+        w = two(fresh())
+        w.set_pins('C', ['local_c1'])                       # C's stash holds a pin made on a previous visit ...
+        w.rec('ac', 'local_c1', 'cli1')
+        w.marker('C', w.baseline('C', [], gen='bC'), dep='dold', at=5)      # ... which its old marker reads as a pin against an empty baseline
+        return w
+
+    def dry(w, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--seats', w.seats, '--app', w.app] + list(extra))
+        return out.getvalue()
+    w = dry_world()
+    txt = dry(w, '--leaving-stash')
+    check('dry run, --leaving-stash (control): the leaving seat\'s own marker and stash ARE previewed', 'pin t-local_d1' in txt, txt)
+    w = dry_world()                                          # the app dir has no live databases: the snapshot fails
+    txt = dry(w)
+    check('dry run: the live snapshot of the leaving seat fails -> its old marker is NOT previewed (no pin from a previous visit), and the line says the departure is not read',
+          'pin t-local_d1' not in txt and 'departure is not read' in txt, txt)
+
     # ---- F1c: a departure that could not be read is on the line the dashboard shows
     w = two(fresh())
     w.state({'cli1': False}, seats={'C': {'dep': 'old'}})
@@ -920,6 +972,22 @@ def test_logic(tmp):
     line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
     check('A: an absent baseline is never created', not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and 'not narrowed' in line, line)
     SS.NARROW_WAIT = 30
+
+    def tear(w, *stores):
+        for st in stores:
+            with open(os.path.join(w.app, st, 'leveldb' if st == 'Local Storage' else 'https_claude.ai_0.indexeddb.leveldb', '000003.log'), 'ab') as f:
+                f.write(b'\x01\x02\x03')                  # a torn tail: the app was mid-write when the copy was taken
+    w, ns = vworld([])
+    tear(w, 'Local Storage', 'IndexedDB')
+    before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    check('A: both stores read with a torn tail: neither is evidence of a drop, the baseline is untouched, and both count as differing',
+          open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not treated as unpins' not in verify_text(w) and 'Local Storage: DIFFERS' in verify_text(w) and 'IndexedDB: DIFFERS' in verify_text(w), verify_text(w))
+    w, ns = vworld([])
+    tear(w, 'Local Storage')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('A: only Local Storage is torn: the clean IndexedDB still counts as evidence of the drop', b['pins'] == [] and b['dropped'] == ['local_d1'] and 'Local Storage: DIFFERS' in verify_text(w), verify_text(w))
 
     # ---- design review 3, B: --reset removes every baseline and marker (legacy seats too), the state file LAST; a held lock changes nothing
     def reset_world():

@@ -494,8 +494,8 @@ def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
     try:
         for rel in (LS_DIR[0], IDB_DIR[0]):
             dst = os.path.join(gdir, rel)
+            made.append(dst)             # registered BEFORE the copy: one that fails part-way leaves a partial dir that the cleanup below must remove too
             shutil.copytree(os.path.join(src, rel), dst)
-            made.append(dst)
         ls_dir, idb_dir = (os.path.join(gdir, *LS_DIR), os.path.join(gdir, *IDB_DIR))
         ts = now_ms()
         if tp is not None and tp.ls_json is not None and tp.idb_raw is not None:      # the stash was read once, by this stage, and the copy is byte-identical
@@ -508,7 +508,7 @@ def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
         ij = json.loads(L.idb_json(iv))
         ij['state']['starredIds'] = list(new_list)
         ij['updatedAt'] = ts
-        new_iv = L.idb_replace(iv, jdump(ij))
+        new_iv = L.idb_replace(iv, json.dumps(ij, separators=(',', ':'), ensure_ascii=True))      # IndexedDB values are one-byte V8 strings: escape anything non-ASCII (the reader decodes \u escapes)
         L.append_batch(ls_dir, [(L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj)))])
         L.append_batch(idb_dir, [(ik, new_iv)])
         back = read_pins(ls_dir, idb_dir)
@@ -678,14 +678,18 @@ def run_dry(a):
             print('dry run: %s is the seat the app is on: a switch to it stages nothing' % a.target)
             return 0
         extra = {}
+        snap_failed = False
         if leaving and not a.leaving_stash:
             try:
                 extra[leaving] = snapshot_live(a.app, tmp)
             except (OSError, shutil.Error) as e:
+                snap_failed = True
                 print('dry run: the live databases could not be copied (%s): the departure is not read' % e)
         with HistLock(os.path.join(a.seats, HIST_LOCK), wait=5):
             state = load_state(os.path.join(a.seats, STATE))
             markers = load_markers(a.seats, seats)
+            if snap_failed:             # no live snapshot of the leaving seat: its OLD marker belongs to a previous visit and must not be previewed as this departure
+                markers.pop(leaving, None)
             if leaving in extra:        # the marker the rotator would write at this departure: the seat's baseline as it is now, the live creation times
                 try:
                     base = jread(os.path.join(a.seats, leaving, BASELINE))
@@ -816,7 +820,19 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
             return done(['superseded: the app is no longer on this seat\'s login from this switch'])
         base = set(inst['pins'])
         lines, diffs, reads = [], 0, {}
-        for name, fn in (('Local Storage', lambda: read_ls_pins(ls)[0]['value']), ('IndexedDB', lambda: read_idb_pins(idb)[0]['state']['starredIds']),
+
+        def clean_ls():
+            j, snap = read_ls_pins(ls)
+            if not snap.clean:           # a torn WAL tail (the app was mid-write when it was copied): its valid prefix is not evidence that a pin is missing
+                raise L.LdbError('Local Storage snapshot is not clean')
+            return j['value']
+
+        def clean_idb():
+            j, _, _, snap = read_idb_pins(idb)
+            if not snap.clean:
+                raise L.LdbError('IndexedDB snapshot is not clean')
+            return j['state']['starredIds']
+        for name, fn in (('Local Storage', clean_ls), ('IndexedDB', clean_idb),
                          ('config', lambda: jread(os.path.join(a.app, 'claude_desktop_config.json'))['preferences']['epitaxyPrefs'][CFG_PIN])):
             try:
                 got = set(fn())
