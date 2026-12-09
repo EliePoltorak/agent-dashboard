@@ -3,7 +3,7 @@
 muse_usage_for_dashboard.py -- Muse Code usage for a quota dashboard (Windows)
 
 Runs plain `muse usage` and parses its TEXT output into JSON.
-No network calls, no API endpoint, no credentials read, no --json flag.
+The wrapper makes no network call and reads no credentials itself (`muse usage` queries the Muse account using its own login); no API endpoint, no --json flag.
 
 Usage (Windows, in PowerShell or cmd):
     python muse_usage_for_dashboard.py
@@ -57,23 +57,27 @@ BARE_KEYS = ("session", "window")  # too common in other labels ("Context window
 
 
 SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
+LEFT_WORDS = r"(?:left|remain(?:s|ing)?|available|free|unused|to go)"  # "unused" is not "used": it only ever counts as the left family
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
 
 
 def _first_percent(line):
     """The first percentage, as USED: its own direction word ("88% remaining") binds to it, not to a later number on the line."""
-    m = re.search(r"(\d+(?:\.\d+)?)\s*%(?:\s*(used|left|remaining))?", line, re.I)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*%(?:\s*(used\b|" + LEFT_WORDS + r"\b))?", line, re.I)
     if not m:
         return None
     pct = float(m.group(1))
     word = (m.group(2) or "").lower()
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
-        used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remaining)\b", line, re.I)
+        used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b" + LEFT_WORDS + r"\b", line, re.I)
         if used and left:
             return None
         if left and left.start() > m.end() and re.search(r"\d", line[m.end():left.start()]):
             return None  # "34% (3 days left)": the word is about time, not the allowance
+        if not used and not left:
+            return pct if re.search(r"\busage\b", line, re.I) else None  # "Weekly usage: 34%" is used; a bare "5-hour: 88%" could be either: unknown
         word = "left" if left else "used"
-    return 100 - pct if word in ("left", "remaining") else pct
+    return pct if word == "used" else 100 - pct
 
 
 ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
@@ -105,8 +109,9 @@ def _find_percent(lines, keys):
         if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
             continue
         src = line
-        if not re.search(r"\d", line) and i + 1 < len(lines) and not _has_key(lines[i + 1], ALL_KEYS) and re.search(r"used|left|remaining", lines[i + 1], re.I):
-            src = lines[i + 1]  # a label-only header: its figure is on the next line
+        nxt = lines[i + 1] if i + 1 < len(lines) else ""
+        if not re.search(r"\d\s*%", line) and re.match(r"\s*\d+(?:\.\d+)?\s*%", nxt) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
+            src = nxt  # a label-only header ("5-hour usage"): its figure starts the next line
         pct = _first_percent(src)
         if pct is not None and 0 <= pct <= 100:
             return pct
@@ -149,7 +154,7 @@ def _clean_reset(line):
 def _find_tier(lines):
     # Only an explicit "Plan: X" / "Tier: X" label; a plan name elsewhere in the text is not trusted.
     for line in lines:
-        m = re.match(r"(?:current\s+)?(?:plan|tier|subscription)\s*[:\-\u2013\u2014]\s*(.+)$", line, re.IGNORECASE)
+        m = re.match(r"(?:current\s+)?(?:plan|tier|subscription)\s*(?::|\s[-\u2013\u2014]\s)\s*(.+)$", line, re.IGNORECASE)
         if m and m.group(1).strip():
             return m.group(1).strip()
     return None
@@ -157,6 +162,7 @@ def _find_tier(lines):
 
 def parse_usage_text(raw):
     """Parse `muse usage` text. Returns a dict; unknown fields are None."""
+    raw = ANSI.sub("", raw)
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     notes = []
 
@@ -232,7 +238,8 @@ def run_muse_usage(timeout=60):
         return None, "", "`muse usage` timed out after %d seconds." % timeout
     raw = (out or "") + (("\n" + err) if err else "")
     if proc.returncode != 0:
-        return proc.returncode, raw.strip(), "`muse usage` exited with code %d." % proc.returncode
+        first = next((ln.strip() for ln in ANSI.sub("", raw).splitlines() if ln.strip()), "")[:120]  # the CLI's own reason ("Please log in") is the useful part
+        return proc.returncode, raw.strip(), "`muse usage` exited with code %d%s" % (proc.returncode, ": " + first if first else ".")
     return 0, raw.strip(), None
 
 
@@ -249,12 +256,12 @@ def self_test():
         ),
         (
             "Usage\n5-hour allowance 45%\nWeekly allowance 70%\n",
-            45.0, 70.0, None,
+            None, None, None,  # no direction word and no "usage" on the line: could be used or left
         ),
         # Unknown stays unknown: none of these may be guessed.
         ("CPU 10%\ndisk 20%\n", None, None, None),
         ("powered by the engine\n", None, None, None),
-        ("Current session\nWeekly allowance 70%\n", None, 70.0, None),
+        ("Current session\nWeekly allowance 70%\n", None, None, None),
     ]
     ok = True
     for raw, want_five, want_weekly, want_tier in samples:
@@ -301,10 +308,26 @@ def self_test():
         ("Weekly: 20% used\nResets in 5h 12m\n", (None, 20.0, None, 18720)),
         ("Weekly: 34% (3 days left)\n", (None, None, None, None)),  # "left" about time: unknown, not 66
         ("5-hour: 12% - 4h 12m remaining\n", (None, None, None, None)),
+        ("5-hour: 88% unused\n", (12.0, None, None, None)),  # "unused" is never "used"
+        ("5-hour: 88% of your limit remains\n", (12.0, None, None, None)),
+        ("Weekly: 66% available\n", (None, 34.0, None, None)),
+        ("5-hour: 88%\n", (None, None, None, None)),  # no direction word, no "usage": unknown
+        ("Weekly usage: 34%\n", (None, 34.0, None, None)),
+        ("5-hour usage\n12% used\n", (12.0, None, None, None)),  # a label-only header borrows the next line when it starts with the figure
+        ("5-hour quota\n88% remaining\n", (12.0, None, None, None)),
+        ("Last 5 hours\n12% used\n", (12.0, None, None, None)),
+        ("Current session\nContext window: 45% used\n", (None, None, None, None)),
+        ("Current session\nAlert threshold: 90% used\n", (None, None, None, None)),
+        ("Weekly\nOverage budget: 80% used\n", (None, None, None, None)),
+        ("\x1b[1m5-hour\x1b[0m: 12% used\n", (12.0, None, None, None)),  # ANSI codes are stripped first
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "->", got)
+        ok = ok and got == want
+    for raw_, want in (("Tier-2 rate limits apply\n", None), ("Plan: Pro\n", "Pro"), ("Plan - Pro\n", "Pro")):
+        got = parse_usage_text(raw_)["tier"]
+        print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "-> tier", got)
         ok = ok and got == want
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
