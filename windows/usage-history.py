@@ -435,8 +435,8 @@ MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
 
 
 def muse_seat(j, now):
-    """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed; the reset text it found is free text,
-    so it goes in the note rather than into a timestamp."""
+    """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
+    *_resets_in_s) becomes the window's reset time; any other reset text it found is free text, so it goes in the note rather than into a timestamp."""
     if not isinstance(j, dict):
         return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
     if not j.get("ok"):
@@ -453,7 +453,8 @@ def muse_seat(j, now):
         return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300]}
     if isinstance(j.get("tier"), str) and j["tier"]:
         seat["plan"] = j["tier"][:60]
-    resets = ["%s resets %s" % (n, j[f]) for n, f in (("5-hour", "five_hour_resets_at"), ("Weekly", "weekly_resets_at")) if isinstance(j.get(f), str) and j[f]]
+    resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "sr"), ("Weekly", "weekly_resets_at", "wr"))
+              if isinstance(j.get(f), str) and j[f] and k not in seat]     # a reset already turned into sr/wr would go stale as "in 46m" text
     if resets or j.get("parse_notes"):
         seat["note"] = " · ".join(resets + [str(x) for x in j.get("parse_notes") or []])[:400]
     return seat
@@ -461,7 +462,8 @@ def muse_seat(j, now):
 
 def fetch_muse(now):
     """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) and reads its JSON from stdout.
-    python.exe, not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden."""
+    PY (`py -3`), not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden. The script's own --timeout (30 s) is under
+    run_bounded's 60 s, so the script kills the `muse` tree itself and still prints its JSON; run_bounded's limit is only the backstop."""
     if not shutil.which("muse"):
         return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
     if not os.path.isfile(MUSE_SCRIPT):
@@ -469,6 +471,8 @@ def fetch_muse(now):
     try:
         r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
         j = json.loads(r.stdout.decode("utf-8", "replace"))
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "note": "Muse usage unavailable (timed out)"}, None
     except (OSError, ValueError, subprocess.SubprocessError):
         return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
     return muse_seat(j, now), None
@@ -3366,6 +3370,8 @@ def selftest():
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
     globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
     assert muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_in_s": 2760, "weekly_used_percent": 250.0}, 1000)["sr"] == 3760 and "w" not in muse_seat({"ok": True, "five_hour_used_percent": 1.0, "weekly_used_percent": 250.0}, 1)
+    nr = muse_seat({"ok": True, "five_hour_used_percent": 40.0, "five_hour_resets_at": "in 46m", "five_hour_resets_in_s": 2760, "weekly_used_percent": 20.0, "weekly_resets_at": "Monday"}, 1000)
+    assert nr["sr"] == 3760 and nr["note"] == "Weekly resets Monday", nr      # a relative reset is the reset time, not stale "in 46m" text in the note
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]

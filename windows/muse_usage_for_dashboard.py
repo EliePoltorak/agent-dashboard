@@ -18,13 +18,17 @@ Output (stdout, or the --out file) is JSON like:
       "collected_at": "2026-11-21T18:30:00",
       "tier": "Power Usage",
       "five_hour_used_percent": 12.0,
-      "five_hour_resets_at": "2026-11-21 23:00",
+      "five_hour_resets_at": "in 46m",
+      "five_hour_resets_in_s": 2760,
       "weekly_used_percent": 34.0,
-      "weekly_resets_at": "2026-11-24 14:00",
+      "weekly_resets_at": "Nov 24 at 2:00 PM",
+      "weekly_resets_in_s": null,
       "raw": "<full text from `muse usage`>",
       "parse_notes": []
     }
 
+A `*_resets_in_s` is set only for a relative reset ("in 1d 23h"); an
+absolute one stays text in `*_resets_at`.
 Fields are null when the text does not contain them. `raw` is always
 included, so the dashboard can fall back to it, and so a format change
 in `muse usage` is visible instead of silently producing wrong numbers.
@@ -40,6 +44,7 @@ adjust the patterns.
 import argparse
 import datetime
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -60,7 +65,13 @@ def _first_percent(line):
     if not m:
         return None
     pct = float(m.group(1))
-    return 100 - pct if (m.group(2) or "").lower() in ("left", "remaining") else pct
+    word = (m.group(2) or "").lower()
+    if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
+        used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remaining)\b", line, re.I)
+        if used and left:
+            return None
+        word = "left" if left else "used"
+    return 100 - pct if word in ("left", "remaining") else pct
 
 
 ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
@@ -77,7 +88,7 @@ def _has_key(line, keys):
         if k in BARE_KEYS:
             if re.fullmatch(r"(?:current\s+)?" + k, low):
                 return True
-        elif re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", low):
+        elif re.search(r"(?<!\w)" + re.escape(k) + r"s?(?!\w)", low):  # "Last 5 hours", "Last 7 days"
             return True
     return False
 
@@ -118,7 +129,7 @@ def _find_reset(lines, keys):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if "reset" in nxt.lower() and not _has_key(nxt, ALL_KEYS):
+        if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             return _clean_reset(nxt)
     return None
 
@@ -177,25 +188,43 @@ def parse_usage_text(raw):
     }
 
 
+def _kill_tree(proc):
+    """Kill `muse` and everything it started: on Windows `muse` is a .cmd shim, and killing cmd.exe alone leaves the real CLI running and holding the pipes."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+        proc.kill()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass  # a survivor still holds a pipe: give up on it rather than block
+
+
 def run_muse_usage(timeout=60):
     """Run plain `muse usage`. Returns (returncode, stdout_text, error_message)."""
     exe = shutil.which("muse")
     if not exe:
         return None, "", "`muse` was not found on PATH. Install / log in to Muse Code first, then retry."
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             [exe, "usage"],
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
         )
-    except subprocess.TimeoutExpired:
-        return None, "", "`muse usage` timed out after %d seconds." % timeout
     except OSError as exc:
         return None, "", "Could not run `muse usage`: %s" % exc
-    raw = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        return None, "", "`muse usage` timed out after %d seconds." % timeout
+    raw = (out or "") + (("\n" + err) if err else "")
     if proc.returncode != 0:
         return proc.returncode, raw.strip(), "`muse usage` exited with code %d." % proc.returncode
     return 0, raw.strip(), None
@@ -257,6 +286,11 @@ def self_test():
         ("5-hour usage: 250% used\n", (None, None, None, None)),
         ("Weekly: 20% used, 80% remaining\n", (None, 20.0, None, None)),
         ("Weekly budget: 5% used, resets in 2h\nWeekly: 20% used\n", (None, 20.0, None, None)),
+        ("5-hour remaining: 88%\nWeekly remaining: 66%\n", (12.0, 34.0, None, None)),  # the direction word before the %
+        ("Window: 88% of limit remaining\n", (12.0, None, None, None)),
+        ("Weekly: 20% used\nOverage budget resets in 2h\n", (None, 20.0, None, None)),  # an adjacent reset about something else
+        ("Weekly: 20% used\nAccount resets in 2d\n", (None, 20.0, None, None)),
+        ("Last 5 hours: 12% used\nLast 7 days: 30% used\n", (12.0, 30.0, None, None)),  # plural labels
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
@@ -286,8 +320,10 @@ def main(argv=None):
             "tier": None,
             "five_hour_used_percent": None,
             "five_hour_resets_at": None,
+            "five_hour_resets_in_s": None,
             "weekly_used_percent": None,
             "weekly_resets_at": None,
+            "weekly_resets_in_s": None,
             "raw": raw,
             "error": error,
             "parse_notes": [],
