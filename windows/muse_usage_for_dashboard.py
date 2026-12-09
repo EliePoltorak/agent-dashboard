@@ -58,7 +58,7 @@ WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
 BARE_KEYS = ("session", "window")  # too common in other labels ("Context window", "Session ID"): count only as the whole label, optionally after "current"
 
 
-SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
+SKIP_LINE = r"\boff\b|discount|threshold|budget|\b(?:extra|overage|bonus|credits?)\b"  # a line about something else that happens to name a window (extra/overage usage, credits)
 ADJ_WORDS = r"(?:not\s+(?:yet\s+)?used|used|left|remain(?:s|ing)?|available|free|unused|to go)"  # right after the %: "unused"/"not used"/"available"/"free" are the left family, never "used"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
 PCT = r"(?<![\d.,+-])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number, and a sign ("-5%", "+5%") is never read as the bare figure
@@ -157,7 +157,7 @@ def _reset_seconds(text):
             rest = nxt
         elif nxt[:1].isdigit() and not re.match(r"\d{1,2}:\d{2}|\d{1,2}\s*[ap]m\b", nxt, re.I):
             return None  # a further number with an unknown unit ("3 weeks") or none
-    if not units or not units & set("hms") or total == 0 or (rest and not re.match(r"[,\s(]", rest)) or re.match(r"(?:ago|later)\b", nxt, re.I):
+    if not units or not units & set("hms") or total == 0 or total > 8 * 86400 or (rest and not re.match(r"[,\s(]", rest)) or re.match(r"(?:ago|later)\b", nxt, re.I):
         return None
     return total
 
@@ -185,6 +185,8 @@ def _clean_reset(line):
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
         tail = m.group(1).strip(" .:-")
+        if tail.count(")") > tail.count("("):
+            tail = tail[:tail.rindex(")")].rstrip(" .:-")  # "5-hour: 12% used (resets in 3h)": drop the unmatched closing ")" of the remark we cut into
         c = re.match(r"([A-Za-z][A-Za-z ]*):\s*(.*)$", tail)
         # A counter, not a time: "Weekly reset credits: 2" (label says credit/count/left/remaining, or the value is a bare integer); "Resets Monday: 2 PM" is a time.
         return None if c and (re.search(r"credit|count|left|remaining", c.group(1), re.I) or re.fullmatch(r"\d+", c.group(2).strip())) else tail
@@ -405,11 +407,17 @@ def self_test():
         ("Weekly: -5% remaining\n", (None, None, None, None)),  # a signed figure is unreadable, never 5
         ("Weekly: +5% used\n", (None, None, None, None)),
         ("Window: 40% used, resets in 46m (11:40 PM)\n", (40.0, None, 2760, None)),
-        ("Weekly: 20% used, resets in 2 days\n", (None, 20.0, None, None)),  # day-only text is never seconds (changed: was 172800)
+        ("Weekly: 20% used, resets in 2 days\n", (None, 20.0, None, None)),  # day-only text is never seconds: whole days drift up to a day between reads
         ("Weekly: 20% used, resets in 1 day, 2 hours\n", (None, 20.0, None, 93600)),
         ("Weekly: 20% used, resets in 2h, 3 weeks\n", (None, 20.0, None, None)),
         ("Weekly: 20% used, resets in 1 hour 5 minutes\n", (None, 20.0, None, 3900)),
         ("Weekly: 20% used, resets in 1d 3 weeks\n", (None, 20.0, None, None)),
+        ("Weekly extra usage: 5% used\nWeekly: 20% used\n", (None, 20.0, None, None)),  # an extra/overage/bonus/credit line is about something else
+        ("Weekly overage: 80% used\nWeekly: 20% used\n", (None, 20.0, None, None)),
+        ("Weekly bonus credits: 90% used\nWeekly: 20% used\n", (None, 20.0, None, None)),
+        ("5-hour: 12% used (resets in 3h)\n", (12.0, None, 10800, None)),  # the remark's closing ")" is not part of the reset text
+        ("Weekly: 20% used, resets in 99999h\n", (None, 20.0, None, None)),  # no Muse window is over a week
+        ("Weekly: 20% used, resets in 6d 23h\n", (None, 20.0, None, 604800 - 3600)),
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
@@ -426,12 +434,14 @@ def self_test():
         ("Weekly: 20% used, resets today: 2\n", (None, None)),
         ("Window: 40% used, resets in 46m\n", ("in 46m", None)),
         ("Weekly: 20% used, resets Nov 24 at 2:00 PM\n", (None, "Nov 24 at 2:00 PM")),
+        ("5-hour: 12% used (resets in 3h)\n", ("in 3h", None)),
+        ("Weekly: 20% used (resets Monday (2 PM))\n", (None, "Monday (2 PM)")),  # a matched pair is kept
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_resets_at"], r["weekly_resets_at"])
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "-> reset text", got)
         ok = ok and got == want
-    for text, want in (("in 46m (11:40 PM)", 2760), ("in 2 days", None), ("in 6d", None), ("In 2 days (Monday)", None), ("in 1 day, 2 hours", 93600), ("in 2h and 3m", 7380), ("in 2h, 3 weeks", None), ("in 2h ago", None), ("in 2h and ago", None), ("in 3m later", None), ("in 46m 11:40 PM", 2760), ("in 2h 30", None), ("in 2hx", None), ("in 1 hour 5 minutes", 3900), ("in 1d 23h", 169200), ("in 1h30m", 5400), ("in 46m, 11:40 PM", 2760), ("in 2 weeks", None), ("Monday", None), ("in 0m", None), (None, None)):
+    for text, want in (("in 46m (11:40 PM)", 2760), ("in 2 days", None), ("in 6d", None), ("In 2 days (Monday)", None), ("in 1 day, 2 hours", 93600), ("in 2h and 3m", 7380), ("in 2h, 3 weeks", None), ("in 2h ago", None), ("in 2h and ago", None), ("in 3m later", None), ("in 46m 11:40 PM", 2760), ("in 2h 30", None), ("in 2hx", None), ("in 1 hour 5 minutes", 3900), ("in 1d 23h", 169200), ("in 99999h", None), ("in 6d 23h", 601200), ("in 8d 1h", None), ("in 1h30m", 5400), ("in 46m, 11:40 PM", 2760), ("in 2 weeks", None), ("Monday", None), ("in 0m", None), (None, None)):
         got = _reset_seconds(text)
         print(("PASS" if got == want else "FAIL"), repr(text), "-> seconds", got)
         ok = ok and got == want
