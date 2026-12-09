@@ -4151,11 +4151,22 @@ SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect widt
 
 
 def make_icons():
+    """Each icon goes to a temp file in the same folder and is moved into place, so a server ended mid-build leaves no truncated icon. icon-512.png is last: serve() builds the set
+    again while it is missing."""
     os.makedirs(ICONS, exist_ok=True)
-    for name, data in (("icon-192.png", png(192)), ("icon-512.png", png(512)), ("icon.ico", ico(png(256))),
-                       ("icon.svg", SVG.encode("utf-8"))):
-        with open(os.path.join(ICONS, name), "wb") as fh:
-            fh.write(data)
+    sweep_stale(ICONS, ".icon-tmp-")
+    for name, data in (("icon-192.png", png(192)), ("icon.ico", ico(png(256))), ("icon.svg", SVG.encode("utf-8")), ("icon-512.png", png(512))):
+        fd, tmp = tempfile.mkstemp(dir=ICONS, prefix=".icon-tmp-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(ICONS, name))
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     say("icons written to " + ICONS)
 
 
@@ -4174,6 +4185,27 @@ def selftest():
         a_srv.server_close()
     assert server_class("nt") is NoReuseHTTPServer and server_class("posix") is __import__("http.server").server.ThreadingHTTPServer       # Windows must not reuse a port that is in use; serve() binds with this choice
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
+    ic_ = __import__("tempfile").mkdtemp()                                                                  # the icons are written whole or not at all: no temp file is left, and a failed write leaves the old icon
+    keep_ic_, keep_say_ = ICONS, say
+    globals().update(ICONS=os.path.join(ic_, "usage-app"), say=lambda *a, **k: None)
+    try:
+        make_icons()
+        assert sorted(os.listdir(ICONS)) == ["icon-192.png", "icon-512.png", "icon.ico", "icon.svg"] and os.path.getsize(os.path.join(ICONS, "icon-512.png")) > 0, os.listdir(ICONS)
+        with open(os.path.join(ICONS, "icon.svg"), "wb") as fh_:
+            fh_.write(b"old")
+        real_replace_ = os.replace
+        os.replace = lambda *a: (_ for _ in ()).throw(OSError("no"))
+        try:
+            make_icons()
+            raise AssertionError("a failed move was ignored")
+        except OSError:
+            pass
+        finally:
+            os.replace = real_replace_
+        assert sorted(os.listdir(ICONS)) == ["icon-192.png", "icon-512.png", "icon.ico", "icon.svg"] and open(os.path.join(ICONS, "icon.svg"), "rb").read() == b"old"
+    finally:
+        globals().update(ICONS=keep_ic_, say=keep_say_)
+        shutil.rmtree(ic_, ignore_errors=True)
     T, R = 1_800_000_000, 1_800_000_000 + 3 * 86400
 
     def rec(t, **seats):
