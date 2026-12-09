@@ -736,6 +736,10 @@ function Test-LeavingNeedsRedo($fj) {
   }
   $read -eq 0
 }
+function Add-NotePrefix([string]$text, [string]$prefix) {
+  # 'Sidebar: ' + $prefix + the rest of the note, by string concatenation (never -replace: a seat name with '$0' or '$&' in it would be read as a substitution)
+  if ($text.StartsWith('Sidebar: ')) { 'Sidebar: ' + $prefix + $text.Substring(9) } else { $text }
+}
 function Get-ShortSeatName([string]$n, [int]$max = 16) {
   # a seat name as the dashboard's note may carry it: at most $max characters (the end replaced by ...), so the note's length does not depend on how long a seat is called
   if ($n.Length -le $max) { $n } else { $n.Substring(0, [Math]::Max(1, $max - 3)) + '...' }
@@ -894,8 +898,9 @@ function Read-StageFile([string]$gdir, [string]$name, [string]$label, [string]$g
   $j = Read-JsonFile (Join-Path $gdir $name)
   if ($j -and $j['target'] -eq $label -and $j['gen'] -eq $gen) { $j } else { $null }
 }
-function Add-NotSynced([string]$note, $res) {
-  # a departure that could not be read is part of the line the dashboard shows, first, not only of report.txt
+function Register-NotSyncedSeats([string]$note, $res) {
+  # SIDE EFFECT: adds the seats the stage lists in result.json `not_synced` to $script:LostDepartures (a unique set), which Set-SidebarNote turns into the ONE "edits on ... not synced" prefix of the
+  # line the dashboard shows (a departure that could not be read is part of that line, first, not only of report.txt). Returns $note unchanged.
   $ns = if ($res -and $res['not_synced']) { @($res['not_synced']) } else { @() }
   # ONE list: the stage's seats join the rotator's own (LostDepartures) as a unique set, and Set-SidebarNote adds the single "edits on ... not synced" prefix
   foreach ($x in $ns) { if ($script:LostDepartures -notcontains [string]$x) { $script:LostDepartures += [string]$x } }
@@ -989,7 +994,7 @@ function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
   $pre = @()
   if ($script:LostDepartures.Count) { $pre += "edits on $(@($script:LostDepartures | Select-Object -Unique) -join ', ') not synced" }
   if ($script:TwoVisits.Count) { $pre += "edits on $($script:TwoVisits -join ', ') from two visits merged; check its pins" }
-  if ($pre.Count) { $text = $text -replace '^Sidebar: ', ("Sidebar: " + ($pre -join '; ') + '; ') }
+  if ($pre.Count) { $text = Add-NotePrefix $text (($pre -join '; ') + '; ') }
   # one line the dashboard shows, without paths; a reason that has no Python report gets a one-line report of its own, and a note that needs attention
   # has its report path on an indented line of its own BEFORE the last line
   $rlines = @(); if ($reportLine) { $rlines += $reportLine }; foreach ($w in @($script:LostWhy)) { $rlines += $w }
@@ -1485,7 +1490,7 @@ function Invoke-Switch([string]$label) {
               $script:LostDepartures += $label; $script:LostWhy += $dl
               # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
               try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
-              $nn = $script:SidebarNote -replace '^Sidebar: ', "Sidebar: edits on $label not synced; "
+              $nn = Add-NotePrefix $script:SidebarNote "edits on $label not synced; "
               if ($nn.Length -gt 80) { $nn = Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
               $script:SidebarNote = $nn; $script:SidebarWarn = $true
             }
@@ -1581,11 +1586,11 @@ function Invoke-Switch([string]$label) {
           $nb = if ($baselineFailed) { '; the baseline could not be saved' } else { '' }
           Set-SidebarNote "Sidebar: skipped ($($stage.reason)$nb)" $gdir "skipped: $($stage.reason)$nb"
         }
-        elseif ($partial) { Set-SidebarNote (Add-NotSynced "Sidebar: partial ($partial)" $res) $gdir '' }
-        elseif ($res['status'] -eq 'skipped') { Set-SidebarNote (Add-NotSynced "Sidebar: skipped ($($res['reason']))" $res) $gdir '' }
-        elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Add-NotSynced "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
-        elseif ($res['status'] -eq 'synced') { Set-SidebarNote (Add-NotSynced "Sidebar: synced $($res['n']) pins." $res) $gdir '' }
-        else { Set-SidebarNote (Add-NotSynced 'Sidebar: nothing to sync.' $res) $gdir '' }
+        elseif ($partial) { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: partial ($partial)" $res) $gdir '' }
+        elseif ($res['status'] -eq 'skipped') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($res['reason']))" $res) $gdir '' }
+        elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
+        elseif ($res['status'] -eq 'synced') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $($res['n']) pins." $res) $gdir '' }
+        else { Set-SidebarNote (Register-NotSyncedSeats 'Sidebar: nothing to sync.' $res) $gdir '' }
         Add-VerifyNote $gen
       }
     }

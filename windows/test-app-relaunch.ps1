@@ -381,6 +381,11 @@ try {
   }
   $cn1 = Get-CombinedPinNote 'D' 'C' $true
   Check 'R13-4: the combined note with short names reads "Sidebar: edits on D not synced; redo pins on C; see report.txt"' ($cn1 -eq 'Sidebar: edits on D not synced; redo pins on C; see report.txt') $cn1
+  # P3-2: a seat name that looks like a regex substitution ('$0', '$&') is carried into the note as it is (concatenation, not -replace)
+  $script:LostDepartures = @('a$0b', 'c$&d'); $script:LostWhy = @(); $script:TwoVisits = @()
+  Set-SidebarNote 'Sidebar: nothing to sync.' '' '' 6>$null
+  Check 'P3-2: seat names with $0 and $& are named literally in the rendered note' ($script:SidebarNote -eq 'Sidebar: edits on a$0b, c$&d not synced; nothing to sync.') $script:SidebarNote
+  Check 'P3-2: Add-NotePrefix keeps a prefix with $0 literal and leaves a note without the Sidebar: start alone' ((Add-NotePrefix 'Sidebar: x' 'edits on $0 not synced; ') -eq 'Sidebar: edits on $0 not synced; x' -and (Add-NotePrefix 'other' 'p; ') -eq 'other')
   $script:LostDepartures = @()
   $script:SidebarNote = ''
   # R11-4: the mark is written only when the FINAL note still carries the verify fragment: a note rewritten by the late-error path, or cut by the 200-character fit, did not show the check
