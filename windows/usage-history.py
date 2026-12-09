@@ -27,6 +27,7 @@ import contextlib
 import glob
 import hashlib
 import http.client
+import http.server
 import json
 import math
 import os
@@ -3910,23 +3911,18 @@ def make_handler(store, port):
     return H
 
 
+class NoReuseHTTPServer(http.server.ThreadingHTTPServer):
+    """On Windows the SO_REUSEADDR that http.server sets lets a second server bind a port that is still being listened on, so the --wait-port retry never waited and two servers
+    could run at once; without it the bind fails while the port is in use, which is what the retry loop expects. (SO_EXCLUSIVEADDRUSE is not used: it can keep the port
+    unusable for minutes after the old server closes.)"""
+    allow_reuse_address = False
+
+
 def serve(port, wait=0):
     """The app. `wait` (--wait-port): keep trying for the port that many seconds, for a server started to take over from the one that is shutting down."""
     note = raise_priority()
     if note:
         applog(note)
-    from http.server import ThreadingHTTPServer
-
-    class ExclusiveHTTPServer(ThreadingHTTPServer):
-        """On Windows SO_REUSEADDR (which http.server sets) lets a second server bind a port that is still being listened on, so the --wait-port retry never waited and two servers
-        could run at once; SO_EXCLUSIVEADDRUSE makes the bind fail while the port is in use, which is what the retry loop expects."""
-        allow_reuse_address = False
-
-        def server_bind(self):
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            super().server_bind()
-
     store = Store()
     H = make_handler(store, port)
 
@@ -3944,7 +3940,7 @@ def serve(port, wait=0):
     end = time.time() + wait
     while True:
         try:
-            srv = (ExclusiveHTTPServer if os.name == "nt" else ThreadingHTTPServer)(("127.0.0.1", port), H)
+            srv = (NoReuseHTTPServer if os.name == "nt" else http.server.ThreadingHTTPServer)(("127.0.0.1", port), H)
             break
         except OSError as e:
             if time.time() >= end:
@@ -4044,6 +4040,16 @@ def make_icons():
 # ---------------------------------------------------------------- selftest
 
 def selftest():
+    nr_h = __import__("http.server").server.BaseHTTPRequestHandler
+    a_srv = NoReuseHTTPServer(("127.0.0.1", 0), nr_h)                                               # a second server on a port already listened on must fail to bind
+    try:
+        try:
+            NoReuseHTTPServer(("127.0.0.1", a_srv.server_address[1]), nr_h).server_close()
+            raise AssertionError("a second server bound a port that is in use")
+        except OSError:
+            pass
+    finally:
+        a_srv.server_close()
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
     T, R = 1_800_000_000, 1_800_000_000 + 3 * 86400
 
