@@ -18,7 +18,7 @@ parent or chain root; that is narrower than the history sync, which counts any s
 changed here, counted: see the shortcut below); a session whose damaged record on <to> still names its session id (a damaged
 record that names none does not stop a copy); a session whose copy fails or is skipped (printed; its wanted children wait for
 it, so the family retries at the next switch from <from> into <to>); every session when a folder of <to> cannot be listed or a
-record there cannot be opened (what <to> already shows is then unknown, so nothing is copied: "Carry skipped", exit 3). Known
+record there cannot be opened (a bucket or workspace folder that does not exist, or a plain file in its place, is not an error) (what <to> already shows is then unknown, so nothing is copied: "Carry skipped", exit 3). Known
 limitation: a session deleted on <to> has no record there, so it is copied back at the next switch into <to> from a seat that
 still has it (tracked: #90). A <to> record that is locked is retried 3 times (0.5 s apart) before the carry is called blind. Not
 a mirror exclusion: the rotator does not run the mirror at all when the Claude app was reopened during the switch, or after

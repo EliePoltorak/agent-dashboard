@@ -569,7 +569,8 @@ It does not carry: records in the shape the history sync writes for terminal-onl
 archived (if the history sync runs next, it un-archives them on every seat if they were un-archived since its last run, otherwise they
 stay archived), sessions with no session id, sessions whose copy fails or that wait for a parent whose copy failed (printed), a
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
-or anything at all when the new seat's folder or a record there can't be listed or opened.
+or anything at all when the new seat's folder or a record there can't be listed or opened (a folder that does not exist, or a
+plain file in its place, does not count).
 The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
 still held. The carry is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken), or, with its message printed, if checking for the app fails. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);

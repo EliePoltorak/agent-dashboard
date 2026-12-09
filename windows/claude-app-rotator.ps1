@@ -43,7 +43,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   archived); sessions with no session id; sessions whose copy fails, or that wait for a parent
   whose copy failed (printed); a session whose damaged record on the new seat still names its session id (a damaged record
   that names none does not stop a copy); and the whole
-  carry when the new seat's folder or a record there can't be listed or opened. The carry waits up to
+  carry when the new seat's folder or a record there can't be listed or opened (a folder that does
+  not exist, or a plain file in its place, does not count). The carry waits up to
   3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then
   skipped too if that lock is still held. The carry is also skipped if the Claude app was reopened
   meanwhile (it is checked again once the lock is taken), or if checking for the app fails (a line says why).
