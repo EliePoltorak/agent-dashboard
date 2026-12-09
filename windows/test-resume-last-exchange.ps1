@@ -130,6 +130,8 @@ try {
   Check 'limit, echo, armed, notice cancel, task notice -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine $noticeXml))) -eq 'no')
   Check 'a sidechain notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":false,"isSidechain":true'))) -eq 'yes')
   Check 'a meta notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":true'))) -eq 'yes')
+  Check 'a system line quoting the cancel mid-text does not end the look-past' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"content":"Automatic', '"content":"x Automatic'))) -eq 'yes')
+  Check 'a lower-case cancel notice does not end the look-past' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"content":"Automatic', '"content":"automatic'))) -eq 'yes')
   Check 'limit, notice cancel (no armed) -> stopped' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'yes')
   Check 'limit, sys-arm line, notice cancel, nothing after -> stopped' ((Verdict @($prompt, $limit, $rlSysArm, $rlNotice)) -eq 'yes')
   Check "limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped" ((Verdict @($prompt, $limit, $rlNotice, $rlHookDrop)) -eq 'yes')
@@ -144,7 +146,7 @@ try {
   Check 'a tail holding only a task notice gets its own reason' ((Reason @($notif)) -eq 'no turn in the tail (only harness entries)')
   # The raw U+2028 must sit in the JSON line itself (not as a \u2028 escape): a reader that splits lines on it would cut this line in two.
   Check 'an unstamped line holding a raw U+2028 is an answer' ((Verdict @($prompt, $limit, ('{"type":"user","message":{"role":"user","content":"please go on' + [char]0x2028 + 'thanks"}}'))) -eq 'no')
-  Check 'a cancelled /rate-limit-options pair gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'the user cancelled automatic continue (/rate-limit-options)')
+  Check 'a cancelled /rate-limit-options pair gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'automatic continue was cancelled (/rate-limit-options)')
   Check 'an ordinary user message keeps the generic reason' ((Reason @($prompt, $limit, $real)) -eq 'last entry is a user message (already answered or still working)')
   Check 'a human-stamped system-reminder then hello is an answer' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n`nhello" 'human'))) -eq 'no')
   Check 'a human-stamped system-reminder then /compact is skipped' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n/compact" 'human'))) -eq 'yes')

@@ -87,7 +87,7 @@ def mark_refused(label, code, root=None, tok=None):
     os.replace(tmp, path)
 
 
-# Twin of Test-NotAnAnswer in claude-resume-sessions.ps1: the two classify identically for every shape the CLI writes. Known limits: Python's \s also
+# Twin of Test-NotAnAnswer in claude-resume-sessions.ps1: the two classify identically for every shape the CLI writes. Known limits: PowerShell compares the entry `type` case-insensitively; Python's \s also
 # matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB); both split transcript lines only on "\n". Local-command echoes and their
 # stdout carry no reliable stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text
 # fallback only for unstamped/plugin lines. Known gap: other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/
@@ -137,7 +137,7 @@ def _is_not_an_answer(entry):
     if kind == "task-notification":
         return True
     if _STDOUT.match(text):
-        return not _STDOUT_CANCELLED.match(text)  # "continue cancelled" is the user choosing to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (transcript_api_error)
+        return not _STDOUT_CANCELLED.match(text)  # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94): an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (transcript_api_error)
     if _LOCAL_ECHO.match(text):
         return True
     return kind in ("", "plugin") and bool(_TASK_NOTICE.match(text))

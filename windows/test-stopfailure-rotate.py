@@ -200,6 +200,8 @@ def test_transcript_reader():
         ("limit, echo, armed, notice cancel, task notice -> answered", (echo, armed, notice, user(notice_xml)), False),
         ("a sidechain notice cancel is ignored", (echo, armed, dict(notice, isSidechain=True)), True),
         ("a meta notice cancel is ignored", (echo, armed, dict(notice, isMeta=True)), True),
+        ("a system line quoting the cancel mid-text does not end the look-past", (echo, armed, dict(notice, content="x " + notice["content"])), True),
+        ("a lower-case cancel notice does not end the look-past", (echo, armed, dict(notice, content=notice["content"][0].lower() + notice["content"][1:])), True),
         ("limit, notice cancel (no armed) -> stopped", (notice,), True),
         ("limit, sys-arm line, notice cancel, nothing after -> stopped", (sys_arm, notice), True),
         ("limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped", (notice, hook_drop), True),

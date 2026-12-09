@@ -191,7 +191,7 @@ function Get-LocalStdoutKind($e) {
   if ($t -cmatch '^\s*<local-command-stdout>\s*Claude Code will continue automatically') { return 'armed' }
   return ''
 }
-# stopfailure-rotate.py's _is_not_an_answer is the twin of Test-NotAnAnswer: the two classify identically for every shape the CLI writes. Known limits: Python's \s also
+# stopfailure-rotate.py's _is_not_an_answer is the twin of Test-NotAnAnswer: the two classify identically for every shape the CLI writes. Known limits: PowerShell compares the entry `type` case-insensitively; Python's \s also
 # matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB); both split transcript lines only on "\n". Known gap:
 # other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again")
 # are not looked past here; seen after limit stops (cache 'Resume', an auto-continuation resend; replay of the Merge Driver box's transcripts, 2026-12-09),
@@ -201,7 +201,7 @@ function Test-NotAnAnswer($e) {
   if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (the CLI writes it before the echo: every version seen, 2.1.273 to 2.1.340)
   $kt = Get-EntryKindText $e; $k = $kt[0]; $t = $kt[1]
   if ($k -ceq 'task-notification') { return $true }
-  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is the user choosing to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
+  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94) to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
   if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return $true }
   if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return $true }
   return ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>')
@@ -272,7 +272,7 @@ function Test-StoppedByLimit([int]$pid_) {
   if ($e.type -eq 'assistant' -and $e.isApiErrorMessage -and (($err -in $LimitErrors) -or $accessStop)) { return @('yes', $(if ($err) { $err } else { 'subscription_disabled' })) }
   if ($e.type -eq 'assistant') { return @('no', 'its last turn ended normally (finished, or waiting on a question)') }
   if ($e.PSObject.Properties['_tailOnlyHarness'] -and $e._tailOnlyHarness -eq $true) { return @('no', 'no turn in the tail (only harness entries)') }
-  if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'the user cancelled automatic continue (/rate-limit-options)') }
+  if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'automatic continue was cancelled (/rate-limit-options)') }
   return @('no', 'last entry is a user message (already answered or still working)')
 }
 
