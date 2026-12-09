@@ -1490,8 +1490,12 @@ function Invoke-Switch([string]$label) {
         exit 1
       }
       Clear-InstallFailed          # a complete install: the live profile is whole again
-      $installed = $true; $step = 'the sidebar baseline and config'
+      $installed = $true; $step = 'recording the active seat'
       if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed (or switch again), or the next relaunch is refused." -ForegroundColor Red }
+      # .active moves RIGHT after the install is complete: whatever fails below, the record of which seat the app is on is already true
+      $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
+      Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
+      $step = 'the repair-path dismissal'
       if ($brokenLive) {
         # The seat ENTERED on this repair path gets no baseline. Its pending FULL departure marker, if the state has not merged it, would be replaced at its next departure and
         # then reported as "merged": it is DISMISSED instead ({dep, dismissed:true}; only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
@@ -1514,17 +1518,17 @@ function Invoke-Switch([string]$label) {
           }
         }
       }
-      $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
-      Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
       # The installed pair is live now, so the full staged copies are dead weight (ten generations are kept): they go; the small files (baseline.json, config
       # files, install.json, report.txt, verify.txt) stay. Nothing after this reads them: the baseline, the config and the verifier use only those small files and
       # the live app. A copy that cannot be removed is only said, never fatal.
+      $step = 'removing the staged sidebar copies'
       foreach ($d in $SidebarDirs) { if (-not (Remove-DirStrict "$gdir\$d")) { Write-Host "  (sidebar: could not remove the staged $d copy in $gdir)" -ForegroundColor DarkYellow } }
       # 3) the target's baseline and the shared config. The config outcome for the INSTALLED pair (an explicit one from the stage's own validated files, never a
       # default) is settled first (match, prepared -> commit, or refused); the baseline is then written ONCE, atomically, only when that outcome is match or
       # committed. A refused or failed config leaves the stores disagreeing: the old baseline stays, its `created` no longer matches the new databases, so
       # whatever the app reconciles at launch is never read as a user edit at the next departure, and the note says partial. The stash pair has its own
       # files and outcome (stash-result.json, baseline-stash.json, config-stash.json).
+      $step = 'the sidebar baseline and config'
       if ($pair -eq 'staged') { $sres = $stage.result; $bsrc = "$gdir\baseline.json"; $cfgFile = "$gdir\config.json" }
       else { $sres = $stage.stashRes; $bsrc = "$gdir\baseline-stash.json"; $cfgFile = "$gdir\config-stash.json" }
       $candidate = $null; $installPins = $null

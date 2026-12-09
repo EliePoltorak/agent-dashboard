@@ -1121,7 +1121,7 @@ Invoke-SwitchRelaunch 'D'
   # the heartbeat stub prints AFTER the switch's own last line (R10-4 starts it before exit 1): judge the line that carries the message, not the literal last output line
   $msgLine = @($r.out -split "`r?`n" | Where-Object { $_ -match 'Switched to seat D; .* failed' -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   $last = @($r.out -split "`r?`n" | Where-Object { $_ -match 'Relaunched the Claude app on seat D' -and $_ -notmatch '^\s' }) | Select-Object -Last 1          # the relaunch's own last line (it may start with 'Sidebar:')
-  Check 'an error after the install completed: "Switched to seat D; <step> failed: <why>", rc 1, the app IS reopened on the target, the history sync and the heartbeat still ran, .active is D, no sentinel' ($r.rc -eq 1 -and $r.out -match 'Switched to seat D; .* failed: ' -and $r.out -match 'LAUNCHED' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json") -and $r.out -match 'HISTSYNC-RAN' -and $r.out -match 'HEARTBEAT-STARTED' -and $msgLine -and $last -and $last -match 'failed' -and $last.Length -le 200) "rc=$($r.rc) msg=[$msgLine] last=[$last] $($r.out)"
+  Check 'an error after the install completed: "Switched to seat D; <step> failed: <why>", rc 1, the app IS reopened on the target, the history sync and the heartbeat still ran, .active is D, no sentinel' ($r.rc -eq 1 -and $r.out -match 'Switched to seat D; .* failed: ' -and $r.out -match 'LAUNCHED' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json") -and $r.out -match 'HISTSYNC-RAN' -and $r.out -match 'HEARTBEAT-STARTED' -and $msgLine -match 'removing the staged sidebar copies failed' -and $last -and $last -match 'failed' -and $last.Length -le 200) "rc=$($r.rc) msg=[$msgLine] last=[$last] $($r.out)"
   # an UNREADABLE existing sentinel followed by a failed install: it is kept as .unreadable, the original backup is recorded as UNKNOWN and this attempt's backup is never called the old login
   $sc = New-Scenario 'r9e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1682,7 +1682,7 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'exit1late'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = 'badhash' }
   $rl = @(Get-Content "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt") -join '|'
   Check 'a stage that fails after its stash files, with a config that cannot be committed: report.txt holds BOTH the config reason and "skipped: the stage failed"' ($rl -match 'config not changed' -and $rl -match 'skipped: the stage failed \(exit 1\)') "$rl  $($r.out)"
-  # r6 (1a): the dismissed marker cannot be written -> nothing of the seat is mirrored: its stash and its old marker stay, the line says not synced
+  # r6 (1a): the STARTED marker cannot be written -> nothing of the seat is mirrored: its stash and its old marker stay, the line says not synced
   $sc = New-Scenario 'r6a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   '{"dep":"old1","at":1,"baseline":{"gen":"b","pins":["p"],"created":{"ls":1,"idb":2}},"created":{"ls":3,"idb":4}}' | Set-Content "$sc\.claude-app-seats\C\sidebar-departure.json"
   $before = Rdf "$sc\.claude-app-seats\C\sidebar-departure.json"
