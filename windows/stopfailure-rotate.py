@@ -146,8 +146,10 @@ def transcript_api_error(path):
 
     Only isApiErrorMessage entries count. User text is never returned, and the raw line
     is not logged. The armed-seen rule below (a newer armed /rate-limit-options choice overrides an older cancel)
-    is mirrored in the twin walk, Get-LastExchange in claude-resume-sessions.ps1. A notice-form cancel (a system line "Automatic continue cancelled ...")
-    that is the newest entry (nothing submitted after it) and newer than an armed choice cancels it.
+    is mirrored in the twin walk, Get-LastExchange in claude-resume-sessions.ps1. A notice-form cancel (system line "Automatic continue cancelled ...")
+    that is the newest entry, with nothing submitted after it, is an answer: someone cancelled the automatic continue and the session waits. The CLI also
+    writes it when input cancels the continue; then that input follows it, and the notice is looked past with it.
+    An access-refusal token (ACCESS_TOKENS) is returned only when it is the newest real turn; found behind harness lines it gives "" (see below).
     """
     if not path or not os.path.isfile(path):
         return ""
@@ -162,7 +164,6 @@ def transcript_api_error(path):
     if size > 65536 and lines:
         lines = lines[1:]  # a tail read can start mid-line
     armed_seen = False  # a newer armed /rate-limit-options choice overrides an older cancel
-    notice_cancel = False  # a notice-form cancel (system line) that is the newest entry, with nothing submitted after it: it cancels the next armed choice met
     looked_past = False  # the walk has skipped a user entry
     for line in reversed(lines):
         line = line.strip()
@@ -176,9 +177,10 @@ def transcript_api_error(path):
             continue
         content = entry.get("content")
         if entry.get("type") == "system" and isinstance(content, str) and content.startswith("Automatic continue cancelled"):
-            # The CLI writes this notice because input cancelled the pending continue (every one of 178 real notices has a submitted user entry after it), so it only counts when nothing was submitted after it.
+            # A notice that is the newest entry, with nothing submitted after it, is an answer: someone cancelled the automatic continue and the session waits.
+            # The CLI also writes it when input cancels the continue; then that input follows it, and the notice is looked past with it.
             if not entry.get("isMeta") and not entry.get("isSidechain") and not looked_past:
-                notice_cancel = True
+                return ""
             continue
         if entry.get("type") not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
             continue
@@ -189,8 +191,6 @@ def transcript_api_error(path):
                 continue  # an older cancel, overridden by the armed choice made after it
             if _is_not_an_answer(entry):
                 if stdout_kind == "armed":
-                    if notice_cancel:
-                        return ""  # an armed choice a newer notice-form cancel cancelled is an answer
                     armed_seen = True
                 looked_past = True
                 continue  # look past it to the real last turn
@@ -204,9 +204,13 @@ def transcript_api_error(path):
             text = text.strip() if isinstance(text, str) else ""
             # A known token says it all. Otherwise (none, or a generic one such as "unknown") the displayed text of the
             # API-error turn is where a refusal shows, so it is read too.
-            if err in HOOK_ERRORS or not text:
-                return err[:500]
-            return ((err + " " + text) if err else text)[:500]
+            found = err[:500] if (err in HOOK_ERRORS or not text) else ((err + " " + text) if err else text)[:500]
+            # A token found behind a harness line may belong to an earlier stop, and a refusal marker takes a healthy seat out of use for 30 minutes
+            # (main -> mark_refused), so an access-refusal token (also one read from the displayed refusal text) is returned only when it is the newest real turn.
+            # Rate-limit tokens are still returned after looking past.
+            if looked_past and classify_hook({}, found) in ACCESS_TOKENS:
+                return ""
+            return found
         return ""
     return ""  # a walk that runs off the tail fails safe; the PS twin returns the newest looked-past entry (reason "no turn in the tail") or $null/unknown if it looked past nothing
 

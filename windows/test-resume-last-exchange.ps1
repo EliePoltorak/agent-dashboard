@@ -58,6 +58,7 @@ $rlArmed = UserLine '<local-command-stdout>Claude Code will continue automatical
 $rlCancelled = UserLine '<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>'
 $rlNotice = '{"type":"system","subtype":"informational","level":"notice","isMeta":false,"content":"Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}'
 $ghostNotice = UserLine ("<task-notification>`n<status>completed</status>`n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>`n</task-notification>")
+$rlSysArm = '{"type":"system","subtype":"informational","level":"info","content":"Usage limit reached \u00b7 set to continue automatically at 3pm"}'
 $snap = '{"type":"file-history-snapshot"}'
 $real = '{"type":"user","isSidechain":false,"timestamp":"2026-12-03T07:40:00.000Z","message":{"role":"user","content":"please continue"}}'
 $answer = '{"type":"assistant","isSidechain":false,"timestamp":"2026-12-03T07:41:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}'
@@ -127,12 +128,14 @@ try {
   Check 'limit, echo, armed, notice cancel, /compact -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine '/compact'))) -eq 'yes')
   Check 'limit, echo, armed, notice cancel, task notice -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, (UserLine $noticeXml))) -eq 'yes')
   Check 'a sidechain notice cancel is ignored' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, ($rlNotice -replace '"isMeta":false', '"isMeta":false,"isSidechain":true'))) -eq 'yes')
-  Check 'limit, notice cancel (no armed) -> stopped' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'yes')
+  Check 'limit, notice cancel (no armed) -> answered' ((Verdict @($prompt, $limit, $rlNotice)) -eq 'no')
+  Check 'limit, sys-arm line, task notice, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlSysArm, (UserLine $noticeXml), $rlNotice)) -eq 'no')
+  Check 'limit, sys-arm line, notice cancel, task notice -> stopped' ((Verdict @($prompt, $limit, $rlSysArm, $rlNotice, (UserLine $noticeXml))) -eq 'yes')
   Check 'limit, echo, armed, notice cancel, echo, armed -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice, $rlEcho, $rlArmed)) -eq 'yes')
   Check 'limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed, $rlNotice)) -eq 'no')
   Check 'limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $ghostNotice)) -eq 'no')
   # A walk that runs off the tail answers as the old walk did: the newest entry it looked past (here a lone task notice), so the verdict is 'no', not 'unknown'.
-  Check 'a tail holding only a task notice -> no, last entry is a user message' ((Verdict @($notif)) -eq 'no')
+  Check 'a tail holding only a task notice -> no' ((Verdict @($notif)) -eq 'no')
   Check 'a tail holding only a task notice gets its own reason' ((Reason @($notif)) -eq 'no turn in the tail (only harness entries)')
   Check 'an armed pair cancelled by the newest notice gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlArmed, $rlNotice)) -eq 'automatic continue was cancelled (notice)')
   # The raw U+2028 must sit in the JSON line itself (not as a \u2028 escape): a reader that splits lines on it would cut this line in two.

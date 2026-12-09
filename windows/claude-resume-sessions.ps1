@@ -208,9 +208,11 @@ function Test-NotAnAnswer($e) {
 }
 # The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and bookkeeping lines. It also looks past harness-written
 # user entries (Test-NotAnAnswer), and a newer armed /rate-limit-options choice overrides an older cancel (the armed-seen rule is mirrored in the twin walk,
-# transcript_api_error in stopfailure-rotate.py). A notice-form cancel (a system line "Automatic continue cancelled ...") that is the newest entry (nothing submitted after it)
-# and newer than an armed choice cancels it; the notice entry itself is returned then. If the tail holds no real turn, the newest entry it looked past is returned
+# transcript_api_error in stopfailure-rotate.py). A notice-form cancel (system line 'Automatic continue cancelled ...') that is the newest entry, with nothing submitted
+# after it, is an answer: someone cancelled the automatic continue and the session waits (the notice entry itself is returned). The CLI also writes it when input cancels
+# the continue; then that input follows it, and the notice is looked past with it. If the tail holds no real turn, the newest entry it looked past is returned
 # (what the old walk answered), marked _tailOnlyHarness; $null when it can't be read or looked past nothing.
+# (The Python hook does not act on an access-refusal token found behind harness lines; this walk is unchanged there.)
 function Get-LastExchange([string]$sessionId) {
   $t = @(Get-ChildItem $ProjectsDir -Filter "$sessionId.jsonl" -Recurse -Depth 1 -ErrorAction SilentlyContinue | Select-Object -First 1)
   if (-not $t) { return $null }
@@ -224,14 +226,14 @@ function Get-LastExchange([string]$sessionId) {
     $lines = [Text.Encoding]::UTF8.GetString($buf, 0, $read) -split "`n"
     $first = if ($whole) { 0 } else { 1 }            # a tail read can start mid-line
     $armedSeen = $false   # a newer armed /rate-limit-options choice overrides an older cancel
-    $noticeCancel = $null   # the notice-form cancel (system line) that is the newest entry, with nothing submitted after it: it cancels the next armed choice met
     $lookedPast = $null   # the newest user entry the walk skipped
     for ($i = $lines.Count - 1; $i -ge $first; $i--) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
       if ($e.type -ceq 'system' -and $e.content -is [string] -and $e.content -clike 'Automatic continue cancelled*') {
-        # The CLI writes this notice because input cancelled the pending continue (every one of 178 real notices has a submitted user entry after it), so it only counts when nothing was submitted after it.
-        if (-not $e.isMeta -and -not $e.isSidechain -and $null -eq $lookedPast) { $noticeCancel = $e }
+        # A notice that is the newest entry, with nothing submitted after it, is an answer: someone cancelled the automatic continue and the session waits.
+        # The CLI also writes it when input cancels the continue; then that input follows it, and the notice is looked past with it.
+        if (-not $e.isMeta -and -not $e.isSidechain -and $null -eq $lookedPast) { return $e }
         continue
       }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
@@ -241,7 +243,7 @@ function Get-LastExchange([string]$sessionId) {
         $sk = Get-LocalStdoutKind $e
         if ($sk -eq 'cancelled' -and $armedSeen) { continue }   # an older cancel, overridden by the armed choice made after it
         if (Test-NotAnAnswer $e) {
-          if ($sk -eq 'armed') { if ($noticeCancel) { return $noticeCancel }; $armedSeen = $true }   # an armed choice a newer notice-form cancel cancelled is an answer
+          if ($sk -eq 'armed') { $armedSeen = $true }
           if (-not $lookedPast) { $lookedPast = $e }
           continue
         }

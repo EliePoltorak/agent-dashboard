@@ -159,6 +159,7 @@ def test_transcript_reader():
     armed = user("<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>")
     cancelled = user("<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>")
     notice = {"type": "system", "subtype": "informational", "level": "notice", "isMeta": False, "content": "Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}
+    sys_arm = {"type": "system", "subtype": "informational", "level": "info", "content": "Usage limit reached \u00b7 set to continue automatically at 3pm"}
     ghost_notice = user("<task-notification>\n<status>completed</status>\n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>\n</task-notification>")
     notice_xml = "<task-notification>\n<status>completed</status>\n</task-notification>"
     for label, entries, stopped in (
@@ -197,7 +198,9 @@ def test_transcript_reader():
         ("limit, echo, armed, notice cancel, /compact -> stopped", (echo, armed, notice, user("/compact")), True),
         ("limit, echo, armed, notice cancel, task notice -> stopped", (echo, armed, notice, user(notice_xml)), True),
         ("a sidechain notice cancel is ignored", (echo, armed, dict(notice, isSidechain=True)), True),
-        ("limit, notice cancel (no armed) -> stopped", (notice,), True),
+        ("limit, notice cancel (no armed) -> answered", (notice,), False),
+        ("limit, sys-arm line, task notice, notice cancel -> answered", (sys_arm, user(notice_xml), notice), False),
+        ("limit, sys-arm line, notice cancel, task notice -> stopped", (sys_arm, notice, user(notice_xml)), True),
         ("limit, echo, armed, notice cancel, echo, armed -> stopped", (echo, armed, notice, echo, armed), True),
         ("limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered", (echo, cancelled, echo, armed, notice), False),
         ("limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered", (echo, cancelled, ghost_notice), False),
@@ -211,6 +214,20 @@ def test_transcript_reader():
     check("a tail holding only a task notice -> no error", hook.transcript_api_error(path) == "")
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:
         refusals = [c for c in json.load(handle) if c["disabled"]]
+    # An access-refusal token found behind a harness line may belong to an earlier stop: the hook must not mark a seat refused on it.
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("oauth_org_not_allowed behind a task notice -> ''", hook.transcript_api_error(path) == "")
+    check("... and the hook event does not rotate on it", hook.should_rotate({"transcript_path": path}) is None)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(dict(generic, message={"content": [{"type": "text", "text": "API Error: 403 " + refusals[0]["body"]}]})) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("a generic token showing a refusal behind a task notice -> ''", hook.transcript_api_error(path) == "")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(quota) + "\n" + json.dumps(user(notice_xml)) + "\n")
+    check("rate_limit behind a task notice is still returned", hook.transcript_api_error(path) == "rate_limit")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(denied) + "\n")
+    check("oauth_org_not_allowed as the newest turn -> oauth_org_not_allowed", hook.transcript_api_error(path) == "oauth_org_not_allowed")
     for case in refusals:                       # every shared refusal fixture, shown under a generic token, rotates
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict(generic, message={"content": [{"type": "text", "text": "API Error: 403 " + case["body"]}]})) + "\n")
