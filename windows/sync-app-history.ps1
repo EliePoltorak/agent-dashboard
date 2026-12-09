@@ -555,8 +555,9 @@ if (-not ('SyncSlimRecord' -as [type])) {
   try { Add-Type -TypeDefinition @'
 using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web; using System.Collections.Generic;
 public static class SyncSlimRecord {
-  // a value nulled here is never seen by ConvertFrom-Json, so refuse (throw -> whole parse) anything it would reject:
-  // an empty key, or two keys of one object equal ignoring case (exact duplicates included)
+  // a value nulled here is never seen by ConvertFrom-Json, so refuse (throw -> whole parse) what it is known to reject: an
+  // empty key, two keys of one object equal ignoring case, an integer literal of more than 380 digits. Exact duplicate keys
+  // (which pwsh 7.7 accepts, last wins) and any number over 300 characters are refused too: the safe direction, only slower
   static void Check(JsonElement e) {
     if (e.ValueKind == JsonValueKind.Object) {
       var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -565,6 +566,7 @@ public static class SyncSlimRecord {
         Check(p.Value);
       }
     } else if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) Check(x); }
+    else if (e.ValueKind == JsonValueKind.Number && e.GetRawText().Length > 300) throw new InvalidDataException("a number the whole parse may reject");
   }
   // an empty list or object stays as it is, however much whitespace it holds (Test-Fabricated reads remoteMcpServersConfig = [])
   static bool Empty(JsonElement e) {
@@ -596,7 +598,8 @@ public static class SyncSlimRecord {
   catch { Write-Warning "the slim record reader could not be compiled ($($_.Exception.Message)); every record is read whole (slower, more memory)" }
 }
 # -> the record as the whole-file parse below gives it, those two fields nulled when large. A record the helper or the slim parse
-# can't handle (bad JSON, not an object, a lone surrogate, ...) goes through that whole-file parse, so it reads, or fails, as before.
+# can't handle (bad JSON, not an object, a lone surrogate, a big value holding something the whole parse rejects: see Check) goes
+# through that whole-file parse, so it reads, or fails, as before.
 function Read-Record([string]$path) {
   $slim = $null; try { $slim = [SyncSlimRecord]::Read($path) | ConvertFrom-Json -DateKind String } catch { }
   if ($slim -is [System.Management.Automation.PSCustomObject]) { return $slim }
@@ -1013,7 +1016,7 @@ foreach ($cli in @($byCli.Keys)) {
   # (a linkless tip record is fine: pass 2 grafts the link another record of the session carries)
   if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].rank -ge 1 -and $cRank -ge $recIndex[$cli].rank) {
     try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = ($cRank -eq 2); rank = $cRank } }
-    catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the older copy" }
+    catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the pass-1 source record, read again when copied" }
   }
  } catch { Write-Warning "could not reconcile session $cli ($($_.Exception.Message)); retried next run" }
 }

@@ -120,7 +120,7 @@ function tree($dir) {
   $t = [ordered]@{}
   foreach ($f in Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName) {
     $rel = $f.FullName.Substring($dir.Length)
-    if ($rel -like '*\.sync-timing.log') { continue }   # written only by the script under test
+    if ($rel -like '*\.sync-timing.log') { continue }   # timings differ from run to run
     $text = [IO.File]::ReadAllText($f.FullName)
     $text = $text.Replace($dir.Replace('\', '\\'), 'ROOT').Replace($dir, 'ROOT')   # the classify cache keys by full path
     foreach ($k in $ids.Keys) { $rel = $rel.Replace($k, $ids[$k]); $text = $text.Replace($k, $ids[$k]) }
@@ -173,6 +173,7 @@ if ($a -ge 0 -and $b -gt $a) {
     'case-colliding keys' = ('{"a":1,"remoteMcpServersConfig":{"Auth":"' + $pad + '","auth":1}}')
     'an empty key' = ('{"a":1,"promptAppendSnapshot":{"":"' + $pad + '"}}')
     'case-colliding keys nested in a list' = ('{"a":1,"remoteMcpServersConfig":[{"q":{"Z":1,"z":"' + $pad + '"}}]}')
+    'a 381-digit integer' = ('{"a":1,"remoteMcpServersConfig":{"n":' + ('9' * 381) + ',"p":"' + $pad + '"}}')
   }
   foreach ($k in $cases.Keys) {
     $up = Join-Path $ud "c$([array]::IndexOf(@($cases.Keys), $k)).json"; [IO.File]::WriteAllText($up, $cases[$k])
