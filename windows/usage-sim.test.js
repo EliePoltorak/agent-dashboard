@@ -440,4 +440,20 @@ assert.strictEqual(quotaShare(600, 600), 100);
   const sc = new Function('lim', 'quotaPointShare', 'sh', line.trim() + '\nreturn sc;')({ cap: 100 }, quotaPointShare, (v, lim) => quotaShare(v, lim.cap));      // sh: the page's own
   assert.deepStrictEqual(sc([[1, 100, 0, 200], [2, 50, 1, 100], [3, 40]]), [[1, 50, 0, 200], [2, 50, 1, 100], [3, 40]]);
 }
+// the page's time formatter (the template's `loc`) keeps the words after a time's last digit on its line: `td small` reset lines may wrap,
+// and a lone "PM" (or "p. m.", or "ص" after Arabic-Indic digits) on the next line was the defect. Plain and narrow spaces both become no-break.
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  const line = tpl.split(/\r?\n/).find(l => l.startsWith('const loc = '));
+  assert.ok(line, 'the page no longer defines loc');
+  const fmt = out => new Function('Date', line + '\nreturn loc;')(class { toLocaleString() { return out; } })(0, {});
+  assert.strictEqual(fmt('Wed 3:05 PM'), 'Wed 3:05\u00a0PM');
+  assert.strictEqual(fmt('Wed, Dec 9, 3:05\u202fPM'), 'Wed, Dec 9, 3:05\u00a0PM');
+  assert.strictEqual(fmt('mié, 3:05 p.\u00a0m.'), 'mié, 3:05\u00a0p.\u00a0m.');
+  assert.strictEqual(fmt('mié, 3:05 p. m.'), 'mié, 3:05\u00a0p.\u00a0m.');
+  assert.strictEqual(fmt('\u0661\u0660:\u0660\u0665 \u0635'), '\u0661\u0660:\u0660\u0665\u00a0\u0635');
+  assert.strictEqual(fmt('Wed 15:05'), 'Wed 15:05');                 // 24-hour: unchanged
+  assert.strictEqual(fmt('Dec 9'), 'Dec 9');
+  assert.strictEqual(fmt('Wed, Dec 9, 3:05 PM').indexOf('Wed, Dec 9, '), 0);   // only the words after the last digit
+}
 console.log('usage-sim tests passed');

@@ -152,7 +152,7 @@ const swBusy = () => busy || !!(sw && sw.busy);
 const closed = {}; // provider id -> accounts <details> was collapsed by the viewer
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const loc = (t, o) => new Date(t * 1000).toLocaleString([], o).replace(/(\d)([ \u202f][^\d]*)$/, (m, d, tail) => d + tail.replace(/[ \u202f]/g, '\u00a0'));   // td small may wrap: keep the words after the last digit (AM/PM, 'p. m.', a day-month's month) on its line with no-break spaces
+const loc = (t, o) => new Date(t * 1000).toLocaleString([], o).replace(/(\p{Nd})([ \u202f]\P{Nd}*)$/u, (m, d, tail) => d + tail.replace(/[ \u202f]/g, '\u00a0'));   // td small may wrap: words AFTER the last digit (AM/PM, 'p. m.', a day-month's month) stay on its line; a meridiem written before the time (ko '오후 3:05') is not joined
 const fmtDT = t => loc(t, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const fmtWT = t => loc(t, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 const fmtD = t => loc(t, { month: 'short', day: 'numeric' });
