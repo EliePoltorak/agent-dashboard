@@ -1650,7 +1650,9 @@ def refresh_live(pid, now):
         applog("refresh: provider cache not updated: %s" % e)
 
 
-def sample(now, force=False):
+def sample(now, force=False, only=None):
+    """One reading of every provider -> the record to save. `only` (a set of provider ids) limits the live reads (Grok, Muse, Kimi, Gemini) to those: the others are not read
+    and not recorded this time, and keep their cached values. None reads them all."""
     rec = {"t": int(now), "s": read_claude()}
     cache = load_pcache()
     before = json.loads(json.dumps(cache))      # the provider reads below are slow: only what they change is merged back, under the lock
@@ -1663,7 +1665,7 @@ def sample(now, force=False):
         rec["codex"] = codex
     if codex:
         cache.setdefault("emails", {})["codex"] = cemails
-    run_live(LIVE, rec, cache, now, force)
+    run_live([p for p in LIVE if only is None or p in only], rec, cache, now, force)
     try:
         pcache_merge(before, cache)
     except PcacheError as e:                    # the provider cache is unreadable and was left alone: this sample's Claude reading is still worth recording
@@ -3153,7 +3155,7 @@ class Store:
             if p is not None:               # never killed: from here its waiter owns the Codex lock, whatever happens below, until it and this request end
                 handed = True
                 threading.Thread(target=self.codex_usage_wait, args=(p, mine, self.plock("codex")), daemon=True).start()
-            blob = self.take()
+            blob = self.take(only=set(got)) if len(got) < len(PROVIDERS) else self.take()      # the others keep their cached values: a refresh of one provider reads only that one
             applog("refresh: %s, %d providers" % (", ".join("%s %s" % kv for kv in res.items()), len(blob["providers"])))
             note = res.get("codex") if "codex" in res and res["codex"] not in ("updated", "not set up", "still running") else None     # a Codex command that could not run or failed is shown, not only logged
             return blob, note, handed
@@ -3401,10 +3403,11 @@ class Store:
         render(dict(self.blob, app=False))
         return self.blob
 
-    def take(self, force=False):
+    def take(self, force=False, only=None):
+        """Sample, merge with the session logs, save, rebuild. `only`: the providers whose live reads this take may do (a refresh of some providers); None reads them all."""
         with self.lock:
             now = time.time()
-            rec = sample(now, force)
+            rec = sample(now, force, only) if only is not None else sample(now, force)
             new = self.read_rollouts(now, mark=False)       # first, and every point of them, so the sample is merged with all the logs saw
             rec = newest_codex(rec, self.hist, new or [])
             self.hist = save(self.hist, rec, now)
@@ -5128,7 +5131,7 @@ def selftest():
         pst = Store.__new__(Store)
         pst.lock, pst.refreshing, pst.blob = threading.RLock(), threading.Lock(), {"providers": []}
         pcalls_ = []
-        pst.take = lambda force=False: pcalls_.append(("take", force)) or {"providers": [1]}
+        pst.take = lambda force=False, only=None: pcalls_.append(("take", force)) or {"providers": [1]}
 
         def prov_(pid, now):
             pcalls_.append(pid)
@@ -5190,6 +5193,23 @@ def selftest():
             globals().update(keep_p)
             psrv.shutdown()
             psrv.server_close()
+        # a refresh of one provider: the real take() and sample() read only that provider's live source; a stale other one is not read (and a refresh of all reads them all)
+        with tempfile.TemporaryDirectory() as ot_:
+            keep_ot_ = {k: globals()[k] for k in ("HIST", "PCACHE", "_SIG", "read_claude", "read_codex", "fetch_grok", "fetch_muse", "fetch_kimi", "read_gemini_any", "refresh_live", "probe_claude")}
+            read_ = []
+            try:
+                globals().update(HIST=os.path.join(ot_, "h.jsonl"), PCACHE=os.path.join(ot_, "p.json"), _SIG=None, read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}),
+                                 fetch_grok=lambda now_: (read_.append("grok"), ({"ts": int(now_), "w": 0.1}, None))[1], fetch_muse=lambda now_: (read_.append("muse"), (None, None))[1],
+                                 fetch_kimi=lambda now_: (read_.append("kimi"), (None, None))[1], read_gemini_any=lambda now_: (read_.append("gemini"), (None, "x"))[1],
+                                 refresh_live=lambda pid, now_: None, probe_claude=lambda: 0)
+                ost_ = Store.__new__(Store)
+                ost_.lock, ost_.refreshing, ost_.hist = threading.RLock(), threading.Lock(), []
+                ost_.rebuild, ost_.read_rollouts, ost_.append_rollouts, ost_.mark_import = (lambda now_: {"providers": []}), (lambda *a_, **k_: []), (lambda new_: None), (lambda now_: None)
+                assert ost_.refresh(["grok"]) is not None and read_ == ["grok"], read_         # muse, kimi and gemini are stale (never read) and were left alone
+                read_.clear()
+                assert ost_.refresh(list(PROVIDERS)) is not None and sorted(read_) == ["gemini", "kimi", "muse"], read_      # every provider: the stale ones are read now (grok, read a moment ago, is fresh)
+            finally:
+                globals().update(keep_ot_)
         # refresh_live() reads one live provider, forced, into the provider cache; a sample right after reads nothing again
         with tempfile.TemporaryDirectory() as rl_:
             keep_pc_, keep_f_ = PCACHE, {k: globals()[k] for k in ("fetch_grok", "read_gemini_any")}
