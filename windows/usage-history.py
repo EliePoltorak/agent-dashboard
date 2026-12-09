@@ -1307,6 +1307,7 @@ def popen_detached(argv, popen=subprocess.Popen):
         return kid
 
 
+RESTART_EXITED = "the new server stopped before it was ready"      # restart()'s why when the replacement died (exit code appended): the new code itself failed to start
 RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
 
 
@@ -1337,26 +1338,35 @@ def write_ready(path):
     os.replace(tmp, path)
 
 
-def server_pid_path():
-    """STATE/.server-pid: the running server's own record, {"pid", "started", "port"}. usage-app-install.ps1 reads it to stop a server that a self-update started outside the scheduled task (Task Scheduler's Stop cannot)."""
-    return os.path.join(STATE, ".server-pid")
+def server_pid_path(port):
+    """STATE/.server-pid-<port>: the running server's own record, {"pid", "started", "port"}; one file per port, so a second server on another port (a dev copy) never overwrites it or removes it.
+    usage-app-install.ps1 reads it to check that the server answering is the one its task started."""
+    return os.path.join(STATE, ".server-pid-%d" % port)
 
 
-def write_server_pid(port, path=None):
-    """Record this process as the server (all at once: written aside, then renamed). Best effort: the server does not depend on it, only the installer's stop does."""
-    path = path or server_pid_path()
+def write_server_pid(port, path=None, tries=3, pause=0.2):
+    """Record this process as the server (all at once: written aside, then renamed; the rename is tried `tries` times, since on Windows an installer reading the file at that moment makes it fail with
+    PermissionError). Best effort: the server does not depend on it, only the installer's check does."""
+    path = path or server_pid_path(port)
     tmp = path + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"pid": os.getpid(), "started": time.time(), "port": port}, fh)
-        os.replace(tmp, path)
+        for n in range(tries):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if n + 1 >= tries:
+                    raise
+                time.sleep(pause)
     except OSError as e:
         applog("cannot write %s: %s" % (path, e))
 
 
-def clear_server_pid(path=None):
+def clear_server_pid(port, path=None):
     """Remove the record on a clean exit, but only when it is still this process's (a replacement server has overwritten it)."""
-    path = path or server_pid_path()
+    path = path or server_pid_path(port)
     try:
         with open(path, encoding="utf-8") as fh:
             mine = json.load(fh).get("pid") == os.getpid()
@@ -3521,7 +3531,11 @@ class Store:
             applog("update: restart failed: %s: %s" % (type(e).__name__, e))
             ok, why = False, type(e).__name__
         if not ok:
-            UPDATE.update(state="restart_failed", text="Installed, but the dashboard could not restart itself: %s. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." % (why or "it gave no reason"), restart=False)
+            if why.startswith(RESTART_EXITED):      # the new code crashed: re-running the installer would stop the working server and start that code again; going back is the way out
+                text = ("Installed, but the new dashboard code failed to start (%s); the old one is still running. See .usage-app-log.txt; to go back, restore the .bak-sync copies of usage-history.py and dashboard_settings.py." % why)
+            else:
+                text = "Installed, but the dashboard could not restart itself: %s. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." % (why or "it gave no reason")
+            UPDATE.update(state="restart_failed", text=text, restart=False)
             try:
                 self.publish_update()      # before the lock is given back: a page polling /api/data sees the failure now, not at the next rebuild
             finally:
@@ -3911,18 +3925,20 @@ def make_handler(store, port):
         def log_message(self, *a):
             pass                                   # pythonw has no stderr
 
-        def send(self, code, body=b"", ct="text/plain; charset=utf-8"):
+        def send(self, code, body=b"", ct="text/plain; charset=utf-8", headers=()):
             if isinstance(body, str):
                 body = body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", ct)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in headers:
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def js(self, code, obj):
-            self.send(code, json.dumps(finite(obj), separators=(",", ":")), "application/json")
+        def js(self, code, obj, headers=()):
+            self.send(code, json.dumps(finite(obj), separators=(",", ":")), "application/json", headers)
 
         def do_GET(self):
             if not host_ok(self.headers.get("Host"), port):
@@ -3933,7 +3949,7 @@ def make_handler(store, port):
             if path == "/":
                 return self.send(200, page_html(store.blob), "text/html; charset=utf-8")
             if path == "/api/data":
-                return self.js(200, dict(store.blob or {}, pid=os.getpid()))      # `pid`: which process answered (usage-app-install.ps1 compares it with .server-pid)
+                return self.js(200, store.blob or {}, (("X-Server-Pid", str(os.getpid())),))      # which process answered (usage-app-install.ps1 compares it with the pid in .server-pid-<port>)
             if path == "/manifest.webmanifest":
                 return self.send(200, json.dumps(manifest()), "application/manifest+json")
             if path in ctype:
@@ -4230,7 +4246,7 @@ def serve(port, wait=0, ready_file=None):
                 pass
             if res == "exited":
                 applog("update: the new server stopped before it was ready (exit %s); keeping this one" % kid.returncode)
-                store.restart_why = "the new server stopped before it was ready (exit %s)" % kid.returncode
+                store.restart_why = "%s (exit %s)" % (RESTART_EXITED, kid.returncode)
                 return False
             if res == "timeout":
                 applog("update: the new server was not ready in %d s; stopping it and keeping this one" % RESTART_READY_WAIT)
@@ -4257,7 +4273,7 @@ def serve(port, wait=0, ready_file=None):
     except KeyboardInterrupt:
         pass
     finally:
-        clear_server_pid()      # a restart leaves through os._exit, so the replacement's record is never removed by this one
+        clear_server_pid(port)      # a restart too gets here (srv.shutdown() lets serve_forever return before restart() reaches os._exit): the record is removed only while it is still this process's, so a replacement's, written once it has bound, is left alone
 
 
 # ---------------------------------------------------------------- icons (pure python, no PIL)
@@ -5313,21 +5329,39 @@ def selftest():
     assert (BREAKAWAY_FLAG == 0x01000000) == (os.name == "nt")
     # .server-pid: the server records itself (pid, start time, port), a clean exit removes it only while it is still its own, a replacement's is left alone
     with tempfile.TemporaryDirectory() as spd_:
-        sp_ = os.path.join(spd_, ".server-pid")
+        sp_ = os.path.join(spd_, ".server-pid-8787")
         write_server_pid(8787, sp_)
         d_ = json.load(open(sp_))
         assert d_["pid"] == os.getpid() and d_["port"] == 8787 and abs(d_["started"] - time.time()) < 60 and not os.path.exists(sp_ + ".tmp")
-        clear_server_pid(sp_)
+        clear_server_pid(8787, sp_)
         assert not os.path.exists(sp_)
         json.dump({"pid": os.getpid() + 1, "started": 1, "port": 8787}, open(sp_, "w"))
-        clear_server_pid(sp_)
+        clear_server_pid(8787, sp_)
         assert json.load(open(sp_))["pid"] == os.getpid() + 1                                              # a replacement server's record survives the old one's exit
         open(sp_, "w").write("not json")
-        clear_server_pid(sp_)                                                                              # unreadable: left alone, no error
-        clear_server_pid(os.path.join(spd_, "missing"))
-        assert server_pid_path() == os.path.join(STATE, ".server-pid")
+        clear_server_pid(8787, sp_)                                                                        # unreadable: left alone, no error
+        clear_server_pid(8787, os.path.join(spd_, "missing"))
+        assert server_pid_path(8787) == os.path.join(STATE, ".server-pid-8787") and server_pid_path(8788) != server_pid_path(8787)      # one file per port
+        # the rename is tried three times when it is refused (an installer reading the file at that moment): the third try lands; a fourth refusal is logged, nothing is raised
+        real_replace_, real_sleep_, n_replace_ = os.replace, time.sleep, []
+        def flaky_replace_(a_, b_, fails_=2):
+            n_replace_.append(1)
+            if len(n_replace_) <= fails_:
+                raise PermissionError("in use")
+            return real_replace_(a_, b_)
+        os.replace, time.sleep = flaky_replace_, lambda s_: None
+        try:
+            write_server_pid(8787, sp_)
+            assert len(n_replace_) == 3 and json.load(open(sp_))["pid"] == os.getpid() and not os.path.exists(sp_ + ".tmp")
+            n_replace_.clear()
+            os.remove(sp_)
+            os.replace = lambda a_, b_: (n_replace_.append(1), (_ for _ in ()).throw(PermissionError("in use")))
+            write_server_pid(8787, sp_)
+            assert len(n_replace_) == 3 and not os.path.exists(sp_)
+        finally:
+            os.replace, time.sleep = real_replace_, real_sleep_
     srv_src_ = __import__("inspect").getsource(serve)
-    assert srv_src_.index("srv = server_class()") < srv_src_.index("write_server_pid(port)") < srv_src_.index("srv.serve_forever()") < srv_src_.index("        clear_server_pid()"), "serve(): record after the bind, remove on exit"
+    assert srv_src_.index("srv = server_class()") < srv_src_.index("write_server_pid(port)") < srv_src_.index("srv.serve_forever()") < srv_src_.index("        clear_server_pid(port)"), "serve(): record after the bind, remove on exit"
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
@@ -5844,6 +5878,12 @@ def selftest():
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
                 assert UPDATE["state"] == "restart_failed" and "itself: the new server was not ready in 90 s. Re-run usage-app-install.ps1" in UPDATE["text"]
+                us.restart_why = RESTART_EXITED + " (exit 1)"      # the new code crashed: no "re-run the installer" (it would stop the working server and start the crashing one)
+                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code failed to start (the new server stopped before it was ready (exit 1)); the old one is still running. See .usage-app-log.txt; to go back, restore the .bak-sync copies of usage-history.py and dashboard_settings.py." and "Re-run" not in UPDATE["text"], UPDATE["text"]
                 us.restart_why = ""
                 # Update now after that failed restart: nothing is left to pull, but the files on disk are not the ones this server loaded, so the restart is tried again
                 globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
@@ -5996,7 +6036,9 @@ def selftest():
                     assert upost_()[0] == 409 and upost_()[0] == 500 and upost_()[0] == 500
                     cn_u = hc_.HTTPConnection("127.0.0.1", uport, timeout=10)
                     cn_u.request("GET", "/api/data", headers={"Host": "127.0.0.1:%d" % uport})
-                    assert json.loads(cn_u.getresponse().read())["pid"] == os.getpid()                    # which process answered: the installer compares it with .server-pid
+                    r_u = cn_u.getresponse()
+                    r_u.read()
+                    assert r_u.getheader("X-Server-Pid") == str(os.getpid())                              # which process answered: the installer compares it with .server-pid-<port>
                     cn_u.close()
                 finally:
                     usrv.shutdown()
