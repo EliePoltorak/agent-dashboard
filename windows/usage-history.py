@@ -1185,7 +1185,8 @@ def update_outcome(rc, out):
         bad = [x for x in lines if "could not be put back" in x or "restore by hand" in x]
         if bad:      # the rollback itself failed for some files: "Nothing was changed" would be the opposite of the truth, and the list of files is what the owner needs
             lst = re.search(r"(?:copies|restore by hand): (.*)$", bad[-1])
-            return False, "The update failed and some files could not be put back: %s" % scrub_update(lst.group(1) if lst else bad[-1])[:900], False
+            stamp = re.search(r"\.bak-sync-[\w-]+", bad[-1])      # which backups to restore from: the list alone does not say, and the backups are the only copy of the old files
+            return False, "The update failed and some files could not be put back%s: %s" % ("; restore them from their %s copies" % stamp.group(0) if stamp else "", scrub_update(lst.group(1) if lst else bad[-1])[:900]), False
         return False, "The update did not install (%s). Nothing was changed." % scrub_update(why)[:200], False
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
     text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
@@ -3464,7 +3465,7 @@ class Store:
                 ok, text, restarting = update_outcome(r.returncode, out)
                 if ok and not restarting and read_server_sig() != SERVER_SIG:
                     restarting = True      # the server files on disk are not the ones this process loaded: an earlier update's restart failed, so this one retries it
-                applog("update output: " + " | ".join([scrub_update(x.strip())[:300] for x in out.splitlines() if x.strip()][-40:]))
+                applog("update output: " + " | ".join([scrub_update(x.strip())[:900] for x in out.splitlines() if x.strip()][-40:]))
             except (OSError, subprocess.SubprocessError) as e:
                 ok, text = False, "The update did not run: %s. Nothing was changed." % type(e).__name__
                 if isinstance(e, subprocess.TimeoutExpired):
@@ -5704,9 +5705,9 @@ def selftest():
             # a failed pull whose rollback could not put files back: not "Nothing was changed", the whole list (not cut at 200), scrubbed
             many_ = ", ".join("windows/file%02d.py" % i for i in range(30))
             ok_, txt_, rs_ = update_outcome(1, "replaced a.py\nrotator-sync: the update failed (PermissionError: [WinError 5] Access is denied: 'C:\\\\Users\\\\x\\\\a-very-long-path\\\\usage-history.py.tmp-sync' -> 'C:\\\\Users\\\\x\\\\a-very-long-path\\\\usage-history.py'); these could not be put back, restore them from their .bak-sync-20261209T1200 copies: %s\n" % many_)
-            assert ok_ is False and rs_ is False and txt_ == "The update failed and some files could not be put back: " + many_ and "Nothing was changed" not in txt_ and len(many_) > 200, txt_
+            assert ok_ is False and rs_ is False and txt_ == "The update failed and some files could not be put back; restore them from their .bak-sync-20261209T1200 copies: " + many_ and "Nothing was changed" not in txt_ and len(many_) > 200, txt_
             ok_, txt_, _ = update_outcome(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore them from their .bak-sync-1 copies: a.py, b@example.com, sk-ant-abcdefghij\n")
-            assert txt_ == "The update failed and some files could not be put back: a.py, [email], [redacted]", txt_
+            assert txt_ == "The update failed and some files could not be put back; restore them from their .bak-sync-1 copies: a.py, [email], [redacted]", txt_
             assert update_outcome(1, "x\nrotator-sync: the update failed (OSError: tok sk-ant-abcdefghijklmnop); every file was put back as it was\n")[1] == "The update did not install (rotator-sync: the update failed (OSError: tok [redacted]); every file was put back as it was). Nothing was changed."      # every branch is scrubbed
             assert update_outcome(1, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n")[1] == "The update failed and some files could not be put back: x.py"
             # the restart command: same interpreter, script by full path, the arguments as they were, no doubled --wait-port
@@ -5854,6 +5855,9 @@ def selftest():
                 us.refreshing.release()
                 res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=1000)
                 assert res_["restart"] is False and not us.refreshing.locked()                              # a failed pull restarts nothing, whatever is on disk
+                files_ = ", ".join("windows/file%02d.py" % n for n in range(30))                           # a list longer than the old 300-character cut of the log line
+                res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore them from their .bak-sync-20261209-120000 copies: %s\n" % files_), delay=0, now=1001)
+                assert res_["text"] == "The update failed and some files could not be put back; restore them from their .bak-sync-20261209-120000 copies: " + files_ and "windows/file29.py" in open(APPLOG).read().split("update output: ")[-1], res_
                 globals()["read_server_sig"] = lambda: SERVER_SIG
                 # a pull killed at its time limit: the forced drift check (whose --check runs rotator-sync's journal recovery) runs at once
                 NEUTRAL_ = "The update did not finish (TimeoutExpired); it is not known whether any file was replaced. See .usage-app-log.txt, or run rotator-sync --check."
