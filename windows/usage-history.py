@@ -794,7 +794,8 @@ GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket
 GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
 GEMINI_TOKEN = {}                           # a refreshed access token, in memory only: the credential is never written back
 GEMINI_PAIRS = []                           # the OAuth client id/secret pairs found in the installed app, once per process
-GEMINI_SCAN = {"done": False, "lock": threading.Lock()}     # whether the installed app was scanned for them: a scan that found nothing is not repeated
+GEMINI_SCAN = {"done": False, "empty": None, "lock": threading.Lock()}     # "done": the installed app was scanned and had them (not repeated); "empty": when a scan last found none (a file busy during an app update), repeated after GEMINI_SCAN_RETRY
+GEMINI_SCAN_RETRY = 600                     # s before a scan that found nothing is tried again
 GEMINI_PROJECT = {}                         # email -> Cloud Code companion project
 
 
@@ -881,12 +882,15 @@ def gemini_oauth_pairs(path=None):
     return [(i, s) for i in dict.fromkeys(ids) for s in dict.fromkeys(secs)]
 
 
-def gemini_pairs(scan=gemini_oauth_pairs):
-    """GEMINI_PAIRS, scanning the installed app for them the first time only (once per process, even when the scan finds nothing, and never by two threads at once)."""
+def gemini_pairs(scan=gemini_oauth_pairs, clock=time.time):
+    """GEMINI_PAIRS, scanning the installed app for them when none are known: once per process when the scan finds some, and again no sooner than GEMINI_SCAN_RETRY s after one that
+    found none (it may have hit a file busy during an app update); never by two threads at once."""
     with GEMINI_SCAN["lock"]:
-        if not GEMINI_SCAN["done"]:
-            GEMINI_PAIRS.extend(scan())
-            GEMINI_SCAN["done"] = True
+        now = clock()
+        if not GEMINI_SCAN["done"] and (GEMINI_SCAN["empty"] is None or now - GEMINI_SCAN["empty"] >= GEMINI_SCAN_RETRY):
+            found = scan()
+            GEMINI_PAIRS.extend(found)
+            GEMINI_SCAN["done"], GEMINI_SCAN["empty"] = bool(found), None if found else now
     return GEMINI_PAIRS
 
 
@@ -4339,16 +4343,24 @@ def selftest():
     seat_, why_ = read_gemini_api(time.time(), stale_, fake_post, "9.9.9", refresh=lambda rt, post: ("A2", int(time.time()) + 3000))
     assert why_ == "" and [c[1] for c in calls_ if c[0] == "retrieveUserQuotaSummary"] == ["Bearer BAD", "Bearer A2"]       # the API refuses a token that looked valid: one refresh, one retry
     assert [c[0] for c in calls_] == ["loadCodeAssist", "retrieveUserQuotaSummary", "loadCodeAssist", "retrieveUserQuotaSummary"], calls_      # and the project cached by the first call is looked up again for the retry
-    scans_ = []                                                                                          # the installed app is scanned once per process, even when the scan finds nothing
+    scans_ = []                                                                                          # the installed app is scanned once at a time, and again only 10 minutes after a scan that found nothing
     gp_ = [threading.Thread(target=gemini_pairs, args=(lambda: (scans_.append(1), time.sleep(0.05), [])[2],)) for _ in range(4)]
-    keep_gs_ = dict(GEMINI_SCAN)
-    GEMINI_SCAN["done"] = False
+    keep_gs_, keep_gp_ = dict(GEMINI_SCAN), list(GEMINI_PAIRS)
+    GEMINI_SCAN.update(done=False, empty=None)
     try:
         [t_.start() for t_ in gp_]
         [t_.join() for t_ in gp_]
         assert scans_ == [1] and gemini_pairs(lambda: scans_.append(2) or []) == GEMINI_PAIRS and scans_ == [1]
+        clk_ = [GEMINI_SCAN["empty"]]
+        assert gemini_pairs(lambda: scans_.append(3) or [], lambda: clk_[0] + GEMINI_SCAN_RETRY - 1) == [] and scans_ == [1]                 # not yet
+        assert gemini_pairs(lambda: scans_.append(4) or [("i", "s")], lambda: clk_[0] + GEMINI_SCAN_RETRY) == [("i", "s")] and scans_ == [1, 4]      # now; it finds them
+        assert gemini_pairs(lambda: scans_.append(5) or [], lambda: clk_[0] + 10 * GEMINI_SCAN_RETRY) == [("i", "s")] and scans_ == [1, 4]       # found once: never scanned again
+        GEMINI_PAIRS[:] = []
+        GEMINI_SCAN.update(done=False, empty=None)
+        assert gemini_pairs(lambda: scans_.append(6) or [], lambda: 5.0) == [] and GEMINI_SCAN["empty"] == 5.0 and not GEMINI_SCAN["done"]
     finally:
         GEMINI_SCAN.update(keep_gs_)
+        GEMINI_PAIRS[:] = keep_gp_
     assert read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (500, {}))[1] == "Antigravity usage unavailable (HTTP 500)"
     assert read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (0, "URLError"))[1] == "Antigravity usage unavailable (network error (URLError))"
     GEMINI_PROJECT.clear()
