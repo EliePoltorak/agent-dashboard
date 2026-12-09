@@ -7,7 +7,8 @@ Routes (all on the dashboard's own loopback server; usage-history.py only delega
   GET  /api/settings/automation   scheduled tasks, rotate proxy, keepalive, auto-resume
   GET  /api/settings/update       autoUpdate, installed commit, last check, what differs
   GET  /api/settings/job?id=      a background job: state and the last lines of its output
-  POST /api/settings/action       {"action": ..., ...}; needs the X-Quota-App header like every other POST
+  POST /api/settings/action       {"action": ..., ...}
+Every request under /api/settings/, GET or POST, needs the X-Quota-App header like the dashboard's other POSTs (GET /settings.js does not).
 
 Rules: every action calls an existing rotator / system entry point as an argv list (no shell string, no page text in a command); a label is
 ^[A-Za-z0-9_-]{1,32}$ and only ever lands in a path or an argv element; a removed seat is MOVED to <store>\\.removed\\<label>-<UTC stamp>, never
