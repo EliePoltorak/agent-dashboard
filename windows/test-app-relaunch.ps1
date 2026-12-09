@@ -351,6 +351,24 @@ try {
   $fl = Format-LastLine 'Switched to seat D; reopening deferred: history sync busy, open the app yourself.'
   Check 'Add-VerifyNote: a long note plus the verify note is cut to 80 characters, keeps the verify tail, and the whole exit-3 last line fits in 200' ($script:SidebarNote.Length -le 80 -and $script:SidebarNote.EndsWith(' last check: 2 differences') -and $script:SidebarNote -match '\.\.\. last check' -and $fl.Length -le 200 -and $fl.EndsWith('open the app yourself.')) "len=$($script:SidebarNote.Length) $fl"
   $script:SidebarNote = ''; $script:SidebarWarn = $false
+  # a note that was shown is not repeated by the next switch (the generation gets a `reported` file); an unreported one is still shown
+  Put-Verify '20261103-100000' "seat B`ngen y`ndifferences=2`nconfig: DIFFERS"
+  Remove-Item (Join-Path $SidebarWork '20261103-100000\reported') -ErrorAction SilentlyContinue
+  $script:SidebarNote = 'Sidebar: nothing to sync.'; Add-VerifyNote '20261104-100000' 6>$null; $n1 = $script:SidebarNote
+  $script:SidebarNote = 'Sidebar: nothing to sync.'; Add-VerifyNote '20261105-100000' 6>$null; $n2 = $script:SidebarNote
+  Check 'Add-VerifyNote: the first switch shows the last check, the next one does not repeat it (and does not fall through to an older generation)' ($n1 -eq 'Sidebar: nothing to sync. last check: 2 differences' -and $n2 -eq 'Sidebar: nothing to sync.' -and (Test-Path (Join-Path $SidebarWork '20261103-100000\reported'))) "n1=[$n1] n2=[$n2]"
+  $script:SidebarNote = ''
+  # generations are ordered by CREATION time, not by name (the names come from the local clock: at the DST fall-back a later switch has an EARLIER name)
+  $SidebarWork = Join-Path $root 'order-work'
+  Put-Verify '20261105-010000' "seat B`ngen y`ndifferences=5`nconfig: DIFFERS"        # the later name, created FIRST
+  Put-Verify '20261105-003000' "seat B`ngen y`ndifferences=2`nconfig: DIFFERS"        # the earlier name (clock set back), created LAST: it is the newest check
+  (Get-Item (Join-Path $SidebarWork '20261105-010000')).CreationTimeUtc = [DateTime]::new(2026, 11, 5, 5, 0, 0, [DateTimeKind]::Utc)
+  (Get-Item (Join-Path $SidebarWork '20261105-003000')).CreationTimeUtc = [DateTime]::new(2026, 11, 5, 5, 30, 0, [DateTimeKind]::Utc)
+  Check 'Get-LastVerifyNote: the newest check is the one created last, even when its NAME sorts earlier (DST fall-back)' ((& $nv '20261106-000000') -eq ' last check: 2 differences') "got '$(& $nv '20261106-000000')'"
+  $keepSaved = $SidebarKeep; $SidebarKeep = 1
+  Remove-OldGens $SidebarWork 6>$null
+  $SidebarKeep = $keepSaved
+  Check 'Remove-OldGens keeps the generation created last (not the one whose name sorts last) and removes the older one' ((Test-Path (Join-Path $SidebarWork '20261105-003000')) -and -not (Test-Path (Join-Path $SidebarWork '20261105-010000')))
   $SeatRoot = $savedSeatRoot; $SidebarWork = $SidebarWorkSaved
   # a name that reaches a folder not listed by it (an 8.3 short name of another seat) is an alias; a missing one is not
   function Test-Path { $true }     # stands in for Windows resolving the short name
@@ -1219,7 +1237,7 @@ Invoke-Switch 'D'
   '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
-  Check 'stash install with a matching pending marker: the lineage continues (gen, pins, manifest kept) and only created is refreshed, and the verifier''s `dropped` list is carried' ($bl.gen -eq 'bX' -and $bl.pins -contains 'old' -and $bl.manifest.ls -eq 7 -and $bl.created.ls -gt 6 -and @($bl.dropped) -contains 'gone1') (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+  Check 'stash install with a matching pending marker: the lineage continues (gen, pins, manifest kept, `created` renewed) and the verifier''s `dropped` list is carried while the marker is unmerged' ($bl.gen -eq 'bX' -and $bl.pins -contains 'old' -and $bl.manifest.ls -eq 7 -and $bl.created.ls -gt 6 -and @($bl.dropped) -contains 'gone1') (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
   Check 'continuation, the marker NOT merged (no state file: stage skipped or killed): `dropped` stays and is tied to THIS activation (dropped_created = the new created), so its departure still subtracts it' ($bl.dropped_created.ls -eq $bl.created.ls -and $bl.dropped_created.idb -eq $bl.created.idb -and $bl.dropped_created.ls -gt 6) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
   # a state that records the target's marker (same dep, same baseline gen) as merged: the merge consumed the drop, both fields go
   foreach ($c in @(@('r5k', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0","base":"bX","observed":["old"]}}}', $true), @('r5l', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"older","base":"bX","observed":["old"]}}}', $false), @('r5m', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0"}}}', $false))) {
@@ -1231,6 +1249,16 @@ Invoke-Switch 'D'
     $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
     if ($c[2]) { Check 'continuation, the marker (same dep and baseline gen) IS merged in the state: the drop is consumed, `dropped` and `dropped_created` are removed, the lineage continues' ($bl.gen -eq 'bX' -and -not ($bl.PSObject.Properties.Name -contains 'dropped') -and -not ($bl.PSObject.Properties.Name -contains 'dropped_created')) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
     else { Check "continuation, state $($c[0]) does not show this marker as merged (another dep, or only dismissed): the drop is kept for this activation" ($bl.gen -eq 'bX' -and @($bl.dropped) -contains 'gone1' -and $bl.dropped_created.ls -eq $bl.created.ls) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
+  }
+  # an unmerged continuation: a pin the installed stash already holds (the stub's stash holds "stash") is no longer `dropped`; what is left stays tied to this activation
+  foreach ($c in @(@('r5n', '["stash","gone1"]'), @('r5o', '["stash"]'))) {
+    $sc = New-Scenario $c[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'
+    ('{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"dropped":' + $c[1] + ',"dropped_created":{"ls":5,"idb":6},"created":{"ls":5,"idb":6}}') | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
+    '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
+    $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+    $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
+    if ($c[0] -eq 'r5n') { Check 'unmerged continuation: a dropped pin that the installed stash holds leaves `dropped`; the other stays, tied to the new activation' ((@($bl.dropped) -join ',') -eq 'gone1' -and $bl.dropped_created.ls -eq $bl.created.ls) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
+    else { Check 'unmerged continuation: when every dropped pin is held by the installed stash, `dropped` and `dropped_created` are removed' ($bl.gen -eq 'bX' -and -not ($bl.PSObject.Properties.Name -contains 'dropped') -and -not ($bl.PSObject.Properties.Name -contains 'dropped_created')) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
   }
   $sc = New-Scenario 'r5d2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"

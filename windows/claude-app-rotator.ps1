@@ -771,37 +771,47 @@ function Start-SidebarVerify([string]$label, [string]$gen) {
     Start-IdleProcess @{ FilePath = 'cmd.exe'; ArgumentList = $line; WindowStyle = 'Hidden' } | Out-Null
   } catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
 }
+function Get-GenDirs([string]$dir) {
+  # generation directories, newest first by CREATION time (the names come from the local clock and break at the DST fall-back), the name as the tie-break
+  @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern } | Sort-Object @{ Expression = { $_.CreationTimeUtc }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true })
+}
 function Get-LastVerifyNote([string]$exceptGen) {
   # The check of the newest earlier switch that STARTED one (its generation has install.json), and only that one: older generations are never consulted.
-  # No verify.txt there yet = the check is still pending: nothing is said. A clean check, a superseded one and one whose app did not start say nothing either.
-  # ' last check: N differences' when it found any; ' last check failed' when it could not check (the detail stays in verify.txt and report.txt).
-  # The report path of a reported note goes on an indented line of its own.
-  foreach ($g in @(Get-ChildItem -LiteralPath $SidebarWork -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern -and $_.Name -ne $exceptGen } | Sort-Object Name -Descending)) {
+  # No verify.txt there yet = the check is still pending: nothing is said. A clean check, a superseded one, one whose app did not start and one already
+  # reported (a `reported` file in its generation, written by Add-VerifyNote) say nothing either.
+  # ' last check: N differences' when it found any; ' last check failed' when it could not check or did not read every pin store (the detail stays in
+  # verify.txt and report.txt). The report path of a reported note goes on an indented line of its own. Sets $script:VerifyNoteGen to the generation it speaks of.
+  $script:VerifyNoteGen = $null
+  foreach ($g in @(Get-GenDirs $SidebarWork | Where-Object { $_.Name -ne $exceptGen })) {
     if (-not (Test-Path -LiteralPath (Join-Path $g.FullName 'install.json'))) { continue }
     $v = Join-Path $g.FullName 'verify.txt'
     if (-not (Test-Path -LiteralPath $v)) { return '' }
+    if (Test-Path -LiteralPath (Join-Path $g.FullName 'reported')) { return '' }
     $lines = @(Get-Content -LiteralPath $v -ErrorAction SilentlyContinue)
     $i = 0; while ($i -lt $lines.Count -and $lines[$i] -notmatch '^differences=') { $i++ }
     $m = if ($i -lt $lines.Count) { [regex]::Match($lines[$i], '^differences=(\d+)$') } else { [regex]::Match('', 'x') }
     if ($m.Success -and [int]$m.Groups[1].Value -eq 0) { return '' }
-    if ($m.Success) { Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray; return " last check: $($m.Groups[1].Value) differences" }
+    if ($m.Success) { $script:VerifyNoteGen = $g.FullName; Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray; return " last check: $($m.Groups[1].Value) differences" }
     $why = if ($i + 1 -lt $lines.Count) { ([string]$lines[$i + 1]).Trim() } else { '' }
     if ($why -match '^(superseded|the app did not start)') { return '' }
+    $script:VerifyNoteGen = $g.FullName
     Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray
     return ' last check failed'
   }
   return ''
 }
 function Add-VerifyNote([string]$gen) {
-  # the last check's note joins the sidebar note INSIDE its 80-character cap (the dashboard shows 200 characters of the last line): the note is cut, the tail stays
+  # the last check's note joins the sidebar note INSIDE its 80-character cap (the dashboard shows 200 characters of the last line): the note is cut, the tail stays.
+  # A note that was shown is marked (`reported` in its generation), so a later switch does not repeat it.
   $vn = Get-LastVerifyNote $gen
   if (-not $vn) { return }
   $n = $script:SidebarNote
   if (($n + $vn).Length -gt 80) { $n = $n.Substring(0, [Math]::Max(0, 80 - $vn.Length - 3)) + '...' }
   $script:SidebarNote = $n + $vn
+  if ($script:VerifyNoteGen) { try { Set-Content -LiteralPath (Join-Path $script:VerifyNoteGen 'reported') -Value 'reported' -Encoding UTF8 } catch {} }
 }
 function Remove-OldGens([string]$dir) {
-  foreach ($old in @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern } | Sort-Object Name -Descending | Select-Object -Skip $SidebarKeep)) {
+  foreach ($old in @(Get-GenDirs $dir | Select-Object -Skip $SidebarKeep)) {
     try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Host "Could not prune $($old.FullName): $($_.Exception.Message)" -ForegroundColor DarkYellow }
   }
 }
@@ -1204,7 +1214,7 @@ function Invoke-Switch([string]$label) {
           else {
             # the stash pair: when the target's pending marker belongs to the baseline now on disk AND the stage accepted that marker against the installed
             # stash (stash-result.json marker_ok: its manifests are not newer than the stash's, its databases were not recreated), the lineage continues
-            # (every field of that baseline is kept, and `dropped` per the state file, see below; the next delta then covers both activations); otherwise the stage's own
+            # (every field of that baseline is kept except `dropped` / `dropped_created`, which follow the state file, see below; the next delta then covers both activations); otherwise the stage's own
             # baseline-stash.json; otherwise no baseline is written at all
             $tm = Read-JsonFile (Join-Path $src 'sidebar-departure.json'); $cur = Read-JsonFile (Join-Path $src 'sidebar-baseline.json')
             $tmb = if ($tm) { $tm['baseline'] } else { $null }
@@ -1218,7 +1228,11 @@ function Invoke-Switch([string]$label) {
               $ms = try { $sst['seats'][$label] } catch { $null }
               $merged = [bool]($ms -and $tm['dep'] -and $ms['dep'] -eq $tm['dep'] -and $ms['base'] -eq $tmb['gen'])
               if ($merged) { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
-              elseif ($b0.ContainsKey('dropped')) { $b0['dropped_created'] = $created2 }
+              elseif ($b0.ContainsKey('dropped')) {
+                # a pin the installed stash already holds is no longer "dropped" (the user re-pinned it, and that departure was never merged): a later real unpin of it must propagate
+                if ($null -ne $installPins) { $b0['dropped'] = @($b0['dropped'] | Where-Object { $installPins -notcontains $_ }) }
+                if (@($b0['dropped']).Count -gt 0) { $b0['dropped_created'] = $created2 } else { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
+              }
             }
             elseif (Test-Path -LiteralPath $bsrc) { $b0 = Read-JsonFile $bsrc }
           }

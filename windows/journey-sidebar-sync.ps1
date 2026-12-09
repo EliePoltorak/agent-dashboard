@@ -55,13 +55,13 @@ function Switch-To([string]$seat) {
 }
 function Wait-Verify([string]$seat, [string]$gen) {
   # THIS switch's own check: <work>\<gen>\verify.txt naming the seat and the gen, with a result of differences=0 (not superseded, not "could not
-  # check"). Bounded at 5 min. -> @{ dir; ok; text }.
+  # check", no pin store that "could not read", not incomplete). Bounded at 5 min. -> @{ dir; ok; text }.
   $d = Join-Path $work $gen; $v = Join-Path $d 'verify.txt'
   $end = (Get-Date).AddMinutes(5)
   while ((Get-Date) -lt $end) {
     if (Test-Path $v) {
       $t = Get-Content $v -Raw
-      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=0\b')
+      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=0\b') -and ($t -notmatch 'could not read') -and ($t -notmatch 'incomplete')
       return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
     }
     Start-Sleep -Seconds 5

@@ -616,8 +616,8 @@ had already published usable stash metadata** (`stash-result.json` naming this s
 or is committed**. A stage that left no usable files (killed before it wrote them), or whose config outcome is refused or failed, establishes no baseline;
 `windows\test-app-relaunch.ps1` covers that no-baseline case (that seat's next departure then has no baseline to compare against and contributes nothing). When the entered seat's pending
 marker belongs to the baseline already on disk AND the stage accepted that marker against the installed stash (`marker_ok` in `stash-result.json`: not recreated,
-its manifests not newer than the stash's), the stash install continues that lineage (every field of that baseline kept, `dropped` included; only `created`
-refreshed); otherwise the stage's own `baseline-stash.json` is used.
+its manifests not newer than the stash's), the stash install continues that lineage (every field of that baseline kept and `created` renewed, except the verifier's `dropped` / `dropped_created`, which follow the state
+file: consumed when the marker was merged, otherwise kept for the new activation minus any pin the installed stash already holds; see *The check after launch*); otherwise the stage's own `baseline-stash.json` is used.
 
 **Departure evidence.** Leaving a seat writes its marker `{dep, at, baseline, created}` after a good re-capture: the baseline file of that seat verbatim and
 the creation time of the live databases. (Before the mirror the marker is written in a dismissed form `{dep}`, so a crash mid-mirror means "no merge".)
@@ -638,9 +638,10 @@ If the dismissed marker cannot be written, the seat is not mirrored at all: its 
   seat plus an invalid departure.
 - *A drop the check never saw.* The check that takes an app-dropped pin out of the baseline only helps when it completed for that activation. If it did not (the
   app was opened more than 30 minutes after a plain `--switch`, the seat was left within about 75 s, python was missing, the snapshot was unreadable, or the seat lock
-  was busy for 30 s), a pin the app dropped still counts as your unpin at the next departure. Silent cases: no `verify.txt` written (no baseline was written, or the check is still
-  pending), `superseded`, and `the app did not start`. Not silent: a check that ran shows `last check: N differences` (N > 0) or `last check failed` (it could not check)
-  on the NEXT switch's last line, and the detail stays in `verify.txt` and `report.txt`.
+  was busy for 30 s), a pin the app dropped still counts as your unpin at the next departure. Silent cases: no check was started (no `install.json`), the check is still pending (no `verify.txt` yet), `superseded`, `the app did not start`, a clean check, and a check
+  that was already reported once. Not silent: a check that ran shows `last check: N differences` (N > 0) or `last check failed` on the NEXT switch's last line (once), and the
+  detail stays in `verify.txt` and `report.txt`. `last check failed` covers: could not check at all, and a check that did NOT READ every pin store (Local Storage or IndexedDB torn,
+  unreadable or failed to copy even after two more copies): it is written as `differences=-` and `incomplete`, never as `differences=0`, and the journey does not accept it.
 - *An unpin made within about 75 s of launch* is taken as an app drop: it is not spread, the pin comes back at the seat's next entry, and the check reports it
   (`missing after launch, not treated as unpins`).
 
@@ -671,7 +672,7 @@ counts, never an older one). Its one write: when an installed pin is missing fro
 out of the seat's baseline (`pins`, and `dropped` records it), under the seat lock and only while this install is still the live one, so the next departure does
 not read the drop as your unpin (the departure merge subtracts `dropped` from what it compares against, but only at the departure of the activation that produced the drop: `dropped_created` holds
 that install's database creation times, so a later activation of the same lineage does not swallow a pin you re-pinned and then really unpinned). When a stash install continues the lineage, the rotator reads the state file: if the marker that carries the baseline was merged, the drop is consumed and `dropped` goes; if not (stage skipped, killed or unknown), `dropped` stays and `dropped_created` becomes the new activation's creation times); it names the pin in `verify.txt` and `report.txt`
-as `missing after launch, not treated as unpins`. A store whose copy is torn (the app was mid-write) is copied again up to twice; if it is still torn the line says `could not read (snapshot torn while the app wrote)`, it is not counted as a difference and is never used as evidence of a drop. It never creates a baseline, and when the lock is busy or the install was superseded it writes nothing and says `not narrowed`.
+as `missing after launch, not treated as unpins`. A store whose copy is torn (the app was mid-write), does not read (a missing table, a bad block) or whose copy failed is copied again up to twice; if it is still not read the line says `could not read (<why>)`, it is not counted as a difference and is never used as evidence of a drop, and the whole check is incomplete (see Known limits). A later activation of the same seat (the live databases' creation times differ from the install's) makes the check `superseded`, and whatever escapes the check still leaves a `verify.txt` (`could not check`). Generations are ordered by creation time, not by name (the names come from the local clock). It never creates a baseline, and when the lock is busy or the install was superseded it writes nothing and says `not narrowed`.
 It compares against the install record `<gen>\install.json` (this switch's gen, the installed pair's pins, the databases' creation times), not the baseline, whose gen and
 pins can belong to an older lineage that a stash-pair install continued; it is superseded only when the app is no longer on the seat's login or a later install rewrote the baseline.
 
