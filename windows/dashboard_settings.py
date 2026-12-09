@@ -277,14 +277,17 @@ class Settings:
     def pick_best(self, pid, role):
         """(label, headroom) of the usable seat with the most headroom, only when switching to it helps: the seat in use for `role` is capped, or has strictly less headroom.
         None when no other seat has a usable reading; raises Bad when no seat is marked in use, the seat in use is already the best, or it has no reading (a guess could move to a worse seat and restart the app).
-        Codex can flag several seats in use (the pointer, the reading and the live login may disagree): none of them is offered as the target, the live login's seat is the one compared against, then the pointer's, then the first."""
+        Codex can flag several seats in use (the pointer, the reading and the live login may disagree): none of them is offered as the target. When the live login names one of them, that
+        seat is the one in use and the only one compared against (best must beat its headroom, or it must be capped); a flagged seat the live login does not name, a stale pointer, is ignored.
+        Only when the live login is unknown is the flagged seat with the most room the one to beat (the pointer's seat, then the first, are the ones named when it has no reading)."""
         seats = self.state_for(pid)["seats"]
         flagged = [s for s in seats if s["active"].get(role)]
         if not flagged:
             raise Bad("No seat is marked in use, so there is nothing to compare. Nothing was changed.")
         live = {l.lower() for l in self.codex_live_homes()} if pid == "codex" else set()
         pointer = (self.active_of(pid).get(role) or "").lower()
-        cur = next((s for s in flagged if s["label"].lower() in live), None) or next((s for s in flagged if s["label"].lower() == pointer), None) or flagged[0]
+        live_cur = next((s for s in flagged if s["label"].lower() in live), None)
+        cur = live_cur or next((s for s in flagged if s["label"].lower() == pointer), None) or flagged[0]
         if cur.get("headroom") is None and not cur.get("capped"):
             raise Bad("The seat in use has no usage reading right now, so the dashboard can't tell whether another seat is better. Nothing was changed.")
         best = None
@@ -294,7 +297,10 @@ class Settings:
             h = s.get("headroom")
             if h is not None and (best is None or h > best[1]):
                 best = (s["label"], h)
-        top = max((s for s in flagged if s.get("headroom") is not None), key=lambda s: (s["headroom"], s is cur), default=None)      # the flagged seat with the most room (cur on a tie)
+        if live_cur is not None:      # the live login is what is in use: compare against that seat, whatever the other flags say
+            top = live_cur if live_cur.get("headroom") is not None else None      # a capped seat has no headroom: any usable seat beats it
+        else:
+            top = max((s for s in flagged if s.get("headroom") is not None), key=lambda s: (s["headroom"], s is cur), default=None)      # the flagged seat with the most room (cur on a tie)
         if best and top is not None and best[1] <= top["headroom"]:
             raise Bad("Seat %s, the one in use, already has the most room left. Nothing was changed." % top["label"], info=True)
         return best

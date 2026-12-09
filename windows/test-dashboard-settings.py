@@ -864,12 +864,30 @@ class TestHeadroom(Base):
         self.assertIn("already has the most room", r["text"])
         self.assertTrue(r.get("info"))
         self.assertEqual(self.pop.calls, [])
-        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("B", 0.9), acc("C", 0.5)]}]}      # A (flagged) has the most room: still not a switch target, still no switch
-        code, r = self.do(action="codex.best")
-        self.assertEqual((code, bool(r.get("info"))), (400, True))
-        self.assertEqual(self.pop.calls, [])
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("B", 0.9), acc("C", 0.5)]}]}      # A (flagged: a stale pointer) has the most room but is not what is in use: B, the live login, has 0.1, so C is better
+        self.wait(self.do(action="codex.best"))
+        self.assertEqual(self.pop.argvs()[-1][-2:], ["--switch", "C"])                          # never to A
         self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.9), acc("B", 0.8), acc("C", 0.1)]}]}      # a free seat is better than both flagged ones: C
         self.assertEqual(self.s.pick_best("codex", "app"), ("C", 0.9))
+
+    def test_best_compares_against_the_live_login_not_a_stale_pointer(self):
+        for l in "ABC":
+            self.codex_seat(l, l.lower() + "@x.example")
+        put(os.path.join(self.home, ".codex", ".active-account"), "A")                         # a stale pointer: A, with room ...
+        put(os.path.join(self.home, ".codex", "auth.json"), json.dumps({"tokens": {"id_token": jwt("b@x.example")}}))      # ... but the live sign-in is B's account, which is used up
+        acc = lambda l, u: {"label": l, "windows": [{"used": u}]}
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.2), acc("B", 1.0), acc("C", 0.5)]}]}      # headroom A 0.8, B capped, C 0.5
+        self.assertEqual(self.s.pick_best("codex", "app"), ("C", 0.5))                         # B is capped: any usable seat beats it (the old code compared with A's 0.8 and said "already best")
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.2), acc("B", 0.3), acc("C", 0.5)]}]}      # B 0.7 is in use and beats C: the message names B
+        with self.assertRaises(ds.Bad) as cm:
+            self.s.pick_best("codex", "app")
+        self.assertEqual(str(cm.exception), "Seat B, the one in use, already has the most room left. Nothing was changed.")
+        self.assertTrue(cm.exception.info)
+        os.remove(os.path.join(self.home, ".codex", "auth.json"))                              # the live login unknown: the flagged seat with the most room is the one to beat, as before
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.2), acc("B", 0.7), acc("C", 0.5)]}]}
+        with self.assertRaises(ds.Bad) as cm:
+            self.s.pick_best("codex", "app")
+        self.assertIn("Seat A, the one in use", str(cm.exception))
 
     def test_best_never_moves_to_a_worse_seat_or_guesses_without_a_reading(self):
         for l in "ABC":
