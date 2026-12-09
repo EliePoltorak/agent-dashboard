@@ -773,7 +773,7 @@ def _gen_key(path):
 def _later_gen(a):
     '''The name of a LATER activation of this seat, else None. A generation counts when it is newer than this check's (creation time, then name, the order of the
     rotator's Get-GenDirs) AND (1) its install.json names this check's target seat (a later switch into this seat that went through), or (2) this seat's
-    sidebar-departure.json has a `dep` naming a generation newer than this check's (a switch away from this seat started; a switch that REFUSES before its move-aside puts back the marker it replaced, so a refused one leaves no such dep). An aborted or refused switch, or a
+    sidebar-departure.json has a `dep` naming a generation newer than this check's (a switch away from this seat started; a switch that REFUSES before it re-captures the seat (its login file could not be saved) puts back the marker it replaced; a refusal after the re-capture and the stage keeps the new marker, because the committed state references its dep). An aborted or refused switch, or a
     switch to another seat, leaves neither and does not count. An entry that cannot be read or stat'ed is skipped.'''
     wd = os.path.join(a.seats, WORK)
     try:
