@@ -451,7 +451,7 @@ def pull_locked(repo, live, ref, state, jpath):
         return 1
     for rel, _ in staged:
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
-    if differing:      # the dashboard reads the stamp from this line to tell the owner which copies to restore
+    if differing:      # for a person reading the output or the log: which stamp the backups carry (the dashboard finds the backup to name by comparing bytes with the running code, not from this line)
         print("rotator-sync: replaced files were backed up as <name>.bak-sync-%s" % stamp)
     if not (differing or missing):
         print("rotator-sync: nothing to pull, live already matches the ref")
@@ -796,7 +796,7 @@ def selftest():
         check("pull backed up what it overwrote", sum(n.startswith("b.py.bak-sync-") for n in names) == 1
               and sum(n.startswith("a.ps1.bak-sync-") for n in names) == 1)
         stamp_pl_ = [n for n in names if n.startswith("b.py.bak-sync-")][0][len("b.py"):]
-        check("... and prints that backups' stamp once, on a line of its own, for the dashboard to read", out_pl_.getvalue().count("rotator-sync: replaced files were backed up as <name>" + stamp_pl_ + "\n") == 1)
+        check("... and prints that backups' stamp once, on a line of its own, for a person reading the output", out_pl_.getvalue().count("rotator-sync: replaced files were backed up as <name>" + stamp_pl_ + "\n") == 1)
         check("pull left live-only and local files", "live-only.ps1" in names and "rotator.local.json" in names)
         check("state reset after pull", load_json(state)["differing"] == [])
         # a pull whose every swap succeeded but whose journal can be neither deleted nor rewritten (os.remove and os.replace on it both fail, as a Windows handle without

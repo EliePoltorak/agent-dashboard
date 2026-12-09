@@ -407,7 +407,7 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.ok(driftRow(d2, { auto: false }, { app: true }).includes('Automatic updates are off.'));
   // a held-back update (its new dashboard code did not start): the page says automatic updates skip it, with the date, and does not promise that it installs by itself; Update now stays
   const heldAt = 1767225600, heldDay = new Date(heldAt * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
-  const hold = driftRow(d2, { auto: true, state: 'idle', held: { at: heldAt, files: ['usage-history.py'], stamp: '.bak-sync-20260102-030405' } }, { app: true, now: 100 });
+  const hold = driftRow(d2, { auto: true, state: 'idle', held: { at: heldAt } }, { app: true, now: 100 });
   assert.ok(hold.includes('Automatic updates skip this version: its new dashboard code did not start on ' + heldDay + '. Update now installs it anyway.') && !hold.includes('installs by itself') && hold.includes('data-a="update"'), hold);
   assert.ok(hold.includes('<span>Update available from GitHub (2 files differ) — automatic updates skip this version</span>'), hold);      // the visible line, not only the closed details
   assert.ok(!driftRow(d2, { auto: true, state: 'idle', held: null }, { app: true }).includes('automatic updates skip this version') && !driftRow(d2, { auto: false, held: { at: heldAt } }, { app: true }).includes('automatic updates skip this version') && !driftRow(d2, { auto: true, held: { at: heldAt }, checkout: true }, { app: true }).includes('skip this version'));
@@ -419,7 +419,7 @@ assert.strictEqual(quotaShare(600, 600), 100);
   const updSrc = sjs.slice(sjs.indexOf('  function updView() {'), sjs.indexOf('\n  function render() {'));
   assert.ok(updSrc.startsWith('  function updView()') && updSrc.includes('Installed commit'), 'the Updates view was found in settings.js');
   const updView = u => new Function('S', 'dis', 'esc', updSrc + '\nreturn updView;')({ upd: { update: u }, wait: false }, () => '', s => String(s == null ? '' : s))();      // the real view function, rendered
-  const base = { auto: true, state: 'idle', differing: ['usage-history.py'], checked: 5, installed: 'abc1234', held: { at: heldAt, files: ['usage-history.py'], stamp: '.bak-sync-20260102-030405' } };
+  const base = { auto: true, state: 'idle', differing: ['usage-history.py'], checked: 5, installed: 'abc1234', held: { at: heldAt } };
   const sHeld = updView(base);
   assert.ok(sHeld.includes('Automatic updates skip this version: its new dashboard code did not start on ' + heldDay + '. Update now installs it anyway.') && !sHeld.includes('installs by itself') && sHeld.includes('Last installed (did not start)') && !sHeld.includes('Installed commit'), sHeld);
   const sCo = updView(Object.assign({}, base, { checkout: true }));

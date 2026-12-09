@@ -1311,18 +1311,22 @@ def server_backup_for_running(name):
 def restart_failed_text(why, changed=None):
     """The page's sentence when an update installed but the new server code crashed at start (RESTART_EXITED): why, that the old server carries on and automatic updates skip this version, that the next sign-in would start the
     crashing code, and how to go back. The way back is per server file whose content on disk is not what this server loaded (`changed`, changed_server_files() when None; the server files when none differ): the backup that holds
-    the RUNNING code (server_backup_for_running), not the newest one, which after a second crashing update is a copy of the first crashing code. A file with no such backup is told to be reinstalled from GitHub's previous commit."""
+    the RUNNING code (server_backup_for_running), not the newest one, which after a second crashing update is a copy of the first crashing code. A file with no such backup is told to be restored from the copy that was
+    running before the update (the rotator clone's git history; the commit is not recorded, so the text says so). When no server file differs from what is running, the text says so instead of listing the files. The page files the same pull
+    may have replaced are not known here (the pull's output is not kept), so the text always says to restore them from their copies with the same stamp."""
     changed = changed_server_files() if changed is None else changed
     got, lost = [], []
-    for f in changed or SERVER_FILES:
+    for f in changed:
         b = server_backup_for_running(f)
         (got.append("%s from %s" % (f, b)) if b else lost.append(f))
     steps = []
     if got:
         steps.append("restore " + " and ".join(got))
-    if lost:
-        steps.append("no saved copy matches the running %s; reinstall %s from GitHub's previous commit" % (" and ".join(lost), "it" if len(lost) == 1 else "them"))
-    return "Installed, but the new dashboard code did not start: %s. The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, %s." % (why, "; ".join(steps))
+    for f in lost:
+        steps.append("no saved copy matches the running %s; restore the copy of %s you were running before this update (for example from your rotator clone: git show <the commit you were running>:windows/%s)" % (f, f, f))
+    back = "To go back, %s." % "; ".join(steps) if steps else "The server files on disk already match the running code."
+    return ("Installed, but the new dashboard code did not start: %s. The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. %s "
+            "If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore them from their copies with the same .bak-sync stamp.") % (why, back)
 
 
 def restart_slow_text():
@@ -5921,25 +5925,28 @@ def selftest():
             here_keep_, sigs_keep_ = HERE, SERVER_SIGS
             try:
                 globals().update(HERE=bk_, SERVER_SIGS={"usage-history.py": b"running O", "dashboard_settings.py": b"settings O"})
-                NOMATCH_ = "no saved copy matches the running usage-history.py; reinstall it from GitHub's previous commit"
-                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + NOMATCH_ + ".")      # no backup at all
+                nomatch_ = lambda f: "no saved copy matches the running %s; restore the copy of %s you were running before this update (for example from your rotator clone: git show <the commit you were running>:windows/%s)" % (f, f, f)
+                NOMATCH_ = nomatch_("usage-history.py")
+                PAGES_ = " If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore them from their copies with the same .bak-sync stamp."      # always appended: whether the pull replaced page files is not known
+                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + NOMATCH_ + "." + PAGES_)      # no backup at all
                 open(os.path.join(bk_, "usage-history.py.bak-sync-20260101-000000"), "wb").write(b"running O")        # S1: what a pull of X saved (O, the running code)
                 open(os.path.join(bk_, "usage-history.py.bak-sync-20260102-000000"), "wb").write(b"crashing X")       # S2: what the next pull (of Y) saved over the disk: X, which crashes too
                 open(os.path.join(bk_, "usage-history.py.bak-sync-20260103-000000"), "wb").write(b"running OO")       # the same size as nothing else; and not the running code
-                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000.")      # two crashing updates in a row: the copy of O, not X's and not the newest
+                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000." + PAGES_)      # two crashing updates in a row: the copy of O, not X's and not the newest
                 open(os.path.join(bk_, "usage-history.py.bak-sync-20260104-000000"), "wb").write(b"running O")        # a later copy of the same bytes: the newest that matches
                 assert server_backup_for_running("usage-history.py") == "usage-history.py.bak-sync-20260104-000000" and server_backup_for_running("dashboard_settings.py") is None
                 os.remove(os.path.join(bk_, "usage-history.py.bak-sync-20260104-000000"))
                 open(os.path.join(bk_, "dashboard_settings.py.bak-sync-20260101-000000"), "wb").write(b"settings O")
                 rf_both_ = restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"])
-                assert rf_both_.endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000 and dashboard_settings.py from dashboard_settings.py.bak-sync-20260101-000000.")
+                assert rf_both_.endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000 and dashboard_settings.py from dashboard_settings.py.bak-sync-20260101-000000." + PAGES_)
                 os.remove(os.path.join(bk_, "dashboard_settings.py.bak-sync-20260101-000000"))
-                assert restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000; no saved copy matches the running dashboard_settings.py; reinstall it from GitHub's previous commit.")      # one file with a copy, one without
-                assert restart_failed_text("w", changed=[]) == restart_failed_text("w", changed=list(SERVER_FILES))      # nothing differs on disk (not expected after a crash): every server file is looked at
+                assert restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000; " + nomatch_("dashboard_settings.py") + "." + PAGES_)      # one file with a copy, one without
+                NODIFF_ = "Installed, but the new dashboard code did not start: w. The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. The server files on disk already match the running code." + PAGES_
+                assert restart_failed_text("w", changed=[]) == NODIFF_ and "To go back" not in NODIFF_ and "usage-history.py" not in NODIFF_.replace(PAGES_, "")      # nothing differs on disk (not expected after a crash): said so, the server files are not listed
                 globals()["SERVER_SIGS"] = dict(SERVER_SIGS, **{"dashboard_settings.py": b"older"})
                 globals()["read_server_sigs"], rss_keep_ = (lambda: {"usage-history.py": b"running O", "dashboard_settings.py": b"newer"}), read_server_sigs
                 try:
-                    assert changed_server_files() == ["dashboard_settings.py"] and restart_failed_text("w").endswith("To go back, no saved copy matches the running dashboard_settings.py; reinstall it from GitHub's previous commit.")      # only the file whose content differs from what was loaded
+                    assert changed_server_files() == ["dashboard_settings.py"] and restart_failed_text("w").endswith("To go back, " + nomatch_("dashboard_settings.py") + "." + PAGES_)      # only the file whose content differs from what was loaded
                 finally:
                     globals()["read_server_sigs"] = rss_keep_
             finally:
@@ -6129,14 +6136,14 @@ def selftest():
                 SLOW_ = "Installed, but the new dashboard did not become ready in 90 s (new code, or a slow start on a busy PC); the old one is still running. See .usage-app-log.txt; Update now tries the restart again."
                 assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == SLOW_ == restart_slow_text() and "go back" not in UPDATE["text"] and "Re-run" not in UPDATE["text"], UPDATE["text"]      # not ready in time: no roll-back advice ...
                 assert load_pcache()["update_try"].get("restartFailed") is None and held_state(read_drift(), load_pcache()) is None and update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 1, "abc1234def", drift_blobs(read_drift())) == "apply"      # ... and no hold
-                # the new code crashed and the pull printed no stamp: the generic way back names only the server files whose content on disk is not what this server loaded
+                # the new code crashed and no backup holds the running code: the way back names only the server files whose content on disk is not what this server loaded, each with no saved copy
                 us.restart_why = RESTART_EXITED + " (exit 1)"
                 globals()["read_server_sigs"] = lambda: dict(SERVER_SIGS, **{"usage-history.py": b"newer"})
                 us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, no saved copy matches the running usage-history.py; reinstall it from GitHub's previous commit.", UPDATE["text"]
+                assert UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, no saved copy matches the running usage-history.py; restore the copy of usage-history.py you were running before this update (for example from your rotator clone: git show <the commit you were running>:windows/usage-history.py). If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore them from their copies with the same .bak-sync stamp.", UPDATE["text"]
                 us.restart_why = RESTART_EXITED + " (exit 1)"      # the new code crashed: no "re-run the installer" (it would stop the working server and start the crashing one)
                 BKO_ = "usage-history.py.bak-sync-20260102-030405", "dashboard_settings.py.bak-sync-20260102-030405"      # the pull saved the running code O (what the disk held) under these names
                 open(os.path.join(ut_, BKO_[0]), "wb").write(SERVER_SIGS["usage-history.py"])
@@ -6145,7 +6152,7 @@ def selftest():
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from usage-history.py.bak-sync-20260102-030405." and "Re-run" not in UPDATE["text"] and "((" not in UPDATE["text"], UPDATE["text"]
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from usage-history.py.bak-sync-20260102-030405. If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore them from their copies with the same .bak-sync stamp." and "Re-run" not in UPDATE["text"] and "((" not in UPDATE["text"], UPDATE["text"]
                 tried_ = load_pcache()["update_hold"]
                 assert load_pcache()["update_try"]["ok"] is True and "restartFailed" not in load_pcache()["update_try"]      # the last attempt is its own record: the hold is not in it
                 assert tried_["sha"] == "abc1234def" and tried_["sig"] == "usage-history.py" and tried_["code"] == hashlib.sha1(read_server_sig()).hexdigest()[:10]      # the server files' content (blob ids) of the commit the pull installed is what the hold is keyed on, and what the way back needs; `code`: the held code, which clears it when a server running it is up
@@ -6160,14 +6167,14 @@ def selftest():
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s." % BKO_), UPDATE["text"]
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s.%s" % (BKO_ + (PAGES_,))), UPDATE["text"]
                 # Update now retries the restart and the new code crashes again: this pull replaced nothing, the way back is still the backups that hold the running code
                 globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
                 us.update(run=fake_run(0, "Already up to date.\n"), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s." % BKO_), UPDATE["text"]
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s.%s" % (BKO_ + (PAGES_,))), UPDATE["text"]
                 tried_ = load_pcache()["update_hold"]
                 assert tried_["serverBlobs"] == drift_blobs(read_drift()) and "files" not in tried_, tried_
                 globals()["read_server_sigs"] = lambda: SERVER_SIGS
