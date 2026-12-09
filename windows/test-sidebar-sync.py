@@ -570,6 +570,26 @@ def test_logic(tmp):
             pass
     finally:
         SS.stage_databases = real_sd
+    dj1 = os.path.join(w.seats, SS.WORK, 'k1', SS.DECISION)
+    d1 = json.load(open(dj1)) if os.path.exists(dj1) else None
+    check('R17-P2-1: decision.json is written right after the state commit even when stage_databases dies (a non-Skip exception): target, gen, not_synced, dismissed; no .tmp left',
+          d1 == {'target': 'D', 'gen': 'k1', 'not_synced': [], 'dismissed': []} and not os.path.exists(dj1 + '.tmp') and not os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'result.json')), str(d1))
+    # the same with a departure that cannot be read: the warning survives the kill
+    wk = two(fresh())
+    wk.state({'cli1': False})
+    wk.set_pins('C', ['local_c1'])
+    open(os.path.join(wk.seats, 'C', SS.DEPARTURE), 'w').write('{"dep"')
+    SS.stage_databases = killed
+    try:
+        try:
+            wk.stage('C', 'D', 'k2')
+        except KeyboardInterrupt:
+            pass
+    finally:
+        SS.stage_databases = real_sd
+    dj2 = os.path.join(wk.seats, SS.WORK, 'k2', SS.DECISION)
+    d2 = json.load(open(dj2)) if os.path.exists(dj2) else None
+    check('R17-P2-1: a killed stage still leaves the not-synced seat in decision.json', d2 and d2['not_synced'] == ['C'] and d2['gen'] == 'k2', str(d2))
     st1 = w.committed()
     check('killed after the commit: the departure is already merged; no result.json exists for that gen (the rotator installs the stash pair)', st1['pins'] == {'cli1': True} and st1['seats']['C']['dep'] == 'dK'
           and not os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'result.json')) and os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'baseline-stash.json')))

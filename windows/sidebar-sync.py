@@ -46,6 +46,7 @@ import sidebar_ldb as L  # noqa: E402
 
 STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
+DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed seats, written right after the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
@@ -345,7 +346,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
         # re-pinned and later really unpins is not swallowed. A baseline without dropped_created (old format) counts as matching.
         if _str_list(base.get('dropped')) and ('dropped_created' not in base or base['dropped_created'] == m.get('created')):
             base_pins -= set(base['dropped'])
-        base_pins -= set(m.get('_pending_dropped') or [])         # drops a verify recorded in <gen>\\dropped-pending.json, before it waited for the seat lock (see save_pending_dropped)
+        base_pins -= set(m.get('_pending_dropped') or [])         # drops a verify recorded in <gen>\dropped-pending.json, before it waited for the seat lock (see save_pending_dropped)
         ch = departure_changes(views[s], base_pins, set(sp.pins), pins)
         pins.update(ch)
         merged[s] = {'dep': m['dep'], 'base': base['gen'], 'observed': list(sp.pins)}
@@ -646,6 +647,13 @@ def run_stage(a):
             views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp})
             plan = compute(seats, views, state, markers, stash, a.target, gen)
             write_state(spath, plan.state)          # THE COMMIT: the merged departures and what was read from the target; nothing here depends on the install
+            # the state now holds the dismissals: say so at once (decision.json), so that a stage killed at the rotator's timeout or crashing in what follows still leaves the warning
+            try:
+                dj = os.path.join(gdir, DECISION)
+                write_text(dj + '.tmp', jdump({'target': a.target, 'gen': gen, 'not_synced': sorted(set(plan.not_synced_seats)), 'dismissed': sorted(set(plan.dismissed_seats))}))
+                os.replace(dj + '.tmp', dj)         # atomic, like verify.txt
+            except OSError:
+                pass
             n = len(plan.adds) + len(plan.removes)
             if plan.new_list is not None:
                 changed = set(plan.new_list) != set(plan.old_list)
