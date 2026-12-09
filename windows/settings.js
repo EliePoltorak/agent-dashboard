@@ -229,7 +229,7 @@
 
   function updView() {
     const u = S.upd && S.upd.update;
-    if (!S.upd) return '<div class="qs" role="status">Loading…</div>';
+    if (!S.upd) return '<div class="qs">Loading…</div>';
     if (!u) return '<div class="qs">The update state is not available on this copy of the dashboard.</div>';
     const n = (u.differing || []).length, d = dis();
     const when = ts => ts ? new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Never';
@@ -263,6 +263,8 @@
     if (S.job) { say = `Running: ${S.job.title}… This can take a minute. Don't start anything else yet.`; st = `<div class="qs run">${esc(say)}</div>`; }
     else if (S.wait) { say = 'Working…'; st = `<div class="qs run">${say}</div>`; }
     else if (S.note) { say = S.note.text; st = `<div class="qs ${S.note.ok ? 'ok' : 'err'}">${S.note.ok ? '' : '<b>'}${esc(S.note.text)}${S.note.ok ? '' : '</b>'}${(S.note.tail || []).length ? `<pre>${esc(S.note.tail.join('\n'))}</pre>` : ''}</div>`; }
+    const mode = !S.job && !S.wait && S.note && !S.note.ok ? 'assertive' : 'polite';      // an error interrupts; progress and success wait their turn. Set before the text, so the new text is announced in the new mode
+    if (live.getAttribute('aria-live') !== mode) live.setAttribute('aria-live', mode);
     if (live.textContent !== say) live.textContent = say;                      // textContent: never parsed as markup; unchanged text is not set again, so it is not read out again
     const p = ps.find(x => x.id === S.tab);
     view.innerHTML = `<div class="qh"><h2 id="qs-title" tabindex="-1">Settings</h2><button data-a="close" aria-label="Close settings">Close</button></div>` +
