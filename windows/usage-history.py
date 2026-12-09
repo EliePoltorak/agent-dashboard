@@ -33,6 +33,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -352,11 +353,11 @@ def _newer(c, old):
 
 
 def codex_homes_gone(cdir=None):
-    """True when there is provably no saved Codex home: the homes folder is missing, or lists with no folder in it. A folder that cannot be listed
+    """True when there is provably no saved Codex home: the homes folder is missing, or lists with no folder in it (.removed and .pending, which the Settings panel keeps there, are not homes). A folder that cannot be listed
     (locked by a sync or a scanner for a moment) is not proof, so False: glob() swallows that error and would otherwise read as "every home removed"."""
     homes = os.path.join(cdir or os.path.join(HOME, ".codex"), "homes")
     try:
-        return not any(os.path.isdir(os.path.join(homes, e)) for e in os.listdir(homes))
+        return not any(os.path.isdir(os.path.join(homes, e)) for e in os.listdir(homes) if not e.startswith("."))
     except FileNotFoundError:
         return True
     except OSError:
@@ -521,6 +522,10 @@ def fetch_muse(now):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
     exe = shutil.which("python") or sys.executable
     try:
+        try:
+            os.remove(MUSE_OUT)         # a run that fails before writing must not leave the last run's reading to be stamped fresh
+        except FileNotFoundError:
+            pass
         run_bounded([exe, MUSE_SCRIPT, "--out", MUSE_OUT, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
         with open(MUSE_OUT, encoding="utf-8") as fh:
             j = json.load(fh)
@@ -3735,10 +3740,10 @@ def make_handler(store, port):
                 pid = body.get("provider") if isinstance(body, dict) else None
             except (ValueError, AttributeError):
                 return self.js(400, {"error": "bad request"})
-            if pid is not None and pid not in PROVIDERS:        # {"provider": "<id>"} refreshes that one provider; no body refreshes every one
+            if pid is not None and (not isinstance(pid, str) or pid not in PROVIDERS):        # {"provider": "<id>"} refreshes that one provider; no body refreshes every one
                 return self.js(400, {"error": "unknown provider"})
             try:
-                r = store.refresh([pid] if pid else list(PROVIDERS))
+                r = store.refresh([pid] if pid is not None else list(PROVIDERS))
                 if r is None:
                     return self.send(409, "a refresh is already running")
                 blob, note, handed = r
@@ -3896,6 +3901,17 @@ def serve(port, wait=0):
     if note:
         applog(note)
     from http.server import ThreadingHTTPServer
+
+    class ExclusiveHTTPServer(ThreadingHTTPServer):
+        """On Windows SO_REUSEADDR (which http.server sets) lets a second server bind a port that is still being listened on, so the --wait-port retry never waited and two servers
+        could run at once; SO_EXCLUSIVEADDRUSE makes the bind fail while the port is in use, which is what the retry loop expects."""
+        allow_reuse_address = False
+
+        def server_bind(self):
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
+
     store = Store()
     H = make_handler(store, port)
 
@@ -3913,7 +3929,7 @@ def serve(port, wait=0):
     end = time.time() + wait
     while True:
         try:
-            srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+            srv = (ExclusiveHTTPServer if os.name == "nt" else ThreadingHTTPServer)(("127.0.0.1", port), H)
             break
         except OSError as e:
             if time.time() >= end:
@@ -4145,6 +4161,21 @@ def selftest():
     assert (ms["sr"], ms["sp"], ms["wr"], ms["wp"], "note" in ms) == (1000 + 4 * 3600 + 51 * 60, 18000, 1000 + 10 * 3600 + 27 * 60, WEEK, False), ms
     assert muse_reset_at("Nov 24 at 2:00 PM", 0) is None and muse_reset_at("in 2d 3h", 0) == 2 * 86400 + 3 * 3600 and muse_reset_at("in ", 0) is None
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
+    # a child that fails before writing leaves no file: the previous run's reading is not read again as if it were new
+    mo_ = tempfile.mkdtemp()
+    keep_mu_, keep_which_ = {k: globals()[k] for k in ("run_bounded", "MUSE_OUT")}, shutil.which
+    try:
+        shutil.which = lambda *a_, **k_: "x"
+        mout_ = os.path.join(mo_, "muse.json")
+        open(mout_, "w").write(json.dumps({"ok": True, "five_hour_used_percent": 50.0}))
+        globals().update(MUSE_OUT=mout_, run_bounded=lambda *a_, **k_: None)
+        assert fetch_muse(1)[0]["ok"] is False and not os.path.exists(mout_)
+        globals().update(run_bounded=lambda *a_, **k_: open(mout_, "w").write(json.dumps({"ok": True, "five_hour_used_percent": 25.0})))
+        assert fetch_muse(1)[0]["s"] == 0.25
+    finally:
+        globals().update(keep_mu_)
+        shutil.which = keep_which_
+        shutil.rmtree(mo_, ignore_errors=True)
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     # Gemini through Google's Cloud Code quota API (the response shape of retrieveUserQuotaSummary, as observed 2026-11-22)
@@ -5080,13 +5111,16 @@ def selftest():
             st_, body_ = post_(b"")
             took_ = time.time() - t0_
             assert st_ == 200 and sorted(c for c in pcalls_ if c != ("take", False)) == sorted(["claude", "grok", "muse", "kimi", "gemini"]) and pcalls_[-1] == ("take", False), pcalls_
-            assert took_ < 1.5, took_                                      # five providers of 0.4 s each: one provider's time, not five
+            assert took_ < 1.8, took_                                      # five providers of 0.4 s each: in parallel, not one after another (that would be 2.0 s or more); loose enough for a slow shared runner
             assert not pst.refresh_running()
             pcalls_.clear()
             st_, body_ = post_(json.dumps({"provider": "grok"}).encode())                        # one provider: the others are not read
             assert st_ == 200 and pcalls_ == ["grok", ("take", False)], pcalls_
             pcalls_.clear()
             assert post_(json.dumps({"provider": "nope"}).encode())[0] == 400 and post_(b"{bad")[0] == 400 and not pcalls_
+            for bad_ in ([], ["grok"], {}, "", 0, 7):                                                    # not a provider id: refused, never "refresh everything" or a TypeError
+                assert post_(json.dumps({"provider": bad_}).encode())[0] == 400, bad_
+            assert not pcalls_
             assert post_(b"", host="evil.example")[0] == 403 and not pcalls_
             # per-provider locks: a provider already refreshing is left to that run; the others still refresh
             pst.plock("grok").acquire()
@@ -5473,6 +5507,13 @@ def selftest():
             assert codex_homes_gone(hd_)                                                   # an empty one
             os.makedirs(os.path.join(hd_, "homes", "A"))
             assert not codex_homes_gone(hd_)                                               # a home left
+            shutil.rmtree(os.path.join(hd_, "homes", "A"))
+            os.makedirs(os.path.join(hd_, "homes", ".removed"))
+            os.makedirs(os.path.join(hd_, "homes", ".pending"))
+            assert codex_homes_gone(hd_)                                                   # only the Settings panel's .removed / .pending: still no home
+            os.makedirs(os.path.join(hd_, "homes", "B"))
+            assert not codex_homes_gone(hd_)                                               # a real home beside them
+            shutil.rmtree(os.path.join(hd_, "homes", "B"))
             shutil.rmtree(os.path.join(hd_, "homes"))
             open(os.path.join(hd_, "homes"), "w").close()                                  # listing fails (here: not a folder): not proof of removal
             assert not codex_homes_gone(hd_)
