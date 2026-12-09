@@ -1215,12 +1215,24 @@ Invoke-Switch 'D'
 
   # the stash pair's baseline: the lineage continues when the target's pending marker belongs to the baseline on disk; otherwise the stage's own baseline-stash.json
   $sc = New-Scenario 'r5a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"dropped":["gone1"],"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
+  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"dropped":["gone1"],"dropped_created":{"ls":5,"idb":6},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
   '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
   Check 'stash install with a matching pending marker: the lineage continues (gen, pins, manifest kept) and only created is refreshed, and the verifier''s `dropped` list is carried' ($bl.gen -eq 'bX' -and $bl.pins -contains 'old' -and $bl.manifest.ls -eq 7 -and $bl.created.ls -gt 6 -and @($bl.dropped) -contains 'gone1') (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
-  $sc = New-Scenario 'r5d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  Check 'continuation, the marker NOT merged (no state file: stage skipped or killed): `dropped` stays and is tied to THIS activation (dropped_created = the new created), so its departure still subtracts it' ($bl.dropped_created.ls -eq $bl.created.ls -and $bl.dropped_created.idb -eq $bl.created.idb -and $bl.dropped_created.ls -gt 6) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+  # a state that records the target's marker (same dep, same baseline gen) as merged: the merge consumed the drop, both fields go
+  foreach ($c in @(@('r5k', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0","base":"bX","observed":["old"]}}}', $true), @('r5l', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"older","base":"bX","observed":["old"]}}}', $false), @('r5m', '{"version":2,"gen":"g0","pins":{},"seats":{"D":{"dep":"d0"}}}', $false))) {
+    $sc = New-Scenario $c[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'
+    '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"dropped":["gone1"],"dropped_created":{"ls":5,"idb":6},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
+    '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
+    $c[1] | Set-Content "$sc\.claude-app-seats\.sidebar-sync-state.json"
+    $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+    $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
+    if ($c[2]) { Check 'continuation, the marker (same dep and baseline gen) IS merged in the state: the drop is consumed, `dropped` and `dropped_created` are removed, the lineage continues' ($bl.gen -eq 'bX' -and -not ($bl.PSObject.Properties.Name -contains 'dropped') -and -not ($bl.PSObject.Properties.Name -contains 'dropped_created')) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
+    else { Check "continuation, state $($c[0]) does not show this marker as merged (another dep, or only dismissed): the drop is kept for this activation" ($bl.gen -eq 'bX' -and @($bl.dropped) -contains 'gone1' -and $bl.dropped_created.ls -eq $bl.created.ls) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw) }
+  }
+  $sc = New-Scenario 'r5d2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
   '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_MARKER_REJECTED = '1' }

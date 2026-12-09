@@ -1204,12 +1204,21 @@ function Invoke-Switch([string]$label) {
           else {
             # the stash pair: when the target's pending marker belongs to the baseline now on disk AND the stage accepted that marker against the installed
             # stash (stash-result.json marker_ok: its manifests are not newer than the stash's, its databases were not recreated), the lineage continues
-            # (every field of that baseline is kept, `dropped` included; the next delta then covers both activations); otherwise the stage's own
+            # (every field of that baseline is kept, and `dropped` per the state file, see below; the next delta then covers both activations); otherwise the stage's own
             # baseline-stash.json; otherwise no baseline is written at all
             $tm = Read-JsonFile (Join-Path $src 'sidebar-departure.json'); $cur = Read-JsonFile (Join-Path $src 'sidebar-baseline.json')
             $tmb = if ($tm) { $tm['baseline'] } else { $null }
             if ($sres['marker_ok'] -eq $true -and $tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
               $b0 = @{}; foreach ($k in $cur.Keys) { $b0[$k] = $cur[$k] }
+              # `dropped` (pins the app dropped at an earlier launch) applies until a MERGED departure has consumed it. The state file is the truth, whatever
+              # happened to the stage afterwards: was the departure marker that carries this baseline (same dep and baseline gen) merged into it? Merged: the
+              # drop is consumed (the merged `observed` already lacks the pin), so both fields go. Not merged, or unknown (state missing, unreadable, stage
+              # skipped or killed before it wrote it): the drop stays, now tied to THIS activation's creation times, so its departure still subtracts it.
+              $sst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+              $ms = try { $sst['seats'][$label] } catch { $null }
+              $merged = [bool]($ms -and $tm['dep'] -and $ms['dep'] -eq $tm['dep'] -and $ms['base'] -eq $tmb['gen'])
+              if ($merged) { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
+              elseif ($b0.ContainsKey('dropped')) { $b0['dropped_created'] = $created2 }
             }
             elseif (Test-Path -LiteralPath $bsrc) { $b0 = Read-JsonFile $bsrc }
           }

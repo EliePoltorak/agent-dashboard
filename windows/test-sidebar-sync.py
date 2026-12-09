@@ -1020,6 +1020,23 @@ def test_logic(tmp):
     g = w.stage('D', 'C', 'dep2')
     check('dropped: the stale drop of an earlier activation does not swallow a real unpin on the continued lineage: it propagates (global False) and is removed on the other seat',
           w.committed()['pins'] == {'cli1': False} and g.pins() == [], str(w.committed()) + str(g.pins()))
+    # drop -> the stage was skipped or killed (the departure was never merged) -> a continuation (what the rotator writes for an UNMERGED marker: `dropped` kept,
+    # dropped_created = the NEW activation's creation times) -> the departure: the drop is still no unpin. Control: the stale dropped_created reads it as one.
+    for tied, want in ((True, {'cli1': True}), (False, {'cli1': False})):
+        w, ns = vworld([], lineage=True)          # an earlier merge of D observed the pin (the observed path, where the drop matters)
+        w.set_pins('C', ['local_c1'])
+        w.rec('ac', 'local_c1', 'cli1')
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        cont = dict(b, created={'ls': 111, 'idb': 333})
+        if tied:
+            cont['dropped_created'] = {'ls': 111, 'idb': 333}
+        json.dump(cont, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+        w.set_pins('D', [])
+        w.marker('D', cont, dep='dd2', at=6, created=(111, 333))
+        w.stage('D', 'C', 'dep2')
+        check('dropped, never merged, then a continuation (%s): %s' % ('dropped_created renewed to the new activation' if tied else 'CONTROL, stale dropped_created',
+              'the drop is still no unpin' if tied else 'it would be read as an unpin (the finding this guards against)'), w.committed()['pins'] == want, str(w.committed()))
     w, ns = vworld([])
     w.set_pins('C', ['local_c1'])
     w.rec('ac', 'local_c1', 'cli1')
