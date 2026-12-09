@@ -109,7 +109,7 @@
   async function updateNow() {
     if (busy()) return;
     S.wait = 'update'; S.note = null; render();
-    const b0 = ((await api('/api/data')) || {}).build;
+    const d0 = (await api('/api/data')) || {}, b0 = d0.build, sb0 = d0.serverBuild;      // the server answering now
     const r = await api('/api/update', {});
     S.wait = false;
     if (r.outcome !== 'ok') S.note = { text: r.text || 'The update did not run.', ok: false };
@@ -122,8 +122,9 @@
       for (let i = 0; i * 1.5 < WAIT_S && !why; i++) {
         await new Promise(ok => setTimeout(ok, 1500));
         const d = await api('/api/data');
-        if (d.build && b0 && d.build !== b0) { location.reload(); return; }
-        const u = d.update;      // the old server is still answering with the same build: if its restart failed it says so, and waiting longer will not help
+        // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. An old server sends no serverBuild: then `build` is all there is.
+        if (d.serverBuild ? d.serverBuild !== sb0 : d.build && b0 && d.build !== b0) { location.reload(); return; }
+        const u = d.update;      // the old server is still answering: if its restart failed it says so, and waiting longer will not help
         if (u && (u.state === 'failed' || u.state === 'restart_failed')) why = u.text || 'The update could not restart the dashboard.';
       }
       S.wait = false; S.note = { text: why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.', ok: false };

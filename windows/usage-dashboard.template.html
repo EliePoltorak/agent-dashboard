@@ -451,6 +451,7 @@ async function refreshOne(pid) {
 async function updateNow() {
   if (updating) return;
   updating = true; msg = ''; render();
+  const sb0 = D.serverBuild;      // the server this page is talking to now
   try {
     const r = await fetch('/api/update', { method: 'POST', headers: { 'X-Quota-App': '1' } });
     const j = await r.json().catch(() => ({}));
@@ -464,8 +465,9 @@ async function updateNow() {
         await new Promise(s => setTimeout(s, 1500));
         try {
           const d = await (await fetch('/api/data', { cache: 'no-store' })).json();
-          if (d.build && d.build !== BUILD) { location.reload(); return; }
-          const u = d.update;      // the old server is still answering with the same build: if its restart failed it says so, and waiting longer will not help
+          // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. An old server sends no serverBuild: then `build` is all there is.
+          if (d.serverBuild ? d.serverBuild !== sb0 : d.build && d.build !== BUILD) { location.reload(); return; }
+          const u = d.update;      // the old server is still answering: if its restart failed it says so, and waiting longer will not help
           if (u && (u.state === 'failed' || u.state === 'restart_failed')) why = u.text || 'The update could not restart the dashboard.';
         } catch (e) {}
       }

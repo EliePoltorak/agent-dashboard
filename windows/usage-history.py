@@ -1230,6 +1230,11 @@ def build_id(here=None):
     return h.hexdigest()[:10]
 
 
+def server_build_id():
+    """A short hash of the server code this process started with and nothing else: unlike build_id() it does not change when only a page file is replaced, so it changes exactly when a restarted server answers. Update now waits for it."""
+    return hashlib.sha1(SERVER_SIG).hexdigest()[:10]
+
+
 def read_server_sig():
     """The bytes of the server's files as this process loaded them (dashboard_settings.py is empty when it is missing)."""
     sig = b""
@@ -2146,6 +2151,8 @@ def build(hist, now, emails=None, app=False, extra=None):
     out = {"now": int(now), "app": app, "first": hist[0]["t"] if hist else None, "providers": provs}
     if extra.get("build"):
         out["build"], out["update"] = extra["build"], extra.get("update")       # the page reloads itself when `build` changes; `update` says what the banner shows
+        if extra.get("serverBuild"):
+            out["serverBuild"] = extra["serverBuild"]       # the server's own code only: Update now's wait reloads when this changes (a replaced page file changes `build` while the old server still answers)
     d = extra.get("drift")
     if d and d.get("differing"):
         out["drift"] = {"n": len(d["differing"]), "names": [str(x) for x in d["differing"]], "checked": int(_f(d.get("checked")) or 0) or None}
@@ -2274,7 +2281,7 @@ def load_extra():
             "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
-            "build": build_id(), "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
+            "build": build_id(), "serverBuild": server_build_id(), "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
 
 
 LOCK_WAIT = 30                      # s: how long a writer waits for the history or provider-cache lock
@@ -5555,6 +5562,19 @@ def selftest():
             assert id3_ != id2_
             open(os.path.join(ut_, "settings.js"), "w").write("s2")
             assert build_id(ut_) != id3_                                                                  # the Settings panel's script is part of the page
+            # serverBuild: the server's code only. It is in the /api/data payload, stays put when a page file changes and moves when the server code does
+            sb1_ = server_build_id()
+            assert re.fullmatch(r"[0-9a-f]{10}", sb1_) and server_build_id() == sb1_ and build([], 5, {}, False, {"build": "abc", "serverBuild": sb1_, "update": {}})["serverBuild"] == sb1_ and "serverBuild" not in build([], 5, {}, False, {"build": "abc"})
+            open(os.path.join(ut_, "settings.js"), "w").write("s3")
+            open(os.path.join(ut_, "usage-sim.js"), "w").write("c2")
+            assert server_build_id() == sb1_ and build_id(ut_) != id3_                                    # page files changed: build moved, serverBuild did not
+            sig_was_ = SERVER_SIG
+            try:
+                globals()["SERVER_SIG"] = sig_was_ + b"newer"
+                assert server_build_id() != sb1_ and build_id(ut_) != id3_                                # the server's code changed: serverBuild moved
+            finally:
+                globals()["SERVER_SIG"] = sig_was_
+            assert server_build_id() == sb1_ and load_extra()["serverBuild"] == sb1_ and build([], 5, {}, True, load_extra())["serverBuild"] == sb1_      # what /api/data serves
             assert SERVER_SIG.startswith(b'"""usage-history') and build([], 5, {}, False, {"build": "abc", "update": {"auto": True}})["build"] == "abc" and "build" not in build([], 5, {}, False, {})
             # a git checkout (a clone, or a worktree of one) is never updated by the dashboard: that is git's job, and rotator-sync would replace its working files
             gd_ = os.path.join(ut_, "co", "windows")
