@@ -591,8 +591,10 @@ function Start-ClaudeApp {
   } catch { Write-Host "Could not reopen the Claude app: $($_.Exception.Message)" -ForegroundColor DarkYellow; return $false }
 }
 # ---- sidebar PINS follow you across seats (agent-dashboard issue #10; engine: sidebar-sync.py, design: README "Sidebar pins follow you across seats") ----
-# The rotator holds the seat lock with the app closed and owns every durable step. Python only READS the seats and builds a staging copy of the
-# two sidebar databases (Local Storage, IndexedDB) under .sidebar-sync-work\<gen>\; this script installs it, and commits the shared config.
+# The rotator holds the seat lock with the app closed and owns every durable step. At a switch Python only READS the seats and builds a staging copy of the
+# two sidebar databases (Local Storage, IndexedDB) under .sidebar-sync-work\<gen>\ (and commits the global state file); this script installs it, and commits
+# the shared config. Python's only other writes to a seat are under that same .seat-write.lock: --verify (detached, after the switch) narrows
+# <seat>\sidebar-baseline.json, and --forget / --reset delete a seat's baseline and departure marker.
 $SidebarDirs    = @('Local Storage', 'IndexedDB')
 $SidebarWork    = Join-Path $SeatRoot '.sidebar-sync-work'
 $SidebarBackups = Join-Path $SeatRoot '.sidebar-sync-backups'
@@ -1176,12 +1178,14 @@ function Invoke-Switch([string]$label) {
         if ($sres) {
           if ($pair -eq 'staged') { if (Test-Path -LiteralPath $bsrc) { $b0 = Read-JsonFile $bsrc } }
           else {
-            # the stash pair: when the target's pending marker belongs to the baseline now on disk, the lineage continues (same gen, pins, manifest; the next
-            # delta then covers both activations); otherwise the stage's own baseline-stash.json; otherwise no baseline is written at all
+            # the stash pair: when the target's pending marker belongs to the baseline now on disk AND the stage accepted that marker against the installed
+            # stash (stash-result.json marker_ok: its manifests are not newer than the stash's, its databases were not recreated), the lineage continues
+            # (every field of that baseline is kept, `dropped` included; the next delta then covers both activations); otherwise the stage's own
+            # baseline-stash.json; otherwise no baseline is written at all
             $tm = Read-JsonFile (Join-Path $src 'sidebar-departure.json'); $cur = Read-JsonFile (Join-Path $src 'sidebar-baseline.json')
             $tmb = if ($tm) { $tm['baseline'] } else { $null }
-            if ($tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
-              $b0 = @{ gen = $cur['gen']; pins = $cur['pins']; manifest = $cur['manifest'] }
+            if ($sres['marker_ok'] -eq $true -and $tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
+              $b0 = @{}; foreach ($k in $cur.Keys) { $b0[$k] = $cur[$k] }
             }
             elseif (Test-Path -LiteralPath $bsrc) { $b0 = Read-JsonFile $bsrc }
           }

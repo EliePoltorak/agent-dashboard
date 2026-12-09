@@ -572,7 +572,13 @@ def run_stage(a):
                 pass
         stash_cfg = (prepare_config(app_dir, tp.pins, gdir, 'config-stash.json', 'stash') if tp.ok else 'refused: the target seat was not read', 'stash')
         config_outcome, config_pair = stash_cfg
-        write_text(os.path.join(gdir, 'stash-result.json'), jdump({'target': a.target, 'gen': gen, 'config': stash_cfg[0], 'config_pair': 'stash'}))
+        # marker_ok: the target's own departure marker reads cleanly against the stash that a stash install puts in. Only then may the rotator continue that
+        # seat's baseline lineage instead of using baseline-stash.json (a marker whose manifests are newer than the stash's belongs to other databases).
+        marker_ok = False
+        mp = os.path.join(seats_root, a.target, DEPARTURE)
+        if tp.ok and os.path.exists(mp):
+            marker_ok = check_marker(load_marker(mp), tp) is None
+        write_text(os.path.join(gdir, 'stash-result.json'), jdump({'target': a.target, 'gen': gen, 'config': stash_cfg[0], 'config_pair': 'stash', 'marker_ok': marker_ok}))
         with Lock(os.path.join(seats_root, SYNC_LOCK)), HistLock(os.path.join(seats_root, HIST_LOCK)):
             spath = os.path.join(seats_root, STATE)
             state = load_state(spath)

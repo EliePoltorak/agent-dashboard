@@ -757,7 +757,8 @@ $cfgenv = $env:STUB_CONFIG
 $sco = 'match'
 if ($staged -and $env:STUB_STASHCFG) { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($env:STUB_STASHCFG -eq 'badhash') }
 if (-not $staged -and $cfgenv) { if ($cfgenv -eq 'refused') { $sco = 'refused: config not changed (boom)' } else { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($cfgenv -eq 'badhash') } }
-('{"target":"' + $target + '","gen":"' + $gen + '","config":"' + $sco + '","config_pair":"stash"}') | Set-Content (Join-Path $g 'stash-result.json')
+$mok = if ($env:STUB_MARKER_REJECTED) { 'false' } else { 'true' }      # the stage's verdict on the target's own departure marker against the installed stash
+('{"target":"' + $target + '","gen":"' + $gen + '","config":"' + $sco + '","config_pair":"stash","marker_ok":' + $mok + '}') | Set-Content (Join-Path $g 'stash-result.json')
 if ($env:STUB_MODE -eq 'sleep2') { $PID | Set-Content $env:STUB_PIDFILE; Start-Sleep -Seconds 120; exit 0 }
 if ($env:STUB_MODE -eq 'skipstage') {
   ('{"status":"skipped","n":0,"reason":"the sidebar state file is unreadable (test)","target":"' + $target + '","gen":"' + $gen + '","pair":"stash","config":"' + $sco + '","config_pair":"stash"}') | Set-Content (Join-Path $g 'result.json')
@@ -1163,11 +1164,17 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
 
   # the stash pair's baseline: the lineage continues when the target's pending marker belongs to the baseline on disk; otherwise the stage's own baseline-stash.json
   $sc = New-Scenario 'r5a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
+  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"dropped":["gone1"],"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
   '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
-  Check 'stash install with a matching pending marker: the lineage continues (gen, pins, manifest kept) and only created is refreshed' ($bl.gen -eq 'bX' -and $bl.pins -contains 'old' -and $bl.manifest.ls -eq 7 -and $bl.created.ls -gt 6) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+  Check 'stash install with a matching pending marker: the lineage continues (gen, pins, manifest kept) and only created is refreshed, and the verifier''s `dropped` list is carried' ($bl.gen -eq 'bX' -and $bl.pins -contains 'old' -and $bl.manifest.ls -eq 7 -and $bl.created.ls -gt 6 -and @($bl.dropped) -contains 'gone1') (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+  $sc = New-Scenario 'r5d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
+  '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_MARKER_REJECTED = '1' }
+  $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
+  Check 'stash install whose marker the STAGE rejected (marker_ok false, e.g. its manifest is newer than the stash''s): the lineage is NOT continued, baseline-stash.json is used' ($bl.gen -ne 'bX' -and $bl.pins -contains 'stash' -and $bl.manifest.ls -eq 1) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
   $sc = New-Scenario 'r5b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-baseline.json"
   '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":99,"idb":99}}' | Set-Content "$sc\.claude-app-seats\D\sidebar-departure.json"

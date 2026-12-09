@@ -635,6 +635,17 @@ def test_logic(tmp):
     json.dump({'version': 1, 'gen': 'x', 'pins': {}}, open(os.path.join(w.seats, SS.STATE), 'w'))
     check('a state of another version is not read: skipped, not migrated', w.stage('C', 'D').result['status'] == 'skipped')
 
+    # ---- the target's own marker: stash-result.json says whether the stage accepted it against the stash that a stash install puts in
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'], manifest=(2, 2))
+    check('no marker on the target: marker_ok is false', w.stage('C', 'D', 'gm0').f('stash-result.json')['marker_ok'] is False)
+    w.marker('D', w.baseline('D', ['local_d1'], manifest=(2, 2), gen='bm'), dep='dm', at=5)
+    check('a marker whose baseline manifests are not newer than the stash\'s: marker_ok is true', w.stage('C', 'D', 'gm1').f('stash-result.json')['marker_ok'] is True)
+    w.marker('D', w.baseline('D', ['local_d1'], manifest=(5, 5), gen='bm'), dep='dm', at=5)
+    check('a marker whose baseline manifest (5) is newer than the stash\'s (2): the databases were recreated, marker_ok is false', w.stage('C', 'D', 'gm2').f('stash-result.json')['marker_ok'] is False)
+    w.marker('D', w.baseline('D', ['local_d1'], manifest=(2, 2), gen='bm'), dep='dm', at=5, created=(999, 999))
+    check('a marker whose creation times differ from its baseline\'s: marker_ok is false', w.stage('C', 'D', 'gm3').f('stash-result.json')['marker_ok'] is False)
+
     # ---- F1c: a departure that could not be read is on the line the dashboard shows
     w = two(fresh())
     w.state({'cli1': False}, seats={'C': {'dep': 'old'}})
