@@ -84,6 +84,10 @@ def _first_percent(line):
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
+        dur = r"\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)\b"
+        if left and (re.search(dur + r"\W{0,3}$", line[:left.start()], re.I) or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
+                     or re.search(r"(?<!-)\b(?:time|days|hours|minutes)\s*$", line[:left.start()], re.I)):
+            left = None  # "(remaining: 4h 12m)", "(2 days left)", "time remaining", "days left: 2": about time, not the allowance
         if used and left:
             return None
         if left and left.start() > m.end() and re.search(r"\d", line[m.end():left.start()]):
@@ -191,7 +195,7 @@ def _find_reset(lines, keys):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if i and _has_key(lines[i - 1], others) and not re.search(r"\bresets?\b", lines[i - 1], re.I):
+        if i and (_has_key(lines[i - 1], others) or re.search(r"\d\s*%", lines[i - 1])) and not re.search(r"\bresets?\b", lines[i - 1], re.I):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             got = _clean_reset(nxt)
@@ -374,6 +378,11 @@ def self_test():
         ("Weekly usage: 1,200 of 5,000 tokens (24%)\n", None, 24.0, None),  # a ratio before the figure: the % is not the "of" total
         ("Weekly (7 of 7 days): 34% used\n", None, 34.0, None),
         ("Weekly: 90% used (warning)\n", None, 90.0, None),  # a warning remark does not hide the figure
+        ("5-hour usage: 12% (remaining: 4h 12m)\n", 12.0, None, None),  # "remaining" about time is not the direction
+        ("5-hour usage: 12% · time remaining 4h\n", 12.0, None, None),
+        ("Weekly usage: 34% — days left: 2\n", None, 34.0, None),
+        ("Weekly usage (2 days left): 34%\n", None, 34.0, None),
+        ("Weekly: 66% left\n", None, 34.0, None),  # a bound "left" still flips
         ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
         ("Weekly (Opus): 5% used\nWeekly: 34% of limit\n", None, None, None),
     ]
@@ -480,9 +489,10 @@ def self_test():
         ("Weekly: 20% used (preset limit)\n", (None, None)),
         ("Weekly reset credits: 2\nWeekly: 20% used\n", (None, None)),  # a labelled counter is not a reset time
         ("Weekly reset credits: 2\nWeekly: 20% used\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... and the search goes on to the real reset line
-        ("Weekly limit resets in 5h\nWeekly: 20% used, resets in 2d 3h\n", (None, None)),
+        ("Weekly limit resets in 5h\nWeekly: 20% used, resets in 2d 3h\n", (None, None)),  # two labelled resets for one window disagree: unknown
         ("5-hour: 12% used\nWeekly: 34% used\nResets in 2h 3m\n", (None, None)),  # one reset under a block of window lines belongs to neither
-        ("5-hour: 12% used, resets in 2h\nWeekly: 34% used\nResets in 3d 2h\n", ("in 2h", "in 3d 2h")),  # ... unless the window above carries its own reset  # two labelled resets for one window disagree: unknown
+        ("5-hour: 12% used, resets in 2h\nWeekly: 34% used\nResets in 3d 2h\n", ("in 2h", "in 3d 2h")),  # ... unless the window above carries its own reset
+        ("Session limit: 12% used\nWeekly limit: 34% used\nResets in 2h 13m\n", (None, None)),  # the line above has a figure, even if its label is not a known window
         ("Weekly: 20% used, resets Monday 2 PM\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... equal ones agree
         ("Weekly (Opus): 34% used\nResets in 2h\nWeekly: 34% used\nResets in 3d 2h\n", (None, None)),  # two unlabelled resets that differ: unknown
         ("Weekly: 20% used, resets Monday: 2 PM\n", (None, "Monday: 2 PM")),
