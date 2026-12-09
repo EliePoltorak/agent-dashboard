@@ -74,6 +74,8 @@ def _first_percent(line):
     m = re.search(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I)
     if not m:
         return None
+    if re.search(r"(?:\bof|/)\s*$", line[:m.start()], re.I):
+        return None  # "12 of 100%", "12/100%": the % is a total, not the figure
     pct = float(m.group(1).replace(",", "."))
     word = re.sub(r"\s+", " ", (m.group(2) or "").lower())
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
@@ -360,7 +362,8 @@ def self_test():
         ("Weekly per-model limit: 90% used\nWeekly usage: 10% used\n", None, None, None),
         ("Weekly: 20% used\nWeekly: 20% used\n", None, 20.0, None),
         ("Weekly: 34% used\nWeekly resets Monday, 34% of limit\n", None, 34.0, None),  # a later unreadable % does not void a found figure
-        ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),  # used/left agree despite float rounding
+        ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),
+        ("Weekly usage: 12 of 100%\n", None, None, None),  # a total after "of" is not the figure  # used/left agree despite float rounding
         ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
         ("Weekly (Opus): 5% used\nWeekly: 34% of limit\n", None, None, None),
     ]

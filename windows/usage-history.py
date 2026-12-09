@@ -447,7 +447,7 @@ MUSE_RELATIVE = re.compile(r"\b(?:in|after|within)\s|\b(?:today|tonight|tomorrow
 
 def muse_seat(j, now):
     """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
-    *_resets_in_s) becomes the window's reset time; any other absolute reset text it found ("Monday 2 PM") is free text, so it goes in the note rather than into a timestamp.
+    *_resets_in_s, at most 6 h away for the 5-hour window) becomes the window's reset time; any other absolute reset text it found ("Monday 2 PM") is free text, so it goes in the note rather than into a timestamp.
     Reset text with anything relative in it ("in "/"after "/"within ", today/tonight/tomorrow, soon/now/momentarily, "a few minutes"/"an hour"/"less than a minute", or a number and a duration unit: "2d 3h", "4h12m", "11:40 PM (in 46m)"; a clock-style "00:46:12" cannot be told from a time and stays) is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
     (So an unparsed relative reset -- day-only, "ago"/"later", unknown units, over 8 days -- is dropped, not shown as text.)
     The whole note (reset text, parse notes, the script's error) goes through muse_redact."""
@@ -461,7 +461,7 @@ def muse_seat(j, now):
         if v is not None and not isinstance(j.get(field), bool) and 0 <= v <= 100:
             seat[key] = v / 100
             secs = j.get(field.replace("used_percent", "resets_in_s"))
-            if isinstance(secs, int) and not isinstance(secs, bool) and secs > 0:
+            if isinstance(secs, int) and not isinstance(secs, bool) and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):     # a 5-hour reset days away is another window's: unknown
                 seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
@@ -3426,9 +3426,10 @@ def selftest():
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert all(x.get("noProj") for x in mb["limits"]), "a Muse limit whose reset is unknown is not projected (no made-up Empty time)"
+    assert "sr" not in muse_seat({"ok": True, "five_hour_used_percent": 12.0, "five_hour_resets_in_s": 183600}, 1000) and muse_seat({"ok": True, "weekly_used_percent": 12.0, "weekly_resets_in_s": 183600}, 1000)["wr"] == 184600, "a 5-hour reset days away belongs to another window: unknown"
     mr_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "five_hour_resets_in_s": 7200, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert [bool(x.get("noProj")) for x in mr_["limits"]] == [False, True], "a known reset is projected; only the unknown one is not"
-    assert "lim.seats.length && !lim.noProj" in open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read(), "the page must act on noProj: no quotaProject for a limit with an unknown reset"
+    assert re.search(r"if \(![^\n]*lim\.seats\.length && !lim\.noProj\) \{[^\n]*\n\s*pr = quotaProject\(", open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()), "the page must act on noProj: no quotaProject for a limit with an unknown reset"
     assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
