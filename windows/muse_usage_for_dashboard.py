@@ -220,7 +220,13 @@ def _names_other(text, others):
 FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|(?<!\d)\d{1,9}(?:[.,]\d+)?\s*(?:[a-z]+\s+){0,2}(?:left|remaining|used|spent)\b|\b(?:left|remaining|used|spent|credits?|tokens?|messages?|requests?|prompts?|balance)\b[^:\d]{0,20}:\s*[$\u20ac\u00a3]?\d|(?<![\d,.])\d[\d,.]{0,15}\s*[kmb]?\s+(?:credits?|tokens?|messages?|requests?|prompts?)\b"  # a usage figure ("120 left", "Credits left: 120", "12 messages"), not "Plan: Max 5x" or "Updated 12:30 PM"
 
 
-COUNT_WORD = r"\b(?:used|left|remaining|spent|available|credits?|tokens?|messages?|requests?|prompts?)\b"  # a reset text holding one of these is a counter, not a time
+COUNT_WORD = r"\b(?:used|left|remaining|spent|available|credits?|tokens?|messages?|requests?|prompts?)\b"
+
+
+def _not_a_time(got):
+    """A reset text that is a counter ("1/3 used") or a cadence ("every 5 hours"), judged on its first part only, so "in 2h (12 left)" stays a time."""
+    head = re.split(r"[(\u00b7|;,]|\.\s", got, maxsplit=1)[0]
+    return bool(re.search(COUNT_WORD, head, re.I) or re.match(r"\s*every\b", head, re.I))
 
 
 def _find_reset(lines, keys):
@@ -236,7 +242,7 @@ def _find_reset(lines, keys):
                 found.append(None)  # "Weekly: 34% used · 5-hour resets in 46m": another window's reset on this line: unknown
                 continue
             got = _clean_reset(line)
-            if got is not None and re.search(COUNT_WORD, got, re.I):
+            if got is not None and _not_a_time(got):
                 found.append(None)  # "Weekly resets: 1/3 used": a counter, not a time
                 continue
             if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
@@ -255,7 +261,7 @@ def _find_reset(lines, keys):
         if not re.match(r"\s*resets?\b", ln, re.I) or re.search(PAST_RESET, ln, re.I):
             return False
         got = _clean_reset(ln)
-        if got and re.search(COUNT_WORD, got, re.I):
+        if got and _not_a_time(got):
             return False  # "Resets: 1/3 used": a counter, not a time
         return bool(got and re.match(r"(?:in|at|on|by)?\s*(?:(?:about|around|approx\.?|approximately|roughly|under|less than|nearly|almost)\s+)?(?:~?\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|secs?|seconds?|weeks?|wks?)(?![a-z])|(?:an?|a few|a couple of)\s+(?:days?|hours?|minutes?|mins?|weeks?)\b|\d{1,2}(?::\d{2}|\s*[ap]\.?m\b)|\d{1,4}[/.-]\d|\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|today|tomorrow|tonight|next\b|midnight|noon)", got.strip(), re.I))
     def _own_reset(k, fig=False):  # the window's figure line (its own, or the next one under a label-only header; `fig`: k itself), then a reset on it or right under it
@@ -586,6 +592,11 @@ def self_test():
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
+        ok = ok and good
+    for t, want in (("5-hour: 12% used \u00b7 resets in 2h (12 left)\n", "in 2h (12 left)"), ("5-hour resets: 1/3 used\n5-hour: 12% used\n", None), ("5-hour: 12% used \u00b7 resets every 5 hours\n", None)):
+        got = parse_usage_text(t)["five_hour_resets_at"]
+        good = got == want
+        print(("PASS" if good else "FAIL"), "a counter or a cadence is no reset time; a counter remark after a time keeps the time ->", repr(t), got)
         ok = ok and good
     for t in ("Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\n", "5-hour: 0% used\nResets in 2h\nWeekly: 97% used\n", "Rate limits (5h / 7d)\nResets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\n",
               "Extra usage: 5% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n", "Overall: 30% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n",
