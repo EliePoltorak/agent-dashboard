@@ -38,6 +38,7 @@ adjust the patterns.
 """
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -46,7 +47,7 @@ import shutil
 import subprocess
 import sys
 
-# Keywords that identify the two allowances. Keep them broad on purpose.
+# Keywords that identify the two allowances. Keep them broad on purpose: they are matched only in the label of a line (the text before its first %), so a reset time after the % cannot name a window.
 FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window:")     # `muse usage` 1.4 prints the 5-hour limit as "Window:"
 WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
 
@@ -59,18 +60,10 @@ def _first_percent(line):
 ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
 
 
-# "5h" is matched only as its own token: "resets in 15h 27m" and "resets in 2d 5h" are durations on a weekly line, not the 5-hour window.
-FIVE_H_TOKEN = re.compile(r"(?<![\d.])5\s*h(?![a-z])")
-AFTER_DURATION = re.compile(r"(?:\d\s*[dhms]|\b(?:in|resets?|after))\s*$")   # text just before a "5h" that makes it part of a duration
-
-
-def _has_five_h(low):
-    return any(not AFTER_DURATION.search(low[:m.start()]) for m in FIVE_H_TOKEN.finditer(low))
-
-
 def _has_key(line, keys):
-    low = line.lower()
-    return any((_has_five_h(low) if k == "5h" else k in low) for k in keys)
+    """True when the label of `line` (the text before its first %, the whole line when it has none) names one of `keys`: "resets in 2d 5h" after the % is not a window."""
+    label = line.split("%", 1)[0].lower()
+    return any(k in label for k in keys)
 
 
 def _find_percent(lines, keys):
@@ -203,6 +196,11 @@ def self_test():
         ("Weekly: 1% used, resets in 15h 27m\n", None, 1.0, None),
         ("Weekly: 40% used, resets in 2d 5h\n", None, 40.0, None),
         ("Weekly: 3% used, resets in 5h 10m\n", None, 3.0, None),
+        ("Weekly: 40% used, resets in 15 hours\n", None, 40.0, None),
+        ("Weekly: 40% used, resets in 2 days 5 hours\n", None, 40.0, None),
+        ("5hr: 40%\n", 40.0, None, None),
+        ("5hrs: 40%\n", 40.0, None, None),
+        ("5hour limit 40%\n", 40.0, None, None),
         ("5h: 9% used\nWeekly: 40% used, resets in 2d 5h\n", 9.0, 40.0, None),
         # Unknown stays unknown: none of these may be guessed.
         ("CPU 10%\ndisk 20%\n", None, None, None),
@@ -234,9 +232,17 @@ def self_test():
 def write_atomic(path, text):
     """Write `text` to `path` through a temp file in the same folder, so a reader never sees a half-written file."""
     tmp = "%s.%d.tmp" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        try:
+            os.replace(tmp, path)
+        except OSError:                                  # e.g. the target is held open: write it directly
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
 
 
 def main(argv=None):
