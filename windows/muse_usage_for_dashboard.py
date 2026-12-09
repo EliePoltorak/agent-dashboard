@@ -242,13 +242,14 @@ def _find_reset(lines, keys):
             and (re.search(r"\d\s*%", ln) or (k + 1 < len(lines) and re.match(r"\s*[\d.,]+\s*%", lines[k + 1])))]  # window lines with a figure, as _find_percent reads them
     if heads and wins and heads[0] < wins[0]:
         return None  # a reset line before the first window line: resets may be printed above their windows, so an unlabelled one is never borrowed
-    def _own_reset(k):  # the window's figure line (its own, or the next one under a label-only header), then a reset on it or right under it
-        f = k if re.search(r"\d\s*%", lines[k]) else k + 1
-        return bool(re.search(r"\bresets?\b", lines[f], re.I) or (f + 1 < len(lines) and re.match(r"\s*resets?\b", lines[f + 1], re.I)))
+    def _own_reset(k, fig=False):  # the window's figure line (its own, or the next one under a label-only header; `fig`: k itself), then a reset on it or right under it
+        f = k if fig or re.search(r"\d\s*%", lines[k]) else k + 1
+        own = re.search(r"\bresets?\b", lines[f], re.I) and not re.search(PAST_RESET, lines[f], re.I)  # "(last reset 1h ago)" is no reset of its own
+        return bool(own or (f + 1 < len(lines) and re.match(r"\s*resets?\b", lines[f + 1], re.I) and not re.search(PAST_RESET, lines[f + 1], re.I)))
     covered = {k if re.search(r"\d\s*%", lines[k]) else k + 1 for k in wins}
-    extra = [k for k in range(wins[0] + 1, len(lines)) if wins and k not in covered and re.search(r"\d\s*%", lines[k])
-             and not re.match(r"\s*resets?\b", lines[k], re.I)] if wins else []  # "Extra usage: 5% used" after the windows: its reset may be the one under the last window
-    below = [_own_reset(k) for k in wins] + [_own_reset(k) for k in extra]
+    extra = [k for k in range(wins[0] + 1, len(lines)) if k not in covered and re.search(r"\d", lines[k])
+             and not re.match(r"\s*resets?\b", lines[k], re.I)] if wins else []  # any figure after the first window ("Extra usage: $5 / $20 spent", "5-hour: 30 of 50 messages"): its reset may be the one above it
+    below = [_own_reset(k) for k in wins] + [_own_reset(k, True) for k in extra]
     if any(below) and not all(below):
         return None  # "Weekly: 0% used\nResets in 4h\n5-hour: 12% used": one window with a reset under it and one without: it may be printed above the next window
     for i, line in enumerate(lines):
@@ -574,7 +575,10 @@ def self_test():
               "Extra usage: 5% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n", "Overall: 30% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n",
               "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n", "Resets in 3d 4h\nWeekly: 34% used\nResets Jan 1\nExtra usage: 5% used\n", "Weekly: 34% used (last reset Dec 5)\n5-hour: 12% used\nResets in 2h\n",
               "5-hour: 0% used\nResets in 2d 3h\nWeekly: 34% used\nResets in 5h\nExtra usage: 5% used\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nOpus: 30% used\n",
-              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n"):
+              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n",
+              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: $5.00 / $20.00 spent\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nCredits: 120 left\n",
+              "Weekly: 0% used\nResets in 2h\n5-hour: 30 of 50 messages\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used (last reset 1h ago)\n",
+              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nExtra usage: 5% used\nResets 2 days ago\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
