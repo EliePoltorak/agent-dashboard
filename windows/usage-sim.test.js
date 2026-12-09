@@ -440,4 +440,29 @@ assert.strictEqual(quotaShare(600, 600), 100);
   const sc = new Function('lim', 'quotaPointShare', 'sh', line.trim() + '\nreturn sc;')({ cap: 100 }, quotaPointShare, (v, lim) => quotaShare(v, lim.cap));      // sh: the page's own
   assert.deepStrictEqual(sc([[1, 100, 0, 200], [2, 50, 1, 100], [3, 40]]), [[1, 50, 0, 200], [2, 50, 1, 100], [3, 40]]);
 }
+// the page's time formatter (the template's `loc`) keeps the words after a time's last digit on its line: `td small` reset lines may wrap,
+// and a lone "PM" (or "p. m.", or "ص" after Arabic-Indic digits) on the next line was the defect. Plain and narrow spaces both become no-break.
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  const line = tpl.split(/\r?\n/).find(l => l.startsWith('const loc = '));
+  assert.ok(line, 'the page no longer defines loc');
+  const fmt = out => new Function('Date', line + '\nreturn loc;')(class { toLocaleString() { return out; } })(0, {});
+  assert.strictEqual(fmt('Wed 3:05 PM'), 'Wed 3:05\u00a0PM');
+  assert.strictEqual(fmt('Wed, Dec 9, 3:05\u202fPM'), 'Wed, Dec 9, 3:05\u00a0PM');
+  assert.strictEqual(fmt('mié, 3:05 p.\u00a0m.'), 'mié, 3:05\u00a0p.\u00a0m.');
+  assert.strictEqual(fmt('mié, 3:05 p. m.'), 'mié, 3:05\u00a0p.\u00a0m.');
+  assert.strictEqual(fmt('\u0661\u0660:\u0660\u0665 \u0635'), '\u0661\u0660:\u0660\u0665\u00a0\u0635');
+  assert.strictEqual(fmt('Wed 15:05'), 'Wed 15:05');                 // 24-hour: unchanged
+  assert.strictEqual(fmt('Dec 9'), 'Dec 9');
+  assert.strictEqual(fmt('Wed, Dec 9, 3:05 PM'), 'Wed, Dec 9, 3:05\u00a0PM');   // only the words after the last digit
+  assert.strictEqual(fmt('9 dic'), '9\u00a0dic');                   // a day-month date's month, too
+  // and `ago` keeps an age in one piece on a wrapped `td small` ("Read 23 min ago")
+  const agoLine = tpl.split(/\r?\n/).find(l => l.startsWith('const ago = '));
+  assert.ok(agoLine, 'the page no longer defines ago');
+  const ago = new Function('D', agoLine + '\nreturn ago;')({ now: 100000 });
+  assert.strictEqual(ago(100000 - 23 * 60), '23\u00a0min\u00a0ago');
+  assert.strictEqual(ago(100000 - 9000), '2.5\u00a0h\u00a0ago');
+  assert.strictEqual(ago(100000 - 3 * 86400), '3\u00a0d\u00a0ago');
+  assert.strictEqual(ago(100000 - 10), 'just now');
+}
 console.log('usage-sim tests passed');
