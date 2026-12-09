@@ -1154,7 +1154,7 @@ def autoupdate_enabled(cfg=None):
 
 
 UPDATE_RETRY = 6 * 3600     # an update that failed is not tried again by itself for the same set of files before this
-UPDATE = {"state": "idle", "text": ""}     # in memory: "running" while an update installs, "failed" (with why) after one that did not; the last good one is in the provider cache ("updated")
+UPDATE = {"state": "idle", "text": ""}     # in memory: "running" while an update installs, "failed" (with why) after one that did not, "restart_failed" (the whole sentence) after one that installed but whose restart could not happen; the last good one is in the provider cache ("updated")
 
 
 def update_decision(names, auto, busy, tried, now):
@@ -1196,13 +1196,14 @@ def update_outcome(rc, out):
 
 
 def update_notes(out):
-    """rotator-sync's follow-up lines in its output that tell the owner to act (UPDATE_NOTES: restart the proxy, re-run the installer), scrubbed. Every other line (the plain status lines,
-    a failed fetch, a recovered interrupted update, a journal warning) is not a note; the server logs those itself."""
+    """rotator-sync's follow-up lines in its output that tell the owner to act (UPDATE_NOTES: restart the proxy, re-run the installer; and a recovered interrupted update that asks to
+    restore files by hand), scrubbed. Every other line (the plain status lines, a failed fetch, a recovered update that put everything back, a journal warning) is not a note; the server logs those itself."""
     lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
-    return [scrub_update(x)[:900] for x in lines if x.startswith(UPDATE_NOTES)]
+    return [scrub_update(x)[:900] for x in lines if x.startswith(UPDATE_NOTES) or (x.startswith(RECOVERED_NOTE) and "restore by hand" in x)]
 
 
 UPDATE_NOTES = ("rotator-sync: the rotate proxy's files changed", "rotator-sync: the dashboard installer changed")      # the start of the two lines rotator-sync --pull prints that ask the owner to do something
+RECOVERED_NOTE = "rotator-sync: recovered an interrupted update"      # also asks the owner to act, but only when it says "restore by hand" (some file could not be put back)
 
 
 def scrub_update(t):
@@ -1243,7 +1244,10 @@ def read_server_sig():
 SERVER_SIG = read_server_sig()
 
 
-def new_server_argv(argv=None, exe=None, wait=40, ready_file=None):
+RESTART_PORT_WAIT = 40      # s (--wait-port) the new server keeps trying for the port the old one is giving up
+
+
+def new_server_argv(argv=None, exe=None, wait=RESTART_PORT_WAIT, ready_file=None):
     """The command that starts this same server again: the same interpreter, the script by its full path, every argument as it was (port, state folder), plus
     --wait-port so it can take the port over from this one, and --ready-file when given (the file the new server writes once it is built, see serve())."""
     argv = list(sys.argv if argv is None else argv)
@@ -1259,6 +1263,11 @@ def new_server_argv(argv=None, exe=None, wait=40, ready_file=None):
 
 
 RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
+
+
+def restart_wait_s():
+    """How long a page may wait for the restarted server to answer: the build wait, then the port takeover, plus 15 s margin. /api/update tells the page (waitS), so no page copies the numbers."""
+    return RESTART_READY_WAIT + RESTART_PORT_WAIT + 15
 
 
 def wait_ready(poll, ready, timeout, clock=time.time, sleep=time.sleep, step=0.25):
@@ -3327,6 +3336,7 @@ class Store:
                 "checked": int(_f(d.get("checked")) or 0) or None, "done": done}
 
     restart = None      # serve() sets it: a callable that swaps this server for a new one; the selftest's fakes have none
+    restart_why = ""    # serve()'s restart sets it when it returns False: why, for the page
 
     def update(self, auto=False, run=run_bounded, delay=0.0, now=None):
         """Install what GitHub has: rotator-sync --pull (all or nothing, with its journal and backups: it is not reimplemented here), then, when a server file (usage-history.py or dashboard_settings.py) was replaced,
@@ -3350,9 +3360,16 @@ class Store:
                 r = run(PY + [script, "--pull", "--state", os.path.join(STATE, ".rotator-drift.json")], 300, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
                 out = (r.stdout or "") + "\n" + (r.stderr or "")
                 ok, text, restarting = update_outcome(r.returncode, out)
+                if ok and not restarting and read_server_sig() != SERVER_SIG:
+                    restarting = True      # the server files on disk are not the ones this process loaded: an earlier update's restart failed, so this one retries it
                 applog("update output: " + " | ".join([scrub_update(x.strip())[:300] for x in out.splitlines() if x.strip()][-40:]))
             except (OSError, subprocess.SubprocessError) as e:
                 ok, text = False, "The update did not run: %s. Nothing was changed." % type(e).__name__
+                if isinstance(e, subprocess.TimeoutExpired):
+                    try:
+                        self.drift_check(now, force=True)      # the killed --pull may have left a swap half done: this --check runs rotator-sync's journal recovery now, not at the next 6-hourly check
+                    except Exception as e2:   # shortcut: best effort, the failure text is already set
+                        applog("update: recovery check failed: %s: %s" % (type(e2).__name__, e2))
             applog("update%s: %s" % (" (automatic)" if auto else "", text))
             try:
                 with pcache_txn() as c:
@@ -3378,13 +3395,16 @@ class Store:
     def restart_job(self, delay):
         """The restart after an update. Never returns when it works (the process is replaced); when it cannot, the old server carries on and says so."""
         time.sleep(delay)
+        why = ""
         try:
             ok = bool(self.restart and self.restart())
+            if not ok:
+                why = self.restart_why if self.restart else "this copy has no restart"
         except Exception as e:   # shortcut: whatever goes wrong, the old server must stay up and the lock must come back
             applog("update: restart failed: %s: %s" % (type(e).__name__, e))
-            ok = False
+            ok, why = False, type(e).__name__
         if not ok:
-            UPDATE.update(state="failed", text="Updated, but the dashboard could not restart itself. Restart it from Task Scheduler (Claude usage dashboard).")
+            UPDATE.update(state="restart_failed", text="Installed, but the dashboard could not restart itself: %s. Restart it from Task Scheduler." % (why or "it gave no reason"))
             self.refreshing.release()
 
     def auto_update(self, now, cfg=None):
@@ -3870,7 +3890,7 @@ def make_handler(store, port):
             self.refuse_body()
             try:
                 res = store.update(delay=1.0)
-                self.js({"ok": 200, "none": 200, "busy": 409}.get(res["outcome"], 500), res)
+                self.js({"ok": 200, "none": 200, "busy": 409}.get(res["outcome"], 500), dict(res, waitS=restart_wait_s()))
             except Exception as e:   # shortcut: same broad catch as refresh
                 applog("update error: %s: %s" % (type(e).__name__, e))
                 self.js(500, {"outcome": "error", "text": "The update did not run: %s." % type(e).__name__, "restart": False})
@@ -4073,6 +4093,7 @@ def serve(port, wait=0, ready_file=None):
                                        creationflags=DETACH_FLAGS, start_new_session=os.name != "nt")
             except OSError as e:
                 applog("update: could not start the new server: %s" % e)
+                store.restart_why = "the new server could not be started"
                 return False
             res = wait_ready(kid.poll, lambda: os.path.exists(ready), RESTART_READY_WAIT)
             try:
@@ -4081,9 +4102,11 @@ def serve(port, wait=0, ready_file=None):
                 pass
             if res == "exited":
                 applog("update: the new server stopped before it was ready (exit %s); keeping this one" % kid.returncode)
+                store.restart_why = "the new server stopped before it was ready (exit %s)" % kid.returncode
                 return False
             if res == "timeout":
                 applog("update: the new server was not ready in %d s; stopping it and keeping this one" % RESTART_READY_WAIT)
+                store.restart_why = "the new server was not ready in %d s" % RESTART_READY_WAIT
                 try:
                     kid.terminate()
                 except OSError as e:
@@ -5431,6 +5454,11 @@ def selftest():
             assert update_outcome(0, "replaced usage-sim.js\nrotator-sync: the usage dashboard's page is updated (reload)")[1] == "Updated 1 file."      # the plain status is not repeated
             assert update_outcome(0, "replaced x.py\nrotator-sync: the rotate proxy's files changed; see a@b.example\n")[1] == "Updated 1 file. rotator-sync: the rotate proxy's files changed; see [email]"
             assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: recovered an interrupted update: 1 file(s) put back\nrotator-sync: warning: could not delete the update journal\n") == []      # not for the owner to act on
+            rec_ = "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: a.py, b.ps1"
+            assert update_notes("x\n" + rec_ + "\n") == [rec_]      # it asks the owner to act
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "rotator-sync.py"), encoding="utf-8") as fh_:
+                rs_src_ = fh_.read()
+            assert all(p_ in rs_src_ for p_ in UPDATE_NOTES + (RECOVERED_NOTE, "restore by hand")), [p_ for p_ in UPDATE_NOTES + (RECOVERED_NOTE, "restore by hand") if p_ not in rs_src_]      # rotator-sync's wording changed: the page would silently stop showing the line
             assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: the dashboard installer changed; re-run it\nrotator-sync: the rotate proxy's files changed; stop it\n") == ["rotator-sync: the dashboard installer changed; re-run it", "rotator-sync: the rotate proxy's files changed; stop it"]
             assert update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the dashboard installer changed; re-run it\n")[1].endswith("re-run it")
             assert update_outcome(0, "rotator-sync: nothing to pull, live already matches the ref") == (True, "Already up to date.", False)
@@ -5478,8 +5506,8 @@ def selftest():
             # Store.update: rotator-sync --pull (injected here), then a restart only when a server file was replaced
             sd_ = os.path.join(ut_, "state")
             os.makedirs(sd_)
-            keep_u_ = {k: globals()[k] for k in ("STATE", "PCACHE", "HERE")}
-            globals().update(STATE=sd_, PCACHE=os.path.join(sd_, "p.json"), HERE=ut_)
+            keep_u_ = {k: globals()[k] for k in ("STATE", "PCACHE", "HERE", "read_server_sig")}
+            globals().update(STATE=sd_, PCACHE=os.path.join(sd_, "p.json"), HERE=ut_, read_server_sig=lambda: SERVER_SIG)      # the files on disk are the ones this process loaded, unless a test says otherwise
             open(os.path.join(ut_, "rotator-sync.py"), "w").write("")
             open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main abc1234def"}))
             try:
@@ -5510,7 +5538,40 @@ def selftest():
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert not us.refreshing.locked() and UPDATE["state"] == "failed" and "could not restart" in UPDATE["text"]
+                assert not us.refreshing.locked() and UPDATE["state"] == "restart_failed" and "could not restart" in UPDATE["text"]
+                assert UPDATE["text"] == "Installed, but the dashboard could not restart itself: it gave no reason. Restart it from Task Scheduler." and "did not install" not in UPDATE["text"]      # installed: not "the last update did not install"
+                us.restart_why = "the new server was not ready in 90 s"
+                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["state"] == "restart_failed" and "itself: the new server was not ready in 90 s. Restart" in UPDATE["text"]
+                us.restart_why = ""
+                # Update now after that failed restart: nothing is left to pull, but the files on disk are not the ones this server loaded, so the restart is tried again
+                globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
+                us.restart = lambda: (ub_.append("restart"), True)[1]
+                ub_.clear()
+                res_ = us.update(run=fake_run(0, "Already up to date.\n"), delay=0)
+                end_ = time.time() + 5
+                while "restart" not in ub_ and time.time() < end_:
+                    time.sleep(0.02)
+                assert res_["restart"] is True and ub_ == ["restart"] and us.refreshing.locked(), res_
+                us.refreshing.release()
+                res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=1000)
+                assert res_["restart"] is False and not us.refreshing.locked()                              # a failed pull restarts nothing, whatever is on disk
+                globals()["read_server_sig"] = lambda: SERVER_SIG
+                # a pull killed at its time limit: the forced drift check (whose --check runs rotator-sync's journal recovery) runs at once
+                def timed_out_(argv, timeout, **kw):
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                dc_ = []
+                us.drift_check = lambda now, here=None, py=None, force=False: dc_.append((now, force))
+                res_ = us.update(run=timed_out_, delay=0, now=777)
+                assert res_["outcome"] == "error" and dc_ == [(777, True)] and not us.refreshing.locked() and UPDATE["state"] == "failed"
+                us.update(run=fake_run(1, "x\n"), delay=0, now=778)
+                assert dc_ == [(777, True)]                                                                  # an ordinary failure does not
+                us.drift_check = lambda now, here=None, py=None, force=False: 1 / 0
+                assert us.update(run=timed_out_, delay=0, now=779)["outcome"] == "error" and "recovery check failed: ZeroDivisionError" in open(APPLOG).read() and not us.refreshing.locked()      # best effort
+                del us.drift_check
                 us.restart = lambda: 1 / 0
                 us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
                 end_ = time.time() + 5
@@ -5593,7 +5654,7 @@ def selftest():
                         cn.close()
                         return out
                     assert upost_(app=None)[0] == 403 and upost_(host="evil.example")[0] == 403 and not got_
-                    assert upost_(body=b"{}") == (200, {"outcome": "ok", "text": "Updated 1 file.", "restart": True}) and got_ == [1.0]       # the restart waits a second: the answer is out first
+                    assert upost_(body=b"{}") == (200, {"outcome": "ok", "text": "Updated 1 file.", "restart": True, "waitS": 145}) and got_ == [1.0] and restart_wait_s() == RESTART_READY_WAIT + RESTART_PORT_WAIT + 15 == 145       # the restart waits a second: the answer is out first
                     assert upost_()[0] == 409 and upost_()[0] == 500 and upost_()[0] == 500
                 finally:
                     usrv.shutdown()

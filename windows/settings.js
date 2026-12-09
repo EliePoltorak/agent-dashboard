@@ -116,14 +116,17 @@
     else if (!r.restart) { S.note = { text: r.text, ok: true }; toast(r.text, 'ok'); }
     else {
       S.wait = 'update'; S.note = null; render();
-      // How long the server may take to come back: it waits up to RESTART_READY_WAIT (90 s, usage-history.py) for the new server to build, which then takes the port over with --wait-port 40 (new_server_argv), plus 15 s margin.
-      const WAIT_S = 90 + 40 + 15;
-      for (let i = 0; i * 1.5 < WAIT_S; i++) {
+      // How long the server may take to come back: it says so itself (waitS, from usage-history.py); 145 s when an older server does not.
+      const WAIT_S = r.waitS > 0 ? r.waitS : 145;
+      let why = '';
+      for (let i = 0; i * 1.5 < WAIT_S && !why; i++) {
         await new Promise(ok => setTimeout(ok, 1500));
         const d = await api('/api/data');
         if (d.build && b0 && d.build !== b0) { location.reload(); return; }
+        const u = d.update;      // the old server is still answering with the same build: if its restart failed it says so, and waiting longer will not help
+        if (u && (u.state === 'failed' || u.state === 'restart_failed')) why = u.text || 'The update could not restart the dashboard.';
       }
-      S.wait = false; S.note = { text: 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.', ok: false };
+      S.wait = false; S.note = { text: why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.', ok: false };
     }
     S.upd = null; await load();
   }
@@ -242,6 +245,7 @@
     const when = ts => ts ? new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Never';
     const status = u.checkout ? 'This copy is a git checkout: update it with git pull there.'
       : u.state === 'running' ? 'An update is installing now.'
+      : u.state === 'restart_failed' ? u.text      // installed, but the restart could not happen: the server's own sentence says so
       : u.state === 'failed' ? 'The last update did not install: ' + u.text
       : n ? n + ' file' + (n === 1 ? '' : 's') + ' differ from GitHub: ' + u.differing.join(', ') + '.'
       : u.checked ? 'Up to date with GitHub.' : 'Not checked yet.';
@@ -251,7 +255,7 @@
       `<label><input type="checkbox" data-up-auto="1"${u.auto ? ' checked' : ''}${d}> On</label></div>` +
       `<div class="task"><div>Installed commit<small>${u.installed ? `<code>${esc(u.installed)}</code>${u.checkout ? ' (git checkout)' : n ? '' : ' (matches GitHub)'}` : 'Not known yet'}</small></div>` +
       `<div class="muted" style="text-align:right">Last check<small>${esc(when(u.checked))}</small></div></div>` +
-      `<div class="qs ${u.state === 'failed' ? 'err' : n ? 'run' : 'ok'}">${esc(status)}</div>` +
+      `<div class="qs ${u.state === 'failed' || u.state === 'restart_failed' ? 'err' : n ? 'run' : 'ok'}">${esc(status)}</div>` +
       (notes.length ? `<div class="qs run">${notes.map(esc).join('<br>')}</div>` : '') +
       `<div class="row"><button data-a="upd-check"${d}>${S.wait === 'check' ? 'Checking…' : 'Check now'}</button>` +
       `<button class="primary" data-a="upd-now"${d}${u.checkout ? ' disabled title="A git checkout is updated with git pull"' : ''}>${S.wait === 'update' ? 'Updating…' : 'Update now'}</button></div>` +
@@ -271,7 +275,7 @@
     else if (S.wait) { say = 'Working…'; st = `<div class="qs run">${say}</div>`; }
     else if (S.note) { say = S.note.text; st = `<div class="qs ${S.note.ok ? 'ok' : 'err'}">${S.note.ok ? '' : '<b>'}${esc(S.note.text)}${S.note.ok ? '' : '</b>'}${(S.note.tail || []).length ? `<pre>${esc(S.note.tail.join('\n'))}</pre>` : ''}</div>`; }
     const err = !S.job && !S.wait && S.note && !S.note.ok ? S.note : null;      // an error interrupts (role="alert"); progress and success wait their turn in the polite region
-    if (err !== alerted) { alertEl.textContent = ''; alerted = err; if (err) alertEl.textContent = err.text; }      // clear, then set: the same text as the last error is announced again. textContent: never parsed as markup
+    if (err !== alerted) { alertEl.textContent = ''; alerted = err; if (err) setTimeout(() => { if (alerted === err) alertEl.textContent = err.text; }, 50); }      // clear, then set a moment later: a screen reader announces the change, so the same text as the last error is announced again. textContent: never parsed as markup
     const polite = err ? '' : say;
     if (live.textContent !== polite) live.textContent = polite;                // unchanged text is not set again, so it is not read out again
     const p = ps.find(x => x.id === S.tab);

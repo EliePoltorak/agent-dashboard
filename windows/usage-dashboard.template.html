@@ -212,8 +212,9 @@ function driftRow(d, up, ctx) {
   up = up || {}; ctx = ctx || {};
   const act = (a, t) => ctx.app && !(a === 'update' && up.checkout) ? `<button class="ub" data-a="${a}"${ctx.updating ? ' disabled' : ''}>${t}</button>` : '';
   if (ctx.updating || up.state === 'running') return `<div class="drift upd" role="status">${ico('reload')}<span>Updating… the dashboard restarts and reloads by itself.</span></div>`;
-  if (d || up.state === 'failed') {
-    const n = d ? d.n : 0, sum = up.state === 'failed' ? `The last update did not install: ${esc(up.text)}`
+  if (d || up.state === 'failed' || up.state === 'restart_failed') {
+    const n = d ? d.n : 0, sum = up.state === 'restart_failed' ? esc(up.text)      // installed, but the restart could not happen: the server's own sentence says so
+      : up.state === 'failed' ? `The last update did not install: ${esc(up.text)}`
       : `Update available from GitHub (${n} file${n === 1 ? '' : 's'} differ${n === 1 ? 's' : ''})`;
     return `<details class="drift" data-p="drift"${closed.drift === false ? ' open' : ''}><summary>${ico('warn')}<span>${sum}</span>` +
       `<span class="dl">${d && d.checked ? `<span>Checked ${esc(ago(d.checked))}</span>` : ''}${act('update', 'Update now')}<b>Details</b></span></summary><div class="dd">` +
@@ -456,13 +457,19 @@ async function updateNow() {
     if (!r.ok || j.outcome !== 'ok') msg = j.text || 'Update failed (' + r.status + ').';
     else if (!j.restart) toast(j.text, 'ok');
     else {
-      // How long the server may take to come back: it waits up to RESTART_READY_WAIT (90 s, usage-history.py) for the new server to build, which then takes the port over with --wait-port 40 (new_server_argv), plus 15 s margin.
-      const WAIT_S = 90 + 40 + 15;
-      for (let i = 0; i * 1.5 < WAIT_S; i++) {
+      // How long the server may take to come back: it says so itself (waitS, from usage-history.py); 145 s when an older server does not.
+      const WAIT_S = j.waitS > 0 ? j.waitS : 145;
+      let why = '';
+      for (let i = 0; i * 1.5 < WAIT_S && !why; i++) {
         await new Promise(s => setTimeout(s, 1500));
-        try { const d = await (await fetch('/api/data', { cache: 'no-store' })).json(); if (d.build && d.build !== BUILD) { location.reload(); return; } } catch (e) {}
+        try {
+          const d = await (await fetch('/api/data', { cache: 'no-store' })).json();
+          if (d.build && d.build !== BUILD) { location.reload(); return; }
+          const u = d.update;      // the old server is still answering with the same build: if its restart failed it says so, and waiting longer will not help
+          if (u && (u.state === 'failed' || u.state === 'restart_failed')) why = u.text || 'The update could not restart the dashboard.';
+        } catch (e) {}
       }
-      msg = 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.';
+      msg = why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.';
     }
   } catch (e) { msg = 'Update failed: could not reach the app.'; }
   updating = false;
