@@ -224,11 +224,11 @@ COUNT_WORD = r"\b(?:used|left|remaining|spent|available|credits?|tokens?|message
 
 
 def _not_a_time(got):
-    """A reset text that is a counter ("1/3 used") or a cadence ("every 5 hours"), judged on its first part only, so "in 2h (12 left)" stays a time."""
+    """A reset text that is a counter ("1/3 used") or a cadence ("every 5 hours"). A count word or "every" counts only in the first part (before "(", "\u00b7", "|", ";", "," or ". "), so "in 2h (12 left)" stays a time; an empty first part is no time; a bare N/M or "N of M" first part with a count word anywhere is a counter."""
     head = re.split(r"[(\u00b7|;,]|\.\s", got, maxsplit=1)[0]
     if not head.strip():
         return True  # "resets (12 left)": nothing before the remark
-    if re.fullmatch(r"\s*\d+\s*/\s*\d+\s*", head) and re.search(COUNT_WORD, got, re.I):
+    if re.fullmatch(r"\s*\d+\s*(?:/|of)\s*\d+\s*", head) and re.search(COUNT_WORD, got, re.I):
         return True  # "1/3 (used)": a ratio with a count word after it is a counter, not a date
     return bool(re.search(COUNT_WORD, head, re.I) or re.match(r"\s*every\b", head, re.I))
 
@@ -321,6 +321,8 @@ def _clean_reset(line):
         # A counter, not a time: "Weekly reset credits: 2" (label says credit/count/left/remaining, or the value is a bare integer); "Resets Monday: 2 PM" is a time.
         if not tail:
             return None  # "Monday 2 PM until reset", a lone "Reset": nothing after the word, never the whole line
+        if re.fullmatch(r"\d+", tail.strip()):
+            return None  # "resets: 2": a bare count, no time
         return None if c and (re.search(r"credit|count|left|remaining", c.group(1), re.I) or re.fullmatch(r"\d+", c.group(2).strip())) else tail
     return None
 
@@ -603,7 +605,7 @@ def self_test():
     good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] == "in 2h"
     print(("PASS" if good else "FAIL"), "a cadence on the figure line above is no reset of its own: the reset under the block is not weekly's ->", r["weekly_resets_at"], r["five_hour_resets_at"])
     ok = ok and good
-    for t, want in (("5-hour: 12% used \u00b7 resets in 2h (12 left)\n", "in 2h (12 left)"), ("5-hour resets: 1/3 used\n5-hour: 12% used\n", None), ("5-hour: 12% used \u00b7 resets: 1/3 (used)\n", None), ("5-hour: 12% used \u00b7 resets (12 left)\n", None), ("5-hour: 12% used \u00b7 resets; 12 left\n", None), ("5-hour: 12% used \u00b7 resets every 5 hours\n", None)):
+    for t, want in (("5-hour: 12% used \u00b7 resets in 2h (12 left)\n", "in 2h (12 left)"), ("5-hour resets: 1/3 used\n5-hour: 12% used\n", None), ("5-hour: 12% used \u00b7 resets: 1/3 (used)\n", None), ("5-hour: 12% used \u00b7 resets (12 left)\n", None), ("5-hour: 12% used \u00b7 resets; 12 left\n", None), ("5-hour: 12% used \u00b7 resets: 2\n", None), ("5-hour: 12% used \u00b7 resets: 1 of 3 (used)\n", None), ("5-hour: 12% used \u00b7 resets every 5 hours\n", None)):
         got = parse_usage_text(t)["five_hour_resets_at"]
         good = got == want
         print(("PASS" if good else "FAIL"), "a counter or a cadence is no reset time; a counter remark after a time keeps the time ->", repr(t), got)
