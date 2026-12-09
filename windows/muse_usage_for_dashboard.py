@@ -86,6 +86,11 @@ def _first_percent(line):
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
+        if left:
+            rest = re.split(r"\bresets?\b", line[:m.start()] + " " + line[m.end():], maxsplit=1, flags=re.I)[0]
+            rest = re.sub(r"(?<![\w.,])(?:5\s*-?\s*h(?:ours?|rs?)?|7\s*-?\s*d(?:ays?)?)(?![a-z0-9])", " ", rest, flags=re.I)  # the window's own name ("5-hour", "7 days", "5h")
+            if re.search(r"\d", rest) or re.search(r"\b(?:left|remain\w*)\s+(?:time|until|before|requests?|prompts?|messages?|tokens?|calls?)\b|\b(?:time|requests?|prompts?|messages?|tokens?|calls?)\s+(?:left|remain\w*)\b", line, re.I):
+                return None  # an unbound left/remaining may be about another number, a time or a count ("requests left: 120", "remaining time: 4d"): unknown, never flipped
         dur = r"(?<![\w.,])(?:\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)(?![a-z])\s*)+"  # "4h 12m", "4h12m", "2 days"
         before = re.search(dur + r"\W{0,3}$", line[:left.start()], re.I) if left else None
         if before and not line[:before.start()].strip() and re.fullmatch(r"(?:5h|7d)\s*", before.group(0), re.I):
@@ -392,6 +397,13 @@ def self_test():
         ("Usage (last 7 days) remaining: 66%\n", None, None, None),  # a spelled-out window name beside the word: unknown, never 66 used
         ("Usage (last 5 hours) remaining: 88%\n", None, None, None),
         ("5h left: 88%\n", 12.0, None, None),
+        ("Weekly usage: 34% · remaining time: 4d\n", None, None, None),  # an unbound word about time or a count: unknown
+        ("Weekly usage: 34% · requests left: 120\n", None, None, None),
+        ("5-hour usage: 12% · prompts remaining: 44\n", None, None, None),
+        ("Weekly usage: 34% · remaining: Mon 2 PM\n", None, None, None),
+        ("Weekly: requests left 120 · usage 34%\n", None, None, None),
+        ("Weekly (7d left): 34%\n", None, None, None),
+        ("5-hour remaining: 88% (resets in 4h 12m)\n", 12.0, None, None),  # text after a reset word does not count
         ("5-hour usage: 12% (remaining: 5h)\n", None, None, None),  # "5h" after the word is time, not the label
         ("Weekly usage: 34% (remaining: 7d)\n", None, None, None),
         ("5-hour usage: 12% (remaining: 4h12m)\n", None, None, None),  # a compact duration is one duration
