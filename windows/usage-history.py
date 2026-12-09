@@ -1226,8 +1226,8 @@ def _step(sa_all, sb_all, key, pid="claude"):
         if not sa or w <= 0 or sa.get(key) is None or sb.get(key) is None:
             continue
         ra, rb = sa.get(key + "r") or 0, sb.get(key + "r") or 0
-        # A reset: both resets exist and moved forward >1h, or the earlier read has none, the later one does and the use dropped. A missing earlier reset alone cannot tell a reset from a read whose reset text did not parse (counting every one faked a whole window of use in one step); a drop in use can only be a reset.
-        if (ra and rb > ra + 3600) or (not ra and rb and sb[key] < sa[key]):
+        # A reset: both resets exist and moved forward >1h, or the earlier read has none, the later one does and the use fell to under half the earlier use (a small dip is not a reset). A missing earlier reset alone is not one: it can be a read whose reset text did not parse, and counting it faked a whole window of use in one step.
+        if (ra and rb > ra + 3600) or (not ra and rb and sb[key] < sa[key] / 2):
             total += w * sb[key]
         else:
             total += w * max(0.0, sb[key] - sa[key])
@@ -3412,7 +3412,8 @@ def selftest():
     ma_, mb_ = {"muse": {"ts": 1000, "w": 0.6}}, {"muse": {"ts": 1300, "w": 0.6, "wr": 1300 + 82800}}
     assert _step(ma_, mb_, "w", "muse") == 0 and _step(ma_, ma_, "w", "muse") == 0, "a reset missing on the earlier Muse read is not a window reset"
     assert _step({"muse": {"ts": 1000, "w": 0.6, "wr": 2000}}, {"muse": {"ts": 1300, "w": 0.1, "wr": 2000 + 604800}}, "w", "muse") == 0.1, "both readings carry a reset and it moved: a real reset still counts"
-    assert _step({"muse": {"ts": 1000, "w": 0.9}}, {"muse": {"ts": 1300, "w": 0.05, "wr": 1300 + 604000}}, "w", "muse") == 0.05, "a drop in use with a missing earlier reset can only be a reset"
+    assert _step({"muse": {"ts": 1000, "w": 0.9}}, {"muse": {"ts": 1300, "w": 0.05, "wr": 1300 + 604000}}, "w", "muse") == 0.05, "no earlier reset, use fell to under half: a reset"
+    assert _step({"muse": {"ts": 1000, "w": 0.5}}, {"muse": {"ts": 1300, "w": 0.4999, "wr": 9999}}, "w", "muse") == 0, "no earlier reset and only a small dip in use: not a reset"
     mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
     assert not any(p["id"] == "muse" for p in build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}, {"t": 1100, "muse": {}}], 1200)["providers"]), "muse gone: its newest empty snapshot retires the account"
