@@ -82,7 +82,7 @@ def _first_percent(line):
     if re.search(r"\((?:limit|total|max(?:imum)?|cap)\s*:?\s*$", line[:m.start()], re.I):
         return None  # "12 of 50 messages (limit 100%)": a limit, not the figure
     def bound(x):  # a word right after the % that is not the next column's label ("34%  Remaining: 66%")
-        return x.group(2) and not re.match(r"\s*[:=]|\s*\d+(?:[.,]\d+)?\s*(?:%|(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?)(?![a-z]))", line[x.end():], re.I)
+        return x.group(2) and not re.match(r"\s*(?:tier|trial|plan|models?)\b", line[x.end():], re.I) and not re.match(r"\s*[:=]|\s*\d+(?:[.,]\d+)?\s*(?:%|(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?)(?![a-z]))", line[x.end():], re.I)
     words = [x for x in re.finditer(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I) if bound(x)]
     if len(words) > 1 and len({round(float(x.group(1).replace(",", ".")) if re.match(r"used", x.group(2), re.I) else 100 - float(x.group(1).replace(",", ".")), 1) for x in words}) > 1:
         return None  # "Opus 5% used, all models 34% used": bound figures that disagree: unknown
@@ -220,7 +220,7 @@ def _find_reset(lines, keys):
     found = []
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
-            if re.search(r"\b(?:last|previous|prior|since)\s+(?:the\s+)?resets?\b", line, re.I):
+            if re.search(r"\b(?:last|previous|prior|since)\s+(?:the\s+)?resets?\b|\bresets?\s+(?:since|was|ago)\b", line, re.I):
                 continue  # "(last reset Dec 5)": a past reset, not the next one
             head = line[len(_label(line)):re.search(r"\bresets?\b", line, re.I).start()].lower()
             if _names_other(head, others) or re.search(r"\b(?:\d+|five|seven)\s*-?\s*(?:h|hrs?|hours?|d|days?)\b", head):
@@ -403,7 +403,7 @@ def run_muse_usage(timeout=60):
     if proc.returncode != 0:
         first = _redact(next((ln.strip() for text in (err, out) for ln in ANSI.sub("", text).splitlines() if ln.strip()), ""))[:120]  # the CLI's own reason ("Please log in"), stderr's first line before stdout's; an address in it is redacted
         return proc.returncode, raw.strip(), "`muse usage` exited with code %d%s" % (proc.returncode, ": " + first if first else ".")
-    return 0, out.strip(), None  # a clean run is parsed from stdout only: a stderr banner or warning is never read as a figure or a reset
+    return 0, (out if out.strip() else err).strip(), None  # a clean run is parsed from stdout only (a stderr banner is never read as a figure or a reset); stderr only when stdout is empty
 
 
 def self_test():
@@ -472,7 +472,8 @@ def self_test():
         ("Weekly usage: 34% free 4 hours\n", None, None, None),
         ("Weekly usage: 66% of limit available\n", None, None, None),  # the left family away from the %: unknown
         ("Weekly usage available: 66%\n", None, None, None),
-        ("Weekly usage: 66% (unused)\n", None, None, None),  # an unbound word after the %: unknown, never the "usage" default  # a word followed by a duration is about time
+        ("Weekly usage: 66% (unused)\n", None, None, None),
+        ("Weekly usage: 34% free tier\n", None, None, None),  # "free" naming a tier is not the direction  # an unbound word after the %: unknown, never the "usage" default  # a word followed by a duration is about time
         ("Weekly: 34%\tRemaining\t66%\n", None, None, None),
         ("Weekly usage: 34%  free: 66%\n", None, None, None),
         ("Weekly: Opus 5% used, all models 34% used\n", None, None, None),  # bound figures that disagree: unknown
@@ -544,6 +545,10 @@ def self_test():
     r = parse_usage_text("Resets in 3d 4h\nWeekly usage: 34% used\nResets in 4h 12m\n5-hour usage: 12% used\n")
     good = r["weekly_resets_at"] is None
     print(("PASS" if good else "FAIL"), "a reset printed above the next window is not this window's ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly: 34% used (reset since Dec 5)\n")
+    good = r["weekly_resets_at"] is None
+    print(("PASS" if good else "FAIL"), "'reset since' is a past reset ->", r["weekly_resets_at"])
     ok = ok and good
     r = parse_usage_text("Weekly usage: 34% used (last reset Dec 5)\n")
     good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
