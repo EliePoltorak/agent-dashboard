@@ -448,6 +448,17 @@ foreach ($a in 1, 0, 2, 4, 5) {
   '{"sessionId":"local_s1","cliSessionId":"c1","title":"open on A"}' | Set-Content (Join-Path $ccs "$ua\W\local_s1.json")
   $null = Copy-SeatSessions $ua '(unknown)'
   Check 'Copy-SeatSessions: a bad uuid copies nothing' (@(Get-ChildItem $ccs -Directory).Count -eq 1)
+  # the app reopened while the switch waited for the history-sync lock: nothing is carried, the lock is released, the skip is said
+  $uc = '33333333-3333-3333-3333-333333333333'
+  New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
+  function Get-AppProcs { New-FakeProc 140 }
+  $said = @(Copy-SeatSessions $ua $uc 6>&1 | ForEach-Object { "$_" }) -join "`n"
+  Check 'Copy-SeatSessions: with the app reopened nothing is carried and the skip is said' (-not (Test-Path (Join-Path $ccs $uc)) -and $said -match 'reopened during the switch') $said
+  $lk = $null
+  try { $lk = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {}
+  Check 'Copy-SeatSessions: the lock is released after that skip' ($null -ne $lk)
+  if ($lk) { $lk.Dispose() }
+  function Get-AppProcs { }      # closed again, for the carry below
   $env:LOCALAPPDATA, $env:USERPROFILE = $envSnap['LOCALAPPDATA'], $envSnap['USERPROFILE']     # the py launcher finds Python through them; the folder is passed as --root
   New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
   try { $null = Copy-SeatSessions $ua $ub } finally { $env:LOCALAPPDATA, $env:USERPROFILE = (Join-Path $root 'Local'), $root }

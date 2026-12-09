@@ -8,7 +8,8 @@
   does not stop the save; with the app running (-AssumeAppRunning) nothing is changed or saved and a record
   it creates is neutral; a state file without the record->session map stops the whole save on an unreadable
   record; a held session's new record is neutral and set by the next good run; a record truncated to 0
-  bytes counts as unreadable; a leftover .sync-tmp is removed; a flag write in the same run as pass 1.5's reconcile reconciles the records it just wrote, and a record pass 1.5 can't write is skipped without stopping the run;
+  bytes counts as unreadable; with the run lock held by another process, -NoWait skips at once and keeps the
+  "another history sync is still running" warning; a leftover .sync-tmp is removed; a flag write in the same run as pass 1.5's reconcile reconciles the records it just wrote, and a record pass 1.5 can't write is skipped without stopping the run;
   archived-sessions.idx follows archive and
   un-archive; idle run changes nothing; pin / unpin and archive / un-archive on one seat reach
   every seat; opposite changes in one run -> "on" wins; a corrupt state file -> warning, nothing changed, file

@@ -571,7 +571,7 @@ stay archived), sessions with no session id, sessions whose copy fails or that w
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
 or anything at all when the new seat's folder or a record there can't be listed or opened.
 The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
-still held. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
+still held. It is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken). A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);
 then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added, unless an app side session was started from one: it is then carried with it). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.

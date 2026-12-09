@@ -45,7 +45,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   that names none does not stop a copy); and the whole
   carry when the new seat's folder or a record there can't be listed or opened. The carry waits up to
   3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then
-  skipped too if that lock is still held.
+  skipped too if that lock is still held. The carry is also skipped if the Claude app was reopened
+  meanwhile (it is checked again once the lock is taken).
   Then reopen the app.
 
 TYPICAL SETUP
@@ -147,6 +148,7 @@ function Assert-Closed {
     exit 1
   }
 }
+function Test-AppRunning { @(Get-AppProcs).Count -gt 0 }      # Assert-Closed's check, without the exit
 function Enter-SeatLock {
   # Shared with claude-app-seat-keepalive.ps1: it refreshes IDLE seats' tokens in place, so a
   # switch/capture must never interleave with it (a refresh rotates the server-side token; losing
@@ -684,11 +686,16 @@ function Copy-SeatSessions([string]$from, [string]$to) {
     try { $lock = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch [IO.IOException] {   # only a sharing violation means a sync holds it
       if (($_.Exception.HResult -band 0xFFFF) -notin 32, 33) { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
-      if (-not $said) { Write-Host "  waiting for a running history sync to finish before carrying sessions (up to 3 min)..." -ForegroundColor DarkGray; $said = $true }
+      if (-not $said) { Write-Host "  waiting for a running history sync to finish before carrying sessions (up to 3 min); do not reopen the app until the switch finishes..." -ForegroundColor DarkGray; $said = $true }
       if ((Get-Date) -ge $until) { Write-Host "  (carrying the previous seat's sessions skipped: a history sync is still running)" -ForegroundColor DarkYellow; return $true }
       Start-Sleep 2
     }
     catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
+  }
+  if (Test-AppRunning) {      # closed when the switch began; a reopen while the carry waited for the lock would have the app rewrite its records from memory
+    $lock.Dispose()
+    Write-Host "  (carrying the previous seat's sessions skipped: the Claude app was reopened during the switch; switch again with it closed to carry them)" -ForegroundColor DarkYellow
+    return $false
   }
   $global:LASTEXITCODE = 0
   try {

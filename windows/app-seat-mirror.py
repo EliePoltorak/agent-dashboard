@@ -18,7 +18,7 @@ sessions <to> has but archived (not changed here, counted: see the shortcut belo
 names its session id (a damaged record that names none does not stop a copy); a session whose copy fails or is skipped (printed;
 its wanted children wait for it, so the family retries at the next switch from <from> into <to>); every session when a folder of
 <to> cannot be listed or a record there cannot be opened (what <to> already shows is then unknown, so nothing is copied: "Carry
-skipped", exit 3); every session after waiting up to 3 min for a running history sync (scheduled, hook or manual) to release its lock (the rotator skips this whole step
+skipped", exit 3); every session if the Claude app was reopened during the switch, and every session after waiting up to 3 min for a running history sync (scheduled, hook or manual) to release its lock (the rotator skips this whole step
 then). Known limitation: a session deleted on <to> has no record there, so it is copied back at the next switch into <to> from a
 seat that still has it (tracked: #90). A <to> record that is locked is retried 3 times (0.5 s apart) before the carry is called
 blind.
