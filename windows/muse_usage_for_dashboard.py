@@ -238,9 +238,9 @@ def _find_reset(lines, keys):
     if found:
         return found[0] if len(found) == 1 else None  # (a None entry, another window's reset, keeps the result unknown)  # two labeled resets for the window that differ: unknown, not the first
     heads = [k for k, ln in enumerate(lines) if re.match(r"\s*resets?\b", ln, re.I)]
-    figs = [k for k, ln in enumerate(lines) if _has_key(ln, ALL_KEYS) or re.search(r"\d\s*%", ln)]
-    if heads and figs and heads[0] < figs[0]:
-        return None  # a reset line before the first window or figure: resets may be printed above their windows, so an unlabelled one is never borrowed
+    wins = [k for k, ln in enumerate(lines) if _has_key(ln, ALL_KEYS) and not re.search(SKIP_LINE, ln, re.I)]
+    if heads and wins and heads[0] < wins[0]:
+        return None  # a reset line before the first window line: resets may be printed above their windows, so an unlabelled one is never borrowed
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
@@ -560,7 +560,8 @@ def self_test():
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
         ok = ok and good
-    for t in ("Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n", "Resets in 3d 4h\nWeekly: 34% used\nResets Jan 1\nExtra usage: 5% used\n", "Weekly: 34% used (last reset Dec 5)\n5-hour: 12% used\nResets in 2h\n"):
+    for t in ("Extra usage: 5% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n", "Overall: 30% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n",
+              "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n", "Resets in 3d 4h\nWeekly: 34% used\nResets Jan 1\nExtra usage: 5% used\n", "Weekly: 34% used (last reset Dec 5)\n5-hour: 12% used\nResets in 2h\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
