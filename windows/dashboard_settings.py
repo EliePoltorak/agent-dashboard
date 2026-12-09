@@ -121,14 +121,18 @@ def real_procs(flags=None):
     """[(image name lower-case, executable path)] of every process, from one fixed CIM query. `flags`: the creation flags for the query (the server's current ones)."""
     ps = ("Get-CimInstance Win32_Process | ForEach-Object { $_.Name + '|' + $_.ExecutablePath }")
     try:
-        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=45, creationflags=CHILD_FLAGS if flags is None else flags).stdout
+        r = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=45, creationflags=CHILD_FLAGS if flags is None else flags)
     except (OSError, subprocess.SubprocessError):
         raise Bad("Could not list the running programs, so nothing was changed.", 500)
+    if r.returncode != 0:      # the query failed: whatever it printed is not a process list
+        raise Bad("Could not list the running programs, so nothing was changed.", 500)
     rows = []
-    for ln in out.decode("utf-8", "replace").splitlines():
+    for ln in r.stdout.decode("utf-8", "replace").splitlines():
         n, _, p = ln.partition("|")
         if n.strip():
             rows.append((n.strip().lower(), p.strip()))
+    if not rows:      # a working system always has processes: an empty list would read as "nothing is running" and let a switch or an update go ahead
+        raise Bad("Could not list the running programs, so nothing was changed.", 500)
     return rows
 
 

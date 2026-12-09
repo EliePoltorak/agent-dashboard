@@ -849,12 +849,31 @@ class TestHeadroom(Base):
             self.assertEqual(s.quick(["schtasks", "/Query"])[0], 0)
             self.assertEqual(self.pop.calls[-1][1]["creationflags"], want)                             # a quick query
         seen, real = [], ds.subprocess.run
-        ds.subprocess.run = lambda *a, **k: (seen.append(k["creationflags"]), types.SimpleNamespace(stdout=b""))[1]
+        ds.subprocess.run = lambda *a, **k: (seen.append(k["creationflags"]), types.SimpleNamespace(stdout=b"System|\nclaude.exe|C:/x/claude.exe\n", returncode=0))[1]
         try:
             ds.Settings(home=self.home, here=self.here, flags=lambda: 0x1234).procs()            # the process list (the default procs) too
         finally:
             ds.subprocess.run = real
         self.assertEqual(seen, [0x1234])
+
+    def test_process_list_that_failed_or_is_empty_is_refused_not_read_as_nothing_running(self):
+        real = ds.subprocess.run
+        try:
+            good = b"System|\nclaude.exe|C:/x/claude.exe\n"
+            ds.subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout=good, returncode=0)
+            self.assertEqual(ds.real_procs(), [("system", ""), ("claude.exe", "C:/x/claude.exe")])
+            for out, rc in ((good, 1), (b"", 0), (b"\n\n|x\n", 0), (b"", 1)):                  # a non-zero exit (even with output), then no process at all
+                ds.subprocess.run = lambda *a, out=out, rc=rc, **k: types.SimpleNamespace(stdout=out, returncode=rc)
+                with self.assertRaises(ds.Bad) as c:
+                    ds.real_procs()
+                self.assertEqual((c.exception.code, c.exception.text), (500, "Could not list the running programs, so nothing was changed."))
+            def boom(*a, **k):
+                raise OSError("no pwsh")
+            ds.subprocess.run = boom
+            with self.assertRaises(ds.Bad):                                                        # the existing refusals still hold
+                ds.real_procs()
+        finally:
+            ds.subprocess.run = real
 
     def test_best_with_several_seats_flagged_in_use_compares_the_live_login_and_never_offers_a_flagged_seat(self):
         for l in "ABC":
