@@ -209,6 +209,9 @@ def _reset_seconds(text):
     return total
 
 
+PAST_RESET = r"\b(?:last|previous|prior|since)\s+(?:the\s+)?resets?\b|\bresets?\s+(?:since|was)\b|\bresets?\b[^\u00b7|;]{0,40}?\bago\b"  # "last reset Dec 5", "reset was Dec 5", "reset 2h ago": a past reset, not the next one
+
+
 def _names_other(text, others):
     """Whether `text` (lower case) names another window ("5-hour", "5 hours", "weekly") or a period that is no window here ("daily", "monthly")."""
     return any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", text) for k in others) or bool(re.search(r"\b(?:daily|hourly|monthly|billing)\b", text))
@@ -220,7 +223,7 @@ def _find_reset(lines, keys):
     found = []
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
-            if re.search(r"\b(?:last|previous|prior|since)\s+(?:the\s+)?resets?\b|\bresets?\s+(?:since|was|ago)\b", line, re.I):
+            if re.search(PAST_RESET, line, re.I):
                 continue  # "(last reset Dec 5)": a past reset, not the next one
             head = line[len(_label(line)):re.search(r"\bresets?\b", line, re.I).start()].lower()
             if _names_other(head, others) or re.search(r"\b(?:\d+|five|seven)\s*-?\s*(?:h|hrs?|hours?|d|days?)\b", head):
@@ -240,9 +243,10 @@ def _find_reset(lines, keys):
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
         if i and (_has_key(lines[i - 1], others) or re.search(r"\d\s*%", lines[i - 1])) and not re.search(r"\bresets?\b", lines[i - 1], re.I):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
-        if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
+        if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS) and not re.search(PAST_RESET, nxt, re.I):
             after = _clean_reset(lines[i + 3]) if i + 3 < len(lines) and re.match(r"\s*resets?\b", lines[i + 3], re.I) else None
-            if i + 2 < len(lines) and (_has_key(lines[i + 2], others) or (re.search(r"\d\s*%", lines[i + 2]) and not re.search(SKIP_LINE, lines[i + 2], re.I))) and not (after and re.search(r"\d|day\b|tomorrow|tonight", after, re.I)):
+            if i + 2 < len(lines) and (_has_key(lines[i + 2], others) or (re.search(r"\d\s*%", lines[i + 2]) and not re.search(SKIP_LINE, lines[i + 2], re.I))) and not (after and (_reset_seconds(after) is not None or re.search(
+                    r"\d{1,2}:\d{2}|\b\d{1,2}\s*[ap]\.?m\b|(?:mon|tues|wednes|thurs|fri|satur|sun)day|tomorrow|tonight|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d", after, re.I))):
                 found.append(None)  # "Weekly: ..\nResets in 4h\n5-hour: .." with no reset under it: the reset may be printed above its window
                 continue
             got = _clean_reset(nxt)
@@ -556,6 +560,11 @@ def self_test():
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
+        ok = ok and good
+    for t in ("Weekly: 34% used\nReset was Dec 5\nResets in 4h\n", "Weekly: 34% used, reset 2h ago\n", "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets shown in 24h time\n"):
+        r = parse_usage_text(t)
+        good = r["weekly_resets_at"] is None
+        print(("PASS" if good else "FAIL"), "a past reset, or a footer that is no time, gives no weekly reset ->", repr(t), r["weekly_resets_at"])
         ok = ok and good
     r = parse_usage_text("Weekly usage: 34% used (last reset Dec 5)\n")
     good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
