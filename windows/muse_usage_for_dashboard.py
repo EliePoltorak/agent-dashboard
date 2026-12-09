@@ -89,7 +89,7 @@ def _first_percent(line):
         dur = r"(?<![\w.,])(?!(?:5h|7d)\b)\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)\b"  # "5h"/"7d" are window labels, not time
         if left and (re.search(dur + r"\W{0,3}$", line[:left.start()], re.I) or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
                      or re.search(r"(?<!-)\b(?:time|days|hours|minutes)\s*$", line[:left.start()], re.I)):
-            left = None  # "(remaining: 4h 12m)", "(2 days left)", "time remaining", "days left: 2": about time, not the allowance
+            return None  # "(remaining: 4h 12m)", "(2 days left)", "days left: 2": the word may be about time (or a window named "last 7 days"): unknown, never flipped or guessed
         if used and left:
             return None
         if left and left.start() > m.end() and re.search(r"\d", line[m.end():left.start()]):
@@ -380,12 +380,14 @@ def self_test():
         ("Weekly usage: 1,200 of 5,000 tokens (24%)\n", None, 24.0, None),  # a ratio before the figure: the % is not the "of" total
         ("Weekly (7 of 7 days): 34% used\n", None, 34.0, None),
         ("Weekly: 90% used (warning)\n", None, 90.0, None),  # a warning remark does not hide the figure
-        ("5-hour usage: 12% (remaining: 4h 12m)\n", 12.0, None, None),  # "remaining" about time is not the direction
-        ("5-hour usage: 12% · time remaining 4h\n", 12.0, None, None),
-        ("Weekly usage: 34% — days left: 2\n", None, 34.0, None),
-        ("Weekly usage (2 days left): 34%\n", None, 34.0, None),
+        ("5-hour usage: 12% (remaining: 4h 12m)\n", None, None, None),  # "remaining" about time: unknown, not flipped
+        ("5-hour usage: 12% · time remaining 4h\n", None, None, None),
+        ("Weekly usage: 34% — days left: 2\n", None, None, None),
+        ("Weekly usage (2 days left): 34%\n", None, None, None),
         ("Weekly: 66% left\n", None, 34.0, None),  # a bound "left" still flips
         ("7d remaining: 66%\n", None, 34.0, None),  # the "7d" label is not a duration
+        ("Usage (last 7 days) remaining: 66%\n", None, None, None),  # a spelled-out window name beside the word: unknown, never 66 used
+        ("Usage (last 5 hours) remaining: 88%\n", None, None, None),
         ("5h left: 88%\n", 12.0, None, None),
         ("Weekly usage warning at 80%\nWeekly: 34% used\n", None, 34.0, None),  # a warning threshold line is skipped
         ("Weekly usage: 12 of 50 messages (limit 100%)\n", None, None, None),
