@@ -180,7 +180,7 @@ function Get-EntryKindText($e) {
   $o = $e.origin; $k = if ($o -is [pscustomobject] -and $o.kind -is [string]) { $o.kind } else { '' }
   $m = $e.message; $c = $null; if ($m -is [pscustomobject]) { $c = $m.content }   # not `$c = if ...`: that would unroll a one-element array
   $t = if ($c -is [string]) { $c } elseif ($c -is [array] -and $c.Count -gt 0 -and $c[0] -is [pscustomobject] -and $c[0].text -is [string]) { $c[0].text } else { '' }
-  $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The [a-z-]+ plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-[a-z-]+\]\s*', ''
+  $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The \S+ plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-[a-z-]+\]\s*', ''
   return @($k, $t)
 }
 # 'cancelled' / 'armed' for the two /rate-limit-options stdouts ("Automatic continue cancelled" / "Claude Code will continue automatically"), else ''.

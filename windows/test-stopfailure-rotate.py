@@ -167,6 +167,8 @@ def test_transcript_reader():
         ("a plugin line led by a system-reminder, then a task-notification", (user("<system-reminder>\nx\n</system-reminder>\n\n" + notice_xml, "plugin"),), True),
         ("a cache-keeper resent task-notification", (user("The cache-keeper plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
         ("a cache-statusband resent task-notification", (user("The cache-statusband plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
+        ("a resend signed by cache-statusband", (user("[task-notification message, resent by cache-statusband]\n" + notice_xml, "plugin"),), True),
+        ("a lead from a plugin named with digits and underscores", (user("The claude_mem2 plugin sent a message:\n" + notice_xml, "plugin"),), True),
         ("an unstamped line with the tag mid-text is an answer", (user("please look at <task-notification> above"),), False),
         ("a plugin line with the tag mid-text is an answer", (user("please look at <task-notification> above", "plugin"),), False),
         ("array content that opens with the tag", (user([{"type": "text", "text": notice_xml}]),), True),

@@ -95,6 +95,8 @@ try {
   Check 'a plugin line led by a system-reminder, then a task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("<system-reminder>`nx`n</system-reminder>`n`n" + $noticeXml) 'plugin'))) -eq 'yes')
   Check 'a cache-keeper resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-keeper plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
   Check 'a cache-statusband resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-statusband plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a resend signed by cache-statusband -> yes' ((Verdict @($prompt, $limit, (UserLine ("[task-notification message, resent by cache-statusband]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a lead from a plugin named with digits and underscores -> yes' ((Verdict @($prompt, $limit, (UserLine ("The claude_mem2 plugin sent a message:`n" + $noticeXml) 'plugin'))) -eq 'yes')
   Check 'an unstamped line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above'))) -eq 'no')
   Check 'a plugin line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above' 'plugin'))) -eq 'no')
   Check 'array content that opens with the tag -> yes' ((Verdict @($prompt, $limit, (UserLine @(@{ type = 'text'; text = $noticeXml })))) -eq 'yes')

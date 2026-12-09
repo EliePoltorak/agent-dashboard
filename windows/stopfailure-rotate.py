@@ -92,7 +92,7 @@ def mark_refused(label, code, root=None, tok=None):
 # observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again") are not looked past here; seen after limit stops (cache 'Resume', an auto-continuation resend;
 # replay of the Merge Driver box's transcripts, 2026-12-09), but each started a turn, so counting it as an answer is right.
 _REMINDERS = re.compile(r"^(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
-_KEEPER_LEAD = re.compile(r"^The [a-z-]+ plugin sent a message:\s*")
+_KEEPER_LEAD = re.compile(r"^The \S+ plugin sent a message:\s*")  # any plugin name
 _KEEPER_RESENT = re.compile(r"^\[[^\]\n]*message, resent by cache-[a-z-]+\]\s*")
 _STDOUT = re.compile(r"^\s*<local-command-stdout>")
 _STDOUT_CANCELLED = re.compile(r"^\s*<local-command-stdout>\s*Automatic continue cancelled")
