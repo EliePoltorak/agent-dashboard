@@ -1,17 +1,23 @@
 #Requires -Version 7.5
 # (ConvertFrom-Json -DateKind needs 7.5; on an older pwsh every record would look unreadable)
 <#
-  sync-app-history.ps1  --  make SUBSTANTIVE or UNFINISHED CLI / cross-account Claude Code
-  sessions show up in the Claude Code DESKTOP APP's session history, and archive old ones.
+  sync-app-history.ps1  --  make SUBSTANTIVE or UNFINISHED desktop-app Claude Code sessions show up
+  in the DESKTOP APP's session history on every seat, and archive old ones.
 
   WHY THIS EXISTS
   ---------------
   The CLI writes every session transcript to  ~/.claude/projects/<encoded-cwd>/<id>.jsonl.
   The desktop APP lists only sessions it has a pointer record for, in its own private index:
       %APPDATA%\Claude\claude-code-sessions\<account-uuid>\<workspace-guid>\local_<guid>.json
-  This script creates pointer records for transcripts the app never recorded, in EVERY
-  account bucket (an account that never tracked the workspace is seeded with the shared
-  workspace guid -- it is identical across accounts). It never removes a record.
+  This script copies a session's pointer record to every account bucket that lacks it (an account
+  that never tracked the workspace is seeded with the shared workspace guid -- it is identical across
+  accounts). Only a session the app already has a record of on SOME seat is copied: a session that exists
+  only as a CLI transcript (run in the terminal) is never added to the app, nor is one whose only records are
+  ones this script fabricated on earlier runs (the app rewrites a record once a turn is run there; a session pinned as a run with flags synced
+  resolved it, a
+  record that differs from what Write-Record writes in a field it fixes (permissionMode, effort, titleSource, completedTurns,
+  chromePermissionMode, classifierSummaryEnabled, spawnSeed, the four lists), has any other key (pin and archive flags aside), or lacks one -- and a
+  session a real record names as its parent or chain root, count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
 
   AUTO-ARCHIVE
   ------------
@@ -39,9 +45,10 @@
 
   WHAT IS COPIED to the seats that lack it
   ----------------------------------------
-  A session must be RECENT (last activity within -MaxAgeDays, default 7; 0 = no limit)
+  A session must have an app record on some seat (terminal-only sessions are never added), be
+  RECENT (last activity within -MaxAgeDays, default 7; 0 = no limit)
   AND match a keep category below. A pinned session of -Cwd whose transcript is on this machine
-  is copied too, whatever its age.
+  is copied too, whatever its age (a pin counts as the app's, once a run with flags synced has resolved it).
 
   1. SUBSTANTIVE work (the only category kept by default): first instruction is NOT an
      automated-dispatch signature (merge-pr / address-pr, review agents, ping tests, bare
@@ -60,10 +67,10 @@
 
   A kept (or pinned) session also brings its FAMILY: every session connected to it through records' spawnedFrom.sessionId
   (side sessions, what it was spawned from, their siblings and so on), whatever their length or age, if their transcripts
-  are here. Sessions whose transcript is only in an app worktree folder of -Cwd are classified and kept like any other, with
+  are here and some seat has an app record of them (a session the app started a side session from counts as having one). Sessions whose transcript is only in an app worktree folder of -Cwd are classified and kept like any other, with
   or without a parent, but are not archived for age; they (transcripts only in projects folders named after <-Cwd>\.claude\worktrees\<name>, records with cwd
   = the worktree and originCwd = -Cwd) are carried the same way, only from such a worktree-cwd record (so they keep their worktree
-  folder, its repo part in the destination seat's spelling), and are never fabricated: with no well-titled worktree record on any seat to clone they are skipped (counted when some seat has a record of them). A session whose transcript is in the repo folder
+  folder, its repo part in the destination seat's spelling), and are never fabricated: with no well-titled worktree record on any seat to clone they are skipped (counted when some seat has an app record of them). A session whose transcript is in the repo folder
   is copied as before, from a cwd = -Cwd record only (a blank-titled one as a last resort, rather than fabricating).
   Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = -Cwd records only;
   issue #31). Every copy gets a new session id, as before: the same id on two
@@ -74,7 +81,8 @@
   session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and
   one whose own link is dead keeps it. startChain comes from the same record; when that record has none, the source's own
   startChain is kept only if the seat being written holds its first session (a grandparent, held or written this run).
-  A family member deleted on one seat comes back on the next run while its family is kept, as a kept session always has.
+  A family member deleted on one seat comes back on the next run while its family is kept and another seat has an app
+  record of it, as a kept session always has.
 
   TITLES
   ------
@@ -428,12 +436,41 @@ function Write-Record([string]$subDir, $file) {
   $fw = $flagWant[$file.BaseName]
   $arch = if ($fw -and $fw.isArchived) { 'true' } else { 'false' }
   $starPart = if ($fw -and $fw.isStarred) { ',"isStarred":true' } else { '' }
+  # Test-Fabricated recognises exactly this shape ($FabKeys): keep the two in step
   $json = '{"sessionId":"' + $sid + '","cliSessionId":"' + $file.BaseName + '","cwd":"' + $cwdJson + '","originCwd":"' + $cwdJson + '","lastFocusedAt":' + $act + ',"createdAt":' + $created + ',"lastActivityAt":' + $act + ',"model":"' + $model + '","effort":"xhigh","isArchived":' + $arch + $starPart + ',"title":' + $tj + ',"titleSource":"auto","permissionMode":"default","remoteMcpServersConfig":[],"chromePermissionMode":"skip_all_permission_checks","completedTurns":1,"bridgeSessionIds":[],"alwaysAllowedReasons":[],"sessionPermissionUpdates":[],"classifierSummaryEnabled":true,"spawnSeed":{}}'
   try { $null = $json | ConvertFrom-Json } catch { return $false }
   $path = Join-Path $subDir "$sid.json"
   Write-RecordFile $path $json
   $script:madeRecs.Add(@{ cli = $file.BaseName; path = $path; isArchived = [bool]($fw -and $fw.isArchived); isStarred = [bool]($fw -and $fw.isStarred) })
   return $true
+}
+# Write-Record's own shape, exactly: its literal values, all of its keys and no other (isStarred and autoArchiveExempt aside), empty lists. The app rewrites a record once
+# a turn runs there (turn count, last reply), so one still in this shape was written by an earlier run (for a terminal
+# session, or as a fallback copy of an app session whose record could not be cloned): on its own it does not make that
+# session the app's. A record with any field Write-Record never writes (turn
+# state such as postTurnSummary, a parent link) or a permission granted in the app is the app's. A pin is app evidence too, but
+# it is read in pass 2, not from this function: this script spreads pins onto fabricated records. Only a pin this run resolved
+# ($pinResolved) counts there: with flags not synced this run (the app open, or the flag state file in use or unreadable) a
+# record's pin may be a stale one this script spread, so a session whose only evidence is a pin waits for the next synced run.
+$FabKeys = [System.Collections.Generic.HashSet[string]]::new([string[]]@('sessionId', 'cliSessionId', 'cwd', 'originCwd', 'lastFocusedAt',
+  'createdAt', 'lastActivityAt', 'model', 'effort', 'isArchived', 'title', 'titleSource', 'permissionMode', 'remoteMcpServersConfig',
+  'chromePermissionMode', 'completedTurns', 'bridgeSessionIds', 'alwaysAllowedReasons', 'sessionPermissionUpdates', 'classifierSummaryEnabled',
+  'spawnSeed'))   # Write-Record's keys, kept in step with its $json; isStarred (written only when pinned) and autoArchiveExempt (the app's un-archive marker) are allowed besides
+function Test-EmptyList($v) { $v -is [array] -and $v.Count -eq 0 }   # Write-Record writes [] (never null)
+function Test-Fabricated($j) {
+  # each fixed string must BE a string (an array or a boolean would otherwise be converted and could match), then equal the literal
+  if (-not ($j.permissionMode -is [string] -and 'default' -ceq $j.permissionMode -and ($j.completedTurns -is [long] -or $j.completedTurns -is [int]) -and $j.completedTurns -eq 1 -and
+    -not $j.lastAssistantUuid -and $j.effort -is [string] -and 'xhigh' -ceq $j.effort -and $j.titleSource -is [string] -and 'auto' -ceq $j.titleSource -and
+    $j.chromePermissionMode -is [string] -and 'skip_all_permission_checks' -ceq $j.chromePermissionMode -and
+    $j.cwd -is [string] -and $j.cwd -ceq $j.originCwd -and   # Write-Record writes one path to both; an app worktree record differs
+    $j.classifierSummaryEnabled -is [bool] -and $j.classifierSummaryEnabled -and
+    $j.spawnSeed -is [System.Management.Automation.PSCustomObject] -and @($j.spawnSeed.PSObject.Properties).Count -eq 0 -and -not $j.spawnedFrom.sessionId -and   # Write-Record never links a parent
+    (Test-EmptyList $j.alwaysAllowedReasons) -and (Test-EmptyList $j.sessionPermissionUpdates) -and (Test-EmptyList $j.bridgeSessionIds) -and
+    (Test-EmptyList $j.remoteMcpServersConfig))) { return $false }
+  $n = 0   # exactly Write-Record's keys: all of them, no other (isStarred and autoArchiveExempt aside: archive/pin metadata, which
+           # the app adds on an un-archive without a turn, and isArchived is not compared either)
+  foreach ($p in $j.PSObject.Properties.Name) { if ($FabKeys.Contains($p)) { $n++ } elseif ($p -cne 'isStarred' -and $p -cne 'autoArchiveExempt') { return $false } }
+  return $n -eq $FabKeys.Count
 }
 
 # ---- classify every transcript once ------------------------------------------
@@ -477,7 +514,7 @@ if ($cacheDirty) {
 if (-not $Quiet) {
   $ageNote = if ($MaxAgeDays -le 0) { 'no age limit' } else { "$nStale over ${MaxAgeDays}d" }
   $resNote = if ($KeepResumable) { "$nInterrupted interrupted + $nUnfinishedMpr unfinished merge-pr" } else { 'resumability off' }
-  "classified $($transcripts.Count) transcripts for ${Cwd}: $($keep.Count) to be on every seat ($resNote), $($allT.Count - $keep.Count) not ($ageNote; MinAssistant=$MinAssistant)"
+  "classified $($transcripts.Count) transcripts for ${Cwd}: $($keep.Count) eligible for every seat ($resNote; copied only where some seat has an app record of them), $($allT.Count - $keep.Count) not ($ageNote; MinAssistant=$MinAssistant)"
 }
 
 # Is the desktop app running? Checked BEFORE any record is read, so a record the app writes as it quits
@@ -507,7 +544,7 @@ $appUp = Test-AppUp
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
 $guidVotes = @{}   # sub  -> total count across accounts (workspace guid vote)
-$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only) }
+$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only); fab = in Write-Record's shape (Test-Fabricated) }
 $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from every record of this repo that carries spawnedFrom (grafted onto a source that has no link, or whose link names a parent id no seat holds)
 # A record of this repo: made in -Cwd itself, or in one of its app worktrees (their cwd differs, originCwd stays the repo).
 # A clone source: a session whose transcript is in the repo folder clones only from cwd = -Cwd records, as before; a
@@ -516,8 +553,8 @@ $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from ev
 # pass 1.5 leaves worktree-only sessions alone (worktree records in pass 1.5: issue #31).
 function Test-OfRepo($j) { (Test-IsWorkspace $j.cwd) -or (Test-IsWorkspace $j.originCwd) }
 function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.cwd -is [string] -and -not (Test-IsWorkspace $j.cwd) -and (Test-IsWorkspace $j.originCwd) } else { Test-IsWorkspace $j.cwd } }
-$hasRec = New-Object 'System.Collections.Generic.HashSet[string]'   # cliSessionIds with any record of this repo on some seat
-$bucketRecs = @{}  # "acct|sub" -> list of @{ file; j }
+$hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that is not in Write-Record's shape (Test-Fabricated false), plus the parents any real record names, of this repo or another (added in the FAMILIES section; read only by the pass-2 copy gate); letter case aside, like $recIndex
+$bucketRecs = @{}  # "acct|sub" -> list of @{ file; j; fab }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
 foreach ($acct in $accts) {
@@ -529,9 +566,10 @@ foreach ($acct in $accts) {
       $rawRec = $null; $j = $null
       try { $rawRec = Read-Raw $f.FullName; $j = ConvertFrom-Json -InputObject $rawRec -DateKind String } catch { $unreadableRecs++; continue }   # an empty file parses to $null: unreadable, next line
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
-      $list.Add(@{ file = $f; j = $j })
+      $isFab = [bool](Test-Fabricated $j)   # once per record; reused below and by the parent loop (FAMILIES)
+      $list.Add(@{ file = $f; j = $j; fab = $isFab })
       if ($j.cliSessionId -and (Test-OfRepo $j)) {
-        [void]$hasRec.Add([string]$j.cliSessionId)
+        if (-not $isFab) { [void]$hasRec.Add([string]$j.cliSessionId) }
         if ($j.spawnedFrom.sessionId) {   # a link does not depend on the record's cwd: any record of this repo may lend it
           $lkc = [string]$j.cliSessionId
           if (-not $linkOf.ContainsKey($lkc)) { $linkOf[$lkc] = New-Object System.Collections.Generic.List[object] }
@@ -549,8 +587,9 @@ foreach ($acct in $accts) {
           $good = [bool](([string]$j.title).Trim() -and -not ([string]$j.title -match $DateTitleRx))   # a blank title is not a real one
           $rank = if ($good) { 2 } elseif (-not ([string]$j.title -match $DateTitleRx)) { 1 } else { 0 }   # blank: a last resort, above a date title
           $sf = [bool]$j.spawnedFrom.sessionId   # prefer a record that carries its family link (a fabricated one never does)
+          $fab = $isFab                          # at equal rank, prefer the app's own record over one an earlier run fabricated (issue #53)
           $cur = $recIndex[$cli]
-          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and $sf -and -not $cur.sf)) { $recIndex[$cli] = @{ raw = $rawRec; good = $good; rank = $rank; sf = $sf } }
+          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and (($sf -and -not $cur.sf) -or ($cur.fab -and -not $fab)))) { $recIndex[$cli] = @{ raw = $rawRec; good = $good; rank = $rank; sf = $sf; fab = $fab } }
         }
       }
     }
@@ -905,9 +944,11 @@ if (-not $Quiet -and $reconciled -gt 0) { "$(if ($DryRun) { 'WOULD reconcile' } 
 # ---- pass 2: per account -- seed, retitle, add (no record is ever removed) -----
 $made = 0; $cloned = 0; $retitled = 0
 $wtSkip = New-Object 'System.Collections.Generic.HashSet[string]'   # worktree sessions due on a seat, recorded somewhere, with no titled worktree record to copy
+$cliOnly = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # sessions due on a seat with no app record on any seat: terminal-only (never added), or pin-only awaiting a flag-synced run
 # A pinned session of -Cwd whose transcript is on this machine is copied to the seats that lack it, like a kept
 # one, whatever its age. "Pinned" is the records' isStarred flag as this run resolved it ($pinResolved, set in a
-# dry run too and for held sessions), else as read.
+# dry run too and for held sessions), else as read. Only the resolved pin is app evidence in pass 2 (the read one may be
+# a stale pin this script spread).
 $pinnedCli = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   $pc = [string]$r.j.cliSessionId; if (-not $pc) { continue }
@@ -918,6 +959,14 @@ foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
 # was spawned from), so a seat that gets one gets the lot. Union-find over cliSessionIds; links resolve through any seat's record.
 $sidCli = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
+# A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
+# record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
+# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. A spawnedFrom parent is written before its child (clone
+# order follows spawnedFrom); a chain root is not ordered (#59).
+foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
+  if ($(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
+  foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
+} }
 $uf = @{}
 function Get-FamRoot([string]$x) { while ($uf.ContainsKey($x) -and $uf[$x] -ne $x) { $x = $uf[$x] }; return $x }
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
@@ -931,7 +980,7 @@ foreach ($fm in $fams.Values) {
   if (-not @($fm | Where-Object { $keep.Contains($_) -or ($pinnedCli.Contains($_) -and $allT.Contains($_)) }).Count) { continue }
   foreach ($x in $fm) { if ($allT.Contains($x) -and $keep.Add($x)) { $famAdded++ } }
 }
-if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those to be on every seat" }
+if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those eligible for every seat" }
 # Pass 2 clones a parent before its side sessions, so a child cloned in the same pass can point at the id the parent got on that seat.
 $cliParent = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
@@ -971,7 +1020,7 @@ foreach ($acct in $accts) {
   # Retitle datestamp-titled records; index what's present.
   # Walks EVERY sub of the account, not just the primary one (records for this cwd can sit in a secondary
   # workspace-guid folder).
-  $present = New-Object System.Collections.Generic.HashSet[string]
+  $present = New-Object System.Collections.Generic.HashSet[string] ([StringComparer]::OrdinalIgnoreCase)   # letter case aside, like $hasRec: never a second record for a session a seat holds
   $recs = [System.Collections.Generic.List[object]]::new()
   foreach ($subName in @($subCounts[$acct.Name].Keys)) {
     $l = $bucketRecs["$($acct.Name)|$subName"]
@@ -1006,10 +1055,12 @@ foreach ($acct in $accts) {
   # the app's own AI titles; a blank one as a last resort for repo sessions), else fabricate (never a worktree-only session).
   foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
+    # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
+    # (a session pinned as this run resolved it counts as the app's: only the app starts a pin; with flags not synced it waits)
+    if (-not ($hasRec.Contains($m.BaseName) -or ($pinnedCli.Contains($m.BaseName) -and $pinResolved.ContainsKey($m.BaseName)))) { [void]$cliOnly.Add($m.BaseName); continue }
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
-    # (one with no record at all, e.g. a CLI session in that folder, is not the app's: skipped without a count)
-    if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { if ($hasRec.Contains($m.BaseName)) { [void]$wtSkip.Add($m.BaseName) }; continue }
+    if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { [void]$wtSkip.Add($m.BaseName); continue }
     # A repo session's blank-titled record is still cloned, as before, rather than fabricated (it keeps its link and resume point)
     if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
@@ -1168,6 +1219,7 @@ if (-not $Quiet) {
   $verb = if ($DryRun) { 'WOULD: ' } else { '' }
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
+  if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($flagSkip -and @($cliOnly | Where-Object { $pinnedCli.Contains($_) }).Count) { '; the pinned ones among them wait for a run that syncs flags' })$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
   if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
 }
 } finally {

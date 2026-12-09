@@ -36,7 +36,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
 
   After a successful --switch/--rotate this also copies every session the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
-  account you land on shows your CLI sessions in its history. Then reopen the app.
+  account you land on shows your app sessions from the other seats (sessions run only in the
+  terminal are never added). Then reopen the app.
 
 TYPICAL SETUP
   1) Log into account A in the app. Quit app. Run: --capture A
@@ -727,8 +728,8 @@ function Invoke-Switch([string]$label) {
   }
   # 3) show every session the seat left was showing (the sync below carries only recent, substantive ones of one folder)
   Copy-SeatSessions $liveUuid (Get-SeatOwnerUuid $label)
-  # 3b) make this account's app history show your CLI sessions
-  $sync ="$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
+  # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
+  $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
     try { & $sync } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
