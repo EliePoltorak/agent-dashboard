@@ -606,12 +606,18 @@ pin made on a seat reaches the others one switch at a time. Nothing scans every 
 **First-visit prerequisite.** A seat's edits are read at its departure against the baseline written when it was entered, and a seat that has never been
 entered through a switch has no baseline, so its first departure reads nothing. On a fresh setup, switch to another seat and back once before relying on
 (or testing) a pin made on the first one; `windows\journey-sidebar-sync.ps1` does this itself (its step 0) and checks the baseline before it asks you
-to pin anything.
+to pin anything. **Start the journey with the app on its `-From` seat** (default C): step 0 switches to `-To` and back, and a switch to the seat the app is
+already on swaps nothing and writes no baseline.
 
 **The stash pair comes first.** The stage's very first step writes the stash pair's own baseline, its config outcome (`config-stash.json`) and
 `stash-result.json`, before anything that can wait, skip or run long. A stage that is skipped, times out or is killed still leaves the entered seat
-with its baseline, so what you change there is read at its departure, instead of being forfeited and then reversed at the next entry. When the
-entered seat's pending marker belongs to the baseline already on disk, the stash install continues that lineage (same `gen` and pins, only `created` refreshed).
+with its baseline, so what you change there is read at its departure, instead of being forfeited and then reversed at the next entry, **but only when it
+had already published usable stash metadata** (`stash-result.json` naming this switch, and `baseline-stash.json`) **and the installed pair's config matches
+or is committed**. A stage that left no usable files (killed before it wrote them), or whose config outcome is refused or failed, establishes no baseline;
+`windows\test-app-relaunch.ps1` covers that no-baseline case (that seat's next departure then has no baseline to compare against and contributes nothing). When the entered seat's pending
+marker belongs to the baseline already on disk AND the stage accepted that marker against the installed stash (`marker_ok` in `stash-result.json`: not recreated,
+its manifests not newer than the stash's), the stash install continues that lineage (every field of that baseline kept, `dropped` included; only `created`
+refreshed); otherwise the stage's own `baseline-stash.json` is used.
 
 **Departure evidence.** Leaving a seat writes its marker `{dep, at, baseline, created}` after a good re-capture: the baseline file of that seat verbatim and
 the creation time of the live databases. (Before the mirror the marker is written in a dismissed form `{dep}`, so a crash mid-mirror means "no merge".)
@@ -621,7 +627,7 @@ not the lineage already merged is checked against its own pins; an invalid one (
 If the dismissed marker cannot be written, the seat is not mirrored at all: its stash and its old marker stay as they were, and the line says
 `edits on <seat> not synced`. Pending markers are applied in the order of `at`, not seat name. The rotator publishes no state and deletes nothing, but it writes the departing seat's marker (dismissed first, full after the re-capture) before anything is moved, so a refused or failed switch still leaves that marker in place; the seat's next departure replaces it.
 
-**Known limits** (what the marker design does not close; each fails closed or is reported, none is silent):
+**Known limits** (what the marker design does not close; each fails closed or is reported EXCEPT *A drop the check never saw* below, which is silent: when the check did not complete nothing says so, and the pin simply counts as an unpin at the next departure):
 - *Two visits, one delta.* A seat left, entered again on its own stash, and left again before a stage merged the first departure has one marker, the
   newer; the two visits are merged as one delta at the later timestamp. The rotator says so on the last line (`edits on <seat> from two visits merged; check
   its pins`). Keeping every visit apart would need per-visit records, which the design rules out.
@@ -680,7 +686,9 @@ pins can belong to an older lineage that a stash-pair install continued; it is s
 - The shared `claude_desktop_config.json` is rewritten only if it round-trips byte for byte through JSON with 2-space indent, still has the
   SHA-256 the stage read, and the app is still closed; otherwise it is left alone and the report says why (retried at the next switch).
 
-**Dry run** (works with the app open; reads the live seat from a snapshot copy; writes nothing):
+**Dry run** (works with the app open; reads the live seat from a snapshot copy). It changes no pin state, baseline, marker, state file, config or app profile.
+What it does write: temporary snapshot copies of the live databases in a temp folder (removed when it ends), and it may create, and leave behind, an empty
+`.sync-history.lock` in the seat root (it takes that lock the way the history sync does, so no history write happens while it reads):
 `py -3 -I windows\sidebar-sync.py --dry-run --target <seat>` prints the pin changes with titles, plus the skipped, no-copy, pinned-elsewhere and
 not-synced lines.
 

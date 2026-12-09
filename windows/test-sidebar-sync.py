@@ -744,16 +744,37 @@ def test_logic(tmp):
     g2 = w.stage('C', 'D', 'gen-b')
     check('a stage with nothing to stage says pair stash', g2.result['pair'] == 'stash' and g2.result['gen'] == 'gen-b' and not g2.staged)
 
-    # ---- dry run writes nothing and reports
+    # ---- dry run: its whole write contract. Pin state, baselines, markers, the state file, the work dir and the app profile are untouched; the only thing it may
+    # leave behind is an empty .sync-history.lock at the top of the seat root (the history lock it opens with OPEN_ALWAYS on Windows). Its snapshot copies live in a
+    # temp directory that is removed.
+    def tree(*roots):
+        out = {}
+        for root in roots:
+            for dp, dn, fn in os.walk(root):
+                for f in fn:
+                    p = os.path.join(dp, f)
+                    out[p] = open(p, 'rb').read()
+                for d in dn:
+                    out.setdefault(os.path.join(dp, d), None)
+        return out
     w = two(fresh())
     w.state({'cli1': True})
-    before = sorted(os.listdir(w.seats)) + ['.sync-history.lock']
+    before = tree(w.seats, w.app)
+    tmp_before = set(os.listdir(tempfile.gettempdir()))
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--leaving-stash', '--seats', w.seats, '--app', w.app])
     import datetime as _dt
     check('dry run: its marker uses the rotator\'s FILETIME clock, so it sorts among real markers', abs(SS.now_filetime() - int((_dt.datetime.now(_dt.timezone.utc) - _dt.datetime(1601, 1, 1, tzinfo=_dt.timezone.utc)).total_seconds() * 10 ** 7)) < 60 * 10 ** 7)
-    check('dry run: lists the pin with its title, writes nothing', rc == 0 and 'pin t-local_d1' in out.getvalue() and sorted(set(os.listdir(w.seats)) | {'.sync-history.lock'}) == sorted(before) and not os.path.exists(os.path.join(w.seats, SS.WORK)), out.getvalue())
+    after = tree(w.seats, w.app)
+    added = set(after) - set(before)
+    lock = os.path.join(w.seats, '.sync-history.lock')
+    check('dry run: lists the pin with its title', rc == 0 and 'pin t-local_d1' in out.getvalue(), out.getvalue())
+    check('dry run write contract: every existing file is byte-identical, nothing is removed, and the only new file is an empty .sync-history.lock',
+          all(after.get(k) == v for k, v in before.items()) and added <= {lock} and (lock not in added or after[lock] == b''), str(sorted(added)))
+    check('dry run: no work dir, no state change, no baseline or marker written, no temp snapshot left behind',
+          not os.path.exists(os.path.join(w.seats, SS.WORK)) and after[os.path.join(w.seats, SS.STATE)] == before[os.path.join(w.seats, SS.STATE)]
+          and not [n for n in set(os.listdir(tempfile.gettempdir())) - tmp_before if n.startswith('sidebar-dry-')])
 
     # ---- verify
     w = two(fresh())

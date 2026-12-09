@@ -6,6 +6,7 @@ journey-sidebar-sync.ps1 -- the OWNER-run pre-merge journey for the sidebar pins
 
   pwsh -NoProfile -File windows\journey-sidebar-sync.ps1 [-From C] [-To D]
 
+START WITH THE APP ON THE -From SEAT (step 0 switches to -To and back to -From; a switch to the seat the app is already on swaps nothing and writes no baseline).
 It prompts at each step; you click in the app and answer what you SEE. After every relaunch it waits (at most 5 min) for the sync's own
 check (.sidebar-sync-work\<gen>\verify.txt for the right seat and gen), then reads the three pin stores for the chosen session and
 prints them next to your answer. The result block at the end is what goes into the PR comment. The PR stays a draft until it passes.
@@ -122,12 +123,15 @@ if ($info.nocopy) {
   Say "Step 4. ""$($info.nocopy.title)"" is pinned on $From but has no copy on $To. Switching to $To must REPORT it (reach limit), not fail." 'White'
   $gen = Switch-To $To
   $v = Wait-Verify $To $gen
+  Record "step 4: the sync's own check for THIS switch (gen $gen) found no differences" $v.ok $v.text
   $rf = Join-Path $v.dir 'report.txt'
   $rep = if (Test-Path $rf) { Get-Content $rf -Raw } else { '' }
   # the report names each counted session as "no copy: <title> (<cli id>)": the SELECTED one must be in it, and the count must be at least 1
   $counted = ($rep -match "no copy on $To[^\n]*: ([1-9]\d*)") -and ($rep -match [regex]::Escape("($($info.nocopy.cli))"))
   Record 'step 4: the report counts THE session the target has no copy of (not just any count)' $counted ($rep -split "`n" | Where-Object { $_ -match 'no copy' } | Select-Object -First 3 | Out-String)
-  $null = Switch-To $From
+  $gen = Switch-To $From
+  $v = Wait-Verify $From $gen
+  Record "step 4: the sync's own check for the switch back to $From (gen $gen) found no differences" $v.ok $v.text
 } else { Say 'Step 4: no session is pinned on the origin seat without a copy on the target; skipped.' 'DarkGray'; $results.Add('SKIP  step 4 (nothing to test with)') }
 
 # ---- step 5: restore
