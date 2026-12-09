@@ -12,7 +12,7 @@ the auth token changes.
 
 **You need:** Windows 10 or 11; [PowerShell 7.5 or later](https://aka.ms/powershell) (`pwsh`); Python 3.10+ with the `py` launcher;
 the Claude Code CLI (`claude`); Git, only for updates. Optional, each for its own tab or feature: the Claude desktop app,
-the Codex CLI, the Grok CLI, the Antigravity app (Gemini).
+the Codex CLI, the Grok CLI, the Antigravity app (Gemini), the Muse Code CLI (`muse`).
 
 1. **Get the files.** Clone this repo. The folder you run from (the **rotator folder**) is the repo's `windows/` folder,
    or a copy of it anywhere you like. Run from the clone itself, updates come from `git pull`: `rotator-sync` is for a
@@ -802,7 +802,7 @@ history, projecting 24 h ahead from every 6 h point with each method (the profil
 point), and prints each method's mean absolute error; run it again once more history has accumulated.
 Account tables badge the seat each tool is on with a blue `CLI` or violet `App` pill (Codex's app and CLI share one login, so `App`; the provider header repeats them with the seat letter) and colour
 each cell: for Claude from the API's own status for that window (`allowed`, `allowed_warning`, `rejected`), for Codex,
-xAI and Gemini green below 85 %, yellow from 85 %, red and `capped` at 100 %. A Codex seat with a banked reset gets an
+xAI, Gemini and Muse green below 85 %, yellow from 85 %, red and `capped` at 100 %. A Codex seat with a banked reset gets an
 `Apply reset` button (app only; it asks first) that runs `codexRedeemScript` (`rotator.local.json`; there is no default)
 with `--account X --confirm`; unset, or with no such file, the button is not shown. The script is never killed (it copies refreshed credentials back as it ends): one still running after 90 s
 gets the answer "still applying", and every other action waits (409) until it exits (`Store.codex_reset`, selftest).
@@ -838,7 +838,7 @@ tokens a seat spends per 1 % of its weekly allowance (input minus cached input p
 the same figure for the seats of weight 1. It reads `measured ≈ ×4.6 (12 samples)` under the seat, needs at least 5 samples (`not enough data` otherwise), and turns
 amber when it is more than 30 % away from the configured weight (a ratio of the two, either way). It never feeds the pooled numbers. A sample is the tokens
 between two consecutive whole-percent ticks of one log, so a seat used by several sessions at once reads cheaper per percent than it is, and a seat nobody ran
-in the last 21 days has no samples. A log of the active login is credited to the seat whose known weekly reset matches. Claude, xAI and Gemini show nothing:
+in the last 21 days has no samples. A log of the active login is credited to the seat whose known weekly reset matches. Claude, xAI, Gemini and Muse show nothing:
 the rotator never sees their tokens.
 
 **Suggested weight (Codex only).** When the measurement is both steady and far from the weight, the table adds `Suggested weight ×3 (24 samples)` under the
