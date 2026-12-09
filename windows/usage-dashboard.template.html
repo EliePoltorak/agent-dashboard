@@ -217,7 +217,7 @@ function driftRow(d, up, ctx) {
   if (d || up.state === 'failed' || up.state === 'restart_failed') {
     const n = d ? d.n : 0, sum = up.state === 'restart_failed' ? esc(up.text)      // installed, but the restart could not happen: the server's own sentence says so
       : up.state === 'failed' ? `The last update did not install: ${esc(up.text)}`
-      : `Update available from GitHub (${n} file${n === 1 ? '' : 's'} differ${n === 1 ? 's' : ''})`;
+      : `Update available from GitHub (${n} file${n === 1 ? '' : 's'} differ${n === 1 ? 's' : ''})${held ? ' — automatic updates skip this version' : ''}`;      // the closed banner says it too, not only the details
     return `<details class="drift" data-p="drift"${closed.drift === false ? ' open' : ''}><summary>${ico('warn')}<span>${sum}</span>` +
       `<span class="dl">${d && d.checked ? `<span>Checked ${esc(ago(d.checked))}</span>` : ''}${act('update', 'Update now')}<b>Details</b></span></summary><div class="dd">` +
       (d ? `<p>The rotator files on this PC differ from the latest version on GitHub:</p><ul>${d.names.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '') +
