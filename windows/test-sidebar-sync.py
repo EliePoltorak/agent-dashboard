@@ -1015,6 +1015,9 @@ def test_logic(tmp):
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
     check('A: an EXTRA pin (nothing missing) leaves the baseline untouched', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not treated as unpins' not in verify_text(w))
 
+    # the verify now copies the live databases under the seat lock too (RECOPY_WAIT): the tests below hold the lock against the NARROWING only, so that one call passes through
+    real_Lock = SS.Lock
+    SS.Lock = lambda path, wait=20, why='x': contextlib.nullcontext() if wait == SS.RECOPY_WAIT else real_Lock(path, wait, why)
     w, ns = vworld([])
     before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
     SS.NARROW_WAIT = 0
@@ -1051,6 +1054,40 @@ def test_logic(tmp):
         line4 = SS.narrow_baseline(ns4, SS.list_seats(w4.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
         check('R16-2: no longer live, departure %s: the line %s' % ('already merged' if merged_ else 'not merged', 'says the drop may have been read as an unpin and does not say recorded' if merged_ else 'says recorded for the next departure'),
               ('already merged' in line4 and 'may have been read as an unpin' in line4 and 'recorded in' not in line4) if merged_ else ('recorded in dropped-pending.json for the next departure' in line4 and 'already merged' not in line4), line4)
+    # R17 P3-3 / P3-4: the "already merged" wording on EVERY "baseline not narrowed" return, and never from a marker without a usable `dep`
+    def merged_world(dep='dm', merged=True, mode='live-lock'):
+        wm, nsm = vworld([])
+        b_ = json.load(open(os.path.join(wm.seats, 'D', SS.BASELINE)))
+        mk = wm.marker('D', b_, dep='dm', created=(111, 222))
+        if dep != 'dm':
+            mk.pop('dep'); json.dump(mk, open(os.path.join(wm.seats, 'D', SS.DEPARTURE), 'w'))
+        if mode == 'nopins':
+            json.dump({'gen': 'b1', 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wm.seats, 'D', SS.BASELINE), 'w'))
+        wm.state({'cli1': True}, seats={'D': ({'dep': 'dm'} if dep == 'dm' else {})} if merged else None)
+        return wm, nsm
+    for mode_ in ('lock busy', 'baseline unreadable'):
+        wm, nsm = merged_world(mode='nopins' if mode_ == 'baseline unreadable' else 'live-lock')
+        saved_nw = SS.NARROW_WAIT
+        SS.NARROW_WAIT = 0
+        lkm = os.open(os.path.join(wm.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY) if mode_ == 'lock busy' else None
+        try:
+            linem = SS.narrow_baseline(nsm, SS.list_seats(wm.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+        finally:
+            SS.NARROW_WAIT = saved_nw
+            if lkm is not None:
+                os.close(lkm)
+                os.unlink(os.path.join(wm.seats, '.seat-write.lock'))
+        check('R17 P3-3: %s and the departure already merged: the line says so and never "recorded"' % mode_, 'already merged' in linem and 'recorded in' not in linem and 'baseline not narrowed' in linem, linem)
+    wm, nsm = merged_world(dep=None)                         # a marker with no `dep`, and a state record with no `dep`: None == None must not match
+    SS.NARROW_WAIT = 0
+    lkm = os.open(os.path.join(wm.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        linem = SS.narrow_baseline(nsm, SS.list_seats(wm.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+    finally:
+        SS.NARROW_WAIT = 90
+        os.close(lkm)
+        os.unlink(os.path.join(wm.seats, '.seat-write.lock'))
+    check('R17 P3-4: a marker without a usable `dep` is never "already merged" (no None == None match): the line says recorded', 'already merged' not in linem and 'recorded in dropped-pending.json' in linem, linem)
     # item 1 (R16): the pending record is written atomically (no .tmp left behind) and the loader never reads a stray .tmp
     check('R16-1: dropped-pending.json is written through a .tmp that is gone afterwards', os.path.exists(pend) and not os.path.exists(pend + '.tmp'))
     json.dump({'target': 'D', 'baseline_gen': 'bTMP', 'created': {'ls': 1, 'idb': 1}, 'dropped': ['stray']}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED + '.tmp'), 'w'))
@@ -1100,6 +1137,26 @@ def test_logic(tmp):
     finally:
         SS.live_created = real_lc
     check('item 4: --dry-run applies a pending drop to the synthesized marker (the preview differs from the one without the record)', outs[0] != outs[1], outs[0] + '||' + outs[1])
+    SS.Lock = real_Lock
+    # R17 P3-2: the verify copies the live databases under the seat lock; a busy lock (a switch under way) stops it with a superseded line, nothing narrowed, no pending record
+    wl, nsl = vworld([])
+    before_l = open(os.path.join(wl.seats, 'D', SS.BASELINE), 'rb').read()
+    SS.RECOPY_WAIT = 0
+    lk = os.open(os.path.join(wl.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        SS.run_verify(nsl, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        os.close(lk)
+        os.unlink(os.path.join(wl.seats, '.seat-write.lock'))
+        SS.RECOPY_WAIT = 5
+    vt = open(os.path.join(wl.seats, SS.WORK, 'v2', 'verify.txt')).read()
+    check('R17 P3-2: the seat lock is held (a switch is under way): the verify stops with a "superseded: a switch is under way" line (silent at the next switch), copies nothing, narrows nothing',
+          'differences=-' in vt and 'superseded: a switch is under way' in vt and open(os.path.join(wl.seats, 'D', SS.BASELINE), 'rb').read() == before_l
+          and not os.path.exists(os.path.join(wl.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    # and with the lock free the same world is checked normally; the lock is free again afterwards (no self-deadlock with the narrowing)
+    wl2, nsl2 = vworld([])
+    SS.run_verify(nsl2, pids=lambda: [1], sleep=lambda s_: None)
+    check('R17 P3-2: a free lock: the check runs, narrows, and leaves the lock free', 'superseded' not in open(os.path.join(wl2.seats, SS.WORK, 'v2', 'verify.txt')).read() and not os.path.exists(os.path.join(wl2.seats, '.seat-write.lock')))
     # P2-1: a sharing error (PermissionError / EACCES / EBUSY / winerror 32) is retried like FileExistsError; any other OSError skips at once
     real_open, real_sleep = SS.os.open, SS.time.sleep
     for label_, mk in (('PermissionError', lambda: PermissionError(13, 'denied')), ('EBUSY', lambda: OSError(16, 'busy')), ('winerror 32', lambda: (lambda e: (setattr(e, 'winerror', 32), e)[1])(OSError(5, 'sharing')))):

@@ -933,6 +933,7 @@ def _still_installed(a, seats, inst):
     return _supersession(a, seats, inst, lambda s_: None) is None          # called under the seat lock: never sleeps there
 
 
+RECOPY_WAIT = 5            # s: the seat lock around each copy of the live databases (see _verify.recopy)
 NARROW_WAIT = 90          # the PowerShell side waits 90 s for the seat lock (a switch can hold it through the copies)
 
 
@@ -940,26 +941,25 @@ def narrow_baseline(a, seats, inst, dropped):
     '''The pins the app dropped at launch leave the seat's baseline (pins -= dropped, dropped |= dropped), so the next departure does not read them as unpins
     (dropped_created records which activation they belong to). Under the seat lock, re-checking that this install is still the live one; an absent baseline is never created.
     The dropped set is FIRST recorded in <gen>\\dropped-pending.json (before the lock is waited for, every time): the next departure subtracts it as a set keyed on target + baseline gen +
-    creation times, so it is idempotent with a successful narrowing, and it holds when the lock never frees. -> the line for verify.txt.'''
+    creation times, so it is idempotent with a successful narrowing, and it holds when the lock never frees. The record cannot help once the seat's marker for this very activation
+    was merged without having read it (the seat was left, and the next stage merged it, before this check got here): every "baseline not narrowed" line then says so
+    instead of "recorded ... for the next departure". -> the line for verify.txt.'''
     ids = ', '.join(sorted(dropped))
     saved = save_pending_dropped(a, seats, inst, dropped)
     rec = '; recorded in %s for the next departure' % PENDING_DROPPED if saved else ''
+
+    def not_narrowed(why):
+        if _marker_already_merged(a, inst):
+            return 'missing after launch: %s (baseline not narrowed: %s; the departure was already merged, the drop may have been read as an unpin)' % (ids, why)
+        return 'missing after launch: %s (baseline not narrowed: %s%s)' % (ids, why, rec)
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
             if not _still_installed(a, seats, inst):
-                # a departure of this very activation may already have been merged (the seat was left before this verify got the lock): the record can no longer help it
-                try:
-                    mk = jread(os.path.join(a.seats, a.target, DEPARTURE))
-                    stt = load_state(os.path.join(a.seats, STATE))
-                    if isinstance(mk, dict) and mk.get('created') == inst.get('created') and stt['seats'].get(a.target, {}).get('dep') == mk.get('dep'):
-                        return 'missing after launch: %s (baseline not narrowed: this install is no longer the live one; the departure was already merged, the drop may have been read as an unpin)' % ids
-                except (Skip, OSError, ValueError, KeyError, TypeError, AttributeError):
-                    pass
-                return 'missing after launch: %s (baseline not narrowed: this install is no longer the live one%s)' % (ids, rec)
+                return not_narrowed('this install is no longer the live one')
             bp = os.path.join(a.seats, a.target, BASELINE)
             b = jread(bp)
             if not isinstance(b, dict) or not _str_list(b.get('pins')):
-                return 'missing after launch: %s (baseline not narrowed: the baseline is unreadable%s)' % (ids, rec)
+                return not_narrowed('the baseline is unreadable')
             # `dropped` belongs to ONE activation: dropped_created = the live creation times of the install that produced it. Drops recorded by an earlier
             # activation (another dropped_created) no longer apply and are replaced; a baseline without dropped_created (old format) keeps its list.
             same = 'dropped_created' not in b or b['dropped_created'] == inst.get('created')
@@ -970,8 +970,21 @@ def narrow_baseline(a, seats, inst, dropped):
             write_text(bp + '.tmp', jdump(b))
             os.replace(bp + '.tmp', bp)
     except (Skip, OSError, ValueError) as e:
-        return 'missing after launch: %s (baseline not narrowed: %s%s)' % (ids, e, rec)
+        return not_narrowed(str(e))
     return 'missing after launch, not treated as unpins: %s%s' % (ids, ' (recorded in %s for the next departure; the baseline was also narrowed)' % PENDING_DROPPED if saved else ' (baseline narrowed)')
+
+
+def _marker_already_merged(a, inst):
+    '''True when the target's departure marker belongs to THIS activation (its `created` equals the install's) and the state file already records that marker's `dep` as merged.
+    Reads both files without the seat lock (the state file is replaced atomically); a marker without a non-empty string `dep` never matches (no None == None); any read failure -> False.'''
+    try:
+        mk = jread(os.path.join(a.seats, a.target, DEPARTURE))
+        dep = mk.get('dep') if isinstance(mk, dict) else None
+        if not isinstance(dep, str) or not dep or mk.get('created') != inst.get('created'):
+            return False
+        return load_state(os.path.join(a.seats, STATE))['seats'].get(a.target, {}).get('dep') == dep
+    except (Skip, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 PENDING_DROPPED = 'dropped-pending.json'
@@ -1070,12 +1083,21 @@ def _verify(a, pids, sleep, done):
             """A fresh copy of both live databases; a copy that fails is remembered (the store then reads as not readable) rather than ending the check."""
             cur['n'] += 1
             try:
-                cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'copy%d' % cur['n']))
+                # The copy holds handles on the live leveldb files without FILE_SHARE_DELETE, which could make a switch's move-aside of those folders fail (the switch refused): so each copy
+                # is taken under the SEAT lock, a short wait only. A busy lock means a switch (or capture or keep-alive) is under way: the install this check speaks of is being replaced,
+                # the same outcome as a supersession. The lock is released as soon as the copy is done: never held across a settle sleep or narrow_baseline's own wait (no self-deadlock).
+                with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=RECOPY_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
+                    cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'copy%d' % cur['n']))
                 copy_err[:] = []
+            except Skip as e:
+                raise Superseded('superseded: a switch is under way (%s); the live databases were not copied' % e)
             except (OSError, shutil.Error) as e:
                 cur['ls'] = cur['idb'] = None
                 copy_err[:] = [str(e)]
-        recopy()
+        try:
+            recopy()
+        except Superseded as e:
+            return done([str(e)])
         why = _supersession(a, seats, inst, sleep)
         if why:
             return done([why[1]])
