@@ -246,6 +246,7 @@
     const when = ts => ts ? new Date(ts * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Never';
     const status = u.checkout ? 'This copy is a git checkout: update it with git pull there.'
       : u.state === 'running' ? 'An update is installing now.'
+      : u.restart ? 'Updating… the dashboard restarts and reloads by itself.'      // installed; the restart is on its way (a page that did not start the update sees it too)
       : u.state === 'restart_failed' ? u.text      // installed, but the restart could not happen: the server's own sentence says so
       : u.state === 'failed' ? 'The last update did not install: ' + u.text
       : u.fetchFailed ? 'The last attempt to reach GitHub' + (u.fetchFailedAt ? ' (' + when(u.fetchFailedAt) + ')' : '') + ' failed' + (u.fetchError ? ': ' + u.fetchError : '') + '; compared with the local copy' + (u.fetched ? ' from ' + when(u.fetched) : '') + '.' + (n ? ' ' + n + ' file' + (n === 1 ? '' : 's') + ' differ from it: ' + u.differing.join(', ') + '.' : '')      // the check ran against the clone as the last fetch left it, so it must not say "up to date with GitHub"
@@ -260,7 +261,7 @@
       `<div class="qs ${u.state === 'failed' || u.state === 'restart_failed' || u.fetchFailed ? 'err' : n ? 'run' : 'ok'}">${esc(status)}</div>` +
       (notes.length ? `<div class="qs run">${notes.map(esc).join('<br>')}</div>` : '') +
       `<div class="row"><button data-a="upd-check"${d}>${S.wait === 'check' ? 'Checking…' : 'Check now'}</button>` +
-      `<button class="primary" data-a="upd-now"${d}${u.checkout ? ' disabled title="A git checkout is updated with git pull"' : ''}>${S.wait === 'update' ? 'Updating…' : 'Update now'}</button></div>` +
+      `<button class="primary" data-a="upd-now"${d}${u.checkout ? ' disabled title="A git checkout is updated with git pull"' : u.state === 'running' || u.restart ? ' disabled' : ''}>${S.wait === 'update' || u.state === 'running' || u.restart ? 'Updating…' : 'Update now'}</button></div>` +
       `<div class="hint">An update keeps a backup of every file it replaces and never touches your own settings (rotator.local.json). If the dashboard itself changed, it restarts and this page reloads.</div>`;
   }
 

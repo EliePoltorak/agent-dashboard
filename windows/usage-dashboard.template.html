@@ -212,7 +212,7 @@ function pcacheShow(el, m) {
 function driftRow(d, up, ctx) {
   up = up || {}; ctx = ctx || {};
   const act = (a, t) => ctx.app && !(a === 'update' && up.checkout) ? `<button class="ub" data-a="${a}"${ctx.updating ? ' disabled' : ''}>${t}</button>` : '';
-  if (ctx.updating || up.state === 'running') return `<div class="drift upd" role="status">${ico('reload')}<span>Updating… the dashboard restarts and reloads by itself.</span></div>`;
+  if (ctx.updating || up.state === 'running' || up.restart) return `<div class="drift upd" role="status">${ico('reload')}<span>Updating… the dashboard restarts and reloads by itself.</span></div>`;
   if (d || up.state === 'failed' || up.state === 'restart_failed') {
     const n = d ? d.n : 0, sum = up.state === 'restart_failed' ? esc(up.text)      // installed, but the restart could not happen: the server's own sentence says so
       : up.state === 'failed' ? `The last update did not install: ${esc(up.text)}`

@@ -2352,7 +2352,7 @@ def load_extra():
             "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
-            "build": bid, "serverBuild": server_build_id(), "serverStale": stale, "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "attempt": UPDATE["attempt"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
+            "build": bid, "serverBuild": server_build_id(), "serverStale": stale, "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "attempt": UPDATE["attempt"], "restart": UPDATE["restart"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None}}
 
 
 LOCK_WAIT = 30                      # s: how long a writer waits for the history or provider-cache lock
@@ -3421,17 +3421,17 @@ class Store:
             sha = ref.split(" ")[-1]
         elif done and done.get("sha"):
             sha = str(done["sha"])
-        return {"auto": autoupdate_enabled(), "state": UPDATE["state"], "text": UPDATE["text"], "checkout": checkout, "installed": sha, "differing": names,
+        return {"auto": autoupdate_enabled(), "state": UPDATE["state"], "text": UPDATE["text"], "restart": UPDATE["restart"], "checkout": checkout, "installed": sha, "differing": names,
                 "checked": int(_f(d.get("checked")) or 0) or None, "done": done, "fetched": int(_f(d.get("fetched")) or 0) or None,
                 "fetchFailed": d.get("fetchFailed") is True, "fetchError": scrub_update(str(d.get("fetchError") or ""))[:200], "fetchFailedAt": int(_f(d.get("fetchFailedAt")) or 0) or None}
 
     def publish_update(self):
-        """/api/data serves self.blob, which only a rebuild replaces: copy the live UPDATE state (state, text, attempt) and the serverStale flag into the served blob now, so a page waiting on an update sees what is true
+        """/api/data serves self.blob, which only a rebuild replaces: copy the live UPDATE state (state, text, attempt, restart) and the serverStale flag into the served blob now, so a page waiting on an update sees what is true
         now and not what the last rebuild saw. Under self.lock, so an older copy never overwrites a rebuild's."""
         with self.lock:
             b = getattr(self, "blob", None)
             if isinstance(b, dict) and isinstance(b.get("update"), dict):
-                b["update"] = dict(b["update"], state=UPDATE["state"], text=UPDATE["text"], attempt=UPDATE["attempt"])
+                b["update"] = dict(b["update"], state=UPDATE["state"], text=UPDATE["text"], attempt=UPDATE["attempt"], restart=UPDATE["restart"])      # restart: a restart is on its way, so another page does not offer Update now meanwhile
                 if "serverStale" in b:
                     b["serverStale"] = server_stale()
 
@@ -5823,6 +5823,7 @@ def selftest():
                 while "restart" not in ub_ and time.time() < end_:
                     time.sleep(0.02)
                 assert ub_ == ["restart"] and us.refreshing.locked() and UPDATE["state"] == "idle"          # the lock is kept: the process is about to be replaced
+                assert seen_[0]["restart"] is False and us.blob["update"]["restart"] is True and UPDATE["restart"] is True and us.update_info()["restart"] is True      # served at once: another page sees the restart on its way, and offers no Update now
                 c_ = load_pcache()
                 assert c_["updated"]["sha"] == "abc1234def" and c_["updated"]["restart"] is True and c_["update_try"]["ok"] is True and c_["update_try"]["sig"] == "usage-history.py"
                 # a restart that cannot happen: the old server carries on, says so, and gives the lock back
@@ -5835,6 +5836,7 @@ def selftest():
                     time.sleep(0.02)
                 assert not us.refreshing.locked() and UPDATE["state"] == "restart_failed" and "could not restart" in UPDATE["text"]
                 assert us.blob["update"]["state"] == "restart_failed" and us.blob["update"]["text"] == UPDATE["text"] and us.blob["serverStale"] is True and ub_ == []      # served at once, without a sampler rebuild
+                assert us.blob["update"]["restart"] is False and us.update_info()["restart"] is False      # the failed restart is no longer on its way: the failure text is what is shown
                 assert UPDATE["text"] == "Installed, but the dashboard could not restart itself: it gave no reason. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." and "did not install" not in UPDATE["text"]      # installed: not "the last update did not install"
                 us.restart_why = "the new server was not ready in 90 s"
                 us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)

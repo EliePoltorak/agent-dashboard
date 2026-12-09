@@ -413,6 +413,10 @@ assert.strictEqual(quotaShare(600, 600), 100);
   const run = driftRow(d2, { state: 'running' }, { app: true });
   assert.ok(run.includes('Updating…') && run.includes('reloads by itself') && !run.includes('<button'), run);
   assert.ok(driftRow(d2, { state: 'idle' }, { app: true, updating: true }).includes('Updating…'));
+  // a restart on its way (installed, the old server still answering): the same row, on a page that did not start the update
+  const rs = driftRow(d2, { state: 'idle', restart: true }, { app: true });
+  assert.ok(rs.includes('Updating…') && rs.includes('reloads by itself') && !rs.includes('<button'), rs);
+  assert.ok(driftRow(d2, { state: 'idle', restart: false }, { app: true }).includes('data-a="update"'));
   // a failed one says why and offers it again
   const bad = driftRow(d2, { state: 'failed', text: 'another update is running' }, { app: true });
   assert.ok(bad.includes('The last update did not install: another update is running') && bad.includes('data-a="update"'), bad);
