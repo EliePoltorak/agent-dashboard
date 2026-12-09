@@ -399,7 +399,7 @@ class TestRemoveRestore(Base):
         self.assertEqual((code, calls), (400, ["codex", "codex"]), r)
         self.assertTrue(os.path.isdir(os.path.join(self.s.homes, "B")))      # nothing was moved
 
-    def test_codex_seat_list_marks_the_seat_of_the_live_login_as_in_use(self):
+    def test_codex_seat_list_flags_every_seat_in_use_pointer_reading_and_live_login(self):
         self.codex_seat("A", "a@x.example")
         self.codex_seat("B", "b@x.example")
         flags = lambda: {s["label"]: s["active"]["app"] for s in self.provider("codex")["seats"]}
@@ -413,6 +413,10 @@ class TestRemoveRestore(Base):
         self.codex_seat("A1", "a1@x.example")                                                       # a home Settings does not list (not a letters-only name) can hold the live login
         put(live, json.dumps({"tokens": {"id_token": jwt("a1@x.example")}}))
         self.assertEqual(flags(), {"A": False, "B": True})                                          # the pointer's listed seat is still flagged
+        put(live, "")
+        self.codex_seat("C", "c@x.example")
+        self.store.blob = {"providers": [{"id": "codex", "inUse": {"app": "C"}, "accounts": []}]}     # the dashboard's reading says C, the pointer says B: both count
+        self.assertEqual(flags(), {"A": False, "B": True, "C": True})
 
     def test_the_claude_app_pointer_is_only_a_fallback(self):
         self.claude_seat("A", "a@x.example", app=True)
@@ -778,6 +782,25 @@ class TestHeadroom(Base):
         self.assertEqual(self.pop.argvs()[-1][-2:], ["--switch", "C"])
         self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.8), acc("D", 1.0)]}]}
         self.assertEqual(self.do(action="codex.best")[0], 400)                                 # no other seat is usable
+
+    def test_best_with_several_seats_flagged_in_use_compares_the_live_login_and_never_offers_a_flagged_seat(self):
+        for l in "ABC":
+            self.codex_seat(l, l.lower() + "@x.example")
+        put(os.path.join(self.home, ".codex", ".active-account"), "A")                         # the pointer says A ...
+        put(os.path.join(self.home, ".codex", "auth.json"), json.dumps({"tokens": {"id_token": jwt("b@x.example")}}))      # ... the live sign-in is B's account
+        acc = lambda l, u: {"label": l, "windows": [{"used": u}]}
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.9), acc("B", 0.1), acc("C", 0.5)]}]}      # headroom A 0.1, B 0.9, C 0.5
+        code, r = self.do(action="codex.best")
+        self.assertEqual(code, 400)                                                              # the best seat is one in use: "already best", never a switch to A or B
+        self.assertIn("already has the most room", r["text"])
+        self.assertTrue(r.get("info"))
+        self.assertEqual(self.pop.calls, [])
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.0), acc("B", 0.9), acc("C", 0.5)]}]}      # A (flagged) has the most room: still not a switch target, still no switch
+        code, r = self.do(action="codex.best")
+        self.assertEqual((code, bool(r.get("info"))), (400, True))
+        self.assertEqual(self.pop.calls, [])
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.9), acc("B", 0.8), acc("C", 0.1)]}]}      # a free seat is better than both flagged ones: C
+        self.assertEqual(self.s.pick_best("codex", "app"), ("C", 0.9))
 
     def test_best_never_moves_to_a_worse_seat_or_guesses_without_a_reading(self):
         for l in "ABC":
