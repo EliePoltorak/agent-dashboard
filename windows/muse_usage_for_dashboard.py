@@ -115,7 +115,7 @@ def _find_percent(lines, keys):
 
     A line naming both windows is ambiguous and is skipped. A line that names the window and shows a % that cannot be read (ambiguous direction) makes the window
     unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. So is a readable % outside 0..100 ("105% used"), and a signed one ("-5%" never reads as 5).
-    Scans on after a readable figure: a second line naming the window with a DIFFERENT figure ("Last week: 90%" / "This week: 34%") is ambiguous: None, never a guess. Equal figures agree (to 0.05); once a figure is found, a later line with no readable figure, or an unreadable %, does not count.
+    Scans on after a readable figure: a second line naming the window with a DIFFERENT figure ("Last week: 90%" / "This week: 34%") is ambiguous: None, never a guess. Equal figures agree (to 0.05); once a figure is found, a later line with no readable figure, or an unreadable % after a reset word, does not count.
     """
     found = None
     for i, line in enumerate(lines):
@@ -127,9 +127,10 @@ def _find_percent(lines, keys):
             src = nxt  # a label-only header ("5-hour usage"): its figure starts the next line
         pct = _first_percent(src)
         if pct is None:
-            if re.search(r"\d\s*%", src) and found is None:
-                return None  # the window's own line has a % we cannot read: unknown, not the next line's figure
-            continue  # after a readable figure, an unreadable % on a later line ("Weekly resets Monday, 34% of limit") does not void it
+            m = re.search(r"\d\s*%", src)
+            if m and (found is None or not re.search(r"\bresets?\b", src[:m.start()], re.I)):
+                return None  # the window's own line has a % we cannot read: unknown, not another line's figure ("Weekly: 34% of limit" after "Weekly (Opus): 5% used")
+            continue  # no %, or after a found figure a % that follows a reset word ("Weekly resets Monday, 34% of limit"): not a figure line
         if not 0 <= pct <= 100:
             return None  # out of range (105%): unknown, not a later line's figure
         if found is not None and abs(found - pct) > 0.05:  # tolerance: "12.3% used" / "87.7% left" agree despite float rounding
@@ -174,11 +175,14 @@ def _reset_seconds(text):
 def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after it. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
+    found = []
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
             got = _clean_reset(line)
-            if got is not None:  # a counter line ("Weekly reset credits: 2") is not a time: keep searching
-                return got
+            if got is not None and got not in found:  # a counter line ("Weekly reset credits: 2") is not a time: keep searching
+                found.append(got)
+    if found:
+        return found[0] if len(found) == 1 else None  # two labeled resets for the window that differ: unknown, not the first
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
@@ -355,6 +359,8 @@ def self_test():
         ("Weekly: 20% used\nWeekly: 20% used\n", None, 20.0, None),
         ("Weekly: 34% used\nWeekly resets Monday, 34% of limit\n", None, 34.0, None),  # a later unreadable % does not void a found figure
         ("Weekly: 12.3% used\nWeekly: 87.7% left\n", None, 12.3, None),  # used/left agree despite float rounding
+        ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
+        ("Weekly (Opus): 5% used\nWeekly: 34% of limit\n", None, None, None),
     ]
     ok = True
     for raw, want_five, want_weekly, want_tier in samples:
@@ -459,6 +465,8 @@ def self_test():
         ("Weekly: 20% used (preset limit)\n", (None, None)),
         ("Weekly reset credits: 2\nWeekly: 20% used\n", (None, None)),  # a labelled counter is not a reset time
         ("Weekly reset credits: 2\nWeekly: 20% used\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... and the search goes on to the real reset line
+        ("Weekly limit resets in 5h\nWeekly: 20% used, resets in 2d 3h\n", (None, None)),  # two labelled resets for one window disagree: unknown
+        ("Weekly: 20% used, resets Monday 2 PM\nWeekly resets Monday 2 PM\n", (None, "Monday 2 PM")),  # ... equal ones agree
         ("Weekly: 20% used, resets Monday: 2 PM\n", (None, "Monday: 2 PM")),
         ("Weekly: 20% used, resets Mon: 14:00\n", (None, "Mon: 14:00")),
         ("Weekly: 20% used, resets left: 2\n", (None, None)),
