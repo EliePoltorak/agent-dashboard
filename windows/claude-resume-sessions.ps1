@@ -184,7 +184,7 @@ function Get-EntryKindText($e) {
   return @($k, $t)
 }
 # 'cancelled' / 'armed' for the two /rate-limit-options stdouts ("Automatic continue cancelled" / "Claude Code will continue automatically"), else ''.
-# Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override the user's choice to wait.
+# Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override a cancelled automatic continue.
 function Get-LocalStdoutKind($e) {
   $t = (Get-EntryKindText $e)[1]
   if ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') { return 'cancelled' }
@@ -201,7 +201,7 @@ function Test-NotAnAnswer($e) {
   if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (the CLI writes it before the echo: every version seen, 2.1.273 to 2.1.340)
   $kt = Get-EntryKindText $e; $k = $kt[0]; $t = $kt[1]
   if ($k -ceq 'task-notification') { return $true }
-  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94) to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
+  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94): an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
   if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return $true }
   if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return $true }
   return ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>')

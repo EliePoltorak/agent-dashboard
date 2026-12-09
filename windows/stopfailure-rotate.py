@@ -121,7 +121,7 @@ def _entry_kind_text(entry):
 def _local_stdout_kind(entry):
     """'cancelled' / 'armed' for the two /rate-limit-options stdouts, else None.
 
-    Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override the user's choice to wait.
+    Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override a cancelled automatic continue.
     """
     text = _entry_kind_text(entry)[1]
     if _STDOUT_CANCELLED.match(text):
