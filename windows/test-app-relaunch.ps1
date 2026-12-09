@@ -901,6 +901,18 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   Check 'staged: .active moved, the previous login is backed up' ((Rdf "$st\.active") -eq 'D' -and (Rdf "$st\.swap-backups\$gen\Local Storage\leveldb\marker.txt") -eq 'live-C')
   Check 'staged: the last unindented line carries the sidebar result' ((@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]) -match '^Now reopen the Claude desktop app\. Sidebar: synced 1 pins\.$') $r.out
 
+  # 1b) the .swap-backups prune keeps the newest 10 by CREATION time, not by name (the names come from the local clock and break at the DST fall-back):
+  # 11 older backups whose creation order is the REVERSE of their name order, plus the one this switch writes = 12; the two created first must go
+  $sc = New-Scenario 's1b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $swp = Join-Path $sc '.claude-app-seats\.swap-backups'
+  foreach ($n in 1..11) {
+    $d = New-Item -ItemType Directory -Path (Join-Path $swp ('20201101-0000{0:d2}-0000000{1}' -f $n, ($n % 10))) -Force
+    $d.CreationTimeUtc = [DateTime]::new(2020, 12, 1, 0, 0, 0, [DateTimeKind]::Utc).AddHours(-$n)      # name 01 = the newest of them, name 11 = the oldest
+  }
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  $left = @(Get-ChildItem $swp -Directory | ForEach-Object { $_.Name })
+  Check 'swap-backups prune: 10 kept of 12, the two CREATED first (names 11 and 10, the highest) are removed, the lowest names (created last) and the new backup stay' ($left.Count -eq 10 -and -not ($left -like '20201101-000011-*') -and -not ($left -like '20201101-000010-*') -and ($left -like '20201101-000001-*') -and ($left -like '20201101-000002-*') -and ($left -contains $gen)) "left=$($left -join ',') rc=$($r.rc)"
+
   # 2) the checkpoint is written after a good re-capture only (a live database dir missing -> none)
   $sc = New-Scenario 's2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force

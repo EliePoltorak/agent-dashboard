@@ -778,7 +778,7 @@ function Get-GenDirs([string]$dir) {
 function Get-LastVerifyNote([string]$exceptGen) {
   # The check of the newest earlier switch that STARTED one (its generation has install.json), and only that one: older generations are never consulted.
   # No verify.txt there yet, or one with no `differences=` line, = the check is still pending: nothing is said. A clean check, a superseded one, one whose app did not start and one already
-  # reported (a `reported` file in its generation, written by Add-VerifyNote) say nothing either.
+  # reported (a `reported` file in its generation, written by Set-VerifyNoteReported when Format-LastLine prints the note) say nothing either.
   # ' last check: N differences' when it found any; ' last check failed' when it could not check or did not read every pin store (the detail stays in
   # verify.txt and report.txt). The report path of a reported note goes on an indented line of its own. Sets $script:VerifyNoteGen to the generation it speaks of.
   $script:VerifyNoteGen = $null
