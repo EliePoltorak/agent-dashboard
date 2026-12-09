@@ -599,6 +599,10 @@ def self_test():
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
         ok = ok and good
+    r = parse_usage_text("Overall: 30% used (resets every month)\nWeekly: 34% used\nResets in 4h\n5-hour: 12% used\nResets in 2h\n")
+    good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] == "in 2h"
+    print(("PASS" if good else "FAIL"), "a cadence on the figure line above is no reset of its own: the reset under the block is not weekly's ->", r["weekly_resets_at"], r["five_hour_resets_at"])
+    ok = ok and good
     for t, want in (("5-hour: 12% used \u00b7 resets in 2h (12 left)\n", "in 2h (12 left)"), ("5-hour resets: 1/3 used\n5-hour: 12% used\n", None), ("5-hour: 12% used \u00b7 resets: 1/3 (used)\n", None), ("5-hour: 12% used \u00b7 resets (12 left)\n", None), ("5-hour: 12% used \u00b7 resets; 12 left\n", None), ("5-hour: 12% used \u00b7 resets every 5 hours\n", None)):
         got = parse_usage_text(t)["five_hour_resets_at"]
         good = got == want
