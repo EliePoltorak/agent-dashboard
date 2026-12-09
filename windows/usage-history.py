@@ -794,6 +794,7 @@ GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket
 GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
 GEMINI_TOKEN = {}                           # a refreshed access token, in memory only: the credential is never written back
 GEMINI_PAIRS = []                           # the OAuth client id/secret pairs found in the installed app, once per process
+GEMINI_SCAN = {"done": False, "lock": threading.Lock()}     # whether the installed app was scanned for them: a scan that found nothing is not repeated
 GEMINI_PROJECT = {}                         # email -> Cloud Code companion project
 
 
@@ -880,13 +881,20 @@ def gemini_oauth_pairs(path=None):
     return [(i, s) for i in dict.fromkeys(ids) for s in dict.fromkeys(secs)]
 
 
+def gemini_pairs(scan=gemini_oauth_pairs):
+    """GEMINI_PAIRS, scanning the installed app for them the first time only (once per process, even when the scan finds nothing, and never by two threads at once)."""
+    with GEMINI_SCAN["lock"]:
+        if not GEMINI_SCAN["done"]:
+            GEMINI_PAIRS.extend(scan())
+            GEMINI_SCAN["done"] = True
+    return GEMINI_PAIRS
+
+
 def gemini_refresh(refresh_token, post=http_json, pairs=None):
     """A new access token for the saved refresh token -> (token, exp) | ("expired", 0) when Google refuses it | (None, 0) when it could not be asked.
     Tries each client pair found in the installed app until one is accepted; the working pair goes first the next time."""
     if pairs is None:
-        if not GEMINI_PAIRS:
-            GEMINI_PAIRS.extend(gemini_oauth_pairs())
-        pairs = GEMINI_PAIRS
+        pairs = gemini_pairs()
     refused = False
     for i, (cid, sec) in enumerate(list(pairs)):
         body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": cid, "client_secret": sec}).encode()
@@ -960,6 +968,7 @@ def read_gemini_api(now, cred=cred_read, post=http_json, version=None, refresh=g
             GEMINI_PROJECT[login["email"] or ""] = proj
         code, j = post(urllib.request.Request(GEMINI_API + ":retrieveUserQuotaSummary", data=json.dumps({"project": proj}).encode(), method="POST", headers=hdr), 15)
         if code in (401, 403) and not attempt:
+            GEMINI_PROJECT.pop(login["email"] or "", None)      # the remembered project may be what it refused: look it up again with the new token
             continue
         if code != 200:
             return None, "Antigravity usage unavailable (%s)" % _bad(code, j)
@@ -4276,6 +4285,17 @@ def selftest():
     stale_ = lambda t: json.dumps({"token": {"access_token": "BAD", "refresh_token": "R1", "expiry": far_}}).encode()
     seat_, why_ = read_gemini_api(time.time(), stale_, fake_post, "9.9.9", refresh=lambda rt, post: ("A2", int(time.time()) + 3000))
     assert why_ == "" and [c[1] for c in calls_ if c[0] == "retrieveUserQuotaSummary"] == ["Bearer BAD", "Bearer A2"]       # the API refuses a token that looked valid: one refresh, one retry
+    assert [c[0] for c in calls_] == ["loadCodeAssist", "retrieveUserQuotaSummary", "loadCodeAssist", "retrieveUserQuotaSummary"], calls_      # and the project cached by the first call is looked up again for the retry
+    scans_ = []                                                                                          # the installed app is scanned once per process, even when the scan finds nothing
+    gp_ = [threading.Thread(target=gemini_pairs, args=(lambda: (scans_.append(1), time.sleep(0.05), [])[2],)) for _ in range(4)]
+    keep_gs_ = dict(GEMINI_SCAN)
+    GEMINI_SCAN["done"] = False
+    try:
+        [t_.start() for t_ in gp_]
+        [t_.join() for t_ in gp_]
+        assert scans_ == [1] and gemini_pairs(lambda: scans_.append(2) or []) == GEMINI_PAIRS and scans_ == [1]
+    finally:
+        GEMINI_SCAN.update(keep_gs_)
     assert read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (500, {}))[1] == "Antigravity usage unavailable (HTTP 500)"
     assert read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (0, "URLError"))[1] == "Antigravity usage unavailable (network error (URLError))"
     GEMINI_PROJECT.clear()
