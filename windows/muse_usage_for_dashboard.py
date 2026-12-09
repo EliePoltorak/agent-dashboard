@@ -70,6 +70,8 @@ def _first_percent(line):
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remaining)\b", line, re.I)
         if used and left:
             return None
+        if left and left.start() > m.end() and re.search(r"\d", line[m.end():left.start()]):
+            return None  # "34% (3 days left)": the word is about time, not the allowance
         word = "left" if left else "used"
     return 100 - pct if word in ("left", "remaining") else pct
 
@@ -79,7 +81,8 @@ ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
 
 def _label(line):
     # Window names count only in the label: "Weekly usage: 34% used across all sessions" is weekly, not 5-hour.
-    return re.split(r":|\d+(?:\.\d+)?\s*%", line, maxsplit=1)[0]
+    # "Resets in 5 hours" / "Weekly limit resets in 5h": a duration after "reset" is not a window name either.
+    return re.split(r":|\d+(?:\.\d+)?\s*%|\bresets?\b", line, maxsplit=1, flags=re.I)[0]
 
 
 def _has_key(line, keys):
@@ -190,11 +193,14 @@ def parse_usage_text(raw):
 
 def _kill_tree(proc):
     """Kill `muse` and everything it started: on Windows `muse` is a .cmd shim, and killing cmd.exe alone leaves the real CLI running and holding the pipes."""
-    try:
-        if os.name == "nt":
+    if os.name == "nt":
+        try:
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
         proc.kill()
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         pass
     try:
         proc.communicate(timeout=5)
@@ -291,6 +297,10 @@ def self_test():
         ("Weekly: 20% used\nOverage budget resets in 2h\n", (None, 20.0, None, None)),  # an adjacent reset about something else
         ("Weekly: 20% used\nAccount resets in 2d\n", (None, 20.0, None, None)),
         ("Last 5 hours: 12% used\nLast 7 days: 30% used\n", (12.0, 30.0, None, None)),  # plural labels
+        ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\n", (12.0, 20.0, 2760, None)),  # a duration on a reset line is not a label
+        ("Weekly: 20% used\nResets in 5h 12m\n", (None, 20.0, None, 18720)),
+        ("Weekly: 34% (3 days left)\n", (None, None, None, None)),  # "left" about time: unknown, not 66
+        ("5-hour: 12% - 4h 12m remaining\n", (None, None, None, None)),
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
