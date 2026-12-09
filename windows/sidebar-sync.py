@@ -30,6 +30,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -667,9 +668,8 @@ def live_account(app_dir):
 
 def live_created(app_dir):
     """The live leveldb dirs' creation times (Windows file time as an int), what the rotator records in a departure checkpoint.
-    st_birthtime_ns is used when the os.stat result has it; CPython on Windows documents only st_birthtime (float seconds), so the st_ctime_ns fallback is
-    what is expected to run there today. On Windows st_ctime_ns IS the creation time (elsewhere it is the inode change time, so off Windows this only serves
-    the tests). Either way it is the value Get-LiveCreation's CreationTimeUtc.ToFileTimeUtc() gives."""
+    st_birthtime_ns is used when the os.stat result has it, otherwise st_ctime_ns, which is the creation time on Windows (elsewhere it is the inode change
+    time, so off Windows this only serves the tests). Both match Get-LiveCreation's CreationTimeUtc.ToFileTimeUtc()."""
     def ft(p):
         st = os.stat(p)
         ns = st.st_birthtime_ns if hasattr(st, 'st_birthtime_ns') else st.st_ctime_ns
@@ -762,18 +762,46 @@ def read_install(a):
     return j if isinstance(j, dict) and j.get('gen') == a.gen and j.get('target') == a.target and isinstance(j.get('pins'), list) else None
 
 
+GEN_NAME = re.compile(r'^\d{8}-\d{6}(-[0-9a-f]{4,12})?$')
+
+
+def _gen_key(path):
+    st = os.stat(path)
+    return (getattr(st, 'st_birthtime_ns', st.st_ctime_ns), os.path.basename(path))
+
+
+def _later_gen(a):
+    '''True when a generation directory NEWER than this check's exists under the work dir: ordered the way the rotator's Get-GenDirs orders them (creation
+    time, then name). Only stamp-named directories count. A switch that ran after this one is the likely cause of whatever changed.'''
+    try:
+        mine = _gen_key(os.path.join(a.seats, WORK, a.gen))
+        return any(GEN_NAME.match(n) and _gen_key(os.path.join(a.seats, WORK, n)) > mine for n in os.listdir(os.path.join(a.seats, WORK)) if n != a.gen)
+    except OSError:
+        return False
+
+
 def _supersession(a, seats, inst, sleep=time.sleep):
     '''None while this install is still the live one, else (kind, text) for verify.txt:
-      ('superseded', ...)  silent at the next switch: (1) the app is no longer on the target's login, or (2) the baseline on disk is no longer this install's (a later
-                           switch rewrote it);
-      ('failed', ...)      a check that could not be made, shown as "last check failed": (3) the login and the baseline are this install's but the live databases'
-                           creation times differ from the install's (the APP recreated a store after this install: the very failure the check exists for); the baseline
-                           or the live state could not be read; the live login could not be read (3 tries, 1 s apart).'''
+      ('superseded', ...)  silent at the next switch: (1) the app is no longer on the target's login, (2) the baseline on disk is no longer this install's (a later
+                           switch rewrote it), or (3) a creation-time difference or an unreadable live state while a NEWER generation exists in the work dir (a later
+                           switch into this seat that wrote no baseline, or one caught half-way);
+      ('failed', ...)      a check that could not be made, shown as "last check failed", only when no later generation exists: the login and the baseline are this
+                           install's but the live databases' creation times differ from the install's (the APP recreated a store after this install: the very
+                           failure the check exists for); the baseline or the live state could not be read (3 tries, 1 s apart); the live login could not be read
+                           (3 tries, 1 s apart).'''
     login = 'superseded: the app is no longer on this seat\'s login from this switch'
-    try:
-        b = jread(os.path.join(a.seats, a.target, BASELINE))
-    except (OSError, ValueError) as e:
-        return 'failed', 'could not check (baseline or live state unreadable: %s)' % e
+    later = 'superseded: a later switch into this seat'
+    b, err = None, ''
+    for attempt in range(3):          # a baseline that is being replaced must not read as "unreadable"
+        if attempt:
+            sleep(1)
+        try:
+            b = jread(os.path.join(a.seats, a.target, BASELINE))
+            break
+        except (OSError, ValueError) as e:
+            err = e
+    else:
+        return ('superseded', later) if _later_gen(a) else ('failed', 'could not check (baseline or live state unreadable: %s)' % err)
     acct, err = None, ''
     for attempt in range(3):          # an unreadable config.json must not read as "another login"
         if attempt:
@@ -793,9 +821,9 @@ def _supersession(a, seats, inst, sleep=time.sleep):
     try:
         lc = live_created(a.app)
     except OSError as e:
-        return 'failed', 'could not check (baseline or live state unreadable: %s)' % e
+        return ('superseded', later) if _later_gen(a) else ('failed', 'could not check (baseline or live state unreadable: %s)' % e)
     if lc != inst.get('created'):
-        return 'failed', 'could not check (the live databases were recreated after this install)'
+        return ('superseded', later) if _later_gen(a) else ('failed', 'could not check (the live databases were recreated after this install)')
     return None
 
 
@@ -850,14 +878,21 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
 
     def done(body, diffs=None):
         text = '\n'.join(head + ['differences=%s' % ('-' if diffs is None else diffs)] + body) + '\n'
+        report = body[0] if diffs is None else '%d differences (%s)' % (diffs, '; '.join(body))
         try:
             write_text(out + '.tmp', text)
             os.replace(out + '.tmp', out)        # atomic: a reader sees no verify.txt or the whole one, never half of it
-        except OSError as e:                     # best effort: a verify.txt that says so beats none (none reads as "still pending" for ever)
+        except OSError as e:
+            # best effort, in this order: the REAL text written directly; failing that, a verify.txt that only says it could not check (none at all reads as
+            # "still pending" for ever); failing that, nothing. report.txt says what verify.txt ended up saying.
             try:
-                write_text(out, '\n'.join(head + ['differences=-', 'could not check (%s)' % e]) + '\n')
+                write_text(out, text)
             except OSError:
-                pass
+                report = 'could not check (%s)' % e
+                try:
+                    write_text(out, '\n'.join(head + ['differences=-', report]) + '\n')
+                except OSError:
+                    pass
         finally:
             try:
                 os.unlink(out + '.tmp')
@@ -865,14 +900,14 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
                 pass
         try:
             with open(os.path.join(gdir, 'report.txt'), 'a', encoding='utf-8', newline='\n') as f:
-                f.write('last check: %s\n' % (body[0] if diffs is None else '%d differences (%s)' % (diffs, '; '.join(body))))
+                f.write('last check: %s\n' % report)
         except OSError:
             pass
         return 0
 
     try:
         return _verify(a, pids, sleep, done)
-    except Exception as e:           # whatever escapes: verify.txt is ALWAYS written (no file would read as "still pending" for ever)
+    except Exception as e:           # whatever escapes: a verify.txt is written when the disk allows (no file would read as "still pending" for ever)
         return done(['could not check (%s: %s)' % (type(e).__name__, e)])
 
 

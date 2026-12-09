@@ -1042,7 +1042,7 @@ def test_logic(tmp):
     tear(w, 'Local Storage', 'IndexedDB')
     json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
-    check('verify: the three supersession causes are told apart: the login is no longer the seat\'s', 'superseded: the app is no longer on this seat\'s login from this switch' in verify_text(w), verify_text(w))
+    check('verify: another login is live (cause 1): its own superseded message', 'superseded: the app is no longer on this seat\'s login from this switch' in verify_text(w), verify_text(w))
     w, ns = vworld(['local_d1'])
     tear(w, 'Local Storage', 'IndexedDB')
 
@@ -1155,21 +1155,67 @@ def test_logic(tmp):
     sleeps = []
     SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
     check('verify: a readable config that lacks the pin key: config DIFFERS (differences=1), not unread, and it is not retried', 'config: DIFFERS' in verify_text(w) and 'differences=1' in verify_text(w) and sleeps.count(1) == 0, verify_text(w) + str(sleeps))
-    # done(): when the atomic write cannot be completed, a verify.txt that says so is still written, and no temp file stays
-    w, ns = vworld(['local_d1'])
-    real_replace2 = os.replace
+    # done(): when the atomic replace fails, the REAL result is written directly (and the temp file removed); only if that fails too, a could-not-check verify.txt
+    for both_fail in (False, True):
+        w, ns = vworld(['local_d1'])
+        real_replace2, real_wt = os.replace, SS.write_text
 
-    def bad_replace(src, dst, *a_, **k_):
-        if str(dst).endswith('verify.txt'):
-            raise OSError('access denied')
-        return real_replace2(src, dst, *a_, **k_)
-    os.replace = bad_replace
-    try:
+        def bad_replace(src, dst, *a_, **k_):
+            if str(dst).endswith('verify.txt'):
+                raise OSError('access denied')
+            return real_replace2(src, dst, *a_, **k_)
+
+        def bad_write(p_, t_):
+            if p_.endswith('verify.txt') and 'differences=-' not in t_ and 'differences=0' in t_:
+                raise OSError('disk full')          # the real result (differences=0) cannot be written directly either
+            return real_wt(p_, t_)
+        os.replace = bad_replace
+        if both_fail:
+            SS.write_text = bad_write
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            os.replace, SS.write_text = real_replace2, real_wt
+        rpt = open(os.path.join(w.seats, SS.WORK, 'v2', 'report.txt')).read()
+        gone = not os.path.exists(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt.tmp'))
+        if both_fail:
+            check('verify: the replace AND the direct write of the real text fail: a could-not-check verify.txt (differences=-), report.txt says the same, no temp file',
+                  'could not check (access denied)' in verify_text(w) and 'differences=-' in verify_text(w) and 'last check: could not check (access denied)' in rpt and gone, verify_text(w) + rpt)
+        else:
+            check('verify: the replace fails: the REAL result is written directly (differences=0, not a could-not-check), report.txt agrees, no temp file',
+                  'differences=0' in verify_text(w) and 'could not check' not in verify_text(w) and 'last check: 0 differences' in rpt and gone, verify_text(w) + rpt)
+    # a LATER generation in the work dir turns "recreated" / "live state unreadable" into a silent superseded; with none, it stays a failed check
+    for later, want in ((True, 'superseded: a later switch into this seat'), (False, 'could not check (the live databases were recreated after this install)')):
+        w, ns = vworld(['local_d1'])
+        wd = os.path.join(w.seats, SS.WORK)
+        shutil.rmtree(os.path.join(wd, 'v2'))
+        os.makedirs(os.path.join(wd, '20261101-100000-aaaa1111'))
+        ns.gen = '20261101-100000-aaaa1111'
+        json.dump({'gen': ns.gen, 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wd, ns.gen, SS.INSTALL), 'w'))
+        if later:
+            time.sleep(0.02)
+            os.makedirs(os.path.join(wd, '20261101-100500-bbbb2222'))
+        LIVE['ls'] = 999
         SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
-    finally:
-        os.replace = real_replace2
-    check('verify: the replace of verify.txt fails: a best-effort verify.txt says could not check (differences=-), and verify.txt.tmp is removed',
-          'could not check (access denied)' in verify_text(w) and 'differences=-' in verify_text(w) and not os.path.exists(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt.tmp')), verify_text(w))
+        LIVE['ls'] = 111
+        vt = open(os.path.join(wd, ns.gen, 'verify.txt')).read()
+        check('verify: recreated databases, %s later generation: %s' % ('WITH a' if later else 'with NO', 'silent superseded' if later else 'a failed check'), want in vt and ('superseded' in vt) == later, vt)
+    w, ns = vworld(['local_d1'])
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: an unreadable baseline is read 3 times (1 s apart) before the check fails', sleeps.count(1) == 2 and 'baseline or live state unreadable' in verify_text(w), verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    wd = os.path.join(w.seats, SS.WORK)
+    shutil.rmtree(os.path.join(wd, 'v2'))
+    os.makedirs(os.path.join(wd, '20261101-100000-aaaa1111'))
+    ns.gen = '20261101-100000-aaaa1111'
+    json.dump({'gen': ns.gen, 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wd, ns.gen, SS.INSTALL), 'w'))
+    time.sleep(0.02)
+    os.makedirs(os.path.join(wd, '20261101-100500-bbbb2222'))
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: an unreadable baseline with a later generation present: silent superseded (a later switch into this seat)', 'superseded: a later switch into this seat' in open(os.path.join(wd, ns.gen, 'verify.txt')).read())
     # nothing escapes: an unexpected error still leaves a verify.txt (no file would read as "pending" for ever)
     w, ns = vworld(['local_d1'])
     json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': [['not', 'hashable']], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
