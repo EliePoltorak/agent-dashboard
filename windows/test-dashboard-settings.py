@@ -491,6 +491,31 @@ class TestRemoveRestore(Base):
         self.assertEqual(glob.glob(os.path.join(self.apps, ".removed", "A-*")), [])
         self.s.enter()()                                                                          # and the lock is free
 
+    def test_a_replace_capture_that_cannot_start_says_where_the_old_login_is_and_frees_the_lock(self):
+        self.claude_seat("A", "a@x.example", app=True)
+        def refuse(*a, **k):
+            raise ds.Bad("Another action is queued.", 409)
+        real_job = self.s.job
+        self.s.job = refuse
+        try:
+            code, r = self.do(action="claude.app.capture", label="A", replace=True)
+        finally:
+            self.s.job = real_job
+        self.assertEqual(code, 409)                                                               # the original status stays
+        self.assertIn("Another action is queued.", r["text"])
+        self.assertIn("The old login of seat A was put back.", r["text"])
+        self.assertEqual(open(os.path.join(self.apps, "A", "owner-uuid.txt")).read(), "u-A")
+        self.s.enter()()                                                                          # the lock is free
+        real_back = self.s.put_back_app                                                           # a put-back that fails in an unexpected way still gives the lock back
+        self.s.job = refuse
+        self.s.put_back_app = lambda l, rid: 1 / 0
+        try:
+            with self.assertRaises(ZeroDivisionError):
+                self.s.do_claude_app_capture({"label": "A", "replace": True})
+        finally:
+            self.s.job, self.s.put_back_app = real_job, real_back
+        self.s.enter()()
+
     def test_put_back_says_so_when_the_rotator_left_a_partial_folder(self):
         put(os.path.join(self.apps, ".removed", "A-20260101T000000Z", "config.json"), "{}")
         put(os.path.join(self.apps, "A", "partial.txt"), "x")                                     # what a failed capture left behind

@@ -566,10 +566,17 @@ class Settings:
         try:
             rid = self.move_out([(self.app_seats, l)]) if replace else None
             r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release, on_fail=(lambda: self.put_back_app(l, rid)) if replace else None)
-        except BaseException:
-            if rid:                                         # the job never started (or failed at once): the old login goes back before the lock is given up
-                self.put_back_app(l, rid)
-            release()
+        except BaseException as e:
+            said = ""
+            try:
+                if rid:                                     # the job never started (or failed at once): the old login goes back before the lock is given up
+                    said = self.put_back_app(l, rid)
+            finally:
+                release()                                   # whatever the put-back raises, the lock is given back
+            if said and isinstance(e, Exception):           # the owner is told where the old login is, whatever the refusal was
+                if isinstance(e, Bad):
+                    raise Bad("%s %s" % (e.text, said), e.code, e.info) from e
+                raise Bad("Could not start the capture (%s). %s" % (type(e).__name__, said), 500) from e
             raise
         return dict(r, text=r["text"] + " The old login of seat %s was moved to Removed seats first." % l) if replace else r
 
