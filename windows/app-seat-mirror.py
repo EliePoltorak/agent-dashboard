@@ -7,18 +7,45 @@ bucket's. sync-app-history.ps1 carries recent, substantive sessions of one folde
 screen (sessions with no folder or another folder, older open ones).
 
 For each session (cliSessionId) with an un-archived record in <from> and NO record in <to>, the newest un-archived record
-is copied into <to>'s bucket, in the same workspace folder (its guid is the same on every account), under a new record id,
-un-archived. Parents are copied before children, so a side session's spawnedFrom / startChain is pointed at the parent's
-record on <to>. A record with no cliSessionId has no conversation to open and is skipped.
-Run only while the app is closed (the app keeps its records in memory and rewrites them). Never deletes or edits a file.
+is copied into <to>'s bucket under a new record id, un-archived and un-starred, into the workspace folder <to> already uses for
+that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name as on <from>. Parents are copied before
+children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
+cliSessionId (or a non-string one) has no conversation to open and is skipped.
+NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out
+of the app); sessions <to> has but archived (they stay archived, counted); every session while a scheduled history sync holds
+its lock (the rotator skips this whole step then). It does not carry "every session".
+Run only while the app is closed (the app keeps its records in memory and rewrites them), and holding the history sync's run
+lock. Deletes only its own stale *.mirror-tmp files; never edits another file.
 shortcut: a session <to> has but archived is not changed here (counted); the history sync that follows un-archives it on every
 seat when it was un-archived since its last run, else it stays archived on <to>.
+shortcut: a worktree folder's cwd (a repo subfolder) is copied as it is; only a record whose cwd IS a workspace <to> knows is respelled.
 """
 import json, os, re, sys, uuid
+from datetime import datetime, timezone
+
+
+def ms(v):
+    """A timestamp as a number (epoch ms): numbers as they are, an ISO-8601 string parsed, anything else 0 (never str vs int)."""
+    if isinstance(v, bool):
+        return 0
+    if isinstance(v, (int, float)):
+        return v if v == v else 0     # NaN
+    if isinstance(v, str):
+        try:
+            s = v.strip()
+            d = datetime.fromisoformat(s[:-1] + "+00:00" if s.endswith("Z") else s)
+            return (d if d.tzinfo else d.replace(tzinfo=timezone.utc)).timestamp() * 1000
+        except (ValueError, OverflowError, OSError):
+            return 0
+    return 0
 
 
 def act(r):
-    return r.get("lastActivityAt") or r.get("lastTurnEdgeAt") or r.get("createdAt") or 0
+    for k in ("lastActivityAt", "lastTurnEdgeAt", "createdAt"):
+        n = ms(r.get(k))
+        if n:
+            return n
+    return 0
 
 
 def key(c):
@@ -45,18 +72,22 @@ def fabricated(r):
     return set(r) - {"isStarred", "autoArchiveExempt"} == FAB_KEYS
 
 
+BIG = ("remoteMcpServersConfig", "promptAppendSnapshot")    # ~137 KB records x thousands: the big values are not kept in memory
+
+
 def load(root, acct, unreadable=None):
-    """key(cliSessionId) -> [(path, record)] for one account bucket. An unreadable file is reported and skipped; when it names
-    a cliSessionId it is added to `unreadable`, so a session whose record there is damaged is not copied in again."""
+    """key(cliSessionId) -> [(path, record)] for one account bucket; a record here is slim (BIG values over 256 chars -> None),
+    the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
+    `unreadable`, so a session whose record there is damaged is not copied in again."""
     out = {}
     base = os.path.join(root, acct)
     if not os.path.isdir(base):
         return out
-    for ws in os.listdir(base):
+    for ws in sorted(os.listdir(base)):
         d = os.path.join(base, ws)
         if not os.path.isdir(d):
             continue
-        for n in os.listdir(d):
+        for n in sorted(os.listdir(d)):
             if not (n.startswith("local_") and n.endswith(".json")):
                 continue
             p = os.path.join(d, n)
@@ -75,6 +106,12 @@ def load(root, acct, unreadable=None):
                         pass
                 continue
             if isinstance(r, dict):
+                if r.get("cliSessionId") is not None and not isinstance(r.get("cliSessionId"), str):
+                    print("  (skipped %s: cliSessionId is not a string)" % p)
+                    continue
+                for k in BIG:
+                    if k in r and len(json.dumps(r[k])) > 256:
+                        r[k] = None
                 out.setdefault(key(r.get("cliSessionId")), []).append((p, r))
     return out
 
@@ -90,54 +127,146 @@ def cli_of(root, sid, cache):
                     p = os.path.join(root, acct, ws, sid + ".json")
                     try:
                         with open(p, encoding="utf-8-sig") as fh:
-                            cache[sid] = key(json.load(fh).get("cliSessionId"))
+                            c = key(json.load(fh).get("cliSessionId"))
+                        cache[sid] = c if isinstance(c, str) else None
                         return cache[sid]
                     except (OSError, ValueError, AttributeError):
                         continue
     return cache[sid]
 
 
+def link_cli(root, v, sid2cli):
+    """cliSessionId of the record a parent link `v` names, or None (a link that is not a string names nothing)."""
+    if not isinstance(v, str):
+        return None
+    return sid2cli[v] if v in sid2cli else cli_of(root, v, sid2cli)
+
+
+LINKS = (("spawnedFrom", "sessionId"), ("startChain", "firstSessionId"))
+
+
+def dst_workspaces(D):
+    """lower-cased cwd -> (sub-folder holding most of the seat's records of it, cwd as the first record seen there spells it):
+    where the history sync files that seat's records of a workspace (its 'primary' sub, its own spelling)."""
+    n, first = {}, {}
+    for l in D.values():
+        for p, r in l:
+            cwd = r.get("cwd")
+            if isinstance(cwd, str) and cwd:
+                sub = os.path.basename(os.path.dirname(p))
+                n.setdefault(cwd.lower(), {}).setdefault(sub, 0)
+                n[cwd.lower()][sub] += 1
+                first.setdefault((cwd.lower(), sub), cwd)
+    out = {}
+    for lc, subs in n.items():
+        best = None
+        for sub in sorted(subs):
+            if best is None or subs[sub] > subs[best]:
+                best = sub
+        out[lc] = (best, first[(lc, best)])
+    return out
+
+
 def mirror(root, src, dst, dry=False):
     """-> (copied, archived_on_dst) counts."""
+    if not dry:       # a copy killed between its write and its rename leaves a .mirror-tmp; the caller holds the sync's run lock, so none is mid-write
+        for dp, _, fs in os.walk(os.path.join(root, dst)):
+            for n in fs:
+                if n.endswith(".mirror-tmp"):
+                    try:
+                        os.remove(os.path.join(dp, n))
+                    except OSError:
+                        pass
     bad = set()
     S, D = load(root, src), load(root, dst, bad)
-    sid2cli = {r.get("sessionId"): c for c, l in S.items() for _, r in l}
-    sid2cli.update({r.get("sessionId"): c for c, l in D.items() for _, r in l})
-    dsid = {c: max(l, key=lambda x: act(x[1]))[1].get("sessionId") for c, l in D.items() if c}
+    sid2cli = {r.get("sessionId"): c for c, l in S.items() for _, r in l if isinstance(r.get("sessionId"), str)}
+    sid2cli.update({r.get("sessionId"): c for c, l in D.items() for _, r in l if isinstance(r.get("sessionId"), str)})
+    dsid = {}
+    for c, l in D.items():
+        ids = [x for x in l if isinstance(x[1].get("sessionId"), str)]
+        if c and ids:
+            dsid[c] = max(ids, key=lambda x: act(x[1]))[1]["sessionId"]
     shown = {c: [x for x in l if not x[1].get("isArchived") and not fabricated(x[1])] for c, l in S.items() if c}   # a terminal-only one stays out
     want = [c for c, l in shown.items() if l and c not in D and c not in bad]
     archived = sum(1 for c, l in shown.items() if l and c in D and all(r.get("isArchived") for _, r in D[c]))
     pick = {c: max(shown[c], key=lambda x: act(x[1])) for c in want}
+    # parents first: a wanted session is copied after every wanted session its spawnedFrom / startChain names (the same lookup the
+    # remap below uses); depth-first with a cycle guard, ties (and a cycle's start) in createdAt order
+    base = sorted(want, key=lambda c: (ms(pick[c][1].get("createdAt")), c))
+    rank = {c: i for i, c in enumerate(base)}
+    parents = {}
+    for c in want:
+        ps = set()
+        for k, f in LINKS:
+            o = pick[c][1].get(k)
+            pc = link_cli(root, o.get(f), sid2cli) if isinstance(o, dict) else None
+            if pc in rank and pc != c:
+                ps.add(pc)
+        parents[c] = sorted(ps, key=rank.get)
+    order, seen = [], set()
+    for c0 in base:
+        if c0 in seen:
+            continue
+        seen.add(c0)
+        stack = [(c0, iter(parents[c0]))]
+        while stack:
+            c, it = stack[-1]
+            for p in it:
+                if p not in seen:
+                    seen.add(p)
+                    stack.append((p, iter(parents[p])))
+                    break
+            else:
+                stack.pop()
+                order.append(c)
+    dws = dst_workspaces(D)
     copied = 0
-    for c in sorted(want, key=lambda c: str(pick[c][1].get("createdAt") or "")):     # parents (older) first
-        path, r = pick[c]
-        r = json.loads(json.dumps(r))
-        r["sessionId"] = "local_" + str(uuid.uuid4())
-        r["isArchived"] = False
-        for k, f in (("spawnedFrom", "sessionId"), ("startChain", "firstSessionId")):
-            o = r.get(k)
-            if isinstance(o, dict) and o.get(f) is not None:
-                pc = sid2cli[o[f]] if o[f] in sid2cli else cli_of(root, o[f], sid2cli)
-                if pc in dsid:
-                    o[f] = dsid[pc]
-        out_dir = os.path.join(root, dst, os.path.basename(os.path.dirname(path)))
-        out = os.path.join(out_dir, r["sessionId"] + ".json")
-        if not dry:
-            tmp = out + ".mirror-tmp"
-            try:
+    for c in order:
+        path, slim = pick[c]
+        tmp = None
+        try:
+            try:       # the copy is made from the full file: the loaded record dropped its big values
+                with open(path, encoding="utf-8-sig") as fh:
+                    r = json.load(fh)
+            except (OSError, ValueError):
+                r = None
+            if not isinstance(r, dict) or r.get("cliSessionId") != slim.get("cliSessionId"):
+                print("  (skipped %s: its record changed or could not be read again)" % str(slim.get("title") or c)[:60])
+                continue
+            r["sessionId"] = "local_" + str(uuid.uuid4())
+            r["isArchived"] = False
+            r.pop("isStarred", None)   # a never-seen pinned record reads as a pin change in the history sync and can undo an unpin made on another seat; the next sync's flag pass pins this one from the known pinned records
+            for k, f in LINKS:
+                o = r.get(k)
+                if isinstance(o, dict) and o.get(f) is not None:
+                    pc = link_cli(root, o[f], sid2cli)
+                    if pc in dsid:
+                        o[f] = dsid[pc]
+            sub = os.path.basename(os.path.dirname(path))
+            cwd = r.get("cwd")
+            if isinstance(cwd, str) and cwd.lower() in dws:     # <to> files this workspace in its own folder and spelling (worktree paths are left alone: see the shortcut above)
+                sub, spell = dws[cwd.lower()]
+                if isinstance(r.get("originCwd"), str) and r["originCwd"].lower() == cwd.lower():
+                    r["originCwd"] = spell
+                r["cwd"] = spell
+            out_dir = os.path.join(root, dst, sub)
+            out = os.path.join(out_dir, r["sessionId"] + ".json")
+            if not dry:
+                tmp = out + ".mirror-tmp"
                 os.makedirs(out_dir, exist_ok=True)
                 with open(tmp, "w", encoding="utf-8") as fh:
                     fh.write(json.dumps(r, separators=(",", ":")))   # ASCII: a lone surrogate (a title cut mid-emoji) is written escaped
                 os.replace(tmp, out)
-            except (OSError, ValueError) as e:
-                print("  (could not copy %s: %s)" % ((r.get("title") or c)[:60], type(e).__name__))
+                tmp = None
+            dsid[c] = r["sessionId"]
+            copied += 1
+        except Exception as e:      # one session's failure is reported and skipped, never the rest of the carry
+            print("  (could not copy %s: %s)" % (str(slim.get("title") or c)[:60], type(e).__name__))
+            if tmp:
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
-                continue
-        dsid[c] = r["sessionId"]
-        copied += 1
     return copied, archived
 
 
