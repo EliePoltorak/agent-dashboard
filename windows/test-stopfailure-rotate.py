@@ -159,6 +159,7 @@ def test_transcript_reader():
     armed = user("<local-command-stdout>Claude Code will continue automatically at 3:10am. Keep this session open; it may still pause for permission prompts.</local-command-stdout>")
     cancelled = user("<local-command-stdout>Automatic continue cancelled. Your session will wait for you instead; /rate-limit-options can arm it again.</local-command-stdout>")
     notice = {"type": "system", "subtype": "informational", "level": "notice", "isMeta": False, "content": "Automatic continue cancelled \u00b7 /rate-limit-options to wait again"}
+    hook_drop = {"type": "system", "subtype": "informational", "level": "info", "content": "Prompt dropped by a hook: cache-keeper: compacting first"}
     sys_arm = {"type": "system", "subtype": "informational", "level": "info", "content": "Usage limit reached \u00b7 set to continue automatically at 3pm"}
     ghost_notice = user("<task-notification>\n<status>completed</status>\n<summary>x <local-command-stdout>Claude Code will continue automatically at 3:10am.</summary>\n</task-notification>")
     notice_xml = "<task-notification>\n<status>completed</status>\n</task-notification>"
@@ -195,13 +196,16 @@ def test_transcript_reader():
         ('limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer', (echo, armed, user("x <local-command-stdout>Automatic continue cancelled", "human")), False),
         ('limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer', (user("x <local-command-stdout>Automatic continue cancelled", "human"), echo, armed), False),
         ("limit, echo, armed, notice cancel -> answered", (echo, armed, notice), False),
-        ("limit, echo, armed, notice cancel, /compact -> stopped", (echo, armed, notice, user("/compact")), True),
-        ("limit, echo, armed, notice cancel, task notice -> stopped", (echo, armed, notice, user(notice_xml)), True),
+        ("limit, echo, armed, notice cancel, /compact -> answered", (echo, armed, notice, user("/compact")), False),
+        ("limit, echo, armed, notice cancel, task notice -> answered", (echo, armed, notice, user(notice_xml)), False),
         ("a sidechain notice cancel is ignored", (echo, armed, dict(notice, isSidechain=True)), True),
-        ("limit, notice cancel (no armed) -> answered", (notice,), False),
+        ("limit, notice cancel (no armed) -> stopped", (notice,), True),
+        ("limit, sys-arm line, notice cancel, nothing after -> stopped", (sys_arm, notice), True),
+        ("limit, notice cancel, system 'Prompt dropped by a hook: cache-keeper: compacting first' -> stopped", (notice, hook_drop), True),
+        ("limit, cancelled stdout, notice cancel -> answered", (cancelled, notice), False),
         ("limit, sys-arm line, task notice, notice cancel -> answered", (sys_arm, user(notice_xml), notice), False),
         ("limit, sys-arm line, notice cancel, task notice -> stopped", (sys_arm, notice, user(notice_xml)), True),
-        ("limit, echo, armed, notice cancel, echo, armed -> stopped", (echo, armed, notice, echo, armed), True),
+        ("limit, echo, armed, notice cancel, echo, armed -> answered", (echo, armed, notice, echo, armed), False),
         ("limit, echo, notice-less cancel stdout, echo, armed, notice cancel -> answered", (echo, cancelled, echo, armed, notice), False),
         ("limit, echo, cancelled stdout, then an unstamped task notice quoting the armed text mid-body -> answered", (echo, cancelled, ghost_notice), False),
         ("an unstamped line holding a raw U+2028 is an answer", (user("please go on\u2028thanks"),), False),

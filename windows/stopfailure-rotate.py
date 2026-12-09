@@ -147,8 +147,8 @@ def transcript_api_error(path):
     Only isApiErrorMessage entries count. User text is never returned, and the raw line
     is not logged. The armed-seen rule below (a newer armed /rate-limit-options choice overrides an older cancel)
     is mirrored in the twin walk, Get-LastExchange in claude-resume-sessions.ps1. A notice-form cancel (system line "Automatic continue cancelled ...")
-    that is the newest entry, with nothing submitted after it, is an answer: someone cancelled the automatic continue and the session waits. The CLI also
-    writes it when input cancels the continue; then that input follows it, and the notice is looked past with it.
+    decides nothing itself: the CLI writes it on a keystroke, on input that follows, and sometimes in several sessions at once with no input. It ends the
+    look-past: entries older than it are read as the old walk read them (the first user or assistant entry is the answer).
     An access-refusal token (ACCESS_TOKENS) is returned only when it is the newest real turn; found behind harness lines it gives "" (see below).
     """
     if not path or not os.path.isfile(path):
@@ -165,6 +165,7 @@ def transcript_api_error(path):
         lines = lines[1:]  # a tail read can start mid-line
     armed_seen = False  # a newer armed /rate-limit-options choice overrides an older cancel
     looked_past = False  # the walk has skipped a user entry
+    plain_walk = False  # a notice-form cancel was met: older entries are read plainly (no look-past)
     for line in reversed(lines):
         line = line.strip()
         if not line:
@@ -177,14 +178,13 @@ def transcript_api_error(path):
             continue
         content = entry.get("content")
         if entry.get("type") == "system" and isinstance(content, str) and content.startswith("Automatic continue cancelled"):
-            # A notice that is the newest entry, with nothing submitted after it, is an answer: someone cancelled the automatic continue and the session waits.
-            # The CLI also writes it when input cancels the continue; then that input follows it, and the notice is looked past with it.
-            if not entry.get("isMeta") and not entry.get("isSidechain") and not looked_past:
-                return ""
+            # A notice decides nothing itself: it ends the look-past. Entries older than it are read plainly, as the old walk read them (the first user or assistant entry is the answer).
+            if not entry.get("isMeta") and not entry.get("isSidechain"):
+                plain_walk = True
             continue
         if entry.get("type") not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
             continue
-        if entry.get("type") == "user":
+        if entry.get("type") == "user" and not plain_walk:
             stdout_kind = _local_stdout_kind(entry)
             if stdout_kind == "cancelled" and armed_seen:
                 looked_past = True

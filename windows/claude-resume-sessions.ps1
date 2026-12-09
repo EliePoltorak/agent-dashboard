@@ -208,9 +208,9 @@ function Test-NotAnAnswer($e) {
 }
 # The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and bookkeeping lines. It also looks past harness-written
 # user entries (Test-NotAnAnswer), and a newer armed /rate-limit-options choice overrides an older cancel (the armed-seen rule is mirrored in the twin walk,
-# transcript_api_error in stopfailure-rotate.py). A notice-form cancel (system line 'Automatic continue cancelled ...') that is the newest entry, with nothing submitted
-# after it, is an answer: someone cancelled the automatic continue and the session waits (the notice entry itself is returned). The CLI also writes it when input cancels
-# the continue; then that input follows it, and the notice is looked past with it. If the tail holds no real turn, the newest entry it looked past is returned
+# transcript_api_error in stopfailure-rotate.py). A notice-form cancel (system line 'Automatic continue cancelled ...') decides nothing itself: the CLI writes it on a keystroke,
+# on input that follows, and sometimes in several sessions at once with no input. It ends the look-past: entries older than it are read as the old walk read them (the first user or
+# assistant entry is the answer). If the tail holds no real turn, the newest entry it looked past is returned
 # (what the old walk answered), marked _tailOnlyHarness; $null when it can't be read or looked past nothing.
 # (The Python hook does not act on an access-refusal token found behind harness lines; this walk is unchanged there.)
 function Get-LastExchange([string]$sessionId) {
@@ -227,16 +227,17 @@ function Get-LastExchange([string]$sessionId) {
     $first = if ($whole) { 0 } else { 1 }            # a tail read can start mid-line
     $armedSeen = $false   # a newer armed /rate-limit-options choice overrides an older cancel
     $lookedPast = $null   # the newest user entry the walk skipped
+    $plainWalk = $false   # a notice-form cancel was met: older entries are read plainly (no look-past)
     for ($i = $lines.Count - 1; $i -ge $first; $i--) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
       if ($e.type -ceq 'system' -and $e.content -is [string] -and $e.content -clike 'Automatic continue cancelled*') {
-        # A notice that is the newest entry, with nothing submitted after it, is an answer: someone cancelled the automatic continue and the session waits.
-        # The CLI also writes it when input cancels the continue; then that input follows it, and the notice is looked past with it.
-        if (-not $e.isMeta -and -not $e.isSidechain -and $null -eq $lookedPast) { return $e }
+        # A notice decides nothing itself: it ends the look-past. Entries older than it are read plainly, as the old walk read them (the first user or assistant entry is returned as-is).
+        if (-not $e.isMeta -and -not $e.isSidechain) { $plainWalk = $true }
         continue
       }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
+      if ($plainWalk) { return $e }
       # A harness-written user entry is not an answer: look past it to the real last turn. Local-command echoes and their stdout carry no reliable
       # stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
       if ($e.type -eq 'user') {
@@ -270,7 +271,6 @@ function Test-StoppedByLimit([int]$pid_) {
   # Only an assistant API-error turn matches. A normal answer that quotes the phrase does not.
   if ($e.type -eq 'assistant' -and $e.isApiErrorMessage -and (($err -in $LimitErrors) -or $accessStop)) { return @('yes', $(if ($err) { $err } else { 'subscription_disabled' })) }
   if ($e.type -eq 'assistant') { return @('no', 'its last turn ended normally (finished, or waiting on a question)') }
-  if ($e.type -ceq 'system') { return @('no', 'automatic continue was cancelled (notice)') }
   if ($e.PSObject.Properties['_tailOnlyHarness'] -and $e._tailOnlyHarness -eq $true) { return @('no', 'no turn in the tail (only harness entries)') }
   if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'the user cancelled automatic continue (/rate-limit-options)') }
   return @('no', 'last entry is a user message (already answered or still working)')
