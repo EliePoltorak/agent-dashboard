@@ -47,7 +47,7 @@ import shutil
 import subprocess
 import sys
 
-# Keywords that identify the two allowances. Keep them broad on purpose: they are matched only in the label of a line (the text before its first %), so a reset time after the % cannot name a window.
+# Keywords that identify the two allowances. Keep them broad on purpose: they are matched only in the label of a line (the text before its first % or "reset"), so a reset time cannot name a window.
 FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window:")     # `muse usage` 1.4 prints the 5-hour limit as "Window:"
 WEEKLY_KEYS = ("weekly", "week", "7-day", "7 day")
 
@@ -61,8 +61,8 @@ ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
 
 
 def _has_key(line, keys):
-    """True when the label of `line` (the text before its first %, the whole line when it has none) names one of `keys`: "resets in 2d 5h" after the % is not a window."""
-    label = line.split("%", 1)[0].lower()
+    """True when the label of `line` (the text before its first % or its first "reset", whichever comes first) names one of `keys`: "resets in 2d 5h" is not a window."""
+    label = re.split(r"%|reset", line.lower(), maxsplit=1)[0]
     return any(k in label for k in keys)
 
 
@@ -206,6 +206,10 @@ def self_test():
         ("CPU 10%\ndisk 20%\n", None, None, None),
         ("powered by the engine\n", None, None, None),
         ("Current session\nWeekly allowance 70%\n", None, 70.0, None),
+        # The reset time may come before the percentage, or on its own line: it is never part of a label.
+        ("Weekly limit resets in 2d 5h\n40% used\n", None, 40.0, None),
+        ("Weekly: 40% used\nResets in 2d 5h\n", None, 40.0, None),
+        ("Weekly (resets in 15 hours)\n40% used\n", None, 40.0, None),
     ]
     ok = True
     for raw, want_five, want_weekly, want_tier in samples:
@@ -221,16 +225,24 @@ def self_test():
     good = r["five_hour_resets_at"] is None and r["weekly_resets_at"] == "Monday"
     print(("PASS" if good else "FAIL"), "unrelated reset line not copied to 5-hour ->", r["five_hour_resets_at"], r["weekly_resets_at"])
     ok = ok and good
+    r = parse_usage_text("Weekly: 40% used\nResets in 2d 5h\n")
+    good = r["weekly_resets_at"] == "in 2d 5h" and r["five_hour_resets_at"] is None
+    print(("PASS" if good else "FAIL"), "reset line after the percentage, naming 5h only in its duration ->", r["weekly_resets_at"])
+    ok = ok and good
     r = parse_usage_text("5-hour usage: 12% used\nResets at 11:00 PM\n")
     good = r["five_hour_resets_at"] == "11:00 PM" and r["weekly_resets_at"] is None
     print(("PASS" if good else "FAIL"), "reset on the line after the label ->", r["five_hour_resets_at"])
+    ok = ok and good
+    good = write_atomic_fallback_ok()
+    print(("PASS" if good else "FAIL"), "write_atomic falls back to a direct write and leaves no temp file when the rename fails")
     ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
 
 def write_atomic(path, text):
-    """Write `text` to `path` through a temp file in the same folder, so a reader never sees a half-written file."""
+    """Write `text` to `path` through a temp file in the same folder, renamed into place, so a reader never sees a half-written file. When the rename fails (the target is held open)
+    the text is written to the target directly: that fallback is NOT atomic."""
     tmp = "%s.%d.tmp" % (path, os.getpid())
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -243,6 +255,24 @@ def write_atomic(path, text):
     finally:
         with contextlib.suppress(OSError):
             os.remove(tmp)
+
+
+def write_atomic_fallback_ok():
+    """write_atomic with os.replace failing: the target holds the text and no *.tmp is left beside it."""
+    import tempfile
+    real = os.replace
+
+    def refuse(src, dst):
+        raise PermissionError("held open")
+    with tempfile.TemporaryDirectory() as d:
+        target = os.path.join(d, "out.json")
+        os.replace = refuse
+        try:
+            write_atomic(target, '{"a": 1}')
+        finally:
+            os.replace = real
+        with open(target, encoding="utf-8") as f:
+            return f.read() == '{"a": 1}' and os.listdir(d) == ["out.json"]
 
 
 def main(argv=None):
