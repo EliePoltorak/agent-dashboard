@@ -445,11 +445,12 @@ def muse_redact(text):
 def muse_seat(j, now):
     """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
     *_resets_in_s) becomes the window's reset time; any other reset text it found is free text, so it goes in the note rather than into a timestamp.
-    A relative reset for a window with no value is dropped: it would sit in the note and go stale."""
+    Reset text starting with "in " is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
+    The whole note (reset text, parse notes, the script's error) goes through muse_redact."""
     if not isinstance(j, dict):
         return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
     if not j.get("ok"):
-        return {"ok": False, "note": str(j.get("error") or "Muse usage unavailable")[:300]}
+        return {"ok": False, "note": muse_redact(str(j.get("error") or "Muse usage unavailable"))[:300]}
     seat = {"ts": int(now)}
     for key, field in (("s", "five_hour_used_percent"), ("w", "weekly_used_percent")):
         v = _f(j.get(field))
@@ -460,13 +461,13 @@ def muse_seat(j, now):
                 seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
-        return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300] + (" | " + first if first else "")}
+        return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300]) + (" | " + first if first else "")}
     if isinstance(j.get("tier"), str) and j["tier"]:
         seat["plan"] = muse_redact(j["tier"])[:60]       # an address in the tier text never reaches the history or the page note
     resets = ["%s resets %s" % (n, j[f]) for n, f, k in (("5-hour", "five_hour_resets_at", "s"), ("Weekly", "weekly_resets_at", "w"))
-              if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and (k in seat or not j[f].lstrip().lower().startswith("in "))]     # a reset already turned into sr/wr, or any "in ..." (relative) one with no value beside it, would go stale as text
+              if isinstance(j.get(f), str) and j[f] and k + "r" not in seat and not j[f].lstrip().lower().startswith("in ")]     # a reset already turned into sr/wr, or any "in ..." (relative) one whether or not the window has a value, would go stale as text
     if resets or j.get("parse_notes"):
-        seat["note"] = " · ".join(resets + [str(x) for x in j.get("parse_notes") or []])[:400]
+        seat["note"] = muse_redact(" · ".join(resets + [str(x) for x in j.get("parse_notes") or []]))[:400]     # reset text and parse notes can quote the CLI: redact the whole joined note before the cut
     return seat
 
 
@@ -3397,6 +3398,9 @@ def selftest():
     assert "in 2d" not in rn_.get("note", "") and "w" not in rn_, rn_      # a relative reset with no value beside it would go stale in the note
     assert "resets" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "In 2 days (Monday)"}, 1).get("note", "")      # any "in ..." reset with no value beside it, whatever its shape
     assert muse_seat({"ok": True, "five_hour_used_percent": 10.0, "tier": "Pro (elie@example.com)"}, 1)["plan"] == "Pro (<email>)"      # an address in the tier text is redacted
+    assert "in 3h" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "five_hour_resets_at": "in 3h (about)"}, 1).get("note", "")      # an "in ..." reset is never in the note, even when its window has a value
+    assert "@example.com" not in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday (billing: elie@example.com)"}, 1)["note"]      # reset text is redacted too
+    assert "@example.com" not in muse_seat({"ok": False, "error": "login as elie@example.com"}, 1)["note"]      # and the script's error
     assert "Weekly resets Monday" in muse_seat({"ok": True, "five_hour_used_percent": 10.0, "weekly_resets_at": "Monday"}, 1)["note"]      # an absolute one stays
     assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
     globals()["fetch_muse"] = lambda now_: (None, None)      # the rest of the self-test must never run the real CLI (a live account query)
