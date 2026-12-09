@@ -245,8 +245,9 @@ def _find_reset(lines, keys):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS) and not re.search(PAST_RESET, nxt, re.I):
             after = _clean_reset(lines[i + 3]) if i + 3 < len(lines) and re.match(r"\s*resets?\b", lines[i + 3], re.I) else None
-            if i + 2 < len(lines) and (_has_key(lines[i + 2], others) or (re.search(r"\d\s*%", lines[i + 2]) and not re.search(SKIP_LINE, lines[i + 2], re.I))) and not (after and (_reset_seconds(after) is not None or re.search(
-                    r"\d{1,2}:\d{2}|\b\d{1,2}\s*[ap]\.?m\b|(?:mon|tues|wednes|thurs|fri|satur|sun)day|tomorrow|tonight|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d", after, re.I))):
+            if i + 2 < len(lines) and (_has_key(lines[i + 2], others) or (re.search(r"\d\s*%", lines[i + 2]) and not re.search(SKIP_LINE, lines[i + 2], re.I))) and not (after and (_reset_seconds(after) is not None or re.match(
+                    r"in\s+\d|(?:(?:at|on)\s+)?(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\b|(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|tomorrow|tonight|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d)", after, re.I))
+                    and not (i + 4 < len(lines) and (_has_key(lines[i + 4], ALL_KEYS) or (re.search(r"\d\s*%", lines[i + 4]) and not re.search(SKIP_LINE, lines[i + 4], re.I))))):
                 found.append(None)  # "Weekly: ..\nResets in 4h\n5-hour: .." with no reset under it: the reset may be printed above its window
                 continue
             got = _clean_reset(nxt)
@@ -361,7 +362,7 @@ def _kill_tree(proc):
 
 
 def run_muse_usage(timeout=60):
-    """Run plain `muse usage`. Returns (returncode, stdout_text, error_message).
+    """Run plain `muse usage`. Returns (returncode, text, error_message): text is stdout on a clean run (stderr when stdout is empty), both on a non-zero exit.
 
     Worst case is timeout + 9 s (kill 5 + wait 2 + one shared 2 s reader grace); usage-history passes 10, ~19 s."""
     exe = (os.name == "nt" and (shutil.which("muse.exe") or shutil.which("muse.cmd"))) or shutil.which("muse")  # Windows: the runnable one first (3.12.0's which() could return npm's extensionless shell shim)
@@ -408,7 +409,7 @@ def run_muse_usage(timeout=60):
     if proc.returncode != 0:
         first = _redact(next((ln.strip() for text in (err, out) for ln in ANSI.sub("", text).splitlines() if ln.strip()), ""))[:120]  # the CLI's own reason ("Please log in"), stderr's first line before stdout's; an address in it is redacted
         return proc.returncode, raw.strip(), "`muse usage` exited with code %d%s" % (proc.returncode, ": " + first if first else ".")
-    return 0, (out if out.strip() else err).strip(), None  # a clean run is parsed from stdout only (a stderr banner is never read as a figure or a reset); stderr only when stdout is empty
+    return 0, (out if ANSI.sub("", out).strip() else err).strip(), None  # a clean run is parsed from stdout (a stderr banner is never read as a figure or a reset), or from stderr when stdout is empty
 
 
 def self_test():
@@ -561,7 +562,8 @@ def self_test():
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
         ok = ok and good
-    for t in ("Weekly: 34% used\nReset was Dec 5\nResets in 4h\n", "Weekly: 34% used, reset 2h ago\n", "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets shown in 24h time\n"):
+    for t in ("Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets every Monday at 00:00 UTC\n", "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d\nMonthly: 3% used\n",
+              "Weekly: 34% used\nReset was Dec 5\nResets in 4h\n", "Weekly: 34% used, reset 2h ago\n", "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets shown in 24h time\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a past reset, or a footer that is no time, gives no weekly reset ->", repr(t), r["weekly_resets_at"])
