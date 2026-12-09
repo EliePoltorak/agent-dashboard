@@ -245,7 +245,10 @@ def _find_reset(lines, keys):
     def _own_reset(k):  # the window's figure line (its own, or the next one under a label-only header), then a reset on it or right under it
         f = k if re.search(r"\d\s*%", lines[k]) else k + 1
         return bool(re.search(r"\bresets?\b", lines[f], re.I) or (f + 1 < len(lines) and re.match(r"\s*resets?\b", lines[f + 1], re.I)))
-    below = [_own_reset(k) for k in wins]
+    covered = {k if re.search(r"\d\s*%", lines[k]) else k + 1 for k in wins}
+    extra = [k for k in range(wins[0] + 1, len(lines)) if wins and k not in covered and re.search(r"\d\s*%", lines[k])
+             and not re.match(r"\s*resets?\b", lines[k], re.I)] if wins else []  # "Extra usage: 5% used" after the windows: its reset may be the one under the last window
+    below = [_own_reset(k) for k in wins] + [_own_reset(k) for k in extra]
     if any(below) and not all(below):
         return None  # "Weekly: 0% used\nResets in 4h\n5-hour: 12% used": one window with a reset under it and one without: it may be printed above the next window
     for i, line in enumerate(lines):
@@ -569,7 +572,9 @@ def self_test():
         ok = ok and good
     for t in ("Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\n", "5-hour: 0% used\nResets in 2h\nWeekly: 97% used\n", "Rate limits (5h / 7d)\nResets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\n",
               "Extra usage: 5% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n", "Overall: 30% used\nResets in 46m\n5-hour: 12% used\nResets in 5d\nWeekly: 20% used\n",
-              "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n", "Resets in 3d 4h\nWeekly: 34% used\nResets Jan 1\nExtra usage: 5% used\n", "Weekly: 34% used (last reset Dec 5)\n5-hour: 12% used\nResets in 2h\n"):
+              "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n", "Resets in 3d 4h\nWeekly: 34% used\nResets Jan 1\nExtra usage: 5% used\n", "Weekly: 34% used (last reset Dec 5)\n5-hour: 12% used\nResets in 2h\n",
+              "5-hour: 0% used\nResets in 2d 3h\nWeekly: 34% used\nResets in 5h\nExtra usage: 5% used\n", "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d 3h\nOpus: 30% used\n",
+              "Weekly: 0% used\nResets in 4h 12m\n5-hour: 12% used\nResets Jan 1\nExtra usage: 5% used\n"):
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
@@ -608,7 +613,8 @@ def self_test():
     for raw_, want in (
         ("Tier: Pro\nWindow: 40% used, resets in 46m\nWeekly: 20% used, resets in 1d 23h\n", (40.0, 20.0, 2760, 169200)),  # an assumed shape (not captured from a real `muse usage`)
         ("5-hour limit: 88% remaining\nWeekly limit: 66% left\n", (12.0, 34.0, None, None)),
-        ("Weekly usage: 34% used\nResets in 15h 3m\nOverage budget: 80% used\n", (None, 34.0, None, 54180)),  # the unlabeled reset right under the weekly line is the weekly one
+        ("Weekly usage: 34% used\nResets in 15h 3m\nOverage budget: 80% used\n", (None, 34.0, None, None)),  # a figure line after the window with no reset of its own: the reset may be printed above it, so unknown
+        ("Weekly usage: 34% used\nResets in 15h 3m\nOverage budget: 80% used\nResets in 2d\n", (None, 34.0, None, 54180)),  # every figure line has a reset under it: the one under the weekly line is the weekly one
         ("Session ID: abc123\nContext window: 45% used\n", (None, None, None, None)),
         ("Usage this week: 3 sessions\nCache hit rate: 91%\n", (None, None, None, None)),
         ("5-hour plan discount: 50% off\n", (None, None, None, None)),
