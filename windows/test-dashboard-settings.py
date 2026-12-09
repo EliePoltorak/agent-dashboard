@@ -304,6 +304,10 @@ class TestClaudeActions(Base):
         self.assertEqual(argv, ["cmd.exe", "/k", "claude setup-token"])
         self.assertEqual(kw["creationflags"], ds.NEW_CONSOLE)
         self.assertNotIn("CLAUDE_CODE_OAUTH_TOKEN", kw["env"])
+        self.assertEqual(ds.NEW_CONSOLE_BITS, 0x10 | 0x20)                          # a visible window (CREATE_NEW_CONSOLE) at NORMAL_PRIORITY_CLASS: it must not inherit the server's Below Normal / Idle priority
+        self.assertTrue(ds.NEW_CONSOLE_BITS & 0x20 and ds.NEW_CONSOLE_BITS & 0x10)
+        if os.name == "nt":
+            self.assertEqual(ds.NEW_CONSOLE, 0x30)
 
     def test_labels_are_validated_before_anything_runs(self):
         for bad in ("", "-x", "_x", "a b", "../x", "a" * 33, "a;b", "é", None, 5, ["A"]):

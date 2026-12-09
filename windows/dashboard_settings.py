@@ -38,7 +38,8 @@ TOKEN_OK = re.compile(r"[A-Za-z0-9._~+/=-]{20,1000}")
 STAMP_RE = re.compile(r"(?P<label>[A-Za-z0-9][A-Za-z0-9_-]{0,31})-(?P<ts>\d{8}T\d{6}Z)")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CHILD_FLAGS = 0x08000000 | 0x40 if os.name == "nt" else 0       # no console window, Idle CPU priority: only for a Settings used without the server (the server passes its own current flags: Below Normal under --serve, as Idle children crawl)
-NEW_CONSOLE = 0x10 if os.name == "nt" else 0                      # CREATE_NEW_CONSOLE: the visible window a login needs
+NEW_CONSOLE_BITS = 0x10 | 0x20                                                  # CREATE_NEW_CONSOLE | NORMAL_PRIORITY_CLASS: the visible window a login needs, at normal priority (a console started without a priority class inherits the server's Below Normal / Idle, and a person typing in it would crawl)
+NEW_CONSOLE = NEW_CONSOLE_BITS if os.name == "nt" else 0
 PROXY_HEALTH = "http://127.0.0.1:18484/__proxy/health"
 CLAUDE_APP_PATH = re.compile(r"\\AnthropicClaude\\|\\WindowsApps\\Claude_", re.I)        # the desktop app's two install flavours (README: MSIX vs Squirrel)
 TASKS = {                                                          # id -> (Windows task name, what the page calls it)
