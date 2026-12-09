@@ -544,7 +544,10 @@ async function waitSwitch(what, t0, mine) {
       const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
       fails = 0;
       const other = ['Another switch started after yours; check which seat is in use.', 'error'];
-      if (j.running) { if (mine == null) mine = j.since; else if (j.since !== mine) return other; }
+      if (j.running) {
+        if (mine == null) { if (j.since != null && j.since * 1000 < t0 - 2000) return other; mine = j.since; }     // the first running poll: only a switch that began with this one is mine (the reload path passes mine)
+        else if (j.since !== mine) return other;
+      }
       else if (mine != null && j.result && j.result.since != null && j.result.since !== mine) return other;
       if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The dashboard restarted and lost track of the switch; it may still be running. Check which seat is in use before switching again.', 'error'];
     } catch (e) { if (++fails >= 5) return ['Lost contact with the dashboard server; the switch may still be running.', 'error']; }

@@ -37,10 +37,11 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   After a successful --switch/--rotate this also copies the sessions the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
   account you land on shows your app sessions from the other seats. Not carried: sessions run
-  only in the terminal; sessions the new seat has archived (the history sync that runs next
+  only in the terminal; sessions the new seat has archived (if the history sync runs next, it
   un-archives them on every seat if they were un-archived since its last run, else they stay
   archived); sessions with no session id; sessions whose copy fails, or that wait for a parent
-  whose copy failed (printed); a session whose record on the new seat is damaged; and the whole
+  whose copy failed (printed); a session whose damaged record on the new seat still names its session id (a damaged record
+  that names none does not stop a copy); and the whole
   carry when the new seat's folder or a record there can't be read. The carry waits up to
   3 min for a running scheduled history sync, then is skipped; the sync that follows is then
   skipped too if that lock is still held.
@@ -691,7 +692,8 @@ function Copy-SeatSessions([string]$from, [string]$to) {
   $global:LASTEXITCODE = 0
   try {
     & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
-    if ($LASTEXITCODE -ne 0) { Write-Host "  (carrying the previous seat's sessions failed: the mirror exited $LASTEXITCODE; see the lines above)" -ForegroundColor DarkYellow }   # a Python traceback above is gray like any output
+    if ($LASTEXITCODE -eq 3) { Write-Host "  (carrying the previous seat's sessions skipped, not failed: fix or remove the record named above, then switch again)" -ForegroundColor DarkYellow }
+    elseif ($LASTEXITCODE -ne 0) { Write-Host "  (carrying the previous seat's sessions failed: the mirror exited $LASTEXITCODE; see the lines above)" -ForegroundColor DarkYellow }   # a Python traceback above is gray like any output
   }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   finally { $lock.Dispose() }

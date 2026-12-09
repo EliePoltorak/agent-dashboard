@@ -11,21 +11,44 @@ is copied into <to>'s bucket under a new record id, un-archived and un-starred, 
 that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name as on <from>. Parents are copied before
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
-NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out
-of the app); sessions <to> has but archived (not changed here, counted: see the shortcut below); a session whose record on <to>
-is damaged; a session whose copy fails or is skipped (printed; its wanted children wait for it, so the family retries at the
-next switch away from <from>); every session when a folder of <to> cannot be listed or a record there cannot be opened (what
-<to> already shows is then unknown, so nothing is copied: "Carry skipped", exit 3); every session after waiting up to 3 min
-for a held history-sync lock (the rotator skips this whole step then). Known limitation: a session deleted on <to> has no record there, so
-it is copied back at the next switch into <to> from a seat that still has it (tracked: #90).
+NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out of
+the app, unless a real record names one as its parent: it is then carried with that child, as the history sync treats it);
+sessions <to> has but archived (not changed here, counted: see the shortcut below); a session whose damaged record on <to> still
+names its session id (a damaged record that names none does not stop a copy); a session whose copy fails or is skipped (printed;
+its wanted children wait for it, so the family retries at the next switch from <from> into <to>); every session when a folder of
+<to> cannot be listed or a record there cannot be opened (what <to> already shows is then unknown, so nothing is copied: "Carry
+skipped", exit 3); every session after waiting up to 3 min for a held history-sync lock (the rotator skips this whole step
+then). Known limitation: a session deleted on <to> has no record there, so it is copied back at the next switch into <to> from a
+seat that still has it (tracked: #90). A <to> record that is locked is retried 3 times (0.5 s apart) before the carry is called
+blind.
 Run only while the app is closed (the app keeps its records in memory and rewrites them), and holding the history sync's run
 lock. Deletes only its own stale *.mirror-tmp files; never edits another file.
-shortcut: a session <to> has but archived is not changed here (counted); the history sync that follows un-archives it on every
+shortcut: a session <to> has but archived is not changed here (counted); if the history sync runs next, it un-archives it on every
 seat when it was un-archived since its last run, else it stays archived on <to>.
 shortcut: a worktree folder's cwd (a repo subfolder) is copied as it is; only a record whose cwd IS a workspace <to> knows is respelled.
 """
-import json, os, re, sys, uuid
+import json, os, re, sys, time, uuid
 from datetime import datetime, timezone
+
+RETRY_SLEEP = 0.5      # s between the 3 retries of a <to> record that is locked (PermissionError); the selftest sets it to 0
+
+
+def read_json(p, retries=0):
+    """The JSON in file `p` (utf-8, BOM ok). A PermissionError (a transient lock) is retried `retries` times, RETRY_SLEEP apart."""
+    for i in range(retries + 1):
+        try:
+            with open(p, encoding="utf-8-sig") as fh:
+                return json.load(fh)
+        except PermissionError:
+            if i == retries:
+                raise
+            time.sleep(RETRY_SLEEP)
+
+
+def named(r, c):
+    """A session for a printed line: its title (cut) and its cliSessionId."""
+    t = r.get("title")
+    return "%s (%s)" % (str(t)[:60], c) if t else str(c)
 
 
 def ms(v):
@@ -112,8 +135,7 @@ def load(root, acct, unreadable=None, blind=None):
                 continue
             p = os.path.join(d, n)
             try:
-                with open(p, encoding="utf-8-sig") as fh:
-                    r = json.load(fh)
+                r = read_json(p, 3 if blind is not None else 0)     # <to>'s: a locked record is retried before the carry is called blind
             except (OSError, ValueError) as e:
                 print("  (skipped unreadable %s: %s)" % (p, type(e).__name__))
                 if isinstance(e, OSError) and blind is not None:     # <to>'s record exists but cannot be opened: it may be a session it has, so nothing is copied
@@ -128,7 +150,9 @@ def load(root, acct, unreadable=None, blind=None):
                     except OSError:
                         pass
                 continue
-            if isinstance(r, dict):
+            if not isinstance(r, dict):
+                print("  (skipped %s: not a JSON object)" % p)
+            else:
                 if r.get("cliSessionId") is not None and not isinstance(r.get("cliSessionId"), str):
                     print("  (skipped %s: cliSessionId is not a string)" % p)
                     continue
@@ -212,7 +236,6 @@ def mirror(root, src, dst, dry=False, info=None):
     bad, blind = set(), []
     S, D = load(root, src), load(root, dst, bad, blind)
     if blind:      # what <to> already shows is unknown there: copying could duplicate sessions it has
-        print("  (carrying skipped: %s on the new seat could not be read)" % blind[0])
         if info is not None:
             info["blind"] = blind[0]
         return 0, 0
@@ -223,7 +246,18 @@ def mirror(root, src, dst, dry=False, info=None):
         ids = [x for x in l if isinstance(x[1].get("sessionId"), str)]
         if c and ids:
             dsid[c] = max(ids, key=lambda x: act(x[1]))[1]["sessionId"]
-    shown = {c: [x for x in l if not x[1].get("isArchived") and not fabricated(x[1])] for c, l in S.items() if c}   # a terminal-only one stays out
+    # a terminal-only (fabricated-shape) session stays out, unless a real record names it as a parent: the history sync treats it as the app's
+    # then (its FAMILIES section), so it is carried with that child
+    parentish = set()
+    for l in S.values():
+        for _, r in l:
+            if not fabricated(r):
+                for k, f in LINKS:
+                    o = r.get(k)
+                    pc = link_cli(root, o.get(f), sid2cli) if isinstance(o, dict) else None
+                    if pc:
+                        parentish.add(pc)
+    shown = {c: [x for x in l if not x[1].get("isArchived") and (c in parentish or not fabricated(x[1]))] for c, l in S.items() if c}
     want = [c for c, l in shown.items() if l and c not in D and c not in bad]
     archived = sum(1 for c, l in shown.items() if l and c in D and all(r.get("isArchived") for _, r in D[c]))
     pick = {c: max(shown[c], key=lambda x: act(x[1])) for c in want}
@@ -262,17 +296,16 @@ def mirror(root, src, dst, dry=False, info=None):
         path, slim = pick[c]
         tmp = None
         if any(p in failed for p in parents[c]):
-            print("  (%s waits for its parent session, which was not copied)" % str(slim.get("title") or c)[:60])
+            print("  (%s waits for its parent session, which was not copied)" % named(slim, c))
             failed.add(c)
             continue
         try:
             try:       # the copy is made from the full file: the loaded record dropped its big values
-                with open(path, encoding="utf-8-sig") as fh:
-                    r = json.load(fh)
+                r = read_json(path)
             except (OSError, ValueError):
                 r = None
             if not isinstance(r, dict) or r.get("cliSessionId") != slim.get("cliSessionId"):
-                print("  (skipped %s: its record changed or could not be read again)" % str(slim.get("title") or c)[:60])
+                print("  (skipped %s: its record changed or could not be read again)" % named(slim, c))
                 failed.add(c)
                 continue
             r["sessionId"] = "local_" + str(uuid.uuid4())
@@ -303,7 +336,7 @@ def mirror(root, src, dst, dry=False, info=None):
             dsid[c] = r["sessionId"]
             copied += 1
         except Exception as e:      # one session's failure is reported and skipped, never the rest of the carry
-            print("  (could not copy %s: %s)" % (str(slim.get("title") or c)[:60], type(e).__name__))
+            print("  (could not copy %s: %s)" % (named(slim, c), type(e).__name__))
             failed.add(c)
             if tmp:
                 try:
@@ -315,6 +348,8 @@ def mirror(root, src, dst, dry=False, info=None):
 
 def selftest():
     import tempfile, shutil
+    global RETRY_SLEEP
+    RETRY_SLEEP = 0      # the retries of a locked record need not wait here
     t = tempfile.mkdtemp()
     try:
         def put(acct, ws, rec):
@@ -370,7 +405,97 @@ def selftest():
     selftest_more()
     selftest_links()
     selftest_failures()
+    selftest_open_denied()
+    selftest_fabricated_parent()
+    selftest_output()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_output():
+    """The printed lines: a record that is not a JSON object is named; a failed copy names the session's title and cliSessionId."""
+    import contextlib, io, tempfile, shutil
+    t = tempfile.mkdtemp()
+    real = uuid.uuid4
+    try:
+        os.makedirs(os.path.join(t, "K", "W"))
+        with open(os.path.join(t, "K", "W", "local_arr.json"), "w", encoding="utf-8") as fh:
+            fh.write("[1, 2]")
+        with open(os.path.join(t, "K", "W", "local_z.json"), "w", encoding="utf-8") as fh:
+            json.dump({"sessionId": "local_z", "cliSessionId": "cz", "title": "Zed"}, fh)
+        def boom():
+            raise RuntimeError("x")
+        uuid.uuid4 = boom
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert mirror(t, "K", "M") == (0, 0)
+        out = buf.getvalue()
+        assert "local_arr.json: not a JSON object)" in out and "(could not copy Zed (cz): RuntimeError)" in out, out
+    finally:
+        uuid.uuid4 = real
+        shutil.rmtree(t, ignore_errors=True)
+
+
+def selftest_open_denied():
+    """A <to> record that cannot be opened blinds the carry on any platform (the open is made to fail, no chmod); a transient lock is retried."""
+    import builtins, tempfile, shutil
+    t = tempfile.mkdtemp()
+    real_open, seen = builtins.open, []
+    try:
+        def put(acct, ws, rec):
+            os.makedirs(os.path.join(t, acct, ws), exist_ok=True)
+            with open(os.path.join(t, acct, ws, rec["sessionId"] + ".json"), "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+        put("K", "W", {"sessionId": "local_k", "cliSessionId": "dup"})
+        put("K", "W", {"sessionId": "local_k2", "cliSessionId": "other"})
+        put("M", "W", {"sessionId": "local_m", "cliSessionId": "dup"})
+        target = os.path.join(t, "M", "W", "local_m.json")
+        deny = [99]       # how many opens of the target fail
+        def fake(p, *a, **k):
+            if p == target:
+                seen.append(1)
+                if deny[0] > 0:
+                    deny[0] -= 1
+                    raise PermissionError(13, "denied")
+            return real_open(p, *a, **k)
+        builtins.open = fake
+        try:
+            info = {}
+            assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == target and len(seen) == 4      # 1 try + 3 retries, then blind
+            assert sorted(os.listdir(os.path.join(t, "M", "W"))) == ["local_m.json"]                               # nothing copied: no duplicate of "dup"
+            seen.clear()
+            deny[0], info = 2, {}                                                                                  # a lock that lets go on the 3rd try
+            assert mirror(t, "K", "M", info=info) == (1, 0) and not info and len(seen) == 3 and "other" in load(t, "M")
+        finally:
+            builtins.open = real_open
+    finally:
+        builtins.open = real_open
+        shutil.rmtree(t, ignore_errors=True)
+
+
+def selftest_fabricated_parent():
+    """A terminal-only (fabricated-shape) session a real record names as its parent is carried too, ahead of that child."""
+    import tempfile, shutil
+    t = tempfile.mkdtemp()
+    try:
+        def put(acct, ws, rec):
+            os.makedirs(os.path.join(t, acct, ws), exist_ok=True)
+            with open(os.path.join(t, acct, ws, rec["sessionId"] + ".json"), "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+        def fab(sid, cli, **extra):
+            return dict({"sessionId": sid, "cliSessionId": cli, "cwd": "C:\\x", "originCwd": "C:\\x", "lastFocusedAt": 1, "createdAt": 1,
+                         "lastActivityAt": 1, "model": "m", "effort": "xhigh", "isArchived": False, "title": "t", "titleSource": "auto",
+                         "permissionMode": "default", "remoteMcpServersConfig": [], "chromePermissionMode": "skip_all_permission_checks",
+                         "completedTurns": 1, "bridgeSessionIds": [], "alwaysAllowedReasons": [], "sessionPermissionUpdates": [],
+                         "classifierSummaryEnabled": True, "spawnSeed": {}}, **extra)
+        assert fabricated(fab("local_x", "x"))
+        put("K", "W", fab("local_fp", "fp"))                                                                    # fabricated-shape parent
+        put("K", "W", {"sessionId": "local_rc", "cliSessionId": "rc", "createdAt": 2, "spawnedFrom": {"sessionId": "local_fp"}})
+        put("K", "W", fab("local_lone", "lone"))                                                                # fabricated and named by no real record: stays out
+        assert mirror(t, "K", "M") == (2, 0)
+        M = load(t, "M")
+        assert set(M) == {"fp", "rc"} and M["rc"][0][1]["spawnedFrom"]["sessionId"] == M["fp"][0][1]["sessionId"] != "local_fp"
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_failures():
