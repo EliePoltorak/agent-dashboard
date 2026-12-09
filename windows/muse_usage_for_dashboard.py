@@ -86,8 +86,11 @@ def _first_percent(line):
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
-        dur = r"(?<![\w.,])(?!(?:5h|7d)\b)\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)\b"  # "5h"/"7d" are window labels, not time
-        if left and (re.search(dur + r"\W{0,3}$", line[:left.start()], re.I) or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
+        dur = r"(?<![\w.,])(?:\d+(?:[.,]\d+)?\s*(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?|wks?)(?![a-z])\s*)+"  # "4h 12m", "4h12m", "2 days"
+        before = re.search(dur + r"\W{0,3}$", line[:left.start()], re.I) if left else None
+        if before and not line[:before.start()].strip() and re.fullmatch(r"(?:5h|7d)\s*", before.group(0), re.I):
+            before = None  # "5h left: 88%", "7d remaining: 66%": the window label at the start of the line, not a time
+        if left and (before or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
                      or re.search(r"(?<!-)\b(?:time|days|hours|minutes)\s*$", line[:left.start()], re.I)):
             return None  # "(remaining: 4h 12m)", "(2 days left)", "days left: 2": the word may be about time (or a window named "last 7 days"): unknown, never flipped or guessed
         if used and left:
@@ -389,6 +392,9 @@ def self_test():
         ("Usage (last 7 days) remaining: 66%\n", None, None, None),  # a spelled-out window name beside the word: unknown, never 66 used
         ("Usage (last 5 hours) remaining: 88%\n", None, None, None),
         ("5h left: 88%\n", 12.0, None, None),
+        ("5-hour usage: 12% (remaining: 5h)\n", None, None, None),  # "5h" after the word is time, not the label
+        ("Weekly usage: 34% (remaining: 7d)\n", None, None, None),
+        ("5-hour usage: 12% (remaining: 4h12m)\n", None, None, None),  # a compact duration is one duration
         ("Weekly usage warning at 80%\nWeekly: 34% used\n", None, 34.0, None),  # a warning threshold line is skipped
         ("Weekly usage: 12 of 50 messages (limit 100%)\n", None, None, None),
         ("Current week (Opus): 5% used\nCurrent week (all models): 34%\n", None, None, None),  # a later unreadable figure line still voids the window
