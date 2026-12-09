@@ -1243,7 +1243,7 @@ foreach ($acct in $accts) {
   }
 }
 } finally {
-Add-Stage 'idx'   # the archived-list rebuild re-reads every record: its own stage, not pass 2's
+try { Add-Stage 'idx' } catch { }   # the archived-list rebuild (it re-reads every record) and the flag-state save: their own stage, not pass 2's; a timing failure never skips them
 # The app also lists each folder's archived records in archived-sessions.idx. Keep it in step with the records'
 # isArchived (which pass 1.4 set). The app treats the file as a load-order hint (archived sessions load later)
 # and rebuilds it from the records, so the records are the truth; this only keeps a seat's first load right. Entries for records
