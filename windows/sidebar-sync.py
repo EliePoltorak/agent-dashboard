@@ -757,7 +757,8 @@ def _still_installed(a, seats, inst):
     '''The app is on the target's login AND the baseline on disk is still the one written for this install (a later install rewrites it).'''
     try:
         b = jread(os.path.join(a.seats, a.target, BASELINE))
-        same = isinstance(b, dict) and b.get('created') == inst.get('created')
+        # the baseline is this install's AND the live databases are still the ones that install made (a later activation of the same seat recreates them)
+        same = isinstance(b, dict) and b.get('created') == inst.get('created') and live_created(a.app) == inst.get('created')
     except (OSError, ValueError):
         same = False
     return same and live_account(a.app) == seats.get(a.target)
@@ -794,14 +795,13 @@ def narrow_baseline(a, seats, inst, dropped):
     return 'missing after launch, not treated as unpins: %s' % ids
 
 
-class Torn(Exception):
-    '''a store whose snapshot was still torn after every re-copy'''
+class Unread(Exception):
+    '''a pin store that could not be read cleanly after every re-copy (torn, unreadable, or its copy failed)'''
 
 
 def run_verify(a, pids=app_pids, sleep=time.sleep):
     gdir = os.path.join(a.seats, WORK, a.gen)
     out = os.path.join(gdir, 'verify.txt')
-    seats = list_seats(a.seats)
     head = ['seat %s' % a.target, 'gen %s' % a.gen]
 
     def done(body, diffs=None):
@@ -813,6 +813,14 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
             pass
         return 0
 
+    try:
+        return _verify(a, pids, sleep, done)
+    except Exception as e:           # whatever escapes: verify.txt is ALWAYS written (no file would read as "still pending" for ever)
+        return done(['could not check (%s: %s)' % (type(e).__name__, e)])
+
+
+def _verify(a, pids, sleep, done):
+    seats = list_seats(a.seats)
     end = time.time() + a.wait
     while not pids():
         if time.time() >= end:
@@ -826,38 +834,58 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
         return done(['superseded: the app is no longer on this seat\'s login from this switch'])
     tmp = tempfile.mkdtemp(prefix='sidebar-verify-')
     try:
-        ls, idb = snapshot_live(a.app, tmp)
+        base = set(inst['pins'])
+        lines, diffs, unread, reads = [], 0, 0, {}
+        cur = {'ls': None, 'idb': None, 'n': 0}
+        copy_err = []
+
+        def recopy():
+            """A fresh copy of both live databases; a copy that fails is remembered (the store then reads as not readable) rather than ending the check."""
+            cur['n'] += 1
+            try:
+                cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'copy%d' % cur['n']))
+                copy_err[:] = []
+            except (OSError, shutil.Error) as e:
+                cur['ls'] = cur['idb'] = None
+                copy_err[:] = [str(e)]
+        recopy()
         if not _still_installed(a, seats, inst):
             return done(['superseded: the app is no longer on this seat\'s login from this switch'])
-        base = set(inst['pins'])
-        lines, diffs, reads = [], 0, {}
-
-        cur = {'ls': ls, 'idb': idb, 'n': 0}
 
         def read_store(kind):
-            """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied) is copied again, up to 2 more times; still torn -> Torn."""
+            """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied), a store that does not read (missing table, bad block)
+            or a copy that fails is copied again, up to 2 more times; still not -> Unread(why)."""
+            why = ''
             for attempt in range(3):
                 if attempt:
                     sleep(2)
-                    cur['n'] += 1
-                    cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'again%d' % cur['n']))
-                if kind == 'ls':
-                    j, snap = read_ls_pins(cur['ls'])
-                    got = j['value']
-                else:
-                    j, _, _, snap = read_idb_pins(cur['idb'])
-                    got = j['state']['starredIds']
+                    recopy()
+                if cur[kind] is None:
+                    why = 'copy failed: %s' % (copy_err[0] if copy_err else '?')
+                    continue
+                try:
+                    if kind == 'ls':
+                        j, snap = read_ls_pins(cur['ls'])
+                        got = j['value']
+                    else:
+                        j, _, _, snap = read_idb_pins(cur['idb'])
+                        got = j['state']['starredIds']
+                except (L.LdbError, OSError, ValueError, KeyError, TypeError) as e:
+                    why = 'not readable: %s' % e
+                    continue
                 if snap.clean:
                     return got
-            raise Torn()
+                why = 'snapshot torn while the app wrote'
+            raise Unread(why)
         for name, fn in (('Local Storage', lambda: read_store('ls')), ('IndexedDB', lambda: read_store('idb')),
                          ('config', lambda: jread(os.path.join(a.app, 'claude_desktop_config.json'))['preferences']['epitaxyPrefs'][CFG_PIN])):
             try:
                 got = set(fn())
                 ok = got == base
-            except Torn:          # not a difference, and never evidence that a pin is missing
+            except Unread as e:          # not a difference, never evidence that a pin is missing, but the check is NOT clean
                 reads[name] = None
-                lines.append('%s: could not read (snapshot torn while the app wrote)' % name)
+                unread += 1
+                lines.append('%s: could not read (%s)' % (name, e))
                 continue
             except (L.LdbError, OSError, ValueError, KeyError, TypeError):
                 ok, got = False, None
@@ -872,6 +900,8 @@ def run_verify(a, pids=app_pids, sleep=time.sleep):
                 dropped |= base - reads[name]
         if dropped:
             lines.append(narrow_baseline(a, seats, inst, dropped))
+        if unread:        # a check that did not read every pin store is incomplete, never clean: differences=- (the next switch says "last check failed")
+            return done(['incomplete: %d of the 2 pin stores could not be read (%d differences in what was read)' % (unread, diffs)] + lines)
         return done(lines, diffs)
     except (OSError, ValueError, KeyError, L.LdbError, shutil.Error) as e:
         return done(['could not check (%s)' % e])

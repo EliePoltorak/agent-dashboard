@@ -870,7 +870,10 @@ def test_logic(tmp):
           not os.path.exists(os.path.join(w.seats, SS.WORK)) and after[os.path.join(w.seats, SS.STATE)] == before[os.path.join(w.seats, SS.STATE)]
           and not [n for n in set(os.listdir(tempfile.gettempdir())) - tmp_before if n.startswith('sidebar-dry-')])
 
-    # ---- verify
+    # ---- verify. The live databases' creation times are stubbed: the verifier only checks a later activation by comparing them with the install's `created`
+    LIVE = {'ls': 111, 'idb': 222}
+    real_live_created = SS.live_created
+    SS.live_created = lambda app_dir: dict(LIVE)
     w = two(fresh())
     w.state({'cli1': True})
     g = w.stage('C', 'D', 'g7')
@@ -990,10 +993,14 @@ def test_logic(tmp):
     before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
     sleeps = []
     SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
-    check('A: both stores still torn after two re-copies: neither is evidence of a drop, the baseline is untouched, each says it could not read, and only the config counts as a difference',
+    check('A: both stores still torn after two re-copies: neither is evidence of a drop, the baseline is untouched, each says it could not read, and the check is NOT clean (differences=-, incomplete)',
           open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not treated as unpins' not in verify_text(w)
-          and 'Local Storage: ' + TORN in verify_text(w) and 'IndexedDB: ' + TORN in verify_text(w) and 'differences=1' in verify_text(w) and 'config: DIFFERS' in verify_text(w)
-          and sleeps.count(2) == 4, verify_text(w) + str(sleeps))
+          and 'Local Storage: ' + TORN in verify_text(w) and 'IndexedDB: ' + TORN in verify_text(w) and 'differences=-' in verify_text(w) and 'differences=0' not in verify_text(w)
+          and 'incomplete: 2 of the 2 pin stores' in verify_text(w) and sleeps.count(2) == 4, verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('A: both stores torn and the config OK (every pin the same): still NOT clean, never differences=0', 'config: OK' in verify_text(w) and 'differences=-' in verify_text(w) and 'differences=0' not in verify_text(w), verify_text(w))
     w, ns = vworld([])
     tear(w, 'Local Storage')
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
@@ -1004,39 +1011,118 @@ def test_logic(tmp):
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: heal(w))
     check('A: a tear that is gone on the re-copy is read normally (differences=0)', 'differences=0' in verify_text(w) and TORN not in verify_text(w), verify_text(w))
 
-    # ---- `dropped` belongs to the activation that produced it: drop X at launch -> verifier narrows -> the user re-pins X (merged) -> a continuation of the
-    # lineage (a stash install: same gen, every field kept, only `created` renewed) -> the user really unpins X: the unpin propagates
-    w, ns = vworld([])
-    w.set_pins('C', ['local_c1'])
-    w.rec('ac', 'local_c1', 'cli1')
+    # a store that does not read (a missing table: LdbError) or a copy that fails is treated like a tear: copied again, then the store is unread and the check incomplete
+    w, ns = vworld(['local_d1'])
+    idbd = os.path.join(w.app, 'IndexedDB', 'https_claude.ai_0.indexeddb.leveldb')
+    cur_ = open(os.path.join(idbd, 'CURRENT'), 'rb').read()
+    open(os.path.join(idbd, 'CURRENT'), 'wb').write(b'MANIFEST-999999\n')               # the manifest it names is gone: LdbError on every read
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: an IndexedDB that does not read (LdbError) is copied again twice, then unread: incomplete (differences=-), the readable stores still reported',
+          'IndexedDB: could not read (not readable:' in verify_text(w) and 'Local Storage: OK' in verify_text(w) and 'differences=-' in verify_text(w) and sleeps.count(2) == 2, verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    real_snap, calls_ = SS.snapshot_live, []
+
+    def flaky(app_dir, dest):
+        calls_.append(dest)
+        if len(calls_) == 1:
+            raise OSError('sharing violation')
+        return real_snap(app_dir, dest)
+    SS.snapshot_live = flaky
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        SS.snapshot_live = real_snap
+    check('verify: the FIRST copy fails once (an OSError): per store it is copied again and the check completes cleanly', 'differences=0' in verify_text(w) and len(calls_) >= 2, verify_text(w))
+    w, ns = vworld(['local_d1'])
+    SS.snapshot_live = lambda app_dir, dest: (_ for _ in ()).throw(OSError('sharing violation'))
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        SS.snapshot_live = real_snap
+    check('verify: every copy fails: both stores unread, config still compared, the check is incomplete and says why (not silent, not "differences=0")',
+          'Local Storage: could not read (copy failed: sharing violation)' in verify_text(w) and 'differences=-' in verify_text(w) and 'config: OK' in verify_text(w), verify_text(w))
+    # _still_installed also compares the live databases' creation times: a late verifier never checks a LATER activation of the same seat
+    w, ns = vworld(['local_d1'])
+    LIVE['ls'] = 999
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
-    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
-    check('dropped: the verifier records which activation the drop belongs to (dropped_created = the install\'s creation times)', b['dropped'] == ['local_d1'] and b['dropped_created'] == {'ls': 111, 'idb': 222}, str(b))
-    check('dropped: the user re-pins the dropped session, the departure is merged: pinned', depart_D(w, ['local_d1']) == {'cli1': True})
-    cont = dict(b, created={'ls': 111, 'idb': 333})                         # what the rotator writes on a continuation: every field copied, `created` renewed
-    json.dump(cont, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
-    w.set_pins('D', [])                                                     # the user unpins it in the second activation
-    w.marker('D', cont, dep='dd2', at=6, created=(111, 333))
-    g = w.stage('D', 'C', 'dep2')
-    check('dropped: the stale drop of an earlier activation does not swallow a real unpin on the continued lineage: it propagates (global False) and is removed on the other seat',
-          w.committed()['pins'] == {'cli1': False} and g.pins() == [], str(w.committed()) + str(g.pins()))
-    # drop -> the stage was skipped or killed (the departure was never merged) -> a continuation (what the rotator writes for an UNMERGED marker: `dropped` kept,
-    # dropped_created = the NEW activation's creation times) -> the departure: the drop is still no unpin. Control: the stale dropped_created reads it as one.
-    for tied, want in ((True, {'cli1': True}), (False, {'cli1': False})):
-        w, ns = vworld([], lineage=True)          # an earlier merge of D observed the pin (the observed path, where the drop matters)
+    LIVE['ls'] = 111
+    check('verify: the live databases were recreated since this install (another activation): superseded, nothing compared, baseline untouched', 'superseded' in verify_text(w) and 'OK' not in verify_text(w), verify_text(w))
+    # nothing escapes: an unexpected error still leaves a verify.txt (no file would read as "pending" for ever)
+    w, ns = vworld(['local_d1'])
+    json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': [['not', 'hashable']], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: an unexpected error inside the check (unhashable pins in the install record) still writes verify.txt: could not check, differences=-', 'could not check (TypeError' in verify_text(w) and 'differences=-' in verify_text(w), verify_text(w))
+    w, ns = vworld(['local_d1'])
+    real_mk = tempfile.mkdtemp
+    tempfile.mkdtemp = lambda *a_, **k_: (_ for _ in ()).throw(OSError('disk full'))
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        tempfile.mkdtemp = real_mk
+    check('verify: tempfile.mkdtemp failing still writes verify.txt', 'could not check (OSError: disk full)' in verify_text(w), verify_text(w))
+
+    # ---- `dropped`: what a drop at launch does across a stash-lineage CONTINUATION. The baseline a continuation gets is what claude-app-rotator.ps1 writes (helper below):
+    # every field of the old baseline with `created` renewed; when the departure marker that carries it was MERGED into the state the drop is consumed (dropped and
+    # dropped_created go); otherwise `dropped` stays, minus the pins the installed stash already holds, tied to the new activation (dropped_created = new created).
+    def rotator_continue(b, merged, stash_pins, created):
+        c = dict(b, created=created)
+        if merged:
+            c.pop('dropped', None)
+            c.pop('dropped_created', None)
+        elif 'dropped' in c:
+            c['dropped'] = [x for x in c['dropped'] if x not in stash_pins]
+            if c['dropped']:
+                c['dropped_created'] = created
+            else:
+                c.pop('dropped')
+                c.pop('dropped_created', None)
+        return c
+    NEW = {'ls': 111, 'idb': 333}
+
+    def continued_departure(w, cont, stash_now, dep='dd2'):
+        """D, on the continued activation, departs holding `stash_now`; -> the stage's committed global pins and the staged list for the other seat."""
+        json.dump(cont, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+        w.set_pins('D', stash_now)
+        w.marker('D', cont, dep=dep, at=6, created=(NEW['ls'], NEW['idb']))
+        g = w.stage('D', 'C', 'dep2')
+        return w.committed()['pins'], g.pins()
+
+    def dropped_world():
+        w, ns = vworld([], lineage=True)          # an earlier merge of D observed the pin: the observed path, where a drop matters
         w.set_pins('C', ['local_c1'])
         w.rec('ac', 'local_c1', 'cli1')
         SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
-        b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
-        cont = dict(b, created={'ls': 111, 'idb': 333})
-        if tied:
-            cont['dropped_created'] = {'ls': 111, 'idb': 333}
-        json.dump(cont, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
-        w.set_pins('D', [])
-        w.marker('D', cont, dep='dd2', at=6, created=(111, 333))
-        w.stage('D', 'C', 'dep2')
-        check('dropped, never merged, then a continuation (%s): %s' % ('dropped_created renewed to the new activation' if tied else 'CONTROL, stale dropped_created',
-              'the drop is still no unpin' if tied else 'it would be read as an unpin (the finding this guards against)'), w.committed()['pins'] == want, str(w.committed()))
+        return w, json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    w, b = dropped_world()
+    check('dropped: the verifier records which activation the drop belongs to (dropped_created = the install\'s creation times)', b['dropped'] == ['local_d1'] and b['dropped_created'] == {'ls': 111, 'idb': 222}, str(b))
+    # (b) the user re-pins X, the departure is MERGED, the continuation consumed the drop, the user really unpins X: the unpin propagates
+    check('dropped: the user re-pins the dropped session, the departure is merged: pinned', depart_D(w, ['local_d1']) == {'cli1': True})
+    cont = rotator_continue(b, True, ['local_d1'], NEW)
+    pins_, staged = continued_departure(w, cont, [])
+    check('dropped, MERGED then continued: the consumed drop does not swallow a real unpin: it propagates (global False) and is removed on the other seat',
+          'dropped' not in cont and 'dropped_created' not in cont and pins_ == {'cli1': False} and staged == [], str(cont) + str(pins_) + str(staged))
+    # (a) the departure was never merged (stage skipped or killed): the drop stays and is tied to the new activation, so it is still no unpin; the control shows the finding
+    for renewed, want in ((True, {'cli1': True}), (False, {'cli1': False})):
+        w, b = dropped_world()
+        cont = rotator_continue(b, False, [], NEW)
+        if not renewed:
+            cont['dropped_created'] = b['dropped_created']                  # CONTROL: the stale dropped_created of the first activation
+        pins_, _ = continued_departure(w, cont, [])
+        check('dropped, NOT merged, then continued (%s): %s' % ('dropped_created renewed to the new activation' if renewed else 'CONTROL, stale dropped_created',
+              'the drop is still no unpin' if renewed else 'it would be read as an unpin (the finding the renewal guards against)'), pins_ == want, str(pins_))
+    # the user re-pinned X but that departure was never merged: the installed stash holds X, so X is no longer "dropped" (the renewal removes it) and a real unpin later propagates
+    for removed, want in ((True, {'cli1': False}), (False, {'cli1': True})):
+        w, b = dropped_world()
+        w.set_pins('D', ['local_d1'])                                       # the stash the continuation installs holds the re-pinned session
+        cont = rotator_continue(b, False, ['local_d1'], NEW) if removed else dict(b, created=NEW, dropped_created=NEW)
+        pins_, _ = continued_departure(w, cont, [])
+        check('dropped, re-pinned but NOT merged, then continued (%s): %s' % ('the pin the installed stash holds leaves `dropped`' if removed else 'CONTROL, kept in `dropped`',
+              'the later real unpin propagates' if removed else 'it would be swallowed'), pins_ == want and (removed == ('dropped' not in cont)), str(pins_) + str(cont))
+    # compute()'s own guard (dropped_created must equal the marker's created) also protects a baseline that still carries a stale drop, whoever wrote it
+    w, b = dropped_world()
+    pins_, _ = continued_departure(w, dict(b, created=NEW), [])
+    check('dropped: a baseline that still carries a drop of an EARLIER activation (stale dropped_created) does not swallow a real unpin: compute\'s guard', pins_ == {'cli1': False}, str(pins_))
     w, ns = vworld([])
     w.set_pins('C', ['local_c1'])
     w.rec('ac', 'local_c1', 'cli1')
