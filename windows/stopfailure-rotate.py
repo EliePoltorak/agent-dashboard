@@ -95,6 +95,7 @@ _KEEPER_LEAD = re.compile(r"^The cache-keeper plugin sent a message:\s*")
 _KEEPER_RESENT = re.compile(r"^\[[^\]\n]*message, resent by cache-keeper\]\s*")
 _STDOUT = re.compile(r"^\s*<local-command-stdout>")
 _STDOUT_CANCELLED = re.compile(r"^\s*<local-command-stdout>\s*Automatic continue cancelled")
+_STDOUT_ARMED = re.compile(r"^\s*<local-command-stdout>\s*Claude Code will continue automatically")
 _LOCAL_ECHO = re.compile(r"^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)|^\s*<command-(name|message)>/?rate-limit-options</command-")
 _TASK_NOTICE = re.compile(r"^\s*<task-notification>")
 
@@ -115,11 +116,14 @@ def _entry_kind_text(entry):
 
 
 def _local_stdout_kind(entry):
-    """'cancelled' for the /rate-limit-options "Automatic continue cancelled" stdout, 'armed' for any other local-command stdout, else None."""
+    """'cancelled' / 'armed' for the two /rate-limit-options stdouts, else None.
+
+    Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override the user's choice to wait.
+    """
     text = _entry_kind_text(entry)[1]
     if _STDOUT_CANCELLED.match(text):
         return "cancelled"
-    return "armed" if _STDOUT.match(text) else None
+    return "armed" if _STDOUT_ARMED.match(text) else None
 
 
 def _is_not_an_answer(entry):

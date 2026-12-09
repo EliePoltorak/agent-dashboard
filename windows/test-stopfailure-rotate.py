@@ -178,6 +178,7 @@ def test_transcript_reader():
         ("a non-string origin.kind is read as unstamped", ({"type": "user", "origin": {"kind": 5}, "message": {"role": "user", "content": notice_xml}},), True),
         ("limit, echo, cancelled, echo, armed -> stopped", (echo, cancelled, echo, armed), True),
         ("limit, echo, armed, echo, cancelled -> answered", (echo, armed, echo, cancelled), False),
+        ("limit, echo, cancelled, then a cache-keeper /compact and its stdout -> answered", (echo, cancelled, user("/compact", "plugin"), user("<local-command-stdout>Compacted. ctrl+o to see full summary</local-command-stdout>")), False),
         ('an unstamped "see <local-command-stdout> above" is an answer', (user("see <local-command-stdout> above"),), False),
         ('an unstamped "please /compact" is an answer', (user("please /compact"),), False),
         ('an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer', (user("x <command-name>/rate-limit-options</command-name>"),), False),

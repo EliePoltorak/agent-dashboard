@@ -183,11 +183,12 @@ function Get-EntryKindText($e) {
   $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The cache-keeper plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-keeper\]\s*', ''
   return @($k, $t)
 }
-# 'cancelled' for the /rate-limit-options "Automatic continue cancelled" stdout, 'armed' for any other local-command stdout, else ''.
+# 'cancelled' / 'armed' for the two /rate-limit-options stdouts ("Automatic continue cancelled" / "Claude Code will continue automatically"), else ''.
+# Only the real armed text counts: any other stdout (a cache-keeper /compact's "Compacted") must not override the user's choice to wait.
 function Get-LocalStdoutKind($e) {
   $t = (Get-EntryKindText $e)[1]
   if ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') { return 'cancelled' }
-  if ($t -cmatch '^\s*<local-command-stdout>') { return 'armed' }
+  if ($t -cmatch '^\s*<local-command-stdout>\s*Claude Code will continue automatically') { return 'armed' }
   return ''
 }
 # stopfailure-rotate.py's _is_not_an_answer is the twin of Test-NotAnAnswer: the two classify identically for every shape the CLI writes. Known limits: Python's \s also

@@ -100,6 +100,7 @@ try {
   Check 'a non-string origin.kind is read as unstamped -> yes' ((Verdict @($prompt, $limit, ('{"type":"user","origin":{"kind":5},"message":{"role":"user","content":' + ($noticeXml | ConvertTo-Json -Compress) + '}}'))) -eq 'yes')
   Check 'limit, echo, cancelled, echo, armed -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed)) -eq 'yes')
   Check 'limit, echo, armed, echo, cancelled -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlEcho, $rlCancelled)) -eq 'no')
+  Check 'limit, echo, cancelled, then a cache-keeper /compact and its stdout -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rawCompact, (UserLine '<local-command-stdout>Compacted. ctrl+o to see full summary</local-command-stdout>'))) -eq 'no')
   Check 'an unstamped "see <local-command-stdout> above" is an answer' ((Verdict @($prompt, $limit, (UserLine 'see <local-command-stdout> above'))) -eq 'no')
   Check 'an unstamped "please /compact" is an answer' ((Verdict @($prompt, $limit, (UserLine 'please /compact'))) -eq 'no')
   Check 'an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer' ((Verdict @($prompt, $limit, (UserLine 'x <command-name>/rate-limit-options</command-name>'))) -eq 'no')
