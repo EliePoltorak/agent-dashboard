@@ -563,8 +563,11 @@ re-captured into the seat that *actually* matches it (by account UUID) — never
 `.active` claims. **Habit rule:** switch accounts only via `claude-account`, not the app's own
 Settings → Log out; if you do log in manually, quit and `--capture <label>` it right away.
 
-After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies every session the seat
-you left was showing (and the new seat lacks) into the new seat, so the app shows the same list after the switch;
+After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies the sessions the seat
+you left was showing (and the new seat lacks) into the new seat, so the app shows nearly the same list after the switch.
+It does not carry: sessions run only in the terminal (the history sync keeps those out of the app), sessions the new seat has
+archived (they stay archived), or anything at all while a scheduled history sync holds its lock (the switch then skips the carry,
+and runs the sync below without waiting for that lock a second time);
 then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
