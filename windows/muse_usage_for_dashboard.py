@@ -49,6 +49,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 # Keywords that identify the two allowances. Keep them broad on purpose.
 FIVE_HOUR_KEYS = ("5-hour", "5 hour", "5h", "session", "window")
@@ -57,19 +58,25 @@ BARE_KEYS = ("session", "window")  # too common in other labels ("Context window
 
 
 SKIP_LINE = r"\boff\b|discount|threshold|budget"  # a line about something else that happens to name a window
-LEFT_WORDS = r"(?:left|remain(?:s|ing)?|available|free|unused|to go)"  # "unused" is not "used": it only ever counts as the left family
+ADJ_WORDS = r"(?:not\s+(?:yet\s+)?used|used|left|remain(?:s|ing)?|available|free|unused|to go)"  # right after the %: "unused"/"not used"/"available"/"free" are the left family, never "used"
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")  # colour / cursor codes a terminal-aware CLI may print even when piped
+PCT = r"(?<![\d.,])(\d+(?:[.,]\d+)?)\s*%"  # "12,5%" is 12.5; the lookbehind keeps a match from starting inside a number
 
 
 def _first_percent(line):
-    """The first percentage, as USED: its own direction word ("88% remaining") binds to it, not to a later number on the line."""
-    m = re.search(r"(\d+(?:\.\d+)?)\s*%(?:\s*(used\b|" + LEFT_WORDS + r"\b))?", line, re.I)
+    """The first percentage, as USED: its own direction word right after it ("88% remaining", "66% not used") binds to it, not to a later number on the line.
+
+    With no word right after the %, only a whole-line "used" or "left/remain(s|ing)" decides ("5-hour remaining: 88%"); "free"/"available"/"unused" elsewhere are adjectives
+    ("34% of the free tier") and are ignored, and "not (yet) used" anywhere is ambiguous: None. A bare % with no direction word counts as used only on a "usage" line, else None."""
+    m = re.search(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I)
     if not m:
         return None
-    pct = float(m.group(1))
-    word = (m.group(2) or "").lower()
+    pct = float(m.group(1).replace(",", "."))
+    word = re.sub(r"\s+", " ", (m.group(2) or "").lower())
     if not word:  # none right after the %: "5-hour remaining: 88%", "88% of limit remaining"; both words and none bound is ambiguous
-        used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b" + LEFT_WORDS + r"\b", line, re.I)
+        if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
+            return None
+        used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
         if used and left:
             return None
         if left and left.start() > m.end() and re.search(r"\d", line[m.end():left.start()]):
@@ -86,7 +93,7 @@ ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
 def _label(line):
     # Window names count only in the label: "Weekly usage: 34% used across all sessions" is weekly, not 5-hour.
     # "Resets in 5 hours" / "Weekly limit resets in 5h": a duration after "reset" is not a window name either.
-    return re.split(r":|\d+(?:\.\d+)?\s*%|\bresets?\b", line, maxsplit=1, flags=re.I)[0]
+    return re.split(r":|\d+(?:[.,]\d+)?\s*%|\bresets?\b", line, maxsplit=1, flags=re.I)[0]
 
 
 def _has_key(line, keys):
@@ -101,18 +108,21 @@ def _has_key(line, keys):
 
 
 def _find_percent(lines, keys):
-    """% on the first line naming `keys`; else on the next line only if that line names no window.
+    """% on the first line naming `keys`. A label line with no % borrows the next line only if that line starts with the figure, is not a skip line and names no window.
 
-    A line naming both windows is ambiguous and is skipped: unknown stays unknown.
+    A line naming both windows is ambiguous and is skipped. A line that names the window and shows a % that cannot be read (ambiguous direction) makes the window
+    unknown: a later, different line ("Weekly extra usage: 5% used") is never taken instead. A % outside 0..100 is skipped and the search goes on.
     """
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, [k for k in ALL_KEYS if k not in keys]) or re.search(SKIP_LINE, line, re.I):
             continue
         src = line
         nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        if not re.search(r"\d\s*%", line) and re.match(r"\s*\d+(?:\.\d+)?\s*%", nxt) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
+        if not re.search(r"\d\s*%", line) and re.match(r"\s*\d+(?:[.,]\d+)?\s*%", nxt) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             src = nxt  # a label-only header ("5-hour usage"): its figure starts the next line
         pct = _first_percent(src)
+        if pct is None and re.search(r"\d\s*%", src):
+            return None  # the window's own line has a % we cannot read: unknown, not the next line's figure
         if pct is not None and 0 <= pct <= 100:
             return pct
     return None
@@ -197,11 +207,20 @@ def parse_usage_text(raw):
     }
 
 
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def _redact(text):
+    """An account address the CLI printed must not travel into an error or a note."""
+    return EMAIL.sub("<email>", text)
+
+
 def _kill_tree(proc):
-    """Kill `muse` and everything it started: on Windows `muse` is a .cmd shim, and killing cmd.exe alone leaves the real CLI running and holding the pipes."""
+    """Kill `muse` and everything it started: on Windows `muse` is a .cmd shim, and killing cmd.exe alone leaves the real CLI running and holding the pipes.
+    Bounded: taskkill 5 s + wait 2 s, so with the 15 s run, the 2 s reader grace twice and this, the worst case is ~15 + 5 + 2 + 2 s, under usage-history's 30 s."""
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=5)
         except (OSError, subprocess.SubprocessError):
             pass
     try:
@@ -209,9 +228,9 @@ def _kill_tree(proc):
     except OSError:
         pass
     try:
-        proc.communicate(timeout=5)
+        proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
-        pass  # a survivor still holds a pipe: give up on it rather than block
+        pass  # not reaped: give up on it rather than block
 
 
 def run_muse_usage(timeout=60):
@@ -225,20 +244,36 @@ def run_muse_usage(timeout=60):
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
+        )  # bytes, decoded below: a text-mode read(n) holds a partial chunk until n chars or EOF, which would lose the output when a grandchild keeps the pipe open
     except OSError as exc:
         return None, "", "Could not run `muse usage`: %s" % exc
+    # Two daemon readers drain the pipes to EOF, so a grandchild that inherited a pipe copy and outlives `muse` cannot turn a finished run into a timeout:
+    # on exit we wait only 2 s for EOF and keep whatever was read. communicate() would block until every holder of the pipe closed it.
+    bufs = ([], [])
+
+    def _drain(pipe, buf):
+        try:
+            for chunk in iter(lambda: pipe.read1(4096), b""):
+                buf.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    readers = [threading.Thread(target=_drain, args=(p, b), daemon=True) for p, b in ((proc.stdout, bufs[0]), (proc.stderr, bufs[1]))]
+    for t in readers:
+        t.start()
     try:
-        out, err = proc.communicate(timeout=timeout)
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         _kill_tree(proc)
+        for t in readers:
+            t.join(2)
         return None, "", "`muse usage` timed out after %d seconds." % timeout
-    raw = (out or "") + (("\n" + err) if err else "")
+    for t in readers:
+        t.join(2)
+    out, err = (b"".join(b).decode("utf-8", "replace") for b in bufs)
+    raw = out + (("\n" + err) if err else "")
     if proc.returncode != 0:
-        first = next((ln.strip() for ln in ANSI.sub("", raw).splitlines() if ln.strip()), "")[:120]  # the CLI's own reason ("Please log in") is the useful part
+        first = _redact(next((ln.strip() for ln in ANSI.sub("", raw).splitlines() if ln.strip()), ""))[:120]  # the CLI's own reason ("Please log in") is the useful part; an address in it is redacted
         return proc.returncode, raw.strip(), "`muse usage` exited with code %d%s" % (proc.returncode, ": " + first if first else ".")
     return 0, raw.strip(), None
 
@@ -320,6 +355,15 @@ def self_test():
         ("Current session\nAlert threshold: 90% used\n", (None, None, None, None)),
         ("Weekly\nOverage budget: 80% used\n", (None, None, None, None)),
         ("\x1b[1m5-hour\x1b[0m: 12% used\n", (12.0, None, None, None)),  # ANSI codes are stripped first
+        ("Weekly usage: 34% of the free tier\n", (None, 34.0, None, None)),  # free/available/unused elsewhere on the line are adjectives, not a direction
+        ("5-hour usage: 40% (limit available soon)\n", (40.0, None, None, None)),
+        ("Weekly usage: 34% - free tier\n", (None, 34.0, None, None)),
+        ("Weekly: 66% not used\n", (None, 34.0, None, None)),
+        ("Weekly: 66% not yet used\n", (None, 34.0, None, None)),
+        ("Weekly usage: 34%, not used: 66%\n", (None, None, None, None)),  # "not used" in the line is ambiguous: never 66 used
+        ("Weekly usage: 12,5%\n", (None, 12.5, None, None)),  # a comma decimal
+        ("Weekly usage: 12.5% used\n", (None, 12.5, None, None)),
+        ("Weekly: 88%\nWeekly extra usage: 5% used\n", (None, None, None, None)),  # the window's own line is unreadable: unknown, not a later line's figure
     ):
         r = parse_usage_text(raw_)
         got = (r["five_hour_used_percent"], r["weekly_used_percent"], r["five_hour_resets_in_s"], r["weekly_resets_in_s"])
@@ -329,6 +373,35 @@ def self_test():
         got = parse_usage_text(raw_)["tier"]
         print(("PASS" if got == want else "FAIL"), repr(raw_[:30]), "-> tier", got)
         ok = ok and got == want
+    good = _redact("Muse Code usage for elie@example.com: log in") == "Muse Code usage for <email>: log in" and _redact("Please log in") == "Please log in"
+    print(("PASS" if good else "FAIL"), "an email address is redacted from CLI text")
+    ok = ok and good
+    if os.name != "nt":  # a fake `muse` whose grandchild keeps stdout open after it exits: the run must still finish, with its output; and a hung one must time out
+        import tempfile
+        import time
+        d = tempfile.mkdtemp()
+        keep = os.environ.get("PATH", "")
+        try:
+            fake = os.path.join(d, "muse")
+            with open(fake, "w") as f:
+                f.write('#!/bin/sh\necho "5-hour usage: 12% used"\n(sleep 4 2>/dev/null &)\n')
+            os.chmod(fake, 0o755)
+            os.environ["PATH"] = d + os.pathsep + keep
+            t0 = time.time()
+            res = run_muse_usage(timeout=20)
+            good = res == (0, "5-hour usage: 12% used", None) and time.time() - t0 < 8
+            print(("PASS" if good else "FAIL"), "a grandchild holding stdout does not turn a finished run into a timeout ->", res, "%.1fs" % (time.time() - t0))
+            ok = ok and good
+            with open(fake, "w") as f:
+                f.write("#!/bin/sh\nexec sleep 30\n")
+            t0 = time.time()
+            res = run_muse_usage(timeout=1)
+            good = res[0] is None and "timed out" in res[2] and time.time() - t0 < 8
+            print(("PASS" if good else "FAIL"), "a hung run is killed and reported as timed out ->", res[2], "%.1fs" % (time.time() - t0))
+            ok = ok and good
+        finally:
+            os.environ["PATH"] = keep
+            shutil.rmtree(d, ignore_errors=True)
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
 
