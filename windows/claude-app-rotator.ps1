@@ -37,8 +37,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   After a successful --switch/--rotate this also copies the sessions the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
   account you land on shows your app sessions from the other seats. Not carried: records in the
-  shape the history sync writes for terminal-only sessions (unless pinned, or an un-archived app
-  side session on the seat you left was started from one); sessions the new seat has archived (if the history sync runs next, it
+  shape the history sync writes for terminal-only sessions (unless pinned, or a real un-archived
+  record on the seat you left names one as its parent or chain root: it is then carried); sessions the new seat has archived (if the history sync runs next, it
   un-archives them on every seat if they were un-archived since its last run, else they stay
   archived); sessions with no session id; sessions whose copy fails, or that wait for a parent
   whose copy failed (printed); a session whose damaged record on the new seat still names its session id (a damaged record

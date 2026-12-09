@@ -89,8 +89,8 @@ FAB_KEYS = {"sessionId", "cliSessionId", "cwd", "originCwd", "lastFocusedAt", "c
 
 def fabricated(r):
     """True for a record in sync-app-history.ps1's Write-Record shape (its Test-Fabricated, kept in step): a session that only
-    ever ran in the terminal, which the sync keeps out of the app, so it is never carried either (unless an app side session was
-    started from one: mirror() then carries it with that child)."""
+    ever ran in the terminal, which the sync keeps out of the app, so it is never carried either (unless pinned, or a real un-archived record on the seat you
+    left names it as its parent or chain root: mirror() then carries it)."""
     if not (r.get("permissionMode") == "default" and type(r.get("completedTurns")) is int and r.get("completedTurns") == 1
             and not r.get("lastAssistantUuid") and r.get("effort") == "xhigh" and r.get("titleSource") == "auto"
             and r.get("chromePermissionMode") == "skip_all_permission_checks"
@@ -111,26 +111,33 @@ def load(root, acct, unreadable=None, blind=None):
     case. A record here is slim (BIG values over 256 chars -> None), the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
     `unreadable`, so a session whose record there is damaged is not copied in again. A folder that cannot be listed is reported
     and skipped, and added to `blind` as ("folder", path) (what it holds is then unknown); so is a record that cannot be opened
-    (OSError; a record that opens but does not parse is only `unreadable`), as ("record", path). The first such entry ends the scan
+    (OSError; a record that opens but does not parse is only `unreadable`), as ("record", path). On the destination the bucket and
+    its workspace folders are listed directly, not gated on isdir: a plain file there (NotADirectoryError) is skipped, a bucket that does
+    not exist (FileNotFoundError) is empty, and any other OSError is blind. The first such entry ends the scan
     (the carry is skipped anyway), so no other locked record is retried."""
     out = {}
     base = os.path.join(root, acct)
-    if not os.path.isdir(base):
+    dst = blind is not None
+    if not dst and not os.path.isdir(base):
         return out
     try:
-        wss = sorted(os.listdir(base))
+        wss = sorted(os.listdir(base))      # <to>: listed directly, not gated on isdir (a stat that fails must not look like "no folder")
     except OSError as e:
+        if dst and isinstance(e, (FileNotFoundError, NotADirectoryError)):      # <to>: no bucket yet (empty, nothing blind), or a plain file where it would be
+            return out
         print("  (skipped %s: could not be listed: %s)" % (base, type(e).__name__))
         if blind is not None:
             blind.append(("folder", base))
         return out
     for ws in wss:
         d = os.path.join(base, ws)
-        if not os.path.isdir(d):
+        if not dst and not os.path.isdir(d):
             continue
         try:
             names = sorted(os.listdir(d))
         except OSError as e:
+            if dst and isinstance(e, NotADirectoryError):      # <to>: a plain file among the workspace folders holds no records
+                continue
             print("  (skipped %s: could not be listed: %s)" % (d, type(e).__name__))
             if blind is not None:
                 blind.append(("folder", d))
@@ -258,7 +265,7 @@ def mirror(root, src, dst, dry=False, info=None):
         if c and ids:
             dsid[c] = max(ids, key=lambda x: act(x[1]))[1]["sessionId"]
     # a terminal-only (fabricated-shape) session stays out, unless it is pinned, or an un-archived real record names it as a parent or chain root: it is then
-    # carried as that child's parent (the history sync's FAMILIES section counts more: any seat's real records, archived ones too)
+    # carried (as that record's parent or chain root; the history sync's FAMILIES section counts more: any seat's real records, archived ones too)
     parentish = set()
     for l in S.values():
         for _, r in l:
@@ -423,7 +430,45 @@ def selftest():
     selftest_blind_stops()
     selftest_dst_any_json()
     selftest_stat_fails()
+    selftest_dst_not_isdir()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_dst_not_isdir():
+    """On <to> the bucket and workspace folders are listed directly: a folder whose isdir stat fails is still read (its session is not copied
+    again); a plain file among the workspace folders is skipped; a missing bucket is empty and not blind; a plain file as the bucket is
+    skipped; an unlistable folder is still blind. (Were load() to gate <to> on isdir, the first case would copy the session twice.)"""
+    import tempfile, shutil
+    t = tempfile.mkdtemp()
+    real_isdir = os.path.isdir
+    try:
+        os.makedirs(os.path.join(t, "K", "W"))
+        os.makedirs(os.path.join(t, "M", "W"))
+        os.makedirs(os.path.join(t, "M", "WX"))
+        folder = os.path.join(t, "M", "W")
+        for sid, cli in (("local_k1", "dup"), ("local_k2", "oth")):
+            with open(os.path.join(t, "K", "W", sid + ".json"), "w", encoding="utf-8") as fh:
+                json.dump({"sessionId": sid, "cliSessionId": cli}, fh)
+        with open(os.path.join(folder, "local_m.json"), "w", encoding="utf-8") as fh:
+            json.dump({"sessionId": "local_m", "cliSessionId": "dup"}, fh)
+        with open(os.path.join(t, "M", "plainfile"), "w", encoding="utf-8") as fh:      # a plain file among the workspace folders
+            fh.write("x")
+        with open(os.path.join(t, "Z"), "w", encoding="utf-8") as fh:      # a plain file where a bucket would be
+            fh.write("x")
+        b = []
+        assert load(t, "Z", blind=b) == {} and b == [] and load(t, "NoBucket", blind=b) == {} and b == []
+        os.path.isdir = lambda p: False if p == folder else real_isdir(p)
+        try:
+            b = []
+            assert set(load(t, "M", blind=b)) == {"dup"} and b == []      # read in spite of the failed stat
+            info = {}      # a dry run: a real write would trip os.makedirs, which asks isdir itself
+            assert mirror(t, "K", "M", dry=True, info=info) == (1, 0) and not info.get("blind"), info      # only "oth": "dup" is already on <to>
+        finally:
+            os.path.isdir = real_isdir
+        assert mirror(t, "K", "M") == (1, 0) and len(load(t, "M")["dup"]) == 1 and set(load(t, "M")) == {"dup", "oth"}
+    finally:
+        os.path.isdir = real_isdir
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_stat_fails():
@@ -584,7 +629,7 @@ def selftest_open_denied():
 
 
 def selftest_fabricated_parent():
-    """A terminal-only (fabricated-shape) session a real record names as its parent is carried too, ahead of that child."""
+    """A terminal-only (fabricated-shape) session a real un-archived record names as its parent or chain root is carried too, ahead of that record."""
     import tempfile, shutil
     t = tempfile.mkdtemp()
     try:
@@ -606,11 +651,14 @@ def selftest_fabricated_parent():
         put("K", "W", fab("local_lone", "lone"))                                                                # fabricated and named by no real record: stays out
         put("K", "W", fab("local_pin", "pin", isStarred=True))                                                  # pinned: carried like a real one
         put("K", "W", fab("local_pin2", "pin2", isStarred=False))                                               # not pinned: stays out
-        assert mirror(t, "K", "M") == (3, 0)
+        put("K", "W", fab("local_fr", "fr"))                                                                    # fabricated-shape chain root, named only by startChain
+        put("K", "W", {"sessionId": "local_rr", "cliSessionId": "rr", "createdAt": 3, "startChain": {"firstSessionId": "local_fr"}})
+        assert mirror(t, "K", "M") == (5, 0)
         M = load(t, "M")
-        assert set(M) == {"fp", "rc", "pin"} and "isStarred" not in M["pin"][0][1]
+        assert set(M) == {"fp", "rc", "pin", "fr", "rr"} and "isStarred" not in M["pin"][0][1]
         M = {k: v for k, v in M.items() if k != "pin"}
-        assert set(M) == {"fp", "rc"} and M["rc"][0][1]["spawnedFrom"]["sessionId"] == M["fp"][0][1]["sessionId"] != "local_fp"
+        assert set(M) == {"fp", "rc", "fr", "rr"} and M["rc"][0][1]["spawnedFrom"]["sessionId"] == M["fp"][0][1]["sessionId"] != "local_fp"
+        assert M["rr"][0][1]["startChain"]["firstSessionId"] == M["fr"][0][1]["sessionId"] != "local_fr"      # the chain root's link reaches its copy
     finally:
         shutil.rmtree(t, ignore_errors=True)
 

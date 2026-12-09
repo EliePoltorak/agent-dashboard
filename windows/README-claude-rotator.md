@@ -565,7 +565,7 @@ Settings → Log out; if you do log in manually, quit and `--capture <label>` it
 
 After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies the sessions the seat
 you left was showing (and the new seat lacks) into the new seat, so the app shows nearly the same list after the switch.
-It does not carry: records in the shape the history sync writes for terminal-only sessions (unless pinned, or an un-archived app side session on the seat you left was started from one), sessions the new seat has
+It does not carry: records in the shape the history sync writes for terminal-only sessions (unless pinned, or a real un-archived record on the seat you left names one as its parent or chain root: it is then carried), sessions the new seat has
 archived (if the history sync runs next, it un-archives them on every seat if they were un-archived since its last run, otherwise they
 stay archived), sessions with no session id, sessions whose copy fails or that wait for a parent whose copy failed (printed), a
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
