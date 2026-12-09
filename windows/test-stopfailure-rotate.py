@@ -141,7 +141,7 @@ def test_transcript_reader():
         handle.write(json.dumps(quota) + "\n")
         handle.write(json.dumps({"type": "user", "origin": {"kind": "plugin", "name": "compact-early"}, "message": {"role": "user", "content": "<command-message>orch-pass</command-message>\n<command-name>/orch-pass</command-name>"}}) + "\n")
     check("a plugin-run skill invocation still starts a turn", hook.transcript_api_error(path) == "")
-    # Cases shared with test-resume-last-exchange.ps1 (same names): the two readers must classify every entry identically.
+    # Cases shared with test-resume-last-exchange.ps1 (same names): the two readers classify identically for every shape the CLI writes.
     def verdict(*entries):
         with open(path, "w", encoding="utf-8") as handle:
             for e in (quota,) + entries:
@@ -176,6 +176,14 @@ def test_transcript_reader():
         ("a human-stamped pasted task-notification is an answer", (user(notice_xml, "human"),), False),
         ("a non-object message is an answer, not a crash", ({"type": "user", "message": "plain"},), False),
         ("a non-string origin.kind is read as unstamped", ({"type": "user", "origin": {"kind": 5}, "message": {"role": "user", "content": notice_xml}},), True),
+        ("limit, echo, cancelled, echo, armed -> stopped", (echo, cancelled, echo, armed), True),
+        ("limit, echo, armed, echo, cancelled -> answered", (echo, armed, echo, cancelled), False),
+        ('an unstamped "see <local-command-stdout> above" is an answer', (user("see <local-command-stdout> above"),), False),
+        ('an unstamped "please /compact" is an answer', (user("please /compact"),), False),
+        ('an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer', (user("x <command-name>/rate-limit-options</command-name>"),), False),
+        ('an unstamped "x The cache-keeper plugin sent a message:\n/compact" is an answer', (user("x The cache-keeper plugin sent a message:\n/compact"),), False),
+        ("a human-stamped system-reminder then hello is an answer", (user("<system-reminder>\nx\n</system-reminder>\n\nhello", "human"),), False),
+        ("a human-stamped system-reminder then /compact is skipped", (user("<system-reminder>\nx\n</system-reminder>\n/compact", "human"),), True),
     ):
         check(label + " after the error", verdict(*entries) == ("rate_limit" if stopped else ""))
     with open(os.path.join(HERE, "fixtures", "access-responses.json"), encoding="utf-8") as handle:

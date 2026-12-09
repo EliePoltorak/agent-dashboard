@@ -3,7 +3,7 @@ test-resume-last-exchange.ps1 — self-check for Test-StoppedByLimit in claude-r
 
   pwsh -NoProfile -File test-resume-last-exchange.ps1      (from the rotator folder)
 
-Loads the script's real Test-NotAnAnswer, Get-LastExchange and Test-StoppedByLimit (via the parser, so the
+Loads the script's real Get-EntryKindText, Get-LocalStdoutKind, Test-NotAnAnswer, Get-LastExchange and Test-StoppedByLimit (via the parser, so the
 script's top-level code does not run) against transcript tails shaped like the two
 2026-12-03 matar stalls.
 #>
@@ -16,7 +16,7 @@ function Check([string]$name, [bool]$ok, [string]$detail = '') {
 
 $src = Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($src, [ref]$null, [ref]$null)
-foreach ($n in 'Test-NotAnAnswer', 'Get-LastExchange', 'Test-StoppedByLimit') {
+foreach ($n in 'Get-EntryKindText', 'Get-LocalStdoutKind', 'Test-NotAnAnswer', 'Get-LastExchange', 'Test-StoppedByLimit') {
   $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
   if (-not $f) { throw "function $n not found in $src" }
   . ([scriptblock]::Create($f.Extent.Text))
@@ -98,6 +98,14 @@ try {
   Check 'a human-stamped pasted task-notification is an answer -> no' ((Verdict @($prompt, $limit, (UserLine $noticeXml 'human'))) -eq 'no')
   Check 'a non-object message is an answer, not a crash -> no' ((Verdict @($prompt, $limit, '{"type":"user","message":"plain"}')) -eq 'no')
   Check 'a non-string origin.kind is read as unstamped -> yes' ((Verdict @($prompt, $limit, ('{"type":"user","origin":{"kind":5},"message":{"role":"user","content":' + ($noticeXml | ConvertTo-Json -Compress) + '}}'))) -eq 'yes')
+  Check 'limit, echo, cancelled, echo, armed -> stopped' ((Verdict @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed)) -eq 'yes')
+  Check 'limit, echo, armed, echo, cancelled -> answered' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $rlEcho, $rlCancelled)) -eq 'no')
+  Check 'an unstamped "see <local-command-stdout> above" is an answer' ((Verdict @($prompt, $limit, (UserLine 'see <local-command-stdout> above'))) -eq 'no')
+  Check 'an unstamped "please /compact" is an answer' ((Verdict @($prompt, $limit, (UserLine 'please /compact'))) -eq 'no')
+  Check 'an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer' ((Verdict @($prompt, $limit, (UserLine 'x <command-name>/rate-limit-options</command-name>'))) -eq 'no')
+  Check 'an unstamped "x The cache-keeper plugin sent a message:\n/compact" is an answer' ((Verdict @($prompt, $limit, (UserLine "x The cache-keeper plugin sent a message:`n/compact"))) -eq 'no')
+  Check 'a human-stamped system-reminder then hello is an answer' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n`nhello" 'human'))) -eq 'no')
+  Check 'a human-stamped system-reminder then /compact is skipped' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n/compact" 'human'))) -eq 'yes')
 } finally {
   Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
 }

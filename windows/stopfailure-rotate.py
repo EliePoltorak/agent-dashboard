@@ -85,8 +85,11 @@ def mark_refused(label, code, root=None, tok=None):
     os.replace(tmp, path)
 
 
-# Twin of Test-NotAnAnswer in claude-resume-sessions.ps1: the two must classify every entry identically. Local-command echoes and their stdout are
-# never stamped, so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
+# Twin of Test-NotAnAnswer in claude-resume-sessions.ps1: the two classify identically for every shape the CLI writes. Known limits: Python's \s also
+# matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB). Local-command echoes and their
+# stdout carry no reliable stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text
+# fallback only for unstamped/plugin lines. Known gap: other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/
+# observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again") are not looked past here; none was seen after a limit stop in a replay of real transcripts.
 _REMINDERS = re.compile(r"^(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
 _KEEPER_LEAD = re.compile(r"^The cache-keeper plugin sent a message:\s*")
 _KEEPER_RESENT = re.compile(r"^\[[^\]\n]*message, resent by cache-keeper\]\s*")
@@ -96,22 +99,36 @@ _LOCAL_ECHO = re.compile(r"^\s*(<command-(name|message)>/?compact</command-|/com
 _TASK_NOTICE = re.compile(r"^\s*<task-notification>")
 
 
-def _is_not_an_answer(entry):
-    """A harness-written user entry: the summary /compact writes, a background-task notice, or a local command's echo or output."""
-    if entry.get("isCompactSummary") is True:
-        return True  # CLI 2.1.335+ writes the summary before the /compact echo, so the walk reaches it first
+def _entry_kind_text(entry):
+    """(origin.kind or '', the entry's first text with harness reminder/resend prefixes stripped). The strip applies to every kind on purpose:
+    a human-stamped "<system-reminder>..</system-reminder>\n/compact" is still a /compact, and "...\n\nhello" is still a real message."""
     origin = entry.get("origin")
     kind = origin.get("kind") if isinstance(origin, dict) else None
     if not isinstance(kind, str):
         kind = ""
-    if kind == "task-notification":
-        return True
     message = entry.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if isinstance(content, list) and content and isinstance(content[0], dict):
         content = content[0].get("text")
     text = content if isinstance(content, str) else ""
-    text = _KEEPER_RESENT.sub("", _KEEPER_LEAD.sub("", _REMINDERS.sub("", text)))
+    return kind, _KEEPER_RESENT.sub("", _KEEPER_LEAD.sub("", _REMINDERS.sub("", text)))
+
+
+def _local_stdout_kind(entry):
+    """'cancelled' for the /rate-limit-options "Automatic continue cancelled" stdout, 'armed' for any other local-command stdout, else None."""
+    text = _entry_kind_text(entry)[1]
+    if _STDOUT_CANCELLED.match(text):
+        return "cancelled"
+    return "armed" if _STDOUT.match(text) else None
+
+
+def _is_not_an_answer(entry):
+    """A harness-written user entry: the summary /compact writes, a background-task notice, or a local command's echo or output."""
+    if entry.get("isCompactSummary") is True:
+        return True  # CLI 2.1.335+ writes the summary before the /compact echo, so the walk reaches it first
+    kind, text = _entry_kind_text(entry)
+    if kind == "task-notification":
+        return True
     if _STDOUT.match(text):
         return not _STDOUT_CANCELLED.match(text)  # "continue cancelled" is the user choosing to wait: an answer
     if _LOCAL_ECHO.match(text):
@@ -137,6 +154,7 @@ def transcript_api_error(path):
     lines = blob.splitlines()
     if size > 65536 and lines:
         lines = lines[1:]  # a tail read can start mid-line
+    armed_seen = False  # a newer armed /rate-limit-options choice overrides an older cancel
     for line in reversed(lines):
         line = line.strip()
         if not line:
@@ -149,8 +167,13 @@ def transcript_api_error(path):
             continue
         if entry.get("type") not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
             continue
-        if entry.get("type") == "user" and _is_not_an_answer(entry):
-            continue  # look past it to the real last turn
+        if entry.get("type") == "user":
+            stdout_kind = _local_stdout_kind(entry)
+            if stdout_kind == "cancelled" and armed_seen:
+                continue  # an older cancel, overridden by the armed choice made after it
+            if _is_not_an_answer(entry):
+                armed_seen = armed_seen or stdout_kind == "armed"
+                continue  # look past it to the real last turn
         if entry.get("type") == "assistant" and entry.get("isApiErrorMessage"):
             err = entry.get("error")
             err = err.strip() if isinstance(err, str) else ""
