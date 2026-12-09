@@ -1139,7 +1139,7 @@ UPDATE_CHECKOUT = "This copy of the dashboard is a git checkout: update it with 
 
 
 def update_outcome(rc, out):
-    """rotator-sync --pull's exit code and output -> (ok, text for the page, the server's own file was replaced, so the server has to restart). Its output lists
+    """rotator-sync --pull's exit code and output -> (ok, text for the page, a server file (usage-history.py or dashboard_settings.py) was replaced, so the server has to restart). Its output lists
     "replaced <file>" / "added <file>" per file; its last line is its error when it failed."""
     lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
     if rc:
@@ -1148,7 +1148,7 @@ def update_outcome(rc, out):
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
     text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
     if done:       # rotator-sync's follow-up instructions (restart the proxy, re-run the installer): the plain status lines are the page's own business
-        text += "".join(" " + scrub_update(x)[:500] for x in lines if x.startswith("rotator-sync:") and not x.startswith(UPDATE_PLAIN))
+        text += "".join(" " + scrub_update(x)[:900] for x in lines if x.startswith("rotator-sync:") and not x.startswith(UPDATE_PLAIN))
     return True, text, any(f in done for f in SERVER_FILES)
 
 
@@ -3254,7 +3254,7 @@ class Store:
     restart = None      # serve() sets it: a callable that swaps this server for a new one; the selftest's fakes have none
 
     def update(self, auto=False, run=run_bounded, delay=0.0, now=None):
-        """Install what GitHub has: rotator-sync --pull (all or nothing, with its journal and backups: it is not reimplemented here), then, when the server's own file was replaced,
+        """Install what GitHub has: rotator-sync --pull (all or nothing, with its journal and backups: it is not reimplemented here), then, when a server file (usage-history.py or dashboard_settings.py) was replaced,
         restart the server `delay` s later (so a request's answer is out first). One at a time and never beside a refresh, switch or reset -> {"outcome": "ok" | "error" | "busy" | "none",
         "text", "restart"}. The exclusive lock is kept while a restart is on its way; the restart gives it back only when it could not happen."""
         now = time.time() if now is None else now
@@ -5288,7 +5288,7 @@ def selftest():
             open(os.path.join(ut_, "co", ".git"), "w").write("gitdir: x")             # a worktree's .git is a file
             assert in_checkout(gd_) and in_checkout(os.path.join(ut_, "co"))
             assert not in_checkout(ut_) and in_checkout(os.path.join(os.path.dirname(HERE), "windows")) == any(os.path.exists(os.path.join(d, ".git")) for d in (HERE, os.path.dirname(HERE)))
-            # Store.update: rotator-sync --pull (injected here), then a restart only when the server's own file was replaced
+            # Store.update: rotator-sync --pull (injected here), then a restart only when a server file was replaced
             sd_ = os.path.join(ut_, "state")
             os.makedirs(sd_)
             keep_u_ = {k: globals()[k] for k in ("STATE", "PCACHE", "HERE")}

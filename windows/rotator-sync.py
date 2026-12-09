@@ -313,8 +313,8 @@ def cmd_pull(repo, live, ref, state):
         lock.__exit__(None, None, None)
 
 
-SERVER_FILE = "usage-history.py"                  # the dashboard's server code: a running server keeps the old version until it is restarted
-PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js")      # re-read on every request: new as soon as they are replaced
+SERVER_FILES = ("usage-history.py", "dashboard_settings.py")      # the dashboard's server code (the second is imported once at start): a running server keeps the old version until it is restarted
+PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js", "settings.js")      # re-read on every request: new as soon as they are replaced
 DASHBOARD_TASK = "Claude usage dashboard"           # the logon task usage-app-install.ps1 registers
 
 
@@ -387,11 +387,11 @@ def pull_locked(repo, live, ref, state, jpath):
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
     if not (differing or missing):
         print("rotator-sync: nothing to pull, live already matches the ref")
-    if any(rel == SERVER_FILE for rel, _ in staged):
+    if any(rel in SERVER_FILES for rel, _ in staged):
         print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match "
               "(Task Scheduler task \"%s\", or: Stop-ScheduledTask / Start-ScheduledTask -TaskName '%s'), and reload any open dashboard windows" % (DASHBOARD_TASK, DASHBOARD_TASK))
     elif any(rel in PAGE_FILES for rel, _ in staged):
-        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py changed in an earlier pull and the dashboard "
+        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py or dashboard_settings.py changed in an earlier pull and the dashboard "
               "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
     if any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged):      # replaced, not added: an installer new to this folder cannot have registered a task from it
         print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run, from a PowerShell prompt, "
@@ -940,6 +940,22 @@ def selftest():
             cmd_pull(repo2, live2, "HEAD", st2)
         check("... and one that replaces the server file too says to restart, and to reload open windows", "restart it now" in buf.getvalue() and "reload any open dashboard windows" in buf.getvalue()
               and "changed in an earlier pull" not in buf.getvalue())
+        # dashboard_settings.py is server code too (restart); settings.js is page code (reload only)
+        write(os.path.join(repo2, "windows", "dashboard_settings.py"), b"ds\n")
+        write(os.path.join(repo2, "windows", "settings.js"), b"js\n")
+        git(repo2, "add", "--", "windows/dashboard_settings.py", "windows/settings.js")
+        git(repo2, "commit", "-q", "-m", "settings")
+        write(os.path.join(live2, "dashboard_settings.py"), b"old\n")
+        write(os.path.join(live2, "settings.js"), b"old\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_pull(repo2, live2, "HEAD", st2)
+        check("a pull that replaces dashboard_settings.py says to restart the dashboard", "restart it now" in buf.getvalue() and DASHBOARD_TASK in buf.getvalue())
+        write(os.path.join(live2, "settings.js"), b"old\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_pull(repo2, live2, "HEAD", st2)
+        check("... and one that replaces only settings.js says to reload, not to restart", "reload any open dashboard windows" in buf.getvalue() and "restart it now" not in buf.getvalue())
         # Idle priority. No test process is ever raised above Idle (this selftest runs at Idle, as main() lowered it, and so does every child it starts), so nothing is started at Normal
         # here: lower_priority is checked by what it asks Windows for (the calls mocked), and by a real call leaving this process at Idle; the profile's rotator-sync function is run
         # from an Idle shell (a copy of the function runs a stand-in script that prints its own class) and must start the script at Idle and leave the shell's class as it found it
