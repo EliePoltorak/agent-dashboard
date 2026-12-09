@@ -211,11 +211,15 @@ def _find_reset(lines, keys):
     found = []
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
+            head = line[len(_label(line)):re.search(r"\bresets?\b", line, re.I).start()].lower()
+            if any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z])", head) for k in others):
+                found.append(None)  # "Weekly: 34% used · 5-hour resets in 46m": another window's reset on this line: unknown
+                continue
             got = _clean_reset(line)
             if got is not None and got not in found:  # a counter line ("Weekly reset credits: 2") is not a time: keep searching
                 found.append(got)
     if found:
-        return found[0] if len(found) == 1 else None  # two labeled resets for the window that differ: unknown, not the first
+        return found[0] if len(found) == 1 else None  # (a None entry, another window's reset, keeps the result unknown)  # two labeled resets for the window that differ: unknown, not the first
     for i, line in enumerate(lines):
         if not _has_key(line, keys) or _has_key(line, others) or re.search(SKIP_LINE, line, re.I):
             continue
@@ -480,6 +484,10 @@ def self_test():
     r = parse_usage_text("Weekly usage: 34%\nAccount resets tomorrow\nWeekly limit resets Monday\n")
     good = r["weekly_resets_at"] == "Monday"
     print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly: 34% used · 5-hour resets in 46m\n")
+    good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
+    print(("PASS" if good else "FAIL"), "another window's reset on the weekly line is not the weekly reset ->", r["weekly_resets_at"])
     ok = ok and good
     r = parse_usage_text("Weekly: 34% used, 2d until reset, resets Monday\n")
     good = r["weekly_resets_at"] is None
