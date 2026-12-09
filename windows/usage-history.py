@@ -4040,6 +4040,15 @@ def server_class(os_name=os.name):
     return NoReuseHTTPServer if os_name == "nt" else http.server.ThreadingHTTPServer
 
 
+def ensure_icons():
+    """Build the icons when icon-512.png (the last one written) is missing. A folder that cannot be written is logged and the server starts without them: an icon never stops it."""
+    if not os.path.isfile(os.path.join(ICONS, "icon-512.png")):
+        try:
+            make_icons()
+        except OSError as e:
+            applog("cannot write the icons to %s: %s: %s" % (ICONS, type(e).__name__, e))
+
+
 def serve(port, wait=0, ready_file=None):
     """The app. `wait` (--wait-port): keep trying for the port that many seconds, for a server started to take over from the one that is shutting down. `ready_file` (--ready-file):
     written once the Store and icons are built, just before the bind loop, so the server being replaced knows this one is up."""
@@ -4059,8 +4068,7 @@ def serve(port, wait=0, ready_file=None):
                     applog("sample error: %s: %s" % (type(e).__name__, e))
             time.sleep(SAMPLE_EVERY)
 
-    if not os.path.isfile(os.path.join(ICONS, "icon-512.png")):
-        make_icons()
+    ensure_icons()
     if ready_file:
         try:
             write_ready(ready_file)
@@ -4214,7 +4222,7 @@ def selftest():
     finally:
         a_srv.server_close()
     assert server_class("nt") is NoReuseHTTPServer and server_class("posix") is __import__("http.server").server.ThreadingHTTPServer       # Windows must not reuse a port that is in use; serve() binds with this choice
-    assert "server_class(" in __import__("inspect").getsource(serve)                                  # serve() binds with server_class(), the choice just checked, not a hard-wired class
+    assert "server_class()(" in __import__("inspect").getsource(serve) and "ensure_icons()" in __import__("inspect").getsource(serve)                                  # serve() binds with server_class(), the choice just checked, not a hard-wired class
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
     ic_ = __import__("tempfile").mkdtemp()                                                                  # the icons are written whole or not at all: no temp file is left, and a failed write leaves the old icon
     keep_ic_, keep_say_ = ICONS, say
@@ -4234,6 +4242,20 @@ def selftest():
         finally:
             os.replace = real_replace_
         assert sorted(os.listdir(ICONS)) == ["icon-192.png", "icon-512.png", "icon.ico", "icon.svg"] and open(os.path.join(ICONS, "icon.svg"), "rb").read() == b"old"
+        # serve() builds the icons through ensure_icons: a folder that cannot be written is logged and the server goes on; present icons are not rebuilt
+        keep_mk_, keep_al_, logged_, built_ = make_icons, applog, [], []
+        globals().update(applog=logged_.append, make_icons=lambda: built_.append(1))
+        try:
+            ensure_icons()
+            assert built_ == []                                                                              # icon-512.png is there: nothing to build
+            os.remove(os.path.join(ICONS, "icon-512.png"))
+            ensure_icons()
+            assert built_ == [1] and logged_ == []
+            globals()["make_icons"] = lambda: (_ for _ in ()).throw(OSError("read-only folder"))
+            ensure_icons()                                                                                   # must not raise
+            assert len(logged_) == 1 and "cannot write the icons" in logged_[0] and "read-only folder" in logged_[0], logged_
+        finally:
+            globals().update(make_icons=keep_mk_, applog=keep_al_)
     finally:
         globals().update(ICONS=keep_ic_, say=keep_say_)
         shutil.rmtree(ic_, ignore_errors=True)
