@@ -682,10 +682,12 @@ Invoke-SwitchRelaunch B
   Check 'Start-ClaudeApp launches the stub' ((Start-ClaudeApp) -and $script:started.Count -eq 1 -and $script:started[0][0] -eq (Join-Path $sq 'claude.exe'))
 
   # the app must not be started at this shell's Idle class: Normal while Start-Process runs, the old class restored after (even when it throws)
-  function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory) $script:classAtStart = "$((Get-Process -Id $PID).PriorityClass)" }
+  function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory) $script:classAtStart = "$((Get-Process -Id $PID).PriorityClass)"; $script:appWd = $WorkingDirectory }
   Check 'test shell is Idle' ("$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   $script:classAtStart = $null
   Check 'Start-ClaudeApp from an Idle shell: Start-Process runs at Normal' ((Start-ClaudeApp) -and $script:classAtStart -eq 'Normal') "class=$($script:classAtStart)"
+  $ndApp = if ($env:SystemRoot) { $env:SystemRoot } else { $env:TEMP }
+  Check 'Start-ClaudeApp starts the app in the neutral folder (SystemRoot, else TEMP)' ($script:appWd -eq $ndApp) "wd=$($script:appWd) nd=$ndApp"
   Check 'Start-ClaudeApp restores Idle afterwards' ("$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
   function Start-Process { param($FilePath, $ArgumentList, $WorkingDirectory) throw 'no such launcher' }
   Check 'a failed launch returns $false and still restores Idle' ((-not (Start-ClaudeApp 6>$null)) -and "$((Get-Process -Id $PID).PriorityClass)" -eq 'Idle')
@@ -957,7 +959,7 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   $gn = @(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory)[0].Name
-  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line (200 characters at most) names the file, the backup generation to restore from and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Length -le 200 -and $last.Contains("restore .swap-backups\$gn (config.json not copied in)") -and $last -notmatch [regex]::Escape($sc)) "rc=$($r.rc) last=[$last] len=$($last.Length)"
+  Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line (200 characters at most) names the file, the retry or --switch <leaving> to repair, the ORIGINAL backup generation and that the app was not reopened' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Length -le 200 -and $last.Contains(".swap-backups\$gn") -and $last.Contains("config.json not copied in") -and $last.Contains("Run --switch C or this switch again") -and $last -notmatch [regex]::Escape($sc)) "rc=$($r.rc) last=[$last] len=$($last.Length)"
 
   # 4d) a FAILED install leaves a sentinel (.install-failed.json): the live profile is T's login without its sidebar databases. A retry of the SAME switch is a full
   # install from the seat copy (not "already the live login: nothing to swap"), it saves the broken profile over no seat, and it removes the sentinel
@@ -980,7 +982,7 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Set-Content "$app\Network\marker.txt" 'live-broken'
   $r = Invoke-Scenario $sc "Invoke-Switch 'C'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
-  Check 'a switch away from the broken seat saves nothing from the live profile over D''s stash (no /MIR, no departure marker), installs C in full and clears the sentinel' ($r.rc -eq 0 -and (Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\D\sidebar-departure.json") -and (Rdf "$app\Network\marker.txt") -eq 'C-stash' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  Check 'a switch away from the broken seat saves nothing from the live profile over D''s stash (no /MIR, no departure marker), installs C in full from C''s stash (re-captured as live-C by the FIRST switch), clears the sentinel, and does not tell the user to redo pin changes on C (the seat it enters IS the one that was left)' ($r.rc -eq 0 -and (Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\D\sidebar-departure.json") -and (Rdf "$app\Network\marker.txt") -eq 'live-C' -and -not (Test-Path "$st\.install-failed.json") -and $r.out -notmatch 'redo pin changes' -and $r.out -match 'no baseline for this visit') "rc=$($r.rc) $($r.out)"
   # --relaunch is never reopened while the sentinel exists and no install has completed since: a refused switch (move-aside failure, profile put back) used to reopen
   $sc = New-Scenario 'r7c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1017,15 +1019,26 @@ Invoke-SwitchRelaunch 'D'
   $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
   $r = Invoke-Scenario $sc "function Write-JsonAtomic { param(`$p, `$o) if (`$p -like '*install-failed*') { throw 'disk full' } else { Set-Content `$p (`$o | ConvertTo-Json -Depth 9) } }`nInvoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'the write-ahead sentinel cannot be written: REFUSED, nothing was switched (the live profile is untouched), exit 1' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not record this switch as in progress' -and (Rdf "$app\$ls") -eq 'live-C' -and (Rdf "$app\config.json") -match 'uc' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
-  # a refusal that puts everything back: no sentinel is left (none before), and the departure marker is what it was (a pre-existing one, or none)
+  # a refusal AFTER the re-capture and the stage (the move-aside could not go through, everything put back): the NEW departure marker is kept (the state the stage committed
+  # references its dep), and no sentinel is left (none before)
   foreach ($pre in @($true, $false)) {
     $sc = New-Scenario $(if ($pre) { 'r7k' } else { 'r7l' }); $env:STUB_LOG = Join-Path $sc 'stub.log'
     $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
     if ($pre) { Set-Content "$st\C\sidebar-departure.json" '{"dep":"old1"}' -NoNewline }
     $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
     $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
-    $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
-    Check "a refusal after the move-aside was put back ($(if ($pre) { 'marker existed' } else { 'no marker before' })): no sentinel is left, and the departure marker is what it was before the switch" ($r.rc -eq 1 -and -not (Test-Path "$st\.install-failed.json") -and $(if ($pre) { (Rdf "$st\C\sidebar-departure.json") -eq '{"dep":"old1"}' } else { -not (Test-Path "$st\C\sidebar-departure.json") })) "rc=$($r.rc) marker=[$(Rdf "$st\C\sidebar-departure.json")] $($r.out)"
+    $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+    $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
+    Check "a refusal after the re-capture and the stage ($(if ($pre) { 'a marker existed' } else { 'no marker before' })): the NEW marker (dep = this gen, the one the committed state references) is kept, and no sentinel is left" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and $mk -and $mk.dep -eq $gen -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) marker=[$(Rdf "$st\C\sidebar-departure.json")] $($r.out)"
+  }
+  # a refusal BEFORE the re-capture (the leaving login's config.json cannot be saved): nothing of the seat was touched, so the marker that was on disk is put back (or removed)
+  foreach ($pre in @($true, $false)) {
+    $sc = New-Scenario $(if ($pre) { 'r9a' } else { 'r9b' }); $env:STUB_LOG = Join-Path $sc 'stub.log'
+    $st = Join-Path $sc '.claude-app-seats'
+    if ($pre) { Set-Content "$st\C\sidebar-departure.json" '{"dep":"old1"}' -NoNewline }
+    $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*claude-app-seats*C*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+    $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+    Check "a refusal before the re-capture ($(if ($pre) { 'a marker existed' } else { 'no marker before' })): the departure marker is what it was before the switch" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not save the current login' -and $(if ($pre) { (Rdf "$st\C\sidebar-departure.json") -eq '{"dep":"old1"}' } else { -not (Test-Path "$st\C\sidebar-departure.json") })) "rc=$($r.rc) marker=[$(Rdf "$st\C\sidebar-departure.json")] $($r.out)"
   }
   # a second failed attempt keeps the ORIGINAL backup and leaving seat and adds itself to attempts; the FAILED line still names the original backup
   $sc = New-Scenario 'r7m'; $env:STUB_LOG = Join-Path $sc 'stub.log'
@@ -1040,6 +1053,54 @@ Invoke-SwitchRelaunch 'D'
   Check '--capture is refused while a failed install is on record, and says how to repair' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier install failed' -and $r.out -match 'run --switch C') "rc=$($r.rc) $($r.out)"
   $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed" @{}
   Check '--clear-install-failed prints what it removes and removes the sentinel' ($r.rc -eq 0 -and $r.out -match "Removing .*install-failed\.json: state failed, seat 'D'" -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  # --relaunch: an error that ends the switch early used to unwind through Invoke-SwitchRelaunch's try/finally and the script exited 0 ("Done" on the dashboard): it is caught in
+  # Invoke-Switch, so the guard runs and exits 1 in both modes (here after the move-aside: the in-progress sentinel is in place and the app is not reopened)
+  $sc = New-Scenario 'r9c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  $body3 = "function Install-SidebarPair { `$x = `$null; `$x.Boom() }`nfunction Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nInvoke-SwitchRelaunch 'D'"
+  $r = Invoke-Scenario $sc $body3 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'an unexpected error inside Invoke-SwitchRelaunch: rc is NOT 0, no "Done"/success line, the app is not reopened, the in-progress sentinel stays, the FAILED line carries a short message' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $r.out -notmatch 'Relaunched' -and $r.out -notmatch 'Now reopen' -and (Test-Path "$st\.install-failed.json") -and $r.out -match 'FAILED: the switch stopped on an unexpected error \(.{1,63}\)' -and $last -match 'NOT reopened' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
+  # a `throw` is caught the same way (the FAILED line, rc 1)
+  $r = Invoke-Scenario $sc ("function Install-SidebarPair { throw 'boom   with`nnewline' }`nInvoke-Switch 'D'") @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  Check 'a throw inside the switch: the FAILED line (the message collapsed to one line) and rc 1' ($r.rc -eq 1 -and $r.out -match 'FAILED: the switch stopped on an unexpected error \(boom with newline\)') "rc=$($r.rc) $($r.out)"
+  # an error AFTER the install completed (here while the staged copies are removed): the switch stands, it says which step failed, exits 1, and --relaunch reopens the app on the target
+  $sc = New-Scenario 'r9d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  $body3 = "`$orig = `${function:Remove-DirStrict}; function Remove-DirStrict(`$p) { if (`$p -like '*sidebar-sync-work*') { `$x = `$null; `$x.Boom() } else { & `$orig `$p } }`nfunction Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nInvoke-SwitchRelaunch 'D'"
+  $r = Invoke-Scenario $sc $body3 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'an error after the install completed: "Switched to seat D; <step> failed: <why>", rc 1, the app IS reopened on the target, .active is D, no sentinel' ($r.rc -eq 1 -and $r.out -match 'Switched to seat D; .* failed: ' -and $r.out -match 'LAUNCHED' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json") -and $last -match 'failed' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
+  # an UNREADABLE existing sentinel followed by a failed install: it is kept as .unreadable, the original backup is recorded as UNKNOWN and this attempt's backup is never called the old login
+  $sc = New-Scenario 'r9e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  Set-Content "$st\.install-failed.json" 'garbage { not json'
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'an unreadable sentinel then a failed install: the old file is kept as .unreadable, backupUnknown is set and backup empty, and the advice says the original backup is unknown (it does not call this attempt''s backup the old login)' ($r.rc -eq 1 -and $sj -and $sj.backupUnknown -eq $true -and -not $sj.backup -and (Rdf "$st\.install-failed.json.unreadable") -eq 'garbage { not json' -and $r.out -match 'original backup is unknown' -and $r.out -notmatch 'The old login is in') "rc=$($r.rc) $($r.out)"
+  # a leaving seat whose RE-CAPTURE failed is not recorded as `leaving`: the advice says so
+  $sc = New-Scenario 'r9f'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  $body4 = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*IndexedDB.new'' -or $d -like ''*claude-app-seats\C\*'') { $script:RobocopyRc = 8 } }' + "`nInvoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body4 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'a failed re-capture of the leaving seat: the sentinel has no `leaving`, names recaptureFailed C, and the advice says to use the original backup' ($r.rc -eq 1 -and $sj -and -not $sj.leaving -and $sj.recaptureFailed -eq 'C' -and $r.out -match "re-capture of 'C' failed" -and $r.out -notmatch 'run --switch C') "rc=$($r.rc) $($r.out)"
+  # the repair path ENTERS a seat with an unmerged pending marker: it is dismissed and reported now (never later claimed "merged")
+  $sc = New-Scenario 'r9g'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  @{ state = 'failed'; seat = 'C'; leaving = 'D'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+  '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' | Set-Content "$st\D\sidebar-departure.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
+  Check 'entering a seat on the repair path: its unmerged pending marker is dismissed (dep only, no baseline) and its edits are reported as not synced, not later as "merged"' ($r.rc -eq 0 -and $mk.dep -eq $gen -and -not $mk.baseline -and $r.out -match 'Sidebar: edits on D not synced' -and (Rdf "$st\.sidebar-sync-work\$gen\report.txt") -match 'pending departure was dismissed') "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
+  # a sentinel that cannot be removed after a COMPLETE install: red line, and the relaunch's last line says so (200 characters at most)
+  $sc = New-Scenario 'r9h'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  @{ state = 'failed'; seat = 'C'; leaving = 'D'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+  $body5 = "function Remove-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, `$LiteralPath, [switch]`$Recurse, [switch]`$Force) if (`"`$LiteralPath`" -like '*install-failed*') { throw 'locked' }; Microsoft.PowerShell.Management\Remove-Item @PSBoundParameters }`nfunction Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nInvoke-SwitchRelaunch 'D'"
+  $r = Invoke-Scenario $sc $body5 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
+  $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
+  Check 'the sentinel cannot be removed after a complete install: a red line names --clear-install-failed and the relaunch''s last line carries it (200 characters at most)' ($r.out -match 'could not be removed: run --clear-install-failed' -and $last -match '--clear-install-failed' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
   # a leaving seat with no owner-uuid.txt: the sync does not read it, so no departure marker is written and its edits are reported as not synced
   $sc = New-Scenario 'r7d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1121,10 +1182,10 @@ Invoke-SwitchRelaunch 'D'
 
   # 10) the verify spawn: both streams redirected to files, started detached through cmd.exe, and it does NOT keep the caller's stdout pipe open
   $sc = New-Scenario 's10'; $pidf = Join-Path $sc 'sleeper.pid'; New-Item -ItemType Directory -Path "$sc\.claude-app-seats\.sidebar-sync-work\$gen" -Force | Out-Null
-  $body = "(Get-Process -Id `$PID).PriorityClass = 'Normal'`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, `$WorkingDirectory) Write-Host `"SPAWN `$FilePath :: `$ArgumentList :: `$WindowStyle :: CLASS=`$((Get-Process -Id `$PID).PriorityClass)`" }`nfunction Get-SidebarSyncCommand { @{ file = 'C:\py\python.exe'; args = @('-I', 'C:\r\sidebar-sync.py') } }`nStart-SidebarVerify 'D' '$gen'"
+  $body = "(Get-Process -Id `$PID).PriorityClass = 'Normal'`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, `$WorkingDirectory) Write-Host `"SPAWN `$FilePath :: `$ArgumentList :: `$WindowStyle :: CLASS=`$((Get-Process -Id `$PID).PriorityClass) :: WD=`$WorkingDirectory`" }`nfunction Get-SidebarSyncCommand { @{ file = 'C:\py\python.exe'; args = @('-I', 'C:\r\sidebar-sync.py') } }`nStart-SidebarVerify 'D' '$gen'"
   $pre = (Invoke-Scenario $sc $body @{ REAL_VERIFY = '1' }).out
   $r = Invoke-Scenario $sc ($body -replace 'function Start-Process.*?\n', '') @{}
-  Check 'verify spawn: cmd.exe, hidden, --verify with gen and target, stdout AND stderr redirected to files in the gen dir' ($pre -match 'SPAWN cmd.exe' -and $pre -match 'CLASS=Idle' -and $pre -match 'Hidden' -and $pre -match '--verify" "--gen" "20261125-120000" "--target" "D"' -and $pre -match '> "[^"]*verify\.out"' -and $pre -match '2> "[^"]*verify\.err"') $pre
+  Check 'verify spawn: cmd.exe, hidden, in the neutral folder, --verify with gen and target, stdout AND stderr redirected to files in the gen dir' ($pre -match 'SPAWN cmd.exe' -and $pre.Contains('WD=' + $(if ($env:SystemRoot) { $env:SystemRoot } else { $env:TEMP })) -and $pre -match 'CLASS=Idle' -and $pre -match 'Hidden' -and $pre -match '--verify" "--gen" "20261125-120000" "--target" "D"' -and $pre -match '> "[^"]*verify\.out"' -and $pre -match '2> "[^"]*verify\.err"') $pre
   $t0 = Get-Date
   $body2 = "function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-File', '$sleeper') } }`nStart-SidebarVerify 'D' '$gen'"
   $r = Invoke-Scenario $sc $body2 @{ SLEEPER_PIDFILE = $pidf; REAL_VERIFY = '1' }
@@ -1294,8 +1355,8 @@ Invoke-Switch 'D'
   $base = "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nfunction Invoke-Switch { `$script:SwitchDone = `$true; `$script:SidebarNote = 'Sidebar: nothing to sync.' }`nfunction Invoke-AppSeatPublish { Write-Host 'SYNC-PUBLISH-RAN' }`n"
   $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { param(`$TaskName) if (`$TaskName -eq 'Claude app-seat heartbeat') { [pscustomobject]@{ TaskName = `$TaskName } } }`nfunction Start-ScheduledTask { param(`$TaskName) Write-Host ('HB-TASK ' + `$TaskName) }`nInvoke-SwitchRelaunch 'D'") @{}
   Check 'C2: the existing heartbeat scheduled task is started; the publisher is NOT run synchronously; the last line is still the relaunch + sidebar result' ($r.out -match 'HB-TASK Claude app-seat heartbeat' -and $r.out -notmatch 'SYNC-PUBLISH-RAN' -and (@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]) -match '^(Relaunched the Claude app on seat D\. Sidebar: nothing to sync\.|HB-TASK .*)$' -and $r.out.IndexOf('HB-TASK') -gt $r.out.IndexOf('Relaunched the Claude app')) $r.out
-  $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { `$null }`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, [switch]`$PassThru, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory) if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' } else { Write-Host ('DETACHED ' + `$FilePath + ' :: ' + `$ArgumentList) } }`nInvoke-SwitchRelaunch 'D'") @{}
-  Check 'C2: with no scheduled task the publisher is started detached through cmd.exe with its output in a file, after the relaunch line' ($r.out -match 'DETACHED cmd.exe :: /d /c ".*app-seat-publish\.ps1.*> ".*\.app-seat-publish\.out" 2>&1"' -and $r.out -notmatch 'SYNC-PUBLISH-RAN') $r.out
+  $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { `$null }`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, [switch]`$PassThru, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory) if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' } else { Write-Host ('DETACHED ' + `$FilePath + ' :: ' + `$ArgumentList + ' :: WD=' + `$WorkingDirectory) } }`nInvoke-SwitchRelaunch 'D'") @{}
+  Check 'C2: with no scheduled task the publisher is started detached through cmd.exe with its output in a file, after the relaunch line' ($r.out -match 'DETACHED cmd.exe :: /d /c ".*app-seat-publish\.ps1.*> ".*\.app-seat-publish\.out" 2>&1"' -and $r.out -notmatch 'SYNC-PUBLISH-RAN' -and $r.out.Contains(' :: WD=' + $(if ($env:SystemRoot) { $env:SystemRoot } else { $env:TEMP }))) $r.out
   $sc = New-Scenario 'r3j'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $r = Invoke-Scenario $sc ("function Invoke-AppSeatPublish { Write-Host 'SYNC-PUBLISH-RAN' }`nfunction Start-AppSeatHeartbeat { Write-Host 'HEARTBEAT-STARTED' }`nInvoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'C2: a plain --switch keeps today''s order: the synchronous publish, no heartbeat start' ($r.out -match 'SYNC-PUBLISH-RAN' -and $r.out -notmatch 'HEARTBEAT-STARTED') $r.out
