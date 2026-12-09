@@ -49,12 +49,12 @@ jobs:
           $selftests = 0
           # scripts that carry their own offline checks: any windows/*.py whose code HANDLES --selftest or --self-test
           # (`"--x" in sys.argv`, `== ["--x"]`, `add_argument("--x"`), matched case-sensitively in either quote style, so a
-          # script that only mentions the flag (help text, a call to another script) is never run in its real mode; such a
-          # file fails the step instead (the check below), unless it is listed in $mentionOnly
+          # script that only mentions the flag (help text, a call to another script) is never run in its real mode; a file that has
+          # the flag as a quoted string but no matching handler fails the step instead (below), unless listed in $mentionOnly
           $selfTestPattern = '(["''](?<f>--self-?test)["'']\s+in\s+sys\.argv)|(==\s*\[\s*["''](?<f>--self-?test)["''])|(add_argument\(\s*["''](?<f>--self-?test)["''])'
           # a file that names the flag (in any case) but whose handler is written in another shape (`sys.argv[1] == "--x"`, a
           # call wrapped over two lines) would otherwise drop out silently, so it fails the step. List a file here ONLY if it
-          # never handles the flag itself: listing a file that does handle it turns its self-test off for good
+          # never handles the flag itself: listing a file whose handler discovery misses turns its self-test off for good
           $mentionOnly = @()
           foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
             $m = Select-String -LiteralPath $f.FullName -Pattern $selfTestPattern -CaseSensitive | Select-Object -First 1
