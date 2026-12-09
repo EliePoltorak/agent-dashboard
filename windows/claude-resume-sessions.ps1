@@ -180,7 +180,7 @@ function Get-EntryKindText($e) {
   $o = $e.origin; $k = if ($o -is [pscustomobject] -and $o.kind -is [string]) { $o.kind } else { '' }
   $m = $e.message; $c = $null; if ($m -is [pscustomobject]) { $c = $m.content }   # not `$c = if ...`: that would unroll a one-element array
   $t = if ($c -is [string]) { $c } elseif ($c -is [array] -and $c.Count -gt 0 -and $c[0] -is [pscustomobject] -and $c[0].text -is [string]) { $c[0].text } else { '' }
-  $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The cache-keeper plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-keeper\]\s*', ''
+  $t = $t -creplace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '' -creplace '^The [a-z-]+ plugin sent a message:\s*', '' -creplace '^\[[^\]\n]*message, resent by cache-[a-z-]+\]\s*', ''
   return @($k, $t)
 }
 # 'cancelled' / 'armed' for the two /rate-limit-options stdouts ("Automatic continue cancelled" / "Claude Code will continue automatically"), else ''.
@@ -192,21 +192,23 @@ function Get-LocalStdoutKind($e) {
   return ''
 }
 # stopfailure-rotate.py's _is_not_an_answer is the twin of Test-NotAnAnswer: the two classify identically for every shape the CLI writes. Known limits: Python's \s also
-# matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB). Known gap: other automated sources that
-# MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again") are not looked past here;
-# none was seen after a limit stop in a replay of real transcripts.
+# matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB); both split transcript lines only on "\n". Known gap:
+# other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again")
+# are not looked past here; seen after limit stops (cache 'Resume', an auto-continuation resend; replay of the Merge Driver box's transcripts, 2026-12-09),
+# but each started a turn, so counting it as an answer is right.
 # True for a harness-written user entry (see the comment in Get-LastExchange).
 function Test-NotAnAnswer($e) {
   if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (CLI 2.1.335+ writes it before the echo)
   $kt = Get-EntryKindText $e; $k = $kt[0]; $t = $kt[1]
   if ($k -ceq 'task-notification') { return $true }
-  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is the user choosing to wait: an answer
+  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is the user choosing to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
   if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return $true }
   if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return $true }
   return ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>')
 }
 # The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and bookkeeping lines. It also looks past harness-written
-# user entries (Test-NotAnAnswer), and a newer armed /rate-limit-options choice overrides an older cancel. $null when it can't be read.
+# user entries (Test-NotAnAnswer), and a newer armed /rate-limit-options choice overrides an older cancel (the armed-seen rule is mirrored in the twin walk,
+# transcript_api_error in stopfailure-rotate.py). $null when it can't be read.
 function Get-LastExchange([string]$sessionId) {
   $t = @(Get-ChildItem $ProjectsDir -Filter "$sessionId.jsonl" -Recurse -Depth 1 -ErrorAction SilentlyContinue | Select-Object -First 1)
   if (-not $t) { return $null }
@@ -251,6 +253,7 @@ function Test-StoppedByLimit([int]$pid_) {
   # Only an assistant API-error turn matches. A normal answer that quotes the phrase does not.
   if ($e.type -eq 'assistant' -and $e.isApiErrorMessage -and (($err -in $LimitErrors) -or $accessStop)) { return @('yes', $(if ($err) { $err } else { 'subscription_disabled' })) }
   if ($e.type -eq 'assistant') { return @('no', 'its last turn ended normally (finished, or waiting on a question)') }
+  if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'the user cancelled automatic continue (/rate-limit-options)') }
   return @('no', 'last entry is a user message (already answered or still working)')
 }
 

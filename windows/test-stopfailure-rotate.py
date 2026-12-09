@@ -145,7 +145,7 @@ def test_transcript_reader():
     def verdict(*entries):
         with open(path, "w", encoding="utf-8") as handle:
             for e in (quota,) + entries:
-                handle.write(json.dumps(e) + "\n")
+                handle.write(json.dumps(e, ensure_ascii=False) + "\n")   # raw characters: one case needs a literal U+2028 in the JSON line
         return hook.transcript_api_error(path)
 
     def user(content, kind=None, **extra):
@@ -166,6 +166,7 @@ def test_transcript_reader():
         ("an app /compact echo stamped human", (user("<command-message>compact</command-message>\n<command-name>/compact</command-name>\n<command-args></command-args>", "human"),), True),
         ("a plugin line led by a system-reminder, then a task-notification", (user("<system-reminder>\nx\n</system-reminder>\n\n" + notice_xml, "plugin"),), True),
         ("a cache-keeper resent task-notification", (user("The cache-keeper plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
+        ("a cache-statusband resent task-notification", (user("The cache-statusband plugin sent a message:\n[task-notification message, resent by cache-keeper]\n" + notice_xml, "plugin"),), True),
         ("an unstamped line with the tag mid-text is an answer", (user("please look at <task-notification> above"),), False),
         ("a plugin line with the tag mid-text is an answer", (user("please look at <task-notification> above", "plugin"),), False),
         ("array content that opens with the tag", (user([{"type": "text", "text": notice_xml}]),), True),
@@ -182,7 +183,13 @@ def test_transcript_reader():
         ('an unstamped "see <local-command-stdout> above" is an answer', (user("see <local-command-stdout> above"),), False),
         ('an unstamped "please /compact" is an answer', (user("please /compact"),), False),
         ('an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer', (user("x <command-name>/rate-limit-options</command-name>"),), False),
-        ('an unstamped "x The cache-keeper plugin sent a message:\n/compact" is an answer', (user("x The cache-keeper plugin sent a message:\n/compact"),), False),
+        ('an unstamped "x The cache-keeper plugin sent a message:\\n/compact" is an answer', (user("x The cache-keeper plugin sent a message:\n/compact"),), False),
+        ('an unstamped "/compact The cache-keeper plugin sent a message:" is an answer', (user("/compact The cache-keeper plugin sent a message:"),), False),
+        ('an unstamped "/compact [task-notification message, resent by cache-keeper]" is an answer', (user("/compact [task-notification message, resent by cache-keeper]"),), False),
+        ('an unstamped "/compact <system-reminder>x</system-reminder>" is an answer', (user("/compact <system-reminder>x</system-reminder>"),), False),
+        ('limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer', (echo, armed, user("x <local-command-stdout>Automatic continue cancelled", "human")), False),
+        ('limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer', (user("x <local-command-stdout>Automatic continue cancelled", "human"), echo, armed), False),
+        ("an unstamped line holding a raw U+2028 is an answer", (user("please go on\u2028thanks"),), False),
         ("a human-stamped system-reminder then hello is an answer", (user("<system-reminder>\nx\n</system-reminder>\n\nhello", "human"),), False),
         ("a human-stamped system-reminder then /compact is skipped", (user("<system-reminder>\nx\n</system-reminder>\n/compact", "human"),), True),
     ):

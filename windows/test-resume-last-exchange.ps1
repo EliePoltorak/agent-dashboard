@@ -66,6 +66,12 @@ function Verdict([string[]]$lines) {
   (Test-StoppedByLimit 1)[0]
 }
 
+function Reason([string[]]$lines) {
+  $script:sessionId = [guid]::NewGuid().ToString()
+  Set-Content -Path (Join-Path $ProjectsDir "proj/$($script:sessionId).jsonl") -Value $lines -Encoding utf8
+  (Test-StoppedByLimit 1)[1]
+}
+
 try {
   Check '05:29 shape: limit then queue-operations -> yes' ((Verdict @($prompt, $limit, $qop, $snap, $qop)) -eq 'yes')
   Check '07:33 shape: limit then a task-notification user entry -> yes' ((Verdict @($prompt, $limit, $sys, $sys, $qop, $qop, $notif, $snap)) -eq 'yes')
@@ -88,6 +94,7 @@ try {
   Check 'an app /compact echo stamped human -> yes' ((Verdict @($prompt, $limit, (UserLine "<command-message>compact</command-message>`n<command-name>/compact</command-name>`n<command-args></command-args>" 'human'))) -eq 'yes')
   Check 'a plugin line led by a system-reminder, then a task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("<system-reminder>`nx`n</system-reminder>`n`n" + $noticeXml) 'plugin'))) -eq 'yes')
   Check 'a cache-keeper resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-keeper plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
+  Check 'a cache-statusband resent task-notification -> yes' ((Verdict @($prompt, $limit, (UserLine ("The cache-statusband plugin sent a message:`n[task-notification message, resent by cache-keeper]`n" + $noticeXml) 'plugin'))) -eq 'yes')
   Check 'an unstamped line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above'))) -eq 'no')
   Check 'a plugin line with the tag mid-text is an answer -> no' ((Verdict @($prompt, $limit, (UserLine 'please look at <task-notification> above' 'plugin'))) -eq 'no')
   Check 'array content that opens with the tag -> yes' ((Verdict @($prompt, $limit, (UserLine @(@{ type = 'text'; text = $noticeXml })))) -eq 'yes')
@@ -105,6 +112,16 @@ try {
   Check 'an unstamped "please /compact" is an answer' ((Verdict @($prompt, $limit, (UserLine 'please /compact'))) -eq 'no')
   Check 'an unstamped "x <command-name>/rate-limit-options</command-name>" is an answer' ((Verdict @($prompt, $limit, (UserLine 'x <command-name>/rate-limit-options</command-name>'))) -eq 'no')
   Check 'an unstamped "x The cache-keeper plugin sent a message:\n/compact" is an answer' ((Verdict @($prompt, $limit, (UserLine "x The cache-keeper plugin sent a message:`n/compact"))) -eq 'no')
+  Check 'an unstamped "/compact The cache-keeper plugin sent a message:" is an answer' ((Verdict @($prompt, $limit, (UserLine '/compact The cache-keeper plugin sent a message:'))) -eq 'no')
+  Check 'an unstamped "/compact [task-notification message, resent by cache-keeper]" is an answer' ((Verdict @($prompt, $limit, (UserLine '/compact [task-notification message, resent by cache-keeper]'))) -eq 'no')
+  Check 'an unstamped "/compact <system-reminder>x</system-reminder>" is an answer' ((Verdict @($prompt, $limit, (UserLine '/compact <system-reminder>x</system-reminder>'))) -eq 'no')
+  $xCancel = UserLine 'x <local-command-stdout>Automatic continue cancelled' 'human'
+  Check 'limit, echo, armed, then a human-stamped "x <local-command-stdout>Automatic continue cancelled" is an answer' ((Verdict @($prompt, $limit, $rlEcho, $rlArmed, $xCancel)) -eq 'no')
+  Check 'limit, a human-stamped "x <local-command-stdout>Automatic continue cancelled", echo, armed is an answer' ((Verdict @($prompt, $limit, $xCancel, $rlEcho, $rlArmed)) -eq 'no')
+  # The raw U+2028 must sit in the JSON line itself (not as a \u2028 escape): a reader that splits lines on it would cut this line in two.
+  Check 'an unstamped line holding a raw U+2028 is an answer' ((Verdict @($prompt, $limit, ('{"type":"user","message":{"role":"user","content":"please go on' + [char]0x2028 + 'thanks"}}'))) -eq 'no')
+  Check 'a cancelled /rate-limit-options pair gets its own reason' ((Reason @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'the user cancelled automatic continue (/rate-limit-options)')
+  Check 'an ordinary user message keeps the generic reason' ((Reason @($prompt, $limit, $real)) -eq 'last entry is a user message (already answered or still working)')
   Check 'a human-stamped system-reminder then hello is an answer' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n`nhello" 'human'))) -eq 'no')
   Check 'a human-stamped system-reminder then /compact is skipped' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n/compact" 'human'))) -eq 'yes')
 } finally {

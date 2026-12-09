@@ -86,13 +86,14 @@ def mark_refused(label, code, root=None, tok=None):
 
 
 # Twin of Test-NotAnAnswer in claude-resume-sessions.ps1: the two classify identically for every shape the CLI writes. Known limits: Python's \s also
-# matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB). Local-command echoes and their
+# matches U+001C-U+001F, PS JSON keys are case-insensitive, and the readers' tail windows differ (Python 64 KB, PS 2 MB); both split transcript lines only on "\n". Local-command echoes and their
 # stdout carry no reliable stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text
 # fallback only for unstamped/plugin lines. Known gap: other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/
-# observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again") are not looked past here; none was seen after a limit stop in a replay of real transcripts.
+# observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again") are not looked past here; seen after limit stops (cache 'Resume', an auto-continuation resend;
+# replay of the Merge Driver box's transcripts, 2026-12-09), but each started a turn, so counting it as an answer is right.
 _REMINDERS = re.compile(r"^(?:\s*<system-reminder>.*?</system-reminder>)+\s*", re.S)
-_KEEPER_LEAD = re.compile(r"^The cache-keeper plugin sent a message:\s*")
-_KEEPER_RESENT = re.compile(r"^\[[^\]\n]*message, resent by cache-keeper\]\s*")
+_KEEPER_LEAD = re.compile(r"^The [a-z-]+ plugin sent a message:\s*")
+_KEEPER_RESENT = re.compile(r"^\[[^\]\n]*message, resent by cache-[a-z-]+\]\s*")
 _STDOUT = re.compile(r"^\s*<local-command-stdout>")
 _STDOUT_CANCELLED = re.compile(r"^\s*<local-command-stdout>\s*Automatic continue cancelled")
 _STDOUT_ARMED = re.compile(r"^\s*<local-command-stdout>\s*Claude Code will continue automatically")
@@ -134,7 +135,7 @@ def _is_not_an_answer(entry):
     if kind == "task-notification":
         return True
     if _STDOUT.match(text):
-        return not _STDOUT_CANCELLED.match(text)  # "continue cancelled" is the user choosing to wait: an answer
+        return not _STDOUT_CANCELLED.match(text)  # "continue cancelled" is the user choosing to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (transcript_api_error)
     if _LOCAL_ECHO.match(text):
         return True
     return kind in ("", "plugin") and bool(_TASK_NOTICE.match(text))
@@ -144,7 +145,8 @@ def transcript_api_error(path):
     """The newest assistant API-error token in a transcript, or ''.
 
     Only isApiErrorMessage entries count. User text is never returned, and the raw line
-    is not logged.
+    is not logged. The armed-seen rule below (a newer armed /rate-limit-options choice overrides an older cancel)
+    is mirrored in the twin walk, Get-LastExchange in claude-resume-sessions.ps1.
     """
     if not path or not os.path.isfile(path):
         return ""
@@ -155,7 +157,7 @@ def transcript_api_error(path):
             blob = handle.read().decode("utf-8", "replace")
     except OSError:
         return ""
-    lines = blob.splitlines()
+    lines = blob.split("\n")  # not splitlines(): that also splits on U+2028/U+2029/U+0085, which the PowerShell walk does not; the per-line strip handles \r
     if size > 65536 and lines:
         lines = lines[1:]  # a tail read can start mid-line
     armed_seen = False  # a newer armed /rate-limit-options choice overrides an older cancel
