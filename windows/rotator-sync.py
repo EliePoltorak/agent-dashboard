@@ -96,7 +96,7 @@ def short_error(text):
     if len(home.rstrip("/\\")) > 1:
         t = re.sub("|".join(re.escape(h) for h in {home, home.replace("\\", "/"), home.replace("/", "\\")}), "~", t, flags=re.I)
     t = re.sub(r"://[^/\s]*@", "://", t)           # greedy: a password may hold an "@"; the host starts after the last one
-    t = re.sub(r"(?i)([A-Za-z0-9_]*(?:token|password|secret|api_?key))=[^&\s'\"]+", r"\1=[redacted]", t)      # private_token=, client_secret=, api_key=, access_token=, password=
+    t = re.sub(r"(?i)([A-Za-z0-9_-]*(?:token|password|secret|api[_-]?key))=[^&\s'\"]+", r"\1=[redacted]", t)      # private_token=, client-secret=, api-key=, api_key=, access_token=, password=
     t = re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", t)
     return t[:200]
 
@@ -246,7 +246,8 @@ def update_finished(j):
 
 def roll_back_journal(jpath):
     """Roll back the journal at `jpath` and delete it (a delete that fails leaves it, with a warning). The caller holds the journal's lock. -> (put back, could not), or None when there is none, when every swap
-    happened (no planned .tmp-sync is left: it is only deleted, nothing is restored), or when it cannot be read (left in place, with a warning: --pull stops on it)."""
+    happened (no planned .tmp-sync is left: it is only deleted, nothing is restored), or when it cannot be read (left in place, with a warning: --pull stops on it).
+    The tuple carries a third item: the .bak-sync stamp of the backups of the files that could not be put back (None when there is none), so the line that asks for a restore by hand can name the copies."""
     if not os.path.exists(jpath):
         return None                                     # the pull finished meanwhile and took its journal away
     j = load_json(jpath)
@@ -258,9 +259,11 @@ def roll_back_journal(jpath):
         if drop_journal(jpath):      # a delete that failed has already said so, and "it was removed" would contradict it
             sys.stderr.write("rotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n")      # say so: the dashboard reads a silent recovery as "there was no journal"
         return None
-    res = roll_back([tuple(e) for e in j.get("files") or []])
+    plan = [tuple(e) for e in j.get("files") or []]
+    done, bad = roll_back(plan)
     drop_journal(jpath)                                 # one that cannot be deleted stays, with a warning; --pull checks for it
-    return res
+    stamp = next((m.group(1) for dest, bak in plan if dest in bad and bak for m in [re.search(r"\.bak-sync-([\w-]+)$", bak)] if m), None)
+    return done, bad, stamp
 
 
 def drop_journal(jpath, tries=3, pause=0.2):
@@ -283,8 +286,9 @@ def drop_journal(jpath, tries=3, pause=0.2):
 
 def say_recovered(res):
     if res:
-        done, bad = res
-        sys.stderr.write("rotator-sync: recovered an interrupted update: %d file(s) put back%s\n" % (done, "; restore by hand: " + ", ".join(bad) if bad else ""))
+        done, bad, stamp = res
+        sys.stderr.write("rotator-sync: recovered an interrupted update: %d file(s) put back%s\n"
+                         % (done, "; restore by hand: " + ", ".join(bad) + (" (from their .bak-sync-%s copies)" % stamp if stamp else "") if bad else ""))
 
 
 def journal_path(live):
@@ -685,6 +689,24 @@ def selftest():
         check("an unreadable journal is left in place, not deleted as finished", roll_back_journal(jp_) is None and os.path.exists(jp_))
         check("... and a --pull stops on it", cmd_pull(repo, live, "HEAD", state) == 1 and os.path.exists(jp_))
         os.remove(jp_)
+        # a file that could not be put back is named with the stamp of the backup to restore it from (an added file, with no backup, adds none)
+        stamp_bak_ = os.path.join(live, "keep.py.bak-sync-20260102-030405")
+        write(stamp_bak_, b"OLD")
+        write(os.path.join(live, "later.py.tmp-sync"), b"x")      # a swap still to come: the journal is not "finished"
+        write_state(jp_, {"files": [[os.path.join(live, "no-such-folder", "keep.py"), stamp_bak_], [os.path.join(live, "later.py"), None]]})      # keep.py's folder is missing: the restore cannot copy there
+        res_j = roll_back_journal(jp_)
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            say_recovered(res_j)
+        check("a recovery that could not put a file back asks for a restore by hand and names the .bak-sync stamp of its backup",
+              res_j[0] == 0 and len(res_j[1]) == 1 and res_j[2] == "20260102-030405" and "recovered an interrupted update: 0 file(s) put back; restore by hand: " in err_j.getvalue()
+              and "keep.py (from their .bak-sync-20260102-030405 copies)" in err_j.getvalue() and not os.path.exists(jp_))
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            say_recovered((1, [], None))
+            say_recovered((0, ["x.py"], None))
+        check("with no stamp (the file was added, so it has no backup) the line names the files only; a clean recovery asks for nothing",
+              err_j.getvalue().count("\n") == 2 and "put back\n" in err_j.getvalue() and "restore by hand: x.py\n" in err_j.getvalue() and ".bak-sync" not in err_j.getvalue())
         # a journal whose swaps all happened (no .tmp-sync left) is only deleted, and says so: silence means there was no journal
         write(os.path.join(live, "swapped.txt"), b"already in place\n")
         write_state(jp_, {"files": [[os.path.join(live, "swapped.txt"), None]]})
@@ -989,6 +1011,9 @@ def selftest():
         check("short_error: a password holding @ leaves no part of the credentials", "ss@" not in se_ and "user" not in se_ and "pa@" not in se_ and "https://github.com/x/y.git/" in se_)
         se_ = short_error("fatal: unable to access 'https://github.com/x/y.git/?access_token=abc123&x=1&password=hunter2': The requested URL returned error: 403")
         check("short_error: token and password values in a query string go, the rest stays", "abc123" not in se_ and "hunter2" not in se_ and "access_token=[redacted]" in se_ and "x=1" in se_ and "403" in se_)
+        se_ = short_error("fatal: unable to access 'https://gitlab.example/x/y.git/?private-token=abc1&Api-Key=K2&client-secret=cs3&x-access-token=at4&a=1': 403")
+        check("short_error: hyphenated names (private-token=, api-key=, client-secret=, x-access-token=) are redacted too, other parameters stay",
+              not any(v in se_ for v in ("abc1", "K2", "cs3", "at4")) and "private-token=[redacted]" in se_ and "Api-Key=[redacted]" in se_ and "client-secret=[redacted]" in se_ and "x-access-token=[redacted]" in se_ and "a=1" in se_)
         se_ = short_error("fatal: unable to access 'https://gitlab.example/x/y.git/?private_token=abc123&a=1&api_key=SECRET1&client_secret=s3cr3t&API_KEY=UP&apikey=ak9&token=t0': 403")
         check("short_error: private_token=, api_key=, apikey=, client_secret= (any case) are redacted too, other parameters stay",
               not any(v in se_ for v in ("abc123", "SECRET1", "s3cr3t", "=UP", "ak9", "t0'")) and "private_token=[redacted]" in se_ and "api_key=[redacted]" in se_ and "client_secret=[redacted]" in se_
