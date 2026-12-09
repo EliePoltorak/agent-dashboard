@@ -324,7 +324,84 @@ def selftest():
         assert mirror(t, "missing", "M") == (0, 0)
     finally:
         shutil.rmtree(t, ignore_errors=True)
+    selftest_more()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_more():
+    """Robustness, parent order, no star, stale tmp, slim records, destination workspace folder (a root of its own)."""
+    import tempfile, shutil
+    t = tempfile.mkdtemp()
+    try:
+        def put(acct, ws, rec, name=None):
+            os.makedirs(os.path.join(t, acct, ws), exist_ok=True)
+            with open(os.path.join(t, acct, ws, (name or rec["sessionId"]) + ".json"), "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+        assert ms("2026-12-01T00:00:00Z") == ms("2026-12-01T00:00:00+00:00") == ms("2026-12-01") > 1e12 and ms("junk") == ms(None) == ms(True) == 0 and ms(5) == 5
+        # E: one session whose two shown records have a string and a missing timestamp; a non-string cliSessionId; unhashable ids
+        put("K", "W1", {"sessionId": "local_e1", "cliSessionId": "ce", "title": "e-newer", "lastActivityAt": "2026-12-05T10:00:00Z"})
+        put("K", "W1", {"sessionId": "local_e2", "cliSessionId": "ce", "title": "e-none"})
+        put("K", "W1", {"sessionId": "local_e3", "cliSessionId": "ce", "title": "e-num", "lastActivityAt": 5})
+        put("K", "W1", {"sessionId": "local_nsid", "cliSessionId": 123})                              # not carried, no crash
+        put("K", "W1", {"sessionId": ["x"], "cliSessionId": "cx", "spawnedFrom": {"sessionId": ["y"]}, "startChain": {"firstSessionId": {"a": 1}}}, "local_unhash")
+        # F: the parent's newest record is created LATER than its child; the child links to the parent's OLDER record
+        put("K", "W1", {"sessionId": "local_pp_old", "cliSessionId": "pp", "createdAt": "2026-12-01", "lastActivityAt": 10})
+        put("K", "W1", {"sessionId": "local_pp_new", "cliSessionId": "pp", "createdAt": "2026-12-10", "lastActivityAt": 20, "isStarred": True})
+        put("K", "W1", {"sessionId": "local_kid", "cliSessionId": "ck", "createdAt": "2026-12-02", "spawnedFrom": {"sessionId": "local_pp_old"},
+                        "startChain": {"firstSessionId": "local_pp_old"}})
+        put("K", "W1", {"sessionId": "local_cy1", "cliSessionId": "cy1", "spawnedFrom": {"sessionId": "local_cy2"}})   # a cycle terminates
+        put("K", "W1", {"sessionId": "local_cy2", "cliSessionId": "cy2", "spawnedFrom": {"sessionId": "local_cy1"}})
+        # I: a big value survives into the copy, a small one is kept in the slim record
+        big = [{"name": "srv%d" % i, "url": "https://example.invalid/%d" % i} for i in range(20)]
+        put("K", "W1", {"sessionId": "local_big", "cliSessionId": "cbig", "remoteMcpServersConfig": big, "promptAppendSnapshot": "x" * 500})
+        put("K", "W1", {"sessionId": "local_small", "cliSessionId": "csm", "remoteMcpServersConfig": []})
+        # J: M files this workspace under WX (most records), spelled "C:\\Repo"; K had it under WS as "c:\\repo"
+        put("M", "WY", {"sessionId": "local_m0", "cliSessionId": "m0", "cwd": "C:\\REPO"})
+        put("M", "WX", {"sessionId": "local_m1", "cliSessionId": "m1", "cwd": "C:\\Repo"})
+        put("M", "WX", {"sessionId": "local_m2", "cliSessionId": "m2", "cwd": "c:\\repo"})
+        put("K", "WS", {"sessionId": "local_j1", "cliSessionId": "cj1", "cwd": "c:\\repo", "originCwd": "c:\\repo"})
+        put("K", "WS", {"sessionId": "local_j2", "cliSessionId": "cj2", "cwd": "c:\\repo", "originCwd": "C:\\Other"})   # originCwd differs: kept
+        put("K", "WS", {"sessionId": "local_j3", "cliSessionId": "cj3", "cwd": "c:\\repo\\.wt\\a", "originCwd": "c:\\repo"})      # a worktree: left alone
+        put("K", "WS", {"sessionId": "local_j4", "cliSessionId": "cj4", "cwd": "D:\\elsewhere"})                              # unknown on M: same folder name
+        # H: stale tmp files on the destination
+        os.makedirs(os.path.join(t, "M", "WX"), exist_ok=True)
+        stale = [os.path.join(t, "M", "WX", "local_old.json.mirror-tmp"), os.path.join(t, "M", "WY", "local_old2.json.mirror-tmp")]
+        for s in stale:
+            open(s, "w").close()
+        n = 12       # ce, cx, pp, ck, cy1, cy2, cbig, csm, cj1..cj4
+        assert mirror(t, "K", "M", dry=True) == (n, 0) and all(os.path.exists(s) for s in stale)      # a dry run removes nothing
+        real = uuid.uuid4
+        calls = []
+        def boom():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("x")
+            return real()
+        uuid.uuid4 = boom
+        try:
+            assert mirror(t, "K", "M") == (n - 1, 0)       # one session's unexpected failure is reported; the others are still copied
+        finally:
+            uuid.uuid4 = real
+        assert not any(os.path.exists(s) for s in stale)
+        assert mirror(t, "K", "M") == (1, 0)               # and the one that failed is carried next time
+        M = load(t, "M")
+        assert "123" not in M and len(M["ce"]) == 1 and M["ce"][0][1]["title"] == "e-newer" and len(M["cx"]) == 1
+        (_, pp), = M["pp"]; (_, kid), = M["ck"]
+        assert "isStarred" not in pp and kid["spawnedFrom"]["sessionId"] == pp["sessionId"] != "local_pp_old" and kid["startChain"]["firstSessionId"] == pp["sessionId"]
+        assert "cy1" in M and "cy2" in M
+        (bp, b), = M["cbig"]
+        assert b["remoteMcpServersConfig"] is None and b["promptAppendSnapshot"] is None and M["csm"][0][1]["remoteMcpServersConfig"] == []   # slim in memory
+        with open(bp, encoding="utf-8") as fh:
+            full = json.load(fh)
+        assert full["remoteMcpServersConfig"] == big and full["promptAppendSnapshot"] == "x" * 500                                         # whole on disk
+        sub = lambda c: os.path.basename(os.path.dirname(M[c][0][0]))
+        j1, j2, j3, j4 = (M[c][0][1] for c in ("cj1", "cj2", "cj3", "cj4"))
+        assert sub("cj1") == sub("cj2") == "WX", (sub("cj1"), sub("cj2"))
+        assert j1["cwd"] == j1["originCwd"] == "C:\\Repo" and j2["cwd"] == "C:\\Repo" and j2["originCwd"] == "C:\\Other"
+        assert j3["cwd"] == "c:\\repo\\.wt\\a" and sub("cj3") == "WS" and sub("cj4") == "WS" and j4["cwd"] == "D:\\elsewhere"
+        assert len(load(t, "K")["pp"]) == 2 and any(r.get("isStarred") for _, r in load(t, "K")["pp"])     # the source keeps its star
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def main(argv):
