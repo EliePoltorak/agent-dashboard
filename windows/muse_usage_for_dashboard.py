@@ -217,6 +217,9 @@ def _names_other(text, others):
     return any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", text) for k in others) or bool(re.search(r"\b(?:daily|hourly|monthly|billing)\b", text))
 
 
+FIGURE = r"\d\s*%|[$\u20ac\u00a3]\s*\d|\d\s*(?:/|of)\s*[$\u20ac\u00a3]?\d|\d+(?:[.,]\d+)?\s*(?:[a-z]+\s+)?(?:left|remaining|used|spent)\b"  # a usage figure, not "Plan: Max 5x" or "Updated 12:30 PM"
+
+
 def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after one (only when no reset line comes before the first window, and every window line and every later figure line has its own reset, on it or as a "Resets <time>" line under it; a past reset is none). Two that differ (labelled, or unlabelled) are ambiguous: None. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
@@ -252,7 +255,7 @@ def _find_reset(lines, keys):
         own = re.search(r"\bresets?\b", lines[f], re.I) and not re.search(PAST_RESET, lines[f], re.I)  # "(last reset 1h ago)" is no reset of its own
         return bool(own or (f + 1 < len(lines) and _reset_line(lines[f + 1])))
     covered = {k if re.search(r"\d\s*%", lines[k]) else k + 1 for k in wins}
-    extra = [k for k in range(wins[0] + 1, len(lines)) if k not in covered and re.search(r"\d", lines[k])
+    extra = [k for k in range(wins[0] + 1, len(lines)) if k not in covered and re.search(FIGURE, lines[k], re.I)
              and not _reset_line(lines[k])] if wins else []  # any figure after the first window ("Extra usage: $5 / $20 spent", "5-hour: 30 of 50 messages"): its reset may be the one above it
     below = [_own_reset(k) for k in wins] + [_own_reset(k, True) for k in extra]
     if any(below) and not all(below):
@@ -588,7 +591,7 @@ def self_test():
         good = r["weekly_resets_at"] is None and r["five_hour_resets_at"] is None
         print(("PASS" if good else "FAIL"), "resets printed above their windows (a reset before any window), or a shared reset under a block, are never borrowed ->", repr(t))
         ok = ok and good
-    for t, five in (("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\nMonthly: 3% used\nResets in 20d\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets Fri 5:00 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets today at 9pm\n", "in 46m")):
+    for t, five in (("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\nMonthly: 3% used\nResets in 20d\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5d\nPlan: Max 5x\nUpdated 12:30 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets Fri 5:00 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets today at 9pm\n", "in 46m")):
         r = parse_usage_text(t)
         good = r["five_hour_resets_at"] == five
         print(("PASS" if good else "FAIL"), "resets printed under their windows keep the 5-hour reset ->", repr(t), r["five_hour_resets_at"])
