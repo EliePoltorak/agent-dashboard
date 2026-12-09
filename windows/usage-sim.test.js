@@ -424,6 +424,13 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.strictEqual(driftRow(null, dn, { app: true, now: 1700, dismissed: '' }), '');
   assert.strictEqual(driftRow(null, dn, { app: true, now: 1100, dismissed: '1000' }), '');
   assert.strictEqual(driftRow(null, {}, { app: true, now: 1100 }), '');
+  // follow-up steps from the update (restart the proxy, re-run the installer) are in the banner, which then stays past ten minutes until dismissed or replaced
+  const dnn = { done: { at: 1000, sha: 'abc1234', notes: ['rotator-sync: the dashboard installer changed; re-run it'] } };
+  const withNotes = driftRow(null, dnn, { app: true, now: 1100, dismissed: '' });
+  assert.ok(withNotes.includes('Updated to abc1234.') && withNotes.includes('the dashboard installer changed; re-run it'), withNotes);
+  assert.ok(driftRow(null, dnn, { app: true, now: 90000, dismissed: '' }).includes('re-run it'));
+  assert.strictEqual(driftRow(null, dnn, { app: true, now: 90000, dismissed: '1000' }), '');
+  assert.strictEqual(driftRow(null, { done: { at: 1000, sha: 'abc1234', notes: [] } }, { app: true, now: 90000, dismissed: '' }), '');
   assert.ok(!/--push|--check/.test(tpl.slice(tpl.indexOf('function driftRow('), tpl.indexOf('\nfunction applyTheme('))));
 }
 // one Refresh button for everything; no Reload data icon, no meta refresh; the app polls /api/data quietly every minute and reloads itself on a new build

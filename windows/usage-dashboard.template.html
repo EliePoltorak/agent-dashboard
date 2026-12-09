@@ -221,7 +221,8 @@ function driftRow(d, up, ctx) {
       `<p>${up.checkout ? 'This copy of the dashboard is a git checkout: update it with git pull there. ' : up.auto === false ? 'Automatic updates are off. ' : 'It installs by itself when nothing else is running. '}An update keeps a backup of every file it replaces (<code>&lt;name&gt;.bak-sync-&lt;date&gt;</code>) and never touches your own settings (<code>rotator.local.json</code>).</p></div></details>`;
   }
   const dn = up.done;
-  if (dn && ctx.now - dn.at < 600 && ctx.dismissed !== String(dn.at)) return `<div class="drift upd" role="status">${ico('reload')}<span>Updated${dn.sha ? ' to ' + esc(dn.sha) : ''}.</span>${act('updone', 'Dismiss')}</div>`;
+  const notes = dn && Array.isArray(dn.notes) ? dn.notes : [];                       // rotator-sync's follow-up steps: the banner stays until dismissed or the next update replaces the record
+  if (dn && (ctx.now - dn.at < 600 || notes.length) && ctx.dismissed !== String(dn.at)) return `<div class="drift upd" role="status">${ico('reload')}<span>Updated${dn.sha ? ' to ' + esc(dn.sha) : ''}.${notes.map(x => ' ' + esc(x)).join('')}</span>${act('updone', 'Dismiss')}</div>`;
   return '';
 }
 

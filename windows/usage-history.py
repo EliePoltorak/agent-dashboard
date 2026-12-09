@@ -1157,8 +1157,14 @@ def update_outcome(rc, out):
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
     text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
     if done:       # rotator-sync's follow-up instructions (restart the proxy, re-run the installer): the plain status lines are the page's own business
-        text += "".join(" " + scrub_update(x)[:900] for x in lines if x.startswith("rotator-sync:") and not x.startswith(UPDATE_PLAIN))
+        text += "".join(" " + x for x in update_notes(out))
     return True, text, any(f in done for f in SERVER_FILES)
+
+
+def update_notes(out):
+    """rotator-sync's follow-up lines in its output (restart the proxy, re-run the installer), scrubbed: what an update leaves for the owner to do. The plain status lines are not among them."""
+    lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
+    return [scrub_update(x)[:900] for x in lines if x.startswith("rotator-sync:") and not x.startswith(UPDATE_PLAIN)]
 
 
 UPDATE_PLAIN = ("rotator-sync: nothing to pull", "rotator-sync: the usage dashboard's files changed", "rotator-sync: the usage dashboard's page is updated")
@@ -3292,7 +3298,7 @@ class Store:
                 with pcache_txn() as c:
                     c["update_try"] = {"at": int(now), "ok": ok, "sig": "|".join(sorted(names))}
                     if ok and text != "Already up to date.":
-                        c["updated"] = {"at": int(now), "sha": (read_drift().get("ref") or "").split(" ")[-1][:12], "restart": restarting}
+                        c["updated"] = {"at": int(now), "sha": (read_drift().get("ref") or "").split(" ")[-1][:12], "restart": restarting, "notes": update_notes(out)}
             except (PcacheError, OSError, TimeoutError) as e:
                 applog("update: not recorded: %s" % e)
             UPDATE.update(state="idle" if ok else "failed", text="" if ok else text)
@@ -5354,6 +5360,11 @@ def selftest():
                 ub_.clear()
                 res_ = us.update(run=fake_run(0, "replaced usage-sim.js\n"), delay=0)
                 assert res_["restart"] is False and ub_ == ["rebuild"] and not us.refreshing.locked() and UPDATE["state"] == "idle"
+                assert load_pcache()["updated"]["notes"] == []                                              # nothing was left to do
+                # an automatic update keeps rotator-sync's follow-up lines (and only those) in the record, for the banner and Settings: nothing else shows them once the text is cleared
+                us.update(auto=True, run=fake_run(0, "replaced a.ps1\nrotator-sync: the usage dashboard's page is updated\nrotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched\n"), delay=0, now=2000)
+                nt_ = load_pcache()["updated"]["notes"]
+                assert load_pcache()["updated"]["at"] == 2000 and len(nt_) == 1 and nt_[0].startswith("rotator-sync: the rotate proxy's files changed") and UPDATE["text"] == "", nt_
                 # a failed pull: nothing restarts, the reason is kept, and the same files are not tried again by themselves for a while
                 res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=1000)
                 assert res_["outcome"] == "error" and "every file was put back" in res_["text"] and UPDATE["state"] == "failed" and not us.refreshing.locked()
