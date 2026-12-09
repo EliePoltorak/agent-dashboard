@@ -1123,17 +1123,17 @@ def update_outcome(rc, out):
         why = lines[-1] if lines else "it gave no reason"
         return False, "The update did not install (%s). Nothing was changed." % why[:200], False
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
-    return True, "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date.", SERVER_FILE in done
+    return True, "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date.", any(f in done for f in SERVER_FILES)
 
 
-SERVER_FILE = "usage-history.py"                    # rotator-sync's name for this script: a running server keeps the old code until it restarts
+SERVER_FILES = ("usage-history.py", "dashboard_settings.py")      # the server's own code (the second is imported once at start): a running server keeps the old code until it restarts
 
 
 def build_id(here=None):
     """What the page compares to decide it is out of date: a short hash of the server code this process started with and of the page files as they are now
     (the page is read again on every request, so a replaced page changes it at once; a replaced server changes it when the new server is up)."""
     h = hashlib.sha1(SERVER_SIG)
-    for name in ("usage-dashboard.template.html", "usage-sim.js"):
+    for name in ("usage-dashboard.template.html", "usage-sim.js", "settings.js"):
         try:
             with open(os.path.join(here or HERE, name), "rb") as fh:
                 h.update(fh.read())
@@ -1143,11 +1143,15 @@ def build_id(here=None):
 
 
 def read_server_sig():
-    try:
-        with open(os.path.abspath(__file__), "rb") as fh:
-            return fh.read()
-    except OSError:
-        return b""
+    """The bytes of the server's files as this process loaded them (dashboard_settings.py is empty when it is missing)."""
+    sig = b""
+    for path in (os.path.abspath(__file__), os.path.join(HERE, "dashboard_settings.py")):
+        try:
+            with open(path, "rb") as fh:
+                sig += fh.read()
+        except OSError:
+            pass
+    return sig
 
 
 SERVER_SIG = read_server_sig()
@@ -5155,6 +5159,8 @@ def selftest():
             assert ok_ and txt_ == "Updated 2 files." and rs_ is True
             ok_, txt_, rs_ = update_outcome(0, "replaced usage-dashboard.template.html\nrotator-sync: the usage dashboard's page is updated")
             assert ok_ and txt_ == "Updated 1 file." and rs_ is False
+            ok_, txt_, rs_ = update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the usage dashboard's files changed")        # imported once at start: the server restarts for it too
+            assert ok_ and txt_ == "Updated 1 file." and rs_ is True
             assert update_outcome(0, "rotator-sync: nothing to pull, live already matches the ref") == (True, "Already up to date.", False)
             ok_, txt_, rs_ = update_outcome(1, "rotator-sync: another update is running; nothing was changed\n")
             assert not ok_ and "another update is running" in txt_ and "Nothing was changed" in txt_ and rs_ is False and not update_outcome(2, "")[0]
@@ -5168,6 +5174,12 @@ def selftest():
             assert re.fullmatch(r"[0-9a-f]{10}", id1_) and build_id(ut_) == id1_
             open(os.path.join(ut_, "usage-sim.js"), "w").write("c")
             assert build_id(ut_) != id1_ and build_id(os.path.join(ut_, "none")) not in (id1_, build_id(ut_))
+            id2_ = build_id(ut_)
+            open(os.path.join(ut_, "settings.js"), "w").write("s1")
+            id3_ = build_id(ut_)
+            assert id3_ != id2_
+            open(os.path.join(ut_, "settings.js"), "w").write("s2")
+            assert build_id(ut_) != id3_                                                                  # the Settings panel's script is part of the page
             assert SERVER_SIG.startswith(b'"""usage-history') and build([], 5, {}, False, {"build": "abc", "update": {"auto": True}})["build"] == "abc" and "build" not in build([], 5, {}, False, {})
             # a git checkout (a clone, or a worktree of one) is never updated by the dashboard: that is git's job, and rotator-sync would replace its working files
             gd_ = os.path.join(ut_, "co", "windows")
