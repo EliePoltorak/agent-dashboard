@@ -1006,7 +1006,7 @@ def test_logic(tmp):
         os.unlink(os.path.join(w.seats, '.seat-write.lock'))
     check('A: the seat lock is held: nothing is written, the line says not narrowed', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in verify_text(w), verify_text(w))
     pend = os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
-    check('P2-1: the narrowing could not take the lock: the dropped set is kept in the gen directory (dropped-pending.json) and verify.txt says so', os.path.exists(pend) and json.load(open(pend))['dropped'] == ['local_d1'] and 'kept in dropped-pending.json' in verify_text(w), verify_text(w))
+    check('P2-1: the narrowing could not take the lock: the dropped set is recorded in the gen directory (dropped-pending.json) and verify.txt says it was recorded and the baseline not narrowed', os.path.exists(pend) and json.load(open(pend))['dropped'] == ['local_d1'] and 'recorded in dropped-pending.json for the next departure' in verify_text(w) and 'baseline not narrowed' in verify_text(w), verify_text(w))
     check('P2-1: the next departure honours the pending file: the dropped pin is no unpin (it stays)', depart_D(w, []) == {'cli1': True})
     w2, ns2 = vworld([])
     SS.NARROW_WAIT = 0
@@ -1023,7 +1023,47 @@ def test_logic(tmp):
     os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
     line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
     check('A: an absent baseline is never created', not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and 'not narrowed' in line, line)
+    os.unlink(pend)
+    line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+    check('item 2: an absent baseline writes no pending file and the line never says recorded/kept', not os.path.exists(pend) and 'recorded in' not in line and 'kept in' not in line, line)
     SS.NARROW_WAIT = 90
+    # item 1: the pending record is written BEFORE the lock is waited for: a stage (departure compute) that runs while the verify is still waiting honours it
+    import threading
+    w3, ns3 = vworld([])
+    SS.NARROW_WAIT = 20
+    lk = os.open(os.path.join(w3.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    th = threading.Thread(target=lambda: SS.run_verify(ns3, pids=lambda: [1], sleep=lambda s_: None))
+    th.start()
+    pend3 = os.path.join(w3.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    t0 = time.time()
+    while not os.path.exists(pend3) and time.time() - t0 < 15:
+        time.sleep(0.05)
+    still_waiting = th.is_alive()
+    pins_mid = depart_D(w3, [])
+    os.close(lk)
+    os.unlink(os.path.join(w3.seats, '.seat-write.lock'))
+    th.join(30)
+    check('item 1: the pending record exists while the verify waits for the lock, and a departure that runs meanwhile reads the dropped pin as dropped (it stays)', still_waiting and pins_mid == {'cli1': True}, str((still_waiting, pins_mid)))
+    SS.NARROW_WAIT = 90
+    # item 4: --dry-run applies the pending record to the synthesized marker too
+    pm = SS.pending_dropped_for([{'target': 'C', 'baseline_gen': 'bC', 'created': {'ls': 111, 'idb': 222}, 'dropped': ['local_c1']}], 'C', {'baseline': {'gen': 'bC'}, 'created': {'ls': 111, 'idb': 222}})
+    check('item 4: pending_dropped_for keys on target + baseline gen + created (and is empty for a marker with no baseline)', pm == ['local_c1'] and SS.pending_dropped_for([{'target': 'C', 'baseline_gen': 'bC', 'created': {'ls': 1, 'idb': 2}, 'dropped': ['x']}], 'C', {'baseline': {'gen': 'bC'}, 'created': {'ls': 111, 'idb': 222}}) == [] and SS.pending_dropped_for([], 'C', {'baseline': None}) == [], str(pm))
+    real_lc = SS.live_created
+    SS.live_created = lambda app: {'ls': 111, 'idb': 222}
+    try:
+        outs = []
+        for with_pending in (False, True):
+            wdy = dry_world()
+            wdy.set_pins('C', [])                                         # C unpinned local_c1 since its baseline ...
+            wdy.state({'cli1': True})
+            wdy.marker('C', wdy.baseline('C', ['local_c1'], gen='bC'), dep='dold', at=5)
+            if with_pending:                                              # ... but a verify recorded that the app had dropped it at launch
+                os.makedirs(os.path.join(wdy.seats, SS.WORK, 'v9'))
+                json.dump({'target': 'C', 'baseline_gen': 'bC', 'created': {'ls': 111, 'idb': 222}, 'dropped': ['local_c1']}, open(os.path.join(wdy.seats, SS.WORK, 'v9', SS.PENDING_DROPPED), 'w'))
+            outs.append(dry(wdy, '--leaving-stash'))
+    finally:
+        SS.live_created = real_lc
+    check('item 4: --dry-run applies a pending drop to the synthesized marker (the preview differs from the one without the record)', outs[0] != outs[1], outs[0] + '||' + outs[1])
     # P2-1: a sharing error (PermissionError / EACCES / EBUSY / winerror 32) is retried like FileExistsError; any other OSError skips at once
     real_open, real_sleep = SS.os.open, SS.time.sleep
     for label_, mk in (('PermissionError', lambda: PermissionError(13, 'denied')), ('EBUSY', lambda: OSError(16, 'busy')), ('winerror 32', lambda: (lambda e: (setattr(e, 'winerror', 32), e)[1])(OSError(5, 'sharing')))):

@@ -462,6 +462,15 @@ def load_pending_dropped(seats_root):
     return out
 
 
+def pending_dropped_for(pending, seat, m):
+    '''The ids a verify recorded for this seat's marker: the same target, the same baseline lineage (gen) and the same activation (the marker's `created`): pins the app dropped
+    at launch, not unpinned by the user. [] when the marker has no readable baseline.'''
+    base = m.get('baseline')
+    if not isinstance(base, dict) or not isinstance(base.get('gen'), str):
+        return []
+    return sorted({x for p in pending if p.get('target') == seat and p['baseline_gen'] == base['gen'] and p.get('created') == m.get('created') for x in p['dropped']})
+
+
 def load_markers(seats_root, seats):
     out = {}
     pending = None
@@ -469,12 +478,9 @@ def load_markers(seats_root, seats):
         cp = os.path.join(seats_root, s, DEPARTURE)
         if os.path.exists(cp):
             m = load_marker(cp)
-            base = m.get('baseline')
-            if isinstance(base, dict) and isinstance(base.get('gen'), str):
-                if pending is None:
-                    pending = load_pending_dropped(seats_root)
-                # the same activation (the marker's `created`) and the same baseline lineage: those pins were dropped by the app, not unpinned by the user
-                m['_pending_dropped'] = sorted({x for p in pending if p.get('target') == s and p['baseline_gen'] == base['gen'] and p.get('created') == m.get('created') for x in p['dropped']})
+            if pending is None:
+                pending = load_pending_dropped(seats_root)
+            m['_pending_dropped'] = pending_dropped_for(pending, s, m)
             out[s] = m
     return out
 
@@ -757,6 +763,7 @@ def run_dry(a):
                 except (OSError, ValueError):
                     base = None
                 markers[leaving] = {'dep': 'dry-run', 'at': now_filetime(), 'baseline': base, 'created': live_created(a.app)}
+                markers[leaving]['_pending_dropped'] = pending_dropped_for(load_pending_dropped(a.seats), leaving, markers[leaving])
             views, stash = gather(a.seats, a.app, seats, a.target, state, markers, leaving=leaving, extra=extra)
             plan = compute(seats, views, state, markers, stash, a.target, 'dry')
             sys.stdout.write(report_text(plan, a.target, leaving, dry=True))
@@ -921,16 +928,20 @@ NARROW_WAIT = 90          # the PowerShell side waits 90 s for the seat lock (a 
 
 def narrow_baseline(a, seats, inst, dropped):
     '''The pins the app dropped at launch leave the seat's baseline (pins -= dropped, dropped |= dropped), so the next departure does not read them as unpins
-    (dropped_created records which activation they belong to). Under the seat lock, re-checking that this install is still the live one; an absent baseline is never created. -> the line for verify.txt.'''
+    (dropped_created records which activation they belong to). Under the seat lock, re-checking that this install is still the live one; an absent baseline is never created.
+    The dropped set is FIRST recorded in <gen>\\dropped-pending.json (before the lock is waited for, every time): the next departure subtracts it as a set keyed on target + baseline gen +
+    creation times, so it is idempotent with a successful narrowing, and it holds when the lock never frees. -> the line for verify.txt.'''
     ids = ', '.join(sorted(dropped))
+    saved = save_pending_dropped(a, seats, inst, dropped)
+    rec = '; recorded in %s for the next departure' % PENDING_DROPPED if saved else ''
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
             if not _still_installed(a, seats, inst):
-                return 'missing after launch: %s (not narrowed: this install is no longer the live one)' % ids
+                return 'missing after launch: %s (baseline not narrowed: this install is no longer the live one%s)' % (ids, rec)
             bp = os.path.join(a.seats, a.target, BASELINE)
             b = jread(bp)
             if not isinstance(b, dict) or not _str_list(b.get('pins')):
-                return 'missing after launch: %s (not narrowed: the baseline is unreadable)' % ids
+                return 'missing after launch: %s (baseline not narrowed: the baseline is unreadable%s)' % (ids, rec)
             # `dropped` belongs to ONE activation: dropped_created = the live creation times of the install that produced it. Drops recorded by an earlier
             # activation (another dropped_created) no longer apply and are replaced; a baseline without dropped_created (old format) keeps its list.
             same = 'dropped_created' not in b or b['dropped_created'] == inst.get('created')
@@ -941,17 +952,16 @@ def narrow_baseline(a, seats, inst, dropped):
             write_text(bp + '.tmp', jdump(b))
             os.replace(bp + '.tmp', bp)
     except (Skip, OSError, ValueError) as e:
-        saved = save_pending_dropped(a, seats, inst, dropped)
-        return 'missing after launch: %s (not narrowed: %s%s)' % (ids, e, '; kept in %s for the next departure' % PENDING_DROPPED if saved else '')
-    return 'missing after launch, not treated as unpins: %s' % ids
+        return 'missing after launch: %s (baseline not narrowed: %s%s)' % (ids, e, rec)
+    return 'missing after launch, not treated as unpins: %s%s' % (ids, ' (recorded in %s for the next departure; the baseline was also narrowed)' % PENDING_DROPPED if saved else ' (baseline narrowed)')
 
 
 PENDING_DROPPED = 'dropped-pending.json'
 
 
 def save_pending_dropped(a, seats, inst, dropped):
-    '''The narrowing did not happen (the seat lock was not free): the dropped ids are written to <gen>\\dropped-pending.json, with the baseline's gen and the install's creation
-    times, and the next departure's compute treats them as dropped, not unpinned (see load_markers). Never raises; -> True when written.'''
+    '''The dropped ids are written to <gen>\\dropped-pending.json, with the baseline's gen and the install's creation times, and the next departure's compute treats them as
+    dropped, not unpinned (see load_markers). Nothing is written (False) when the baseline is absent or unreadable: there is no lineage to key the record on. Never raises.'''
     try:
         bgen = None
         try:
@@ -959,6 +969,8 @@ def save_pending_dropped(a, seats, inst, dropped):
             bgen = b.get('gen') if isinstance(b, dict) and isinstance(b.get('gen'), str) else None
         except (OSError, ValueError):
             pass
+        if bgen is None:
+            return False
         write_text(os.path.join(a.seats, WORK, a.gen, PENDING_DROPPED), jdump({'target': a.target, 'baseline_gen': bgen, 'created': inst.get('created'), 'dropped': sorted(dropped)}))
         return True
     except (OSError, ValueError):
