@@ -34,6 +34,8 @@ try {
   Check '--relaunch without --switch exits 2' ($LASTEXITCODE -eq 2 -and $out -match 'with --switch') "rc=$LASTEXITCODE out=$out"
   $out = & pwsh -NoProfile -File $script_ --relaunch 2>&1 | Out-String
   Check '--relaunch alone exits 2' ($LASTEXITCODE -eq 2) "rc=$LASTEXITCODE"
+  $help = @(& pwsh -NoProfile -File $script_ --help 2>&1 | ForEach-Object { "$_" })
+  Check '--help prints the whole header: through TYPICAL SETUP to its closing #>' ($LASTEXITCODE -eq 0 -and ($help -contains 'TYPICAL SETUP') -and ($help -match 'Thereafter: quit app, run --switch').Count -eq 1 -and $help[-1] -eq '#>') "rc=$LASTEXITCODE last=$($help[-1])"
 
   . $script_          # functions only (the dot-source guard returns before any mode runs)
   $realWait = $script:CloseWaitSec     # the rotator's real wait, before the tests shorten it

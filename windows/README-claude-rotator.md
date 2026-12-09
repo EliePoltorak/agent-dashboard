@@ -571,7 +571,7 @@ stay archived), sessions with no session id, sessions whose copy fails or that w
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
 or anything at all when the new seat's folder or a record there can't be listed or opened.
 The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
-still held. It is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken). A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
+still held. The carry is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken). A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);
 then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added, unless an app side session was started from one: it is then carried with it). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
@@ -1009,8 +1009,10 @@ keeps its `request_id` in the provider cache, however old, until a resend settle
 `usage-history.py`, never a copy of their logic, so every rotator check (integrity gate, seat lock, VM-shared block, re-capture of the seat being left)
 still applies. `POST /api/switch` `{provider, role, seat}` (same Host and `X-Quota-App` guards, one action at a time across Refresh, the resets and the
 switches) runs, with no window. It waits up to 240 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
-aside but not replaced): the page is told "Still switching; the dashboard will update when it finishes.", and Refresh, the resets and the switches stay
-refused (409) until it exits, when its outcome is logged and the data rebuilt:
+aside but not replaced): the POST answers 202 "Still switching; the dashboard will update when it finishes." (with `since`, the switch's start time, which identifies that
+switch), and the page then polls `GET /api/switch` (`{running, what, since, result}`) every 3 s, and once on load, showing "Still switching (to …)" until it ends, then
+its outcome; a poll or result carrying another `since` is another switch's and is reported as such. A Claude switch can now take up to 3 more minutes, while its session carry
+waits for a running history sync. Refresh, the resets and the switches stay refused (409) until it exits, when its outcome is logged and the data rebuilt:
 
 | Button | Runs | Asks first |
 |---|---|---|

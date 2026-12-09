@@ -12,16 +12,16 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out of
-the app, unless an un-archived real record on <from> names one as its parent: it is then carried (as its child's parent); that is narrower
-than the history sync, which counts any seat's real records, archived ones too);
-sessions <to> has but archived (not changed here, counted: see the shortcut below); a session whose damaged record on <to> still
-names its session id (a damaged record that names none does not stop a copy); a session whose copy fails or is skipped (printed;
-its wanted children wait for it, so the family retries at the next switch from <from> into <to>); every session when a folder of
-<to> cannot be listed or a record there cannot be opened (what <to> already shows is then unknown, so nothing is copied: "Carry
-skipped", exit 3); every session if the Claude app was reopened during the switch, and every session after waiting up to 3 min for a running history sync (scheduled, hook or manual) to release its lock (the rotator skips this whole step
-then). Known limitation: a session deleted on <to> has no record there, so it is copied back at the next switch into <to> from a
-seat that still has it (tracked: #90). A <to> record that is locked is retried 3 times (0.5 s apart) before the carry is called
-blind.
+the app, unless an un-archived real record on <from> names one as its parent: it is then carried (as its child's parent); that
+is narrower than the history sync, which counts any seat's real records, archived ones too); sessions <to> has but archived (not
+changed here, counted: see the shortcut below); a session whose damaged record on <to> still names its session id (a damaged
+record that names none does not stop a copy); a session whose copy fails or is skipped (printed; its wanted children wait for
+it, so the family retries at the next switch from <from> into <to>); every session when a folder of <to> cannot be listed or a
+record there cannot be opened (what <to> already shows is then unknown, so nothing is copied: "Carry skipped", exit 3). Known
+limitation: a session deleted on <to> has no record there, so it is copied back at the next switch into <to> from a seat that
+still has it (tracked: #90). A <to> record that is locked is retried 3 times (0.5 s apart) before the carry is called blind. Not
+a mirror exclusion: the rotator does not run the mirror at all when the Claude app was reopened during the switch, or after
+waiting up to 3 min for a running history sync (scheduled, hook or manual) to release its lock.
 Run only while the app is closed (the app keeps its records in memory and rewrites them), and holding the history sync's run
 lock. Deletes only its own stale *.mirror-tmp files; never edits another file.
 shortcut: a session <to> has but archived is not changed here (counted); if the history sync runs next, it un-archives it on every
@@ -735,7 +735,8 @@ def main(argv):
     if len(a) != 2:
         print(__doc__.strip().splitlines()[0])
         return 2
-    sys.stdout.reconfigure(errors="replace")      # a title outside the console code page must not stop the copies
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # UTF-8 (the rotator reads it so), and a title outside it must not stop the copies
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     dry = "--dry-run" in argv
     info = {}
     copied, archived = mirror(root, a[0], a[1], dry, info)

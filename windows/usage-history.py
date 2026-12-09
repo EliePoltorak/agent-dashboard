@@ -10,7 +10,7 @@ from file:// with no server. The 'Claude usage dashboard' scheduled task runs --
   usage-history.py --render    render only
   usage-history.py --backfill [--days N]   rebuild past Claude history from .rotate-log.txt (default 7 days)
   usage-history.py --backtest            projection error of the Typical, 3h and 24h rates over the recorded history
-  usage-history.py --serve [--port 8787]   local app: page, /api/data, POST /api/refresh, POST /api/switch, sampler thread
+  usage-history.py --serve [--port 8787]   local app: page, /api/data, POST /api/refresh, POST /api/switch, GET /api/switch, sampler thread
   usage-history.py --make-icons            write the app icons into <state dir>\\usage-app\\
   usage-history.py --selftest              run the checks
   any of these [--state-dir DIR]           the state folder, as QUOTA_STATE_DIR (the logon task passes it: a task does not inherit a shell's environment)

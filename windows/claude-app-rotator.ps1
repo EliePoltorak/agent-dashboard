@@ -692,19 +692,23 @@ function Copy-SeatSessions([string]$from, [string]$to) {
     }
     catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
   }
-  if (Test-AppRunning) {      # closed when the switch began; a reopen while the carry waited for the lock would have the app rewrite its records from memory
-    $lock.Dispose()
-    Write-Host "  (carrying the previous seat's sessions skipped: the Claude app was reopened during the switch; switch again with it closed to carry them)" -ForegroundColor DarkYellow
-    return $false
-  }
   $global:LASTEXITCODE = 0
+  $enc = $null; try { $enc = [Console]::OutputEncoding } catch {}
   try {
+    if (Test-AppRunning) {      # closed when the switch began; a reopen while the carry waited for the lock would have the app rewrite its records from memory (finally releases the lock)
+      Write-Host "  (carrying the previous seat's sessions skipped: the Claude app was reopened during the switch; to carry them, switch back to the previous seat and then to this one again, with the app closed)" -ForegroundColor DarkYellow
+      return $false
+    }
+    try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}     # the mirror prints UTF-8 (a title may not be ASCII)
     & $py[0] @($py | Select-Object -Skip 1) -I $mirror $from $to --root (Join-Path $AppDir 'claude-code-sessions') 2>&1 | ForEach-Object { Write-Host "  $_" -ForegroundColor DarkGray }
     if ($LASTEXITCODE -eq 3) { Write-Host "  (carrying the previous seat's sessions skipped, not failed: the new seat's folder or record named above could not be read. Close whatever holds it (antivirus, sync tool) or fix its permissions, then switch again. Do not delete it: it is this seat's own data)" -ForegroundColor DarkYellow }
     elseif ($LASTEXITCODE -ne 0) { Write-Host "  (carrying the previous seat's sessions failed: the mirror exited $LASTEXITCODE; see the lines above)" -ForegroundColor DarkYellow }   # a Python traceback above is gray like any output
   }
   catch { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
-  finally { $lock.Dispose() }
+  finally {
+    if ($enc) { try { [Console]::OutputEncoding = $enc } catch {} }
+    $lock.Dispose()
+  }
   return $false
 }
 function Invoke-Switch([string]$label) {
@@ -815,7 +819,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 New-Item -ItemType Directory -Path $SeatRoot -Force | Out-Null
 
 switch ($mode) {
-  'help' { Get-Content $PSCommandPath -TotalCount 46 | Select-Object -Skip 1; break }
+  'help' { $h = @(Get-Content $PSCommandPath); $end = [array]::IndexOf($h, '#>'); if ($end -lt 1) { $end = $h.Count - 1 }; $h[1..$end]; break }     # line 2 through the header's closing #>
 
   'status' {
     $procs = @(Get-AppProcs)
