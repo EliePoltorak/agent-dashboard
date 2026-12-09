@@ -247,7 +247,7 @@ def update_finished(j):
 def roll_back_journal(jpath):
     """Roll back the journal at `jpath` and delete it (a delete that fails leaves it, with a warning). The caller holds the journal's lock. -> (put back, could not), or None when there is none, when every swap
     happened (no planned .tmp-sync is left: it is only deleted, nothing is restored), or when it cannot be read (left in place, with a warning: --pull stops on it).
-    The tuple carries a third item: the .bak-sync stamp of the backups of the files that could not be put back (None when there is none), so the line that asks for a restore by hand can name the copies."""
+    The tuple carries a third item: {path: its backup (None for a file the update added, which has none)} for the files that could not be put back, so the line that asks for a restore by hand can name each one's copy."""
     if not os.path.exists(jpath):
         return None                                     # the pull finished meanwhile and took its journal away
     j = load_json(jpath)
@@ -262,8 +262,7 @@ def roll_back_journal(jpath):
     plan = [tuple(e) for e in j.get("files") or []]
     done, bad = roll_back(plan)
     drop_journal(jpath)                                 # one that cannot be deleted stays, with a warning; --pull checks for it
-    stamp = next((m.group(1) for dest, bak in plan if dest in bad and bak for m in [re.search(r"\.bak-sync-([\w-]+)$", bak)] if m), None)
-    return done, bad, stamp
+    return done, bad, {dest: bak for dest, bak in plan if dest in bad}
 
 
 def drop_journal(jpath, tries=3, pause=0.2):
@@ -284,11 +283,19 @@ def drop_journal(jpath, tries=3, pause=0.2):
     return False
 
 
+def restore_note(dest, backups):
+    """One file that a recovery could not put back, for the line that asks for a restore by hand: with the backup to restore it from, or (an added file has none) the plain advice to delete it. `backups`: roll_back_journal's third item (None: not known)."""
+    if not backups or dest not in backups:
+        return dest
+    bak = backups[dest]
+    return "%s (from %s)" % (dest, os.path.basename(bak)) if bak else "%s (added by the update: delete it)" % dest
+
+
 def say_recovered(res):
     if res:
-        done, bad, stamp = res
+        done, bad, backups = res
         sys.stderr.write("rotator-sync: recovered an interrupted update: %d file(s) put back%s\n"
-                         % (done, "; restore by hand: " + ", ".join(bad) + (" (from their .bak-sync-%s copies)" % stamp if stamp else "") if bad else ""))
+                         % (done, "; restore by hand: " + ", ".join(restore_note(d, backups) for d in bad) if bad else ""))
 
 
 def journal_path(live):
@@ -421,6 +428,8 @@ def pull_locked(repo, live, ref, state, jpath):
         return 1
     for rel, _ in staged:
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
+    if differing:      # the dashboard reads the stamp from this line to tell the owner which copies to restore
+        print("rotator-sync: replaced files were backed up as <name>.bak-sync-%s" % stamp)
     if not (differing or missing):
         print("rotator-sync: nothing to pull, live already matches the ref")
     if any(rel in SERVER_FILES for rel, _ in staged):
@@ -688,7 +697,7 @@ def selftest():
         check("an unreadable journal is left in place, not deleted as finished", roll_back_journal(jp_) is None and os.path.exists(jp_))
         check("... and a --pull stops on it", cmd_pull(repo, live, "HEAD", state) == 1 and os.path.exists(jp_))
         os.remove(jp_)
-        # a file that could not be put back is named with the stamp of the backup to restore it from (an added file, with no backup, adds none)
+        # a file that could not be put back is named with the backup to restore it from; one the update added has none and is to be deleted
         stamp_bak_ = os.path.join(live, "keep.py.bak-sync-20260102-030405")
         write(stamp_bak_, b"OLD")
         write(os.path.join(live, "later.py.tmp-sync"), b"x")      # a swap still to come: the journal is not "finished"
@@ -697,15 +706,20 @@ def selftest():
         err_j = io.StringIO()
         with contextlib.redirect_stderr(err_j):
             say_recovered(res_j)
-        check("a recovery that could not put a file back asks for a restore by hand and names the .bak-sync stamp of its backup",
-              res_j[0] == 0 and len(res_j[1]) == 1 and res_j[2] == "20260102-030405" and "recovered an interrupted update: 0 file(s) put back; restore by hand: " in err_j.getvalue()
-              and "keep.py (from their .bak-sync-20260102-030405 copies)" in err_j.getvalue() and not os.path.exists(jp_))
+        check("a recovery that could not put a file back asks for a restore by hand and names its backup once, with no 'copies' sentence after the list",
+              res_j[0] == 0 and len(res_j[1]) == 1 and "recovered an interrupted update: 0 file(s) put back; restore by hand: " in err_j.getvalue()
+              and err_j.getvalue().count(".bak-sync-20260102-030405") == 1 and "keep.py (from keep.py.bak-sync-20260102-030405)" in err_j.getvalue() and "copies" not in err_j.getvalue() and not os.path.exists(jp_))
         err_j = io.StringIO()
         with contextlib.redirect_stderr(err_j):
             say_recovered((1, [], None))
             say_recovered((0, ["x.py"], None))
-        check("with no stamp (the file was added, so it has no backup) the line names the files only; a clean recovery asks for nothing",
+        check("with no backup list the line names the files only; a clean recovery asks for nothing",
               err_j.getvalue().count("\n") == 2 and "put back\n" in err_j.getvalue() and "restore by hand: x.py\n" in err_j.getvalue() and ".bak-sync" not in err_j.getvalue())
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            say_recovered((0, ["a.py", "b.py"], {"a.py": "a.py.bak-sync-S", "b.py": None}))
+        check("the stamp goes only with a file that has a backup; an added file is to be deleted",
+              err_j.getvalue() == "rotator-sync: recovered an interrupted update: 0 file(s) put back; restore by hand: a.py (from a.py.bak-sync-S), b.py (added by the update: delete it)\n")
         # a journal whose swaps all happened (no .tmp-sync left) is only deleted, and says so: silence means there was no journal
         write(os.path.join(live, "swapped.txt"), b"already in place\n")
         write_state(jp_, {"files": [[os.path.join(live, "swapped.txt"), None]]})
@@ -747,7 +761,9 @@ def selftest():
                 os.remove(os.path.join(live, n))
 
         # --pull: live is overwritten from the ref, each overwritten file backed up, local files untouched
-        cmd_pull(repo, live, "HEAD", state)
+        out_pl_ = io.StringIO()
+        with contextlib.redirect_stdout(out_pl_):
+            cmd_pull(repo, live, "HEAD", state)
         names = os.listdir(live)
         check("pull restored the files", compare(repo, live, "HEAD") == ([], []))
         check("a pull rolls back a stale journal first (and does not deadlock on its own lock)",
@@ -756,6 +772,8 @@ def selftest():
               not any(n.endswith(".tmp-sync") for n in os.listdir(live)))
         check("pull backed up what it overwrote", sum(n.startswith("b.py.bak-sync-") for n in names) == 1
               and sum(n.startswith("a.ps1.bak-sync-") for n in names) == 1)
+        stamp_pl_ = [n for n in names if n.startswith("b.py.bak-sync-")][0][len("b.py"):]
+        check("... and prints that backups' stamp once, on a line of its own, for the dashboard to read", out_pl_.getvalue().count("rotator-sync: replaced files were backed up as <name>" + stamp_pl_ + "\n") == 1)
         check("pull left live-only and local files", "live-only.ps1" in names and "rotator.local.json" in names)
         check("state reset after pull", load_json(state)["differing"] == [])
         # a pull whose every swap succeeded but whose journal can be neither deleted nor rewritten (os.remove and os.replace on it both fail, as a Windows handle without
@@ -1093,8 +1111,8 @@ def selftest():
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
         out_ = buf.getvalue()
-        check("a pull that replaces the installer says to re-run it, keeping -Port and QUOTA_STATE_DIR",
-              "re-run" in out_ and ps_quote(os.path.join(live2, INSTALL_FILE)) in out_ and "-Port" in out_ and "QUOTA_STATE_DIR" in out_ and "restart" not in out_)
+        check("a pull that replaces the installer says to re-run it, and that a re-run keeps the task's port and state folder (-Port and QUOTA_STATE_DIR only change them)",
+              "re-run" in out_ and ps_quote(os.path.join(live2, INSTALL_FILE)) in out_ and "keeps the task's port and state folder" in out_ and "-Port" in out_ and "QUOTA_STATE_DIR" in out_ and "same -Port" not in out_ and "restart" not in out_)
         # only the page (template / usage-sim.js) replaced: already live, no restart; the server file as well: restart
         write(os.path.join(repo2, "windows", "usage-dashboard.template.html"), b"t\n")
         write(os.path.join(repo2, "windows", "usage-sim.js"), b"s\n")

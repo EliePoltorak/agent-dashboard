@@ -1152,18 +1152,29 @@ UPDATE_RETRY = 6 * 3600     # an update that failed is not tried again by itself
 UPDATE = {"state": "idle", "text": "", "attempt": 0, "restart": False}     # in memory: "running" while an update installs, "failed" (with why) after one that did not, "restart_failed" (the whole sentence) after one that installed but whose restart could not happen; the last good one is in the provider cache ("updated"). `attempt`: when the latest update started (epoch ms), so a page can tell its own attempt's outcome from an older one's; `restart`: a restart has been handed off and has not failed (yet)
 
 
-def update_decision(names, auto, busy, tried, now):
-    """What the dashboard does about the files that differ from GitHub (`names`): "none" (nothing differs), "manual" (autoUpdate is off: the page offers Update now),
-    "wait" (a refresh, switch or reset is running: not while anything else is), "backoff" (the same files failed to install less than UPDATE_RETRY ago) or "apply"."""
+def update_decision(names, auto, busy, tried, now, ref=""):
+    """What the dashboard does about the files that differ from GitHub (`names`; `ref`: the commit GitHub is at now, ref_sha of the drift state): "none" (nothing differs), "manual" (autoUpdate is off: the page offers Update now),
+    "wait" (a refresh, switch or reset is running: not while anything else is), "hold" (an update of this very state installed but its new code would not start: never again by itself, until GitHub has a newer commit;
+    the same commit when both are known, else the same files), "backoff" (the same files failed to install less than UPDATE_RETRY ago) or "apply"."""
     if not names:
         return "none"
     if not auto:
         return "manual"
     if busy:
         return "wait"
-    if isinstance(tried, dict) and not tried.get("ok") and tried.get("sig") == "|".join(sorted(names)) and now - (_f(tried.get("at")) or 0) < UPDATE_RETRY:
-        return "backoff"
+    sig = "|".join(sorted(names))
+    if isinstance(tried, dict) and not tried.get("ok"):
+        if tried.get("restartFailed"):
+            if (tried.get("sha") == ref) if (tried.get("sha") and ref) else tried.get("sig") == sig:
+                return "hold"
+        elif tried.get("sig") == sig and now - (_f(tried.get("at")) or 0) < UPDATE_RETRY:
+            return "backoff"
     return "apply"
+
+
+def ref_sha(drift):
+    """The commit a drift state (rotator-sync's .rotator-drift.json) was compared with: its `ref` ("origin/main <sha>") cut to the short sha, "" when there is none."""
+    return (str((drift or {}).get("ref") or "")).split(" ")[-1][:12]
 
 
 def in_checkout(here=None):
@@ -1185,13 +1196,31 @@ def update_outcome(rc, out):
         bad = [x for x in lines if "could not be put back" in x or "restore by hand" in x]
         if bad:      # the rollback itself failed for some files: "Nothing was changed" would be the opposite of the truth, and the list of files is what the owner needs
             lst = re.search(r"(?:copies|restore by hand): (.*)$", bad[-1])
-            stamp = re.search(r"\.bak-sync-[\w-]+", bad[-1])      # which backups to restore from: the list alone does not say, and the backups are the only copy of the old files
+            stamp = None if lst and ".bak-sync-" in lst.group(1) else re.search(r"\.bak-sync-[\w-]+", bad[-1])      # which backups to restore from: the backups are the only copy of the old files. A recovered pull's list names each file's own backup already; a failed pull's list does not, so its stamp is added here
             return False, "The update failed and some files could not be put back%s: %s" % ("; restore them from their %s copies" % stamp.group(0) if stamp else "", scrub_update(lst.group(1) if lst else bad[-1])[:900]), False
         return False, "The update did not install (%s). Nothing was changed." % scrub_update(why)[:200], False
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
     text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
     text += "".join(" " + x for x in update_notes(out))      # rotator-sync's follow-up instructions (restart the proxy, re-run the installer, restore by hand after a recovered pull), also when no file was replaced: the plain status lines are the page's own business
     return True, text, any(f in done for f in SERVER_FILES)
+
+
+def pull_backups(out):
+    """rotator-sync --pull's output -> (the server files (SERVER_FILES) this pull replaced, so backed up, in that order; the stamp of their backups, ".bak-sync-<stamp>", "" when the pull printed none)."""
+    lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
+    done = [x.split(None, 1)[1] for x in lines if x.startswith("replaced ")]
+    stamp = next((m.group(1) for x in lines for m in [re.match(r"rotator-sync: replaced files were backed up as <name>(\.bak-sync-[\w-]+)$", x)] if m), "")
+    return [f for f in SERVER_FILES if f in done], stamp
+
+
+def restart_failed_text(why, files, stamp):
+    """The page's sentence when an update installed but the new server code did not start (it stopped before it was ready, or was not ready in time): why, that the old server carries on and automatic updates skip this version,
+    and how to go back: the server files this pull replaced (`files`) from the backups with this pull's `stamp`; without them (nothing was replaced by this pull, or it printed no stamp) the newest copies of both files."""
+    if files and stamp:
+        back = "restore %s from %s %s %s" % (" and ".join(files), "their" if len(files) > 1 else "its", stamp, "copies" if len(files) > 1 else "copy")
+    else:
+        back = "restore %s from their newest .bak-sync copies" % " and ".join(SERVER_FILES)
+    return "Installed, but the new dashboard code did not start: %s. The old one is still running, and automatic updates will skip this version. See .usage-app-log.txt. To go back, %s." % (why, back)
 
 
 def update_notes(out):
@@ -1308,6 +1337,7 @@ def popen_detached(argv, popen=subprocess.Popen):
 
 
 RESTART_EXITED = "the new server stopped before it was ready"      # restart()'s why when the replacement died (exit code appended): the new code itself failed to start
+RESTART_NOT_READY = "the new server was not ready in"      # restart()'s why when the replacement did not become ready in time (" 90 s" appended): it hangs at start, which is as much the new code's failure as a crash
 RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
 
 
@@ -3488,17 +3518,18 @@ class Store:
                     applog("update recovery output: " + " | ".join([scrub_update(x.strip())[:900] for x in "\n".join(rec).splitlines() if x.strip()][-40:]))
                     text = timeout_text(type(e).__name__, rec)
             applog("update%s: %s" % (" (automatic)" if auto else "", text))
+            sha = ref_sha(read_drift())      # the commit this pull installed (the pull records it as the drift state's ref)
             try:
                 with pcache_txn() as c:
                     c["update_try"] = {"at": int(now), "ok": ok, "sig": "|".join(sorted(names))}
                     if ok and text != "Already up to date.":
-                        c["updated"] = {"at": int(now), "sha": (read_drift().get("ref") or "").split(" ")[-1][:12], "restart": restarting, "notes": update_notes(out)}
+                        c["updated"] = {"at": int(now), "sha": sha, "restart": restarting, "notes": update_notes(out)}
             except (PcacheError, OSError, TimeoutError) as e:
                 applog("update: not recorded: %s" % e)
             UPDATE.update(state="idle" if ok else "failed", text="" if ok else text, restart=restarting)
             self.publish_update()
             if restarting:
-                threading.Thread(target=self.restart_job, args=(delay,), daemon=True).start()
+                threading.Thread(target=self.restart_job, args=(delay, "|".join(sorted(names)), sha, pull_backups(out)), daemon=True).start()
                 handed = True
             else:
                 try:
@@ -3519,8 +3550,9 @@ class Store:
                     applog("update: could not publish the update state: %s: %s" % (type(e3).__name__, e3))
                 self.refreshing.release()
 
-    def restart_job(self, delay):
-        """The restart after an update. Never returns when it works (the process is replaced); when it cannot, the old server carries on and says so."""
+    def restart_job(self, delay, sig="", sha="", backups=([], "")):
+        """The restart after an update. Never returns when it works (the process is replaced); when it cannot, the old server carries on and says so. `sig`, `sha`, `backups`: the files that differed, the commit installed and
+        pull_backups of the pull's output. When the new code itself would not start, that commit is recorded as a held-back bad update (update_try, restartFailed), so auto_update does not install it again."""
         time.sleep(delay)
         why = ""
         try:
@@ -3531,8 +3563,13 @@ class Store:
             applog("update: restart failed: %s: %s" % (type(e).__name__, e))
             ok, why = False, type(e).__name__
         if not ok:
-            if why.startswith(RESTART_EXITED):      # the new code crashed: re-running the installer would stop the working server and start that code again; going back is the way out
-                text = ("Installed, but the new dashboard code failed to start (%s); the old one is still running. See .usage-app-log.txt; to go back, restore the .bak-sync copies of usage-history.py and dashboard_settings.py." % why)
+            if why.startswith((RESTART_EXITED, RESTART_NOT_READY)):      # the new code crashed or hangs at start: re-running the installer would stop the working server and start that code again, and the next automatic update would do the same; going back is the way out
+                text = restart_failed_text(why, *backups)
+                try:
+                    with pcache_txn() as c:
+                        c["update_try"] = {"at": int(time.time()), "ok": False, "sig": sig, "restartFailed": True, "sha": sha}
+                except (PcacheError, OSError, TimeoutError) as e:
+                    applog("update: could not record the failed restart: %s" % e)
             else:
                 text = "Installed, but the dashboard could not restart itself: %s. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." % (why or "it gave no reason")
             UPDATE.update(state="restart_failed", text=text, restart=False)
@@ -3543,11 +3580,11 @@ class Store:
 
     def auto_update(self, now, cfg=None):
         """The sampler's share: install what GitHub has once the drift check has found something, unless autoUpdate is off, anything else is running, or the same files
-        failed less than UPDATE_RETRY ago. -> what update_decision said."""
+        failed less than UPDATE_RETRY ago, or this very commit installed but its code would not start. -> what update_decision said."""
         if in_checkout():
             return "checkout"
         names = [str(x) for x in read_drift().get("differing") or []]
-        act = update_decision(names, autoupdate_enabled(cfg), self.refreshing.locked() or self.refresh_running(), load_pcache().get("update_try"), now)
+        act = update_decision(names, autoupdate_enabled(cfg), self.refreshing.locked() or self.refresh_running(), load_pcache().get("update_try"), now, ref_sha(read_drift()))
         if act == "apply":
             self.update(auto=True, now=now)
         return act
@@ -4225,7 +4262,7 @@ def serve(port, wait=0, ready_file=None):
         that does not even load or build) or the time runs out (it is then ended), this server stays up; only when the file appears does this one let go of the port and exit, and the new one
         takes it over (--wait-port). It is detached from this process and asks to be broken away from the task's job object (popen_detached); whether it then survives the task run ending has not
         been checked on Windows.
-        shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon. usage-app-install.ps1 (also -Uninstall) stops it through .server-pid."""
+        shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon. usage-app-install.ps1 (also -Uninstall) stops it by its command line (usage-history.py --serve --port N); .server-pid-<port> is only what it checks the new task's server against after it starts."""
         with store.lock:                # the sampler is not in the middle of a save
             ready = os.path.join(STATE, ".server-ready-%d" % os.getpid())
             argv = new_server_argv(ready_file=ready)
@@ -4250,7 +4287,7 @@ def serve(port, wait=0, ready_file=None):
                 return False
             if res == "timeout":
                 applog("update: the new server was not ready in %d s; stopping it and keeping this one" % RESTART_READY_WAIT)
-                store.restart_why = "the new server was not ready in %d s" % RESTART_READY_WAIT
+                store.restart_why = "%s %d s" % (RESTART_NOT_READY, RESTART_READY_WAIT)
                 try:
                     kid.terminate()
                 except OSError as e:
@@ -5707,6 +5744,12 @@ def selftest():
         assert update_decision(D_, True, False, {"ok": False, "sig": "usage-history.py", "at": 100}, 100 + UPDATE_RETRY) == "apply"             # ... and again after the wait
         assert update_decision(D_ + ["x"], True, False, {"ok": False, "sig": "usage-history.py", "at": 100}, 101) == "apply"                      # other files: tried at once
         assert update_decision(["b", "a"], True, False, {"ok": False, "sig": "a|b", "at": 100}, 101) == "backoff"                                 # order does not matter
+        RF_ = {"ok": False, "restartFailed": True, "sig": "usage-history.py", "sha": "abc1234def", "at": 100}                                     # installed, but the new code would not start
+        assert update_decision(D_, True, False, RF_, 100 + 10 * UPDATE_RETRY, "abc1234def") == "hold"                                            # the same commit: never again by itself, however long ago
+        assert update_decision(D_, True, False, RF_, 101, "fff9999aaa") == "apply"                                                               # a newer commit: applied as usual
+        assert update_decision(D_, True, False, dict(RF_, sha=""), 101, "") == "hold" and update_decision(D_ + ["x"], True, False, dict(RF_, sha=""), 101, "") == "apply"       # no commit known: the files decide
+        assert update_decision(D_, False, False, RF_, 101, "abc1234def") == "manual" and update_decision([], True, False, RF_, 101, "abc1234def") == "none"      # Update now is never held back
+        assert ref_sha({"ref": "origin/main abc1234def5678"}) == "abc1234def56" and ref_sha({}) == "" and ref_sha(None) == ""
         with tempfile.TemporaryDirectory() as ut_:
             cfg_ = os.path.join(ut_, "rotator.local.json")
             assert autoupdate_enabled(cfg_) is True                                                       # no file: on
@@ -5744,6 +5787,10 @@ def selftest():
             assert txt_ == "The update failed and some files could not be put back; restore them from their .bak-sync-1 copies: a.py, [email], [redacted]", txt_
             assert update_outcome(1, "x\nrotator-sync: the update failed (OSError: tok sk-ant-abcdefghijklmnop); every file was put back as it was\n")[1] == "The update did not install (rotator-sync: the update failed (OSError: tok [redacted]); every file was put back as it was). Nothing was changed."      # every branch is scrubbed
             assert update_outcome(1, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n")[1] == "The update failed and some files could not be put back: x.py"
+            rec_s_ = "rotator-sync: recovered an interrupted update: 0 file(s) put back; restore by hand: a.py (from a.py.bak-sync-S1), b.py (added by the update: delete it)\n"      # the list carries each file's own backup: the stamp is not stated a second time
+            assert update_outcome(1, rec_s_)[1] == "The update failed and some files could not be put back: a.py (from a.py.bak-sync-S1), b.py (added by the update: delete it)" and update_outcome(1, rec_s_)[1].count("bak-sync") == 1
+            assert pull_backups("replaced a.ps1\nreplaced dashboard_settings.py\nadded   usage-history.py\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n") == (["dashboard_settings.py"], ".bak-sync-20260102-030405")
+            assert pull_backups("replaced usage-history.py\n") == (["usage-history.py"], "") and pull_backups("added   usage-history.py\n") == ([], "") and pull_backups(None) == ([], "")
             # the restart command: same interpreter, script by full path, the arguments as they were, no doubled --wait-port
             nsa_ = new_server_argv(["usage-history.py", "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "5"], "pw.exe", 40)
             assert nsa_ == ["pw.exe", os.path.abspath("usage-history.py"), "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "40"], nsa_
@@ -5877,13 +5924,24 @@ def selftest():
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["state"] == "restart_failed" and "itself: the new server was not ready in 90 s. Re-run usage-app-install.ps1" in UPDATE["text"]
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server was not ready in 90 s. The old one is still running, and automatic updates will skip this version. See .usage-app-log.txt. To go back, restore usage-history.py and dashboard_settings.py from their newest .bak-sync copies." and "Re-run" not in UPDATE["text"], UPDATE["text"]      # the pull printed no stamp: the generic way back
+                assert load_pcache()["update_try"]["restartFailed"] is True and update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 1, "abc1234def") == "hold"
                 us.restart_why = RESTART_EXITED + " (exit 1)"      # the new code crashed: no "re-run the installer" (it would stop the working server and start the crashing one)
-                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                pull_ = "replaced usage-history.py\nadded   other.ps1\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n"
+                us.update(run=fake_run(0, pull_), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code failed to start (the new server stopped before it was ready (exit 1)); the old one is still running. See .usage-app-log.txt; to go back, restore the .bak-sync copies of usage-history.py and dashboard_settings.py." and "Re-run" not in UPDATE["text"], UPDATE["text"]
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. See .usage-app-log.txt. To go back, restore usage-history.py from its .bak-sync-20260102-030405 copy." and "Re-run" not in UPDATE["text"] and "((" not in UPDATE["text"], UPDATE["text"]
+                tried_ = load_pcache()["update_try"]
+                assert tried_["ok"] is False and tried_["restartFailed"] is True and tried_["sha"] == "abc1234def" and tried_["sig"] == "usage-history.py"
+                assert update_decision(["usage-history.py"], True, False, tried_, time.time() + 10 * UPDATE_RETRY, ref_sha(read_drift())) == "hold"      # after the crash-restart the same remote state is not installed again, however long after ...
+                assert update_decision(["usage-history.py"], True, False, tried_, time.time() + 1, "0000000newer") == "apply"                        # ... and a newer commit is
+                us.update(run=fake_run(0, "replaced usage-history.py\nreplaced dashboard_settings.py\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py and dashboard_settings.py from their .bak-sync-20260102-030405 copies."), UPDATE["text"]
                 us.restart_why = ""
                 # Update now after that failed restart: nothing is left to pull, but the files on disk are not the ones this server loaded, so the restart is tried again
                 globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
