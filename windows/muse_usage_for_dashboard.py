@@ -275,7 +275,7 @@ def run_muse_usage(timeout=60):
     """Run plain `muse usage`. Returns (returncode, stdout_text, error_message).
 
     Worst case is timeout + 9 s (kill 5 + wait 2 + one shared 2 s reader grace); usage-history passes 10, ~19 s."""
-    exe = shutil.which("muse")
+    exe = (os.name == "nt" and (shutil.which("muse.exe") or shutil.which("muse.cmd"))) or shutil.which("muse")  # Windows: the runnable one first (3.12.0's which() could return npm's extensionless shell shim)
     if not exe:
         return None, "", "`muse` was not found on PATH. Install / log in to Muse Code first, then retry."
     try:
