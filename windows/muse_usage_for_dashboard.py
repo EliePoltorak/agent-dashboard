@@ -207,6 +207,11 @@ def _reset_seconds(text):
     return total
 
 
+def _names_other(text, others):
+    """Whether `text` (lower case) names another window ("5-hour", "5 hours", "weekly") or a period that is no window here ("daily", "monthly")."""
+    return any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", text) for k in others) or bool(re.search(r"\b(?:daily|hourly|monthly|billing)\b", text))
+
+
 def _find_reset(lines, keys):
     """Text after 'reset' on a line naming `keys`, or on the unlabeled line right after one. Two that differ (labelled, or unlabelled) are ambiguous: None. Else None."""
     others = [k for k in ALL_KEYS if k not in keys]
@@ -214,11 +219,13 @@ def _find_reset(lines, keys):
     for line in lines:  # an explicitly labeled reset wins over an adjacent unlabeled one
         if _has_key(line, keys) and not _has_key(line, others) and re.search(r"\bresets?\b", line, re.I) and not re.search(SKIP_LINE, line, re.I):
             head = line[len(_label(line)):re.search(r"\bresets?\b", line, re.I).start()].lower()
-            if any(re.search(r"(?<![a-z0-9])" + re.escape(k) + r"s?(?![a-z])", head) for k in others) or re.search(
-                    r"\b(?:\d+|five|seven)\s*-?\s*(?:h|hrs?|hours?|d|days?)\b", head):
+            if _names_other(head, others) or re.search(r"\b(?:\d+|five|seven)\s*-?\s*(?:h|hrs?|hours?|d|days?)\b", head):
                 found.append(None)  # "Weekly: 34% used · 5-hour resets in 46m": another window's reset on this line: unknown
                 continue
             got = _clean_reset(line)
+            if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
+                got = None  # "resets in 2h (5-hour)": the remark names another window or period
+                found.append(None)
             if got is not None and got not in found:  # a counter line ("Weekly reset credits: 2") is not a time: keep searching
                 found.append(got)
     if found:
@@ -231,6 +238,9 @@ def _find_reset(lines, keys):
             continue  # "5-hour: ..\nWeekly: ..\nResets in 2h": one reset under a block of window lines is not this window's
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS):
             got = _clean_reset(nxt)
+            if got is not None and _names_other(re.sub(r"^in\s+(?:\d+(?:[.,]\d+)?\s*[a-z]+\s*)+", "", got, flags=re.I).lower(), others):
+                got = None  # "Weekly: 34% used\nResets in 2h (5-hour)": another window's reset
+                found.append(None)
             if got is not None and got not in found:
                 found.append(got)
     return found[0] if len(found) == 1 else None  # two unlabelled resets under the window's lines that differ: unknown, not the first
@@ -243,7 +253,8 @@ def _clean_reset(line):
         return None  # "2d until reset, resets Monday": two reset words, no single text
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
-        tail = re.split(r"\s*(?:[\u00b7|;,/(]|\s[-\u2013\u2014]\s|\s{2,})\s*(?=[^\u00b7|;,/(]*\d\s*%)", m.group(1), maxsplit=1)[0].strip(" .:-")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
+        tail = re.sub(r"\s{2,}", " | ", m.group(1))  # a wide gap is a separator; collapsing first keeps the split below linear on padded lines
+        tail = re.split(r" ?(?:[\u00b7|;,/(]| [-\u2013\u2014] ) ?(?=[^\u00b7|;,/(]*\d\s*%)", tail, maxsplit=1)[0].strip(" .:-|")  # "in 3h · Weekly: 34% used": stop before the next figure's segment
         depth = 0
         for i, ch in enumerate(tail):  # "5-hour: 12% used (resets in 3h) (approx)": cut at the first unmatched ")", the close of the remark we cut into
             depth += (ch == "(") - (ch == ")")
@@ -493,6 +504,20 @@ def self_test():
     good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
     print(("PASS" if good else "FAIL"), "another window's reset on the weekly line is not the weekly reset ->", r["weekly_resets_at"])
     ok = ok and good
+    for t in ("Weekly: 34% used\nResets in 2h (5-hour)\n", "Weekly: 34% used · resets in 5h 12m (5-hour window)\n", "Weekly: 34% used, daily limit resets in 5h\n"):
+        r = parse_usage_text(t)
+        good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
+        print(("PASS" if good else "FAIL"), "a reset that names another window or period is not this window's ->", repr(t), r["weekly_resets_at"])
+        ok = ok and good
+    r = parse_usage_text("Weekly: 34% used, resets in 5h\n")
+    good = r["weekly_resets_at"] == "in 5h"
+    print(("PASS" if good else "FAIL"), "a plain countdown is not a window name ->", r["weekly_resets_at"])
+    ok = ok and good
+    t0 = time.time()
+    parse_usage_text("Weekly: 34% used, resets in 2h" + " " * 3000 + "x\n")
+    good = time.time() - t0 < 1
+    print(("PASS" if good else "FAIL"), "a padded reset line parses in linear time ->", round(time.time() - t0, 3))
+    ok = ok and good
     r = parse_usage_text("5-hour: 12% used · resets in 3h, Weekly: 34% used\n")
     good = r["five_hour_resets_at"] == "in 3h"
     print(("PASS" if good else "FAIL"), "a reset tail stops at a comma before the next figure ->", r["five_hour_resets_at"])
@@ -621,7 +646,6 @@ def self_test():
     ok = ok and good
     if os.name != "nt":  # a fake `muse` whose grandchild keeps stdout open after it exits: the run must still finish, with its output; and a hung one must time out
         import tempfile
-        import time
         d = tempfile.mkdtemp()
         keep = os.environ.get("PATH", "")
         try:
