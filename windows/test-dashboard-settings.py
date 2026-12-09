@@ -24,6 +24,7 @@ sys.path.insert(0, HERE)
 import dashboard_settings as ds   # noqa: E402
 
 SECRET = "sk-ant-oat01-SECRETSECRETSECRETSECRETSECRET"
+APP = {"X-Quota-App": "1"}
 
 
 def jwt(email):
@@ -1017,17 +1018,20 @@ class TestHttp(Base):
         self.claude_seat("A", "a@x.example")
         code, body, ct = self.req("GET", "/settings.js")
         self.assertEqual((code, ct.split(";")[0]), (200, "text/javascript"))
-        code, body, _ = self.req("GET", "/api/settings/seats")
+        self.assertEqual(self.req("GET", "/api/settings/seats")[0], 403)                                       # a GET without X-Quota-App is refused, like a POST
+        self.assertEqual(self.req("GET", "/api/settings/automation")[0], 403)
+        self.assertEqual(self.pop.calls, [])                                                                 # ... and nothing (schtasks) ran
+        code, body, _ = self.req("GET", "/api/settings/seats", headers=APP)
         self.assertEqual(code, 200)
         self.assertEqual([s["label"] for p in json.loads(body)["providers"] if p["id"] == "claude" for s in p["seats"]], ["A"])
-        self.assertEqual(self.req("GET", "/api/settings/seats", host="evil.example")[0], 403)                 # the existing Host guard still applies
+        self.assertEqual(self.req("GET", "/api/settings/seats", headers=APP, host="evil.example")[0], 403)    # the existing Host guard still applies
         self.assertEqual(self.req("POST", "/api/settings/action", {"action": "proxy.restart"})[0], 403)        # no X-Quota-App: refused
         self.assertEqual(self.pop.calls, [])
         code, body, _ = self.req("POST", "/api/settings/action", {"action": "set.weight", "provider": "claude", "label": "A", "weight": 4}, {"X-Quota-App": "1"})
         self.assertEqual(code, 200, body)
         self.assertEqual(json.load(open(os.path.join(self.here, "rotator.local.json")))["seatWeights"]["claude"]["A"], 4)
         self.assertEqual(self.req("POST", "/api/settings/action", None, {"X-Quota-App": "1"})[0], 400)         # no body
-        code, body, _ = self.req("GET", "/api/settings/job?id=nope")
+        code, body, _ = self.req("GET", "/api/settings/job?id=nope", headers=APP)
         self.assertEqual(code, 404)
         self.assertEqual(self.req("GET", "/api/data")[0], 200)                                                 # the page's own routes still work
 
@@ -1047,12 +1051,12 @@ class TestHttp(Base):
         jid = json.loads(body)["job"]
         end = time.time() + 5
         while time.time() < end:
-            code, body2, _ = self.req("GET", "/api/settings/job?id=" + jid)
+            code, body2, _ = self.req("GET", "/api/settings/job?id=" + jid, headers=APP)
             if json.loads(body2)["state"] != "running":
                 break
             time.sleep(0.02)
         self.assertEqual(json.loads(body2)["state"], "ok")
-        for b in (body, body2, self.req("GET", "/api/settings/seats")[1]):
+        for b in (body, body2, self.req("GET", "/api/settings/seats", headers=APP)[1]):
             self.assertNotIn(SECRET.encode(), b)
 
 

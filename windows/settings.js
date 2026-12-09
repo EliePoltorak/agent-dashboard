@@ -47,6 +47,7 @@
 #qs-cfm .dact{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 #qs-cfm button.primary{background:var(--btnon);color:var(--btnonink)}
 #qs-cfm input{font:inherit;background:var(--bg);color:var(--ink);border:1px solid var(--grid);border-radius:8px;padding:6px 10px}
+#qs-drawer .qsr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 @media (max-width:600px){#qs-drawer{border-radius:0;width:100vw}}
 `;
   document.head.appendChild(css);
@@ -54,6 +55,13 @@
   const drawer = document.createElement('dialog');
   drawer.id = 'qs-drawer';
   drawer.setAttribute('aria-labelledby', 'qs-title');
+  // The drawer re-renders by replacing `view`'s markup; the live region is made once, outside it, and only its text changes, so a screen reader announces each new status.
+  const view = document.createElement('div');
+  const live = document.createElement('div');
+  live.className = 'qsr';
+  live.setAttribute('role', 'status');
+  live.setAttribute('aria-live', 'polite');
+  drawer.append(view, live);
   const cfm = document.createElement('dialog');
   cfm.id = 'qs-cfm';
   cfm.setAttribute('aria-labelledby', 'qs-cfm-t');
@@ -67,7 +75,7 @@
 
   async function api(path, body) {
     try {
-      const r = await fetch(path, body === undefined ? undefined : { method: 'POST', headers: HDR, body: JSON.stringify(body) });
+      const r = await fetch(path, body === undefined ? { headers: { 'X-Quota-App': HDR['X-Quota-App'] } } : { method: 'POST', headers: HDR, body: JSON.stringify(body) });      // the server refuses a GET without the header: no other page can ask it
       let j = {};
       try { j = await r.json(); } catch (e) { /* not JSON */ }
       return Object.assign({ status: r.status }, j, r.ok ? {} : { outcome: 'error', text: j.text || 'The server answered ' + r.status + '.' });
@@ -249,13 +257,14 @@
     if (S.data && S.tab !== 'auto' && S.tab !== 'upd' && !ps.some(p => p.id === S.tab)) S.tab = ps.length ? ps[0].id : 'auto';
     const tabs = ps.map(p => `<button data-tab="${esc(p.id)}" aria-pressed="${S.tab === p.id}">${esc(p.name)}</button>`).join('') +
       `<button data-tab="auto" aria-pressed="${S.tab === 'auto'}">Automation</button><button data-tab="upd" aria-pressed="${S.tab === 'upd'}">Updates</button>`;
-    let st = '';
-    if (S.job) st = `<div class="qs run" role="status">Running: ${esc(S.job.title)}… This can take a minute. Don't start anything else yet.</div>`;
-    else if (S.wait) st = `<div class="qs run" role="status">Working…</div>`;
-    else if (S.note) st = `<div class="qs ${S.note.ok ? 'ok' : 'err'}" role="${S.note.ok ? 'status' : 'alert'}">${S.note.ok ? '' : '<b>'}${esc(S.note.text)}${S.note.ok ? '' : '</b>'}${(S.note.tail || []).length ? `<pre>${esc(S.note.tail.join('\n'))}</pre>` : ''}</div>`;
+    let st = '', say = '';
+    if (S.job) { say = `Running: ${S.job.title}… This can take a minute. Don't start anything else yet.`; st = `<div class="qs run">${esc(say)}</div>`; }
+    else if (S.wait) { say = 'Working…'; st = `<div class="qs run">${say}</div>`; }
+    else if (S.note) { say = S.note.text; st = `<div class="qs ${S.note.ok ? 'ok' : 'err'}">${S.note.ok ? '' : '<b>'}${esc(S.note.text)}${S.note.ok ? '' : '</b>'}${(S.note.tail || []).length ? `<pre>${esc(S.note.tail.join('\n'))}</pre>` : ''}</div>`; }
+    if (live.textContent !== say) live.textContent = say;                      // textContent: never parsed as markup; unchanged text is not set again, so it is not read out again
     const p = ps.find(x => x.id === S.tab);
-    drawer.innerHTML = `<div class="qh"><h2 id="qs-title" tabindex="-1">Settings</h2><button data-a="close" aria-label="Close settings">Close</button></div>` +
-      `<div class="qb"><div class="qt" role="group" aria-label="Section">${tabs}</div><div aria-live="polite">${st}</div>` +
+    view.innerHTML = `<div class="qh"><h2 id="qs-title" tabindex="-1">Settings</h2><button data-a="close" aria-label="Close settings">Close</button></div>` +
+      `<div class="qb"><div class="qt" role="group" aria-label="Section">${tabs}</div><div>${st}</div>` +
       (S.tab === 'auto' ? autoView() : S.tab === 'upd' ? updView() : p ? providerView(p) : '<div class="qs">Loading…</div>') + `</div>`;
     restoreFocus();
   }

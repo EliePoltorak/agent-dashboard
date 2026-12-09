@@ -901,6 +901,8 @@ def serve(h, method, store=None, log=None):
                 return h.send(200, fh.read(), "text/javascript; charset=utf-8")
         except OSError:
             return h.send(404, "not found")
+    if method == "GET" and h.headers.get("X-Quota-App") != "1":      # the GETs run schtasks and read files: a page on another site must not be able to start them (no-cors), as for a POST
+        return h.send(403, "forbidden")
     body = None
     if method == "POST":
         try:
