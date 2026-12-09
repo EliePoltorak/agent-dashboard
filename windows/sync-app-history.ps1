@@ -109,6 +109,10 @@
     pwsh -File sync-app-history.ps1 -Quiet          # for the launcher hook / scheduled task
     pwsh -File sync-app-history.ps1 -AssumeAppRunning   # testing: act as if the app were open (flags not synced)
     pwsh -File sync-app-history.ps1 -AssumeAppClosed    # testing only: skip the app-running check (a sandbox index)
+    pwsh -File sync-app-history.ps1 -Foreground     # run at Normal priority, not Idle (the rotator's seat switch, which waits on it)
+
+  TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (wall/CPU seconds per stage, how many records
+  the slim reader handed to the whole parse, the process's peak memory); it keeps the newest 1000 runs.
 
   SCHEDULED: Windows task 'Claude app-history sync' runs this every 30 min when enabled (hidden, via
   sync-app-history-hidden.vbs), so the app history stays fresh without a seat switch.
@@ -143,15 +147,16 @@ param(
   [switch]$Foreground         # a seat switch waits on this run with the app closed: run at Normal, not Idle (at Idle a busy machine stretched 80 CPU-s to 20 min)
 )
 $ErrorActionPreference = 'Stop'
-# Keep configuration and lock setup at Idle too, even when invoked in the caller's shell.
+# Keep configuration and lock setup at Idle too (Normal under -Foreground), even when invoked in the caller's shell.
 $selfProc = Get-Process -Id $PID
 $prevPriority = $selfProc.PriorityClass
 $runLock = $null
 try { $selfProc.PriorityClass = $(if ($Foreground) { 'Normal' } else { 'Idle' }) } catch { }
-# One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (wall s/CPU s) and the peak memory, so a slow
+# One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (wall s/CPU s), the slim reader's fallbacks and the process's peak memory, so a slow
 # seat switch can be traced to its stage (judge by CPU: at Idle on a busy machine wall time says little).
 $runWatch = [Diagnostics.Stopwatch]::StartNew(); $cpu0 = $selfProc.TotalProcessorTime.TotalSeconds
 $stageLog = New-Object System.Collections.Generic.List[string]
+$slimFallbacks = 0   # records the slim reader handed to the whole parse: in the timing line, so a reader that stops working shows
 function Add-Stage([string]$name) { $selfProc.Refresh(); $stageLog.Add(('{0} {1:n0}/{2:n0}' -f $name, $runWatch.Elapsed.TotalSeconds, ($selfProc.TotalProcessorTime.TotalSeconds - $cpu0))) }
 try {
 
@@ -547,8 +552,25 @@ $appUp = Test-AppUp
 # only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
 if (-not ('SyncSlimRecord' -as [type])) {
   try { Add-Type -TypeDefinition @'
-using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web;
+using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web; using System.Collections.Generic;
 public static class SyncSlimRecord {
+  // a value nulled here is never seen by ConvertFrom-Json, so refuse (throw -> whole parse) anything it would reject:
+  // an empty key, or two keys of one object equal ignoring case (exact duplicates included)
+  static void Check(JsonElement e) {
+    if (e.ValueKind == JsonValueKind.Object) {
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var p in e.EnumerateObject()) {
+        if (p.Name.Length == 0 || !seen.Add(p.Name)) throw new InvalidDataException("a key the whole parse rejects");
+        Check(p.Value);
+      }
+    } else if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) Check(x); }
+  }
+  // an empty list or object stays as it is, however much whitespace it holds (Test-Fabricated reads remoteMcpServersConfig = [])
+  static bool Empty(JsonElement e) {
+    if (e.ValueKind == JsonValueKind.Array) return e.GetArrayLength() == 0;
+    if (e.ValueKind == JsonValueKind.Object) { foreach (var p in e.EnumerateObject()) return false; return true; }
+    return false;
+  }
   public static string Read(string path) {
     byte[] b;
     using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
@@ -560,7 +582,7 @@ public static class SyncSlimRecord {
       using (var w = new Utf8JsonWriter(o, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, MaxDepth = 1024 })) {
         w.WriteStartObject();
         foreach (var p in doc.RootElement.EnumerateObject()) {
-          if ((p.NameEquals("remoteMcpServersConfig") || p.NameEquals("promptAppendSnapshot")) && p.Value.GetRawText().Length > 256) { w.WritePropertyName(p.Name); w.WriteNullValue(); }
+          if ((p.NameEquals("remoteMcpServersConfig") || p.NameEquals("promptAppendSnapshot")) && p.Value.GetRawText().Length > 256 && !Empty(p.Value)) { Check(p.Value); w.WritePropertyName(p.Name); w.WriteNullValue(); }
           else p.WriteTo(w);
         }
         w.WriteEndObject();
@@ -577,17 +599,23 @@ public static class SyncSlimRecord {
 function Read-Record([string]$path) {
   $slim = $null; try { $slim = [SyncSlimRecord]::Read($path) | ConvertFrom-Json -DateKind String } catch { }
   if ($slim -is [System.Management.Automation.PSCustomObject]) { return $slim }
+  $script:slimFallbacks++
   Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
 }
-# the whole record, for a write: called only after Test-ChangedSinceRead, so it is what pass 1 read plus this run's own writes
-function Read-FullRecord($r) { Get-Content -LiteralPath $r.file.FullName -Raw | ConvertFrom-Json -DateKind String }
+# the whole record, for a write, re-read now: called after Test-ChangedSinceRead, but the app can still write the file in between,
+# so anything that is no longer a JSON object (emptied, truncated, "null") throws and the caller skips the write (retried next run)
+function Read-FullRecord($r) {
+  $o = Get-Content -LiteralPath $r.file.FullName -Raw | ConvertFrom-Json -DateKind String
+  if ($o -isnot [System.Management.Automation.PSCustomObject]) { throw "$($r.file.FullName) is no longer a JSON object" }
+  $o
+}
 
 Add-Stage 'pass1'
 # ---- pass 1: scan all account buckets once ------------------------------------
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
 $guidVotes = @{}   # sub  -> total count across accounts (workspace guid vote)
-$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only); fab = in Write-Record's shape (Test-Fabricated) }
+$recIndex  = @{}   # cliSessionId -> @{ path = the record file (pass 1) or raw = its text (pass 1.5 re-read); good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only); fab = in Write-Record's shape (Test-Fabricated) }
 $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from every record of this repo that carries spawnedFrom (grafted onto a source that has no link, or whose link names a parent id no seat holds)
 # A record of this repo: made in -Cwd itself, or in one of its app worktrees (their cwd differs, originCwd stays the repo).
 # A clone source: a session whose transcript is in the repo folder clones only from cwd = -Cwd records, as before; a
@@ -725,11 +753,11 @@ function Get-AutoArchDate($v) {
   return $null
 }
 $autoDone = 0; $autoFlipped = 0; $autoRevived = 0; $autoKept = 0   # $autoKept: due, but the user had it un-archived: remembered, not archived
-# Pass 1 reads every record once; pass 1.4, pass 1.5 and the pass 2 retitle each write a record back from that
-# copy. Each checks first that the file is unchanged since pass 1 read it, so none writes an older copy over a
-# newer one (the app writing as it starts or quits). A record found changed, or one pass 1.5 could not write, is skipped by the later
-# steps. A failed flag write (pass 1.4) is instead rolled back in memory, so a later step that writes the record puts
-# back the value on disk, which matches the held baseline.
+# Pass 1 reads every record once (two large fields nulled: Read-Record); pass 1.4, pass 1.5 and the pass 2 retitle each
+# write a record back from the whole file, re-read at the write (Read-FullRecord), with their changes applied to it. Each
+# checks first that the file is unchanged since pass 1 read it, so none writes over a newer copy (the app writing as it
+# starts or quits). A record found changed, or one pass 1.5 could not write, is skipped by the later steps. A failed flag
+# write (pass 1.4) is rolled back in memory, so the in-memory copy the later steps decide from matches the value on disk.
 $changedOnDisk = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 # Write a record through a temp file and an atomic replace, so a killed run can't leave it truncated.
 function Write-RecordFile([string]$path, [string]$text) {
@@ -1118,6 +1146,7 @@ foreach ($acct in $accts) {
         # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
         try { $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String }   # pass 1 keeps the path, pass 1.5 the text it re-read
         catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; continue }
+        if ($cj -isnot [System.Management.Automation.PSCustomObject]) { Write-Warning "the record to clone for $($m.BaseName) is no longer a JSON object; retried next run"; continue }   # emptied or truncated since pass 1: never a stub
         try {
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
           # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
@@ -1278,7 +1307,9 @@ if (-not $Quiet) {
   try {
     Add-Stage 'end'
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
-    Add-Content -LiteralPath (Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log') -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; peak {3:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), ($selfProc.PeakWorkingSet64 / 1MB))
+    $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
+    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ('{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:n0} MB' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB))   # process peak: the whole process's, the rotator's too when it runs this in its own shell
+    $tl = @(Get-Content -LiteralPath $tlog); if ($tl.Count -gt 2000) { Set-Content -LiteralPath $tlog -Encoding UTF8 -Value $tl[-1000..-1] }   # keep the newest 1000 runs
   } catch { }
   try { if ($runLock) { $runLock.Dispose() } }
   finally { try { $selfProc.PriorityClass = $prevPriority } catch { } }
