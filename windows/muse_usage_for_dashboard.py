@@ -40,6 +40,7 @@ adjust the patterns.
 import argparse
 import datetime
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -58,9 +59,18 @@ def _first_percent(line):
 ALL_KEYS = FIVE_HOUR_KEYS + WEEKLY_KEYS
 
 
+# "5h" is matched only as its own token: "resets in 15h 27m" and "resets in 2d 5h" are durations on a weekly line, not the 5-hour window.
+FIVE_H_TOKEN = re.compile(r"(?<![\d.])5\s*h(?![a-z])")
+AFTER_DURATION = re.compile(r"(?:\d\s*[dhms]|\b(?:in|resets?|after))\s*$")   # text just before a "5h" that makes it part of a duration
+
+
+def _has_five_h(low):
+    return any(not AFTER_DURATION.search(low[:m.start()]) for m in FIVE_H_TOKEN.finditer(low))
+
+
 def _has_key(line, keys):
     low = line.lower()
-    return any(k in low for k in keys)
+    return any((_has_five_h(low) if k == "5h" else k in low) for k in keys)
 
 
 def _find_percent(lines, keys):
@@ -189,6 +199,11 @@ def self_test():
             "Usage\n5-hour allowance 45%\nWeekly allowance 70%\n",
             45.0, 70.0, None,
         ),
+        # A weekly line whose reset duration ends in "5h" must not count as naming the 5-hour window.
+        ("Weekly: 1% used, resets in 15h 27m\n", None, 1.0, None),
+        ("Weekly: 40% used, resets in 2d 5h\n", None, 40.0, None),
+        ("Weekly: 3% used, resets in 5h 10m\n", None, 3.0, None),
+        ("5h: 9% used\nWeekly: 40% used, resets in 2d 5h\n", 9.0, 40.0, None),
         # Unknown stays unknown: none of these may be guessed.
         ("CPU 10%\ndisk 20%\n", None, None, None),
         ("powered by the engine\n", None, None, None),
@@ -214,6 +229,14 @@ def self_test():
     ok = ok and good
     print("self-test:", "OK" if ok else "FAILED")
     return 0 if ok else 1
+
+
+def write_atomic(path, text):
+    """Write `text` to `path` through a temp file in the same folder, so a reader never sees a half-written file."""
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
 
 
 def main(argv=None):
@@ -244,8 +267,7 @@ def main(argv=None):
         }
         text = json.dumps(result, indent=2, ensure_ascii=False)
         if args.out:
-            with open(args.out, "w", encoding="utf-8") as f:
-                f.write(text)
+            write_atomic(args.out, text)
         else:
             print(text)
         return 2 if code is None else code
@@ -253,8 +275,7 @@ def main(argv=None):
     result = parse_usage_text(raw)
     text = json.dumps(result, indent=2, ensure_ascii=False)
     if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            f.write(text)
+        write_atomic(args.out, text)
     else:
         print(text)
     return 0
