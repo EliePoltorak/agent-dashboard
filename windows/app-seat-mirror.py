@@ -12,9 +12,11 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out
-of the app); sessions <to> has but archived (they stay archived, counted); a session whose copy fails or is skipped (printed;
-its wanted children wait for it, so the family retries at the next switch); every session while a scheduled history sync
-holds its lock (the rotator skips this whole step then). Known limitation: a session deleted on <to> has no record there, so
+of the app); sessions <to> has but archived (not changed here, counted: see the shortcut below); a session whose record on <to>
+is damaged; a session whose copy fails or is skipped (printed; its wanted children wait for it, so the family retries at the
+next switch away from <from>); every session when a folder of <to> cannot be listed or a record there cannot be opened (what
+<to> already shows is then unknown, so nothing is copied: "Carry skipped", exit 3); every session after waiting up to 3 min
+for a held history-sync lock (the rotator skips this whole step then). Known limitation: a session deleted on <to> has no record there, so
 it is copied back at the next switch into <to> from a seat that still has it (tracked: #90).
 Run only while the app is closed (the app keeps its records in memory and rewrites them), and holding the history sync's run
 lock. Deletes only its own stale *.mirror-tmp files; never edits another file.
@@ -81,7 +83,8 @@ def load(root, acct, unreadable=None, blind=None):
     """key(cliSessionId) -> [(path, record)] for one account bucket; a record here is slim (BIG values over 256 chars -> None),
     the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
     `unreadable`, so a session whose record there is damaged is not copied in again. A folder that cannot be listed is reported
-    and skipped, and added to `blind` (what it holds is then unknown)."""
+    and skipped, and added to `blind` (what it holds is then unknown); so is a record that cannot be opened (OSError; a record that
+    opens but does not parse is only `unreadable`)."""
     out = {}
     base = os.path.join(root, acct)
     if not os.path.isdir(base):
@@ -113,6 +116,9 @@ def load(root, acct, unreadable=None, blind=None):
                     r = json.load(fh)
             except (OSError, ValueError) as e:
                 print("  (skipped unreadable %s: %s)" % (p, type(e).__name__))
+                if isinstance(e, OSError) and blind is not None:     # <to>'s record exists but cannot be opened: it may be a session it has, so nothing is copied
+                    blind.append(p)
+                    continue
                 if unreadable is not None:
                     try:
                         with open(p, encoding="utf-8", errors="replace") as fh:
@@ -193,8 +199,8 @@ def dst_workspaces(D):
     return out
 
 
-def mirror(root, src, dst, dry=False):
-    """-> (copied, archived_on_dst) counts."""
+def mirror(root, src, dst, dry=False, info=None):
+    """-> (copied, archived_on_dst) counts. When <to> could not be read in full nothing is copied and info["blind"] names what could not."""
     if not dry:       # a copy killed between its write and its rename leaves a .mirror-tmp; the caller holds the sync's run lock, so none is mid-write
         for dp, _, fs in os.walk(os.path.join(root, dst)):
             for n in fs:
@@ -206,7 +212,9 @@ def mirror(root, src, dst, dry=False):
     bad, blind = set(), []
     S, D = load(root, src), load(root, dst, bad, blind)
     if blind:      # what <to> already shows is unknown there: copying could duplicate sessions it has
-        print("  (carrying skipped: %s on the new seat could not be listed)" % blind[0])
+        print("  (carrying skipped: %s on the new seat could not be read)" % blind[0])
+        if info is not None:
+            info["blind"] = blind[0]
         return 0, 0
     sid2cli = {r.get("sessionId"): c for c, l in S.items() if c for _, r in l if isinstance(r.get("sessionId"), str)}      # a record with no cliSessionId adds nothing
     sid2cli.update({r.get("sessionId"): c for c, l in D.items() if c for _, r in l if isinstance(r.get("sessionId"), str)})
@@ -421,6 +429,23 @@ def selftest_failures():
                 os.chmod(os.path.join(t, "M", "WQ"), 0)
                 locked.append(os.path.join(t, "M", "WQ"))
                 assert mirror(t, "K", "M") == (0, 0) and "q2" not in load(t, "M")                              # <to>'s unlistable folder: nothing copied that it might have
+                os.chmod(locked.pop(), 0o700)
+                # Y1: <to>'s record of a session exists but cannot be opened: no duplicate, the carry is skipped; the same on the source is only skipped
+                put("K", "W3", {"sessionId": "local_y1", "cliSessionId": "y1"})
+                put("M", "W3", {"sessionId": "local_my1", "cliSessionId": "y1"})
+                rec = os.path.join(t, "M", "W3", "local_my1.json")
+                os.chmod(rec, 0)
+                locked.append(rec)
+                before, info = sorted(os.listdir(os.path.join(t, "M", "W3"))) + sorted(os.listdir(os.path.join(t, "M", "WQ"))), {}
+                assert mirror(t, "K", "M", info=info) == (0, 0) and info.get("blind") == rec
+                assert sorted(os.listdir(os.path.join(t, "M", "W3"))) + sorted(os.listdir(os.path.join(t, "M", "WQ"))) == before       # nothing was written
+                os.chmod(locked.pop(), 0o600)
+                put("K", "W3", {"sessionId": "local_y2", "cliSessionId": "y2"})
+                recy = os.path.join(t, "K", "W3", "local_y2.json")
+                os.chmod(recy, 0)
+                locked.append(recy)
+                info = {}
+                assert mirror(t, "K", "M", info=info) == (1, 0) and not info and "q2" in load(t, "M") and "y2" not in load(t, "M")    # the source's one is skipped, the rest carried
     finally:
         for d in locked:
             os.chmod(d, 0o700)
@@ -547,7 +572,11 @@ def main(argv):
         return 2
     sys.stdout.reconfigure(errors="replace")      # a title outside the console code page must not stop the copies
     dry = "--dry-run" in argv
-    copied, archived = mirror(root, a[0], a[1], dry)
+    info = {}
+    copied, archived = mirror(root, a[0], a[1], dry, info)
+    if info.get("blind"):
+        print("Carry skipped: the new seat's folder or record %s could not be read, so what it already shows is unknown." % info["blind"])
+        return 3
     print("%s %d session(s) the seat left was showing onto this seat%s." % ("Would carry" if dry else "Carried",
         copied, "; %d it showed are archived on this seat" % archived if archived else ""))
     return 0

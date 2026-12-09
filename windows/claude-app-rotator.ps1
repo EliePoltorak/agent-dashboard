@@ -37,8 +37,11 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   After a successful --switch/--rotate this also copies the sessions the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
   account you land on shows your app sessions from the other seats. Not carried: sessions run
-  only in the terminal, sessions the new seat has archived (they stay archived), sessions with
-  no session id, and sessions whose copy fails (failures are printed). The carry waits up to
+  only in the terminal; sessions the new seat has archived (the history sync that runs next
+  un-archives them on every seat if they were un-archived since its last run, else they stay
+  archived); sessions with no session id; sessions whose copy fails, or that wait for a parent
+  whose copy failed (printed); a session whose record on the new seat is damaged; and the whole
+  carry when the new seat's folder or a record there can't be read. The carry waits up to
   3 min for a running scheduled history sync, then is skipped; the sync that follows is then
   skipped too if that lock is still held.
   Then reopen the app.
@@ -742,10 +745,15 @@ function Invoke-Switch([string]$label) {
   # 3) carry the sessions the seat left was showing, bar the exclusions in the usage header (the sync below carries only recent, substantive ones of one folder)
   $toUuid = Get-SeatOwnerUuid $label
   if (-not $toUuid) { $toUuid = Get-AppAccountUuid }      # a seat captured before owner-uuid.txt existed has none; the swap above already put its config.json live, which names the account
-  if ($toUuid -and $toUuid -eq $liveUuid -and (-not $prev -or -not (Test-SameSeat $prev $label))) {   # Copy-SeatSessions stays silent for from = to, a real same-seat switch
-    Write-Host "  (carrying the previous seat's sessions skipped: the new seat's account id is the same as the old one's)" -ForegroundColor DarkYellow
+  $syncBusy = $false
+  if ($liveUuid -notmatch '^[0-9a-f-]{36}$' -or $toUuid -notmatch '^[0-9a-f-]{36}$') {      # two '(unknown)' sentinels must not read as one account
+    Write-Host "  (carrying the previous seat's sessions skipped: unknown account id for this or the previous seat)" -ForegroundColor DarkYellow
+  } else {
+    if ($toUuid -eq $liveUuid -and (-not $prev -or -not (Test-SameSeat $prev $label))) {   # Copy-SeatSessions stays silent for from = to, a real same-seat switch
+      Write-Host "  (carrying the previous seat's sessions skipped: the new seat's account id is the same as the old one's)" -ForegroundColor DarkYellow
+    }
+    $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a scheduled history sync held its lock for 3 min already
   }
-  $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a scheduled history sync held its lock for 3 min already
   # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {

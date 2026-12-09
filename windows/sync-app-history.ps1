@@ -125,8 +125,8 @@
     changed records are backed up to ~/.claude-app-seats\.flag-sync-backups\<ts>\ (newest 10 kept).
     Sidebar groups and the pin list are not synced (claude-rotator issue #10).
   - One run at a time (~/.claude-app-seats\.sync-history.lock): an interactive run waits up to 3 min for it;
-    -Quiet (the scheduled task) skips at once; so does a seat switch that already waited once for the lock (its session
-    carry), which runs the sync with -Quiet. The flag step runs only when -Cwd has transcripts.
+    -Quiet (the scheduled task) skips at once; so does a seat switch that already gave up waiting for the lock (3 min, in its
+    session carry), which runs the sync with -Quiet. The flag step runs only when -Cwd has transcripts.
   - Classification is cached in ~/.claude-app-seats\.sync-classify-cache.json keyed by file
     size+mtime, so repeated runs don't re-read every transcript.
 #>
@@ -224,7 +224,7 @@ $lockDir = Join-Path $env:USERPROFILE '.claude-app-seats'
 $null = New-Item -ItemType Directory -Path $lockDir -Force
 # Interactive runs (a seat switch, claude-sync-history) wait up to 3 min for a run already in progress, so the
 # user isn't told to reopen the app while it is still writing; -Quiet (the scheduled task) skips at once, and a seat switch
-# that already waited once for the lock (its session carry) runs this with -Quiet.
+# that already gave up waiting for the lock (3 min, in its session carry) runs this with -Quiet.
 $lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet) { 0 } else { 3 })); $lockSaid = $false
 while (-not $runLock) {
   try { $runLock = [IO.File]::Open((Join-Path $lockDir '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }

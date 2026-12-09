@@ -513,7 +513,7 @@ async function doSwitch() {
   const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]'), t0 = Date.now();
   if (d.open) { for (const b of d.querySelectorAll('button')) b.disabled = true; go.textContent = 'Switching…'; }
   render();
-  let text = 'Switch failed: could not reach the app.', outcome = 'error';
+  let text = 'Switch failed: could not reach the app.', outcome = 'error', mine;
   try {
     const r = await fetch('/api/switch', { method: 'POST', headers: { 'X-Quota-App': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify(sw.seat ? { provider: sw.pid, role: sw.role, seat: sw.seat } : { provider: sw.pid, role: sw.role }) });
@@ -522,12 +522,12 @@ async function doSwitch() {
   } catch (e) {
     try {      // the POST may have landed: a running switch is waited for, a result this switch just produced is shown, neither is reported failed
       const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
-      if (j.running) outcome = 'running';
-      else if (j.result && j.result.since * 1000 >= t0 - 5000) { text = j.result.text; outcome = j.result.outcome; }
+      if (j.running && j.since * 1000 >= t0 - 2000) { outcome = 'running'; mine = j.since; }     // this tab's switch only (the server is local: one clock)
+      else if (!j.running && j.result && j.result.since * 1000 >= t0 - 2000) { text = j.result.text; outcome = j.result.outcome; }
     } catch (e2) {}
   }
   if (d.open) d.close();
-  if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0);
+  if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0, mine);
   sw = null;
   toast(text, outcome, false, true); loadData();
 }
@@ -536,7 +536,7 @@ async function doSwitch() {
 // different since, or a result carrying one, is another tab's switch, never reported as this one's.
 async function waitSwitch(what, t0, mine) {
   const at = new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running', true);    // once: a screen reader reads it once
+  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running', true);    // announced again when it is restored after another toast
   let fails = 0;
   for (;;) {
     await new Promise(r => setTimeout(r, 3000));
