@@ -448,8 +448,9 @@ foreach ($a in 1, 0, 2, 4, 5) {
   $ccs = Join-Path $env:APPDATA 'Claude\claude-code-sessions'
   New-Item -ItemType Directory -Path (Join-Path $ccs "$ua\W") -Force | Out-Null
   '{"sessionId":"local_s1","cliSessionId":"c1","title":"open on A"}' | Set-Content (Join-Path $ccs "$ua\W\local_s1.json")
-  $null = Copy-SeatSessions $ua '(unknown)'
-  Check 'Copy-SeatSessions: a bad uuid copies nothing' (@(Get-ChildItem $ccs -Directory).Count -eq 1)
+  New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
+  $said = @(Copy-SeatSessions $ua '(unknown)' 6>&1 | ForEach-Object { "$_" }) -join "`n"
+  Check 'Copy-SeatSessions: a bad uuid copies nothing and says why' (@(Get-ChildItem $ccs -Directory).Count -eq 1 -and $said -match 'unknown account id for this or the previous seat') $said
   # the app reopened while the switch waited for the history-sync lock: nothing is carried, the lock is released, the skip is said
   $uc = '33333333-3333-3333-3333-333333333333'
   New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null

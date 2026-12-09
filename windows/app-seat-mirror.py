@@ -5,7 +5,7 @@ desktop app, minus the exclusions below. Each account (seat) has its own bucket 
 %APPDATA%\\Claude\\claude-code-sessions\\<account-uuid>\\<workspace-guid>\\local_<id>.json, and the app lists only its own
 bucket's. sync-app-history.ps1 carries recent, substantive sessions of one folder; this carries the rest of what was on
 screen (sessions with no folder or another folder, older open ones). The destination's records are read as any *.json (as the
-history sync reads them), the source's as local_*.json; regular files only, names compared ignoring case.
+history sync reads them), the source's as local_*.json; files, not folders, names compared ignoring case.
 
 For each session (cliSessionId) with an un-archived record in <from> and NO record in <to>, the newest un-archived record
 is copied into <to>'s bucket under a new record id, un-archived and un-starred, into the workspace folder <to> already uses for
@@ -106,7 +106,7 @@ BIG = ("remoteMcpServersConfig", "promptAppendSnapshot")    # ~137 KB records x 
 
 
 def load(root, acct, unreadable=None, blind=None):
-    """key(cliSessionId) -> [(path, record)] for one account bucket. Records are the regular files named local_*.json when `blind` is
+    """key(cliSessionId) -> [(path, record)] for one account bucket. Records are the files (not folders) named local_*.json when `blind` is
     None (the source seat), and any *.json when it is passed (the destination, as the history sync reads), names compared ignoring
     case. A record here is slim (BIG values over 256 chars -> None), the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
     `unreadable`, so a session whose record there is damaged is not copied in again. A folder that cannot be listed is reported
@@ -141,7 +141,7 @@ def load(root, acct, unreadable=None, blind=None):
             if not low.endswith(".json") or not (low.startswith("local_") or blind is not None):      # <to>: every *.json, as the history sync reads (a session under another name is still its)
                 continue
             p = os.path.join(d, n)
-            if not os.path.isfile(p):      # regular files only, as the sync's -File (a folder named x.json is no record)
+            if os.path.isdir(p):      # files, not folders, as the sync's -File (a folder named x.json is no record); a file whose stat fails is read, and fails there
                 continue
             try:
                 r = read_json(p, 3 if blind is not None else 0)     # <to>'s: a locked record is retried before the carry is called blind
@@ -426,8 +426,8 @@ def selftest():
 
 
 def selftest_dst_any_json():
-    """<to>'s records are every *.json of a workspace folder (a session under another name is still its); <from>'s are local_*.json only;
-    a leftover .mirror-tmp is no record."""
+    """<to>'s records are every *.json file of a workspace folder (a session under another name is still its), <from>'s are local_*.json
+    files only; names are compared ignoring case; a folder named like a record is none, and neither is a leftover .json.mirror-tmp."""
     import tempfile, shutil
     t = tempfile.mkdtemp()
     try:
