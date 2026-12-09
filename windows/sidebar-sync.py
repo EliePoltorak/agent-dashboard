@@ -58,6 +58,11 @@ def now_ms():
     return int(time.time() * 1000)
 
 
+def now_filetime():
+    """The rotator's departure-marker clock ([DateTime]::UtcNow.ToFileTimeUtc(): 100 ns ticks since 1601), so a dry-run marker sorts among real ones."""
+    return int((time.time() + 11644473600) * 10 ** 7)
+
+
 def sha256_file(p):
     return hashlib.sha256(open(p, 'rb').read()).hexdigest()
 
@@ -680,7 +685,7 @@ def run_dry(a):
                     base = jread(os.path.join(a.seats, leaving, BASELINE))
                 except (OSError, ValueError):
                     base = None
-                markers[leaving] = {'dep': 'dry-run', 'at': now_ms(), 'baseline': base, 'created': live_created(a.app)}
+                markers[leaving] = {'dep': 'dry-run', 'at': now_filetime(), 'baseline': base, 'created': live_created(a.app)}
             views, stash = gather(a.seats, a.app, seats, a.target, state, markers, leaving=leaving, extra=extra)
             plan = compute(seats, views, state, markers, stash, a.target, 'dry')
             sys.stdout.write(report_text(plan, a.target, leaving, dry=True))

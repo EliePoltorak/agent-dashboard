@@ -740,6 +740,8 @@ def test_logic(tmp):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--leaving-stash', '--seats', w.seats, '--app', w.app])
+    import datetime as _dt
+    check('dry run: its marker uses the rotator\'s FILETIME clock, so it sorts among real markers', abs(SS.now_filetime() - int((_dt.datetime.now(_dt.timezone.utc) - _dt.datetime(1601, 1, 1, tzinfo=_dt.timezone.utc)).total_seconds() * 10 ** 7)) < 60 * 10 ** 7)
     check('dry run: lists the pin with its title, writes nothing', rc == 0 and 'pin t-local_d1' in out.getvalue() and sorted(set(os.listdir(w.seats)) | {'.sync-history.lock'}) == sorted(before) and not os.path.exists(os.path.join(w.seats, SS.WORK)), out.getvalue())
 
     # ---- verify
