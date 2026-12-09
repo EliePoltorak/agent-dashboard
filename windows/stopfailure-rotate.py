@@ -128,9 +128,9 @@ def _local_stdout_kind(entry):
 
 
 def _is_not_an_answer(entry):
-    """A harness-written user entry: the summary /compact writes, a background-task notice, or a local command's echo or output."""
+    """A harness-written user entry: the summary /compact writes, a background-task notice, a /compact or /rate-limit-options echo, or any local-command stdout except "Automatic continue cancelled"."""
     if entry.get("isCompactSummary") is True:
-        return True  # CLI 2.1.335+ writes the summary before the /compact echo, so the walk reaches it first
+        return True  # the CLI writes the summary before the /compact echo (every version seen, 2.1.273 to 2.1.340), so the walk reaches it first
     kind, text = _entry_kind_text(entry)
     if kind == "task-notification":
         return True

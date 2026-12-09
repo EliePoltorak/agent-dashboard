@@ -126,7 +126,7 @@ def test_transcript_reader():
         with open(path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(dict({"type": "user", "message": {"role": "user", "content": content}}, **({"origin": origin} if origin else {}))) + "\n")
         check(label + " after the error does not hide it", hook.transcript_api_error(path) == "rate_limit")
-    with open(path, "a", encoding="utf-8") as handle:   # CLI 2.1.335+: the summary comes before the caveat, the echo and its stdout
+    with open(path, "a", encoding="utf-8") as handle:   # the CLI writes the summary before the caveat, the echo and its stdout
         for e in ({"type": "user", "isCompactSummary": True, "isVisibleInTranscriptOnly": True, "message": {"role": "user", "content": "This session is being continued from a previous conversation."}},
                   {"type": "user", "isMeta": True, "message": {"role": "user", "content": "<local-command-caveat>Caveat</local-command-caveat>"}},
                   {"type": "user", "message": {"role": "user", "content": "<command-name>/compact</command-name>\n<command-message>compact</command-message>"}},

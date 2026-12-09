@@ -198,7 +198,7 @@ function Get-LocalStdoutKind($e) {
 # but each started a turn, so counting it as an answer is right.
 # True for a harness-written user entry (see the comment in Get-LastExchange).
 function Test-NotAnAnswer($e) {
-  if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (CLI 2.1.335+ writes it before the echo)
+  if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (the CLI writes it before the echo: every version seen, 2.1.273 to 2.1.340)
   $kt = Get-EntryKindText $e; $k = $kt[0]; $t = $kt[1]
   if ($k -ceq 'task-notification') { return $true }
   if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is the user choosing to wait: an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)

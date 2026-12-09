@@ -84,7 +84,7 @@ try {
   Check 'another kind (peer) that opens with the tag -> no' ((Verdict @($prompt, $limit, $peerTag)) -eq 'no')
   Check 'a plugin-run /compact echo after the limit -> yes' ((Verdict @($prompt, $limit, $compact)) -eq 'yes')
   Check 'a plugin-written raw /compact after the limit -> yes' ((Verdict @($prompt, $limit, $rawCompact)) -eq 'yes')
-  Check 'CLI 2.1.335+ shape: limit, compact summary, caveat, unstamped /compact echo, stdout -> yes' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout)) -eq 'yes')
+  Check 'CLI compact shape: limit, compact summary, caveat, unstamped /compact echo, stdout -> yes' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout)) -eq 'yes')
   Check 'a real user message after that compact still counts -> no' ((Verdict @($prompt, $limit, $summary, $caveat, $compactBare, $stdout, $real)) -eq 'no')
   Check 'a plugin-run skill invocation still starts a turn -> no' ((Verdict @($prompt, $limit, $skill)) -eq 'no')
   Check 'an unstamped /compact echo (the real shape) after the limit -> yes' ((Verdict @($prompt, $limit, $compactBare)) -eq 'yes')

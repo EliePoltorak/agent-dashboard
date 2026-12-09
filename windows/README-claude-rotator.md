@@ -296,7 +296,7 @@ backstop for when the seat caps anyway.
 session, one parked on a question, and one still working all get nothing: a nudge there just
 burns a turn of tokens. `claude-resume-sessions.ps1` reads `~/.claude/sessions/<pid>.json` for the
 session id and status, and pings only an idle session whose newest real exchange is the CLI's
-`rate_limit` / `billing_error` stop. Harness-written user lines after that stop do not count as an answer: background-task notices, `/compact` and `/rate-limit-options` echoes and their output, the compact summary, and cache plugin resends of these. A cancelled automatic continue does count, unless a newer armed one replaced it. A `busy`, `waiting` or `shell` session is never touched. If the
+`rate_limit` / `billing_error` stop. Harness-written user lines after that stop do not count as an answer: background-task notices, `/compact` and `/rate-limit-options` echoes, local-command output, the compact summary, and cache plugin resends of these. A cancelled automatic continue does count, unless a newer armed one replaced it. A `busy`, `waiting` or `shell` session is never touched. If the
 session file or transcript can't be read, it pings anyway (fail-open) and says so. `-All` restores
 the old ping-everyone behaviour. The rotate log counts the skips (`skipped N not stopped by a limit`).
 
