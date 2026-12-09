@@ -565,13 +565,13 @@ Settings → Log out; if you do log in manually, quit and `--capture <label>` it
 
 After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies the sessions the seat
 you left was showing (and the new seat lacks) into the new seat, so the app shows nearly the same list after the switch.
-It does not carry: sessions run only in the terminal (the history sync keeps those out of the app, unless an app side session was started from one: it is then carried with it), sessions the new seat has
+It does not carry: records in the shape the history sync writes for terminal-only sessions (unless pinned, or an un-archived app side session on the seat you left was started from one), sessions the new seat has
 archived (if the history sync runs next, it un-archives them on every seat if they were un-archived since its last run, otherwise they
 stay archived), sessions with no session id, sessions whose copy fails or that wait for a parent whose copy failed (printed), a
 session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
 or anything at all when the new seat's folder or a record there can't be listed or opened.
 The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
-still held. The carry is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken). A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
+still held. The carry is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken), or, with its message printed, if checking for the app fails. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
 (known limitation; tracked: #90);
 then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added, unless an app side session was started from one: it is then carried with it). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
@@ -1011,7 +1011,7 @@ still applies. `POST /api/switch` `{provider, role, seat}` (same Host and `X-Quo
 switches) runs, with no window. It waits up to 240 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
 aside but not replaced): the POST answers 202 "Still switching; the dashboard will update when it finishes." (with `since`, the switch's start time, which identifies that
 switch), and the page then polls `GET /api/switch` (`{running, what, since, result}`) every 3 s, and once on load, showing "Still switching (…)" until it ends, then
-its outcome; a poll or result carrying another `since` is another switch's and is reported as such. Refresh, the resets and the switches stay refused (409) until the switch exits, when its outcome is logged and the
+its outcome (an older server with no `GET /api/switch` (404), or a 202 without `since`, ends the wait at once with "Still switching; the dashboard will update when it finishes."); a poll or result carrying another `since` is another switch's and is reported as such. Refresh, the resets and the switches stay refused (409) until the switch exits, when its outcome is logged and the
 data rebuilt. A Claude app switch can take up to 3 more minutes than before when its session carry waits for a running history sync.
 
 | Button | Runs | Asks first |

@@ -11,9 +11,9 @@ is copied into <to>'s bucket under a new record id, un-archived and un-starred, 
 that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name as on <from>. Parents are copied before
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
-NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out of
-the app, unless an un-archived real record on <from> names one as its parent: it is then carried (as its child's parent); that
-is narrower than the history sync, which counts any seat's real records, archived ones too); sessions <to> has but archived (not
+NOT carried: records in the shape sync-app-history.ps1's Write-Record writes for terminal-only sessions (the history sync keeps those out
+of the app), unless pinned (isStarred) or an un-archived real record on <from> names one as its parent (it is then carried, as its child's
+parent; that is narrower than the history sync, which counts any seat's real records, archived ones too, and only a resolved pin); sessions <to> has but archived (not
 changed here, counted: see the shortcut below); a session whose damaged record on <to> still names its session id (a damaged
 record that names none does not stop a copy); a session whose copy fails or is skipped (printed; its wanted children wait for
 it, so the family retries at the next switch from <from> into <to>); every session when a folder of <to> cannot be listed or a
@@ -135,7 +135,7 @@ def load(root, acct, unreadable=None, blind=None):
                 return out
             continue
         for n in names:
-            if not (n.startswith("local_") and n.endswith(".json")):
+            if not n.endswith(".json") or not (n.startswith("local_") or blind is not None):      # <to>: every *.json, as the history sync reads (a session under another name is still its)
                 continue
             p = os.path.join(d, n)
             try:
@@ -252,8 +252,8 @@ def mirror(root, src, dst, dry=False, info=None):
         ids = [x for x in l if isinstance(x[1].get("sessionId"), str)]
         if c and ids:
             dsid[c] = max(ids, key=lambda x: act(x[1]))[1]["sessionId"]
-    # a terminal-only (fabricated-shape) session stays out, unless an un-archived real record names it as a parent: it is then carried as that
-    # child's parent (the history sync's FAMILIES section counts more: any seat's real records, archived ones too)
+    # a terminal-only (fabricated-shape) session stays out, unless it is pinned, or an un-archived real record names it as a parent: it is then
+    # carried as that child's parent (the history sync's FAMILIES section counts more: any seat's real records, archived ones too)
     parentish = set()
     for l in S.values():
         for _, r in l:
@@ -263,7 +263,7 @@ def mirror(root, src, dst, dry=False, info=None):
                     pc = link_cli(root, o.get(f), sid2cli) if isinstance(o, dict) else None
                     if pc:
                         parentish.add(pc)
-    shown = {c: [x for x in l if not x[1].get("isArchived") and (c in parentish or not fabricated(x[1]))] for c, l in S.items() if c}
+    shown = {c: [x for x in l if not x[1].get("isArchived") and (c in parentish or x[1].get("isStarred") is True or not fabricated(x[1]))] for c, l in S.items() if c}
     want = [c for c, l in shown.items() if l and c not in D and c not in bad]
     archived = sum(1 for c, l in shown.items() if l and c in D and all(r.get("isArchived") for _, r in D[c]))
     pick = {c: max(shown[c], key=lambda x: act(x[1])) for c in want}
@@ -380,7 +380,8 @@ def selftest():
                "lastActivityAt": 1, "model": "m", "effort": "xhigh", "isArchived": False, "title": "t", "titleSource": "auto",
                "permissionMode": "default", "remoteMcpServersConfig": [], "chromePermissionMode": "skip_all_permission_checks",
                "completedTurns": 1, "bridgeSessionIds": [], "alwaysAllowedReasons": [], "sessionPermissionUpdates": [],
-               "classifierSummaryEnabled": True, "spawnSeed": {}, "isStarred": True}
+               "classifierSummaryEnabled": True, "spawnSeed": {}}
+        assert fabricated(dict(fab, isStarred=True))      # a pin is allowed beside the shape (selftest_fabricated_parent: a pinned one is carried)
         assert fabricated(fab) and not fabricated(dict(fab, lastAssistantUuid="u")) and not fabricated(dict(fab, completedTurns=True))
         put("K", "W1", fab)                                                                          # terminal-only: never carried
         put("K", "W1", {"sessionId": "local_s", "cliSessionId": "cs", "createdAt": "2026-12-04", "title": "cut \ud83d"})  # lone surrogate
@@ -415,7 +416,34 @@ def selftest():
     selftest_fabricated_parent()
     selftest_output()
     selftest_blind_stops()
+    selftest_dst_any_json()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_dst_any_json():
+    """<to>'s records are every *.json of a workspace folder (a session under another name is still its); <from>'s are local_*.json only;
+    a leftover .mirror-tmp is no record."""
+    import tempfile, shutil
+    t = tempfile.mkdtemp()
+    try:
+        def put(acct, ws, name, rec):
+            os.makedirs(os.path.join(t, acct, ws), exist_ok=True)
+            with open(os.path.join(t, acct, ws, name), "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+        put("K", "W", "local_kx.json", {"sessionId": "local_kx", "cliSessionId": "cx"})
+        put("K", "W", "local_ky.json", {"sessionId": "local_ky", "cliSessionId": "cy"})
+        put("K", "W", "local_kt.json", {"sessionId": "local_kt", "cliSessionId": "ct"})
+        put("K", "W", "other_y.json", {"sessionId": "local_oy", "cliSessionId": "cy2"})                      # <from>: not local_*: not read
+        put("M", "W", "other_x.json", {"sessionId": "local_ox", "cliSessionId": "cx"})                      # <to> has cx under another name
+        put("M", "W", "local_t.json.mirror-tmp", {"sessionId": "local_t", "cliSessionId": "ct"})            # a leftover temp file is no record
+        assert mirror(t, "K", "M", dry=True) == (2, 0)
+        assert mirror(t, "K", "M") == (2, 0)
+        M = load(t, "M", blind=[])
+        assert set(M) == {"cx", "cy", "ct"} and "cy2" not in M and len(M["cx"]) == 1, set(M)
+        assert not os.path.exists(os.path.join(t, "M", "W", "local_t.json.mirror-tmp"))                     # and the real run cleaned it
+        assert mirror(t, "K", "M") == (0, 0)
+    finally:
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_blind_stops():
@@ -531,8 +559,12 @@ def selftest_fabricated_parent():
         put("K", "W", fab("local_fp2", "fp2"))                                                                  # named only by an ARCHIVED real record: not exempt
         put("K", "W", {"sessionId": "local_ac", "cliSessionId": "ac", "isArchived": True, "spawnedFrom": {"sessionId": "local_fp2"}})
         put("K", "W", fab("local_lone", "lone"))                                                                # fabricated and named by no real record: stays out
-        assert mirror(t, "K", "M") == (2, 0)
+        put("K", "W", fab("local_pin", "pin", isStarred=True))                                                  # pinned: carried like a real one
+        put("K", "W", fab("local_pin2", "pin2", isStarred=False))                                               # not pinned: stays out
+        assert mirror(t, "K", "M") == (3, 0)
         M = load(t, "M")
+        assert set(M) == {"fp", "rc", "pin"} and "isStarred" not in M["pin"][0][1]
+        M = {k: v for k, v in M.items() if k != "pin"}
         assert set(M) == {"fp", "rc"} and M["rc"][0][1]["spawnedFrom"]["sessionId"] == M["fp"][0][1]["sessionId"] != "local_fp"
     finally:
         shutil.rmtree(t, ignore_errors=True)

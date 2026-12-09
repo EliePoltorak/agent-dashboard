@@ -36,9 +36,9 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
 
   After a successful --switch/--rotate this also copies the sessions the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
-  account you land on shows your app sessions from the other seats. Not carried: sessions run
-  only in the terminal (unless an app side session was started from one: it is then carried
-  with it); sessions the new seat has archived (if the history sync runs next, it
+  account you land on shows your app sessions from the other seats. Not carried: records in the
+  shape the history sync writes for terminal-only sessions (unless pinned, or an un-archived app
+  side session on the seat you left was started from one); sessions the new seat has archived (if the history sync runs next, it
   un-archives them on every seat if they were un-archived since its last run, else they stay
   archived); sessions with no session id; sessions whose copy fails, or that wait for a parent
   whose copy failed (printed); a session whose damaged record on the new seat still names its session id (a damaged record
@@ -46,7 +46,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   carry when the new seat's folder or a record there can't be listed or opened. The carry waits up to
   3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then
   skipped too if that lock is still held. The carry is also skipped if the Claude app was reopened
-  meanwhile (it is checked again once the lock is taken).
+  meanwhile (it is checked again once the lock is taken), or if checking for the app fails (a line says why).
   Then reopen the app.
 
 TYPICAL SETUP
