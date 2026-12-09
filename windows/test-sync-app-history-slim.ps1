@@ -9,7 +9,10 @@
   by the reference and once by the script under test; every file must come out byte-identical (new records' random ids, and
   backup folders' time stamps, normalised). The default reference is the script under test with its slim reader replaced by
   one that always throws, so every record goes through the whole-file parse (no git, so it runs on CI and after merge too);
-  a reference script given as the second argument (main's, say) runs as it is. Exit 1 on failure.
+  a reference script given as the second argument (main's, say) runs as it is. It then loads the reader itself and checks
+  that it nulls the big values, keeps small ones and empty lists, and refuses (so the record is read whole) a big value
+  holding what ConvertFrom-Json rejects; and that Read-FullRecord throws on a record that is no longer a JSON object.
+  Exit 1 on failure.
     pwsh -File test-sync-app-history-slim.ps1 [<script under test>] [<reference script>]
 #>
 $ErrorActionPreference = 'Stop'
@@ -90,7 +93,7 @@ $baseBig = @{}; foreach ($f in Get-ChildItem -LiteralPath $ccs -Recurse -File -F
 $runSync = @'
 $env:APPDATA, $env:USERPROFILE, $scriptPath, $whole = $args
 # the script compiles its helper only when the type is missing: defined here first, every record takes the whole-file parse
-if ($whole -eq '1') { Add-Type -TypeDefinition 'public static class SyncSlimRecord { public static string Read(string p) { throw new System.InvalidOperationException("reference run: whole-file parse only"); } }' }
+if ($whole -eq '1') { Add-Type -TypeDefinition 'public static class SyncSlimRecordWholeParseOnly { public static string Read(string p) { throw new System.InvalidOperationException("reference run: whole-file parse only"); } }' }
 & $scriptPath -AssumeAppClosed *>&1
 '@
 function sync($dir, $script, $whole = '0') {
@@ -153,18 +156,19 @@ $lost | ForEach-Object { "    lost a big value: $($_.rel)" }
 
 # the slim reader itself is in use (a helper that always fell back to the whole parse would pass every check above)
 $src = Get-Content -LiteralPath $Script -Raw
-$a = $src.IndexOf("if (-not ('SyncSlimRecord' -as [type]))"); $b = $src.IndexOf('function Read-FullRecord')
+$a = $src.IndexOf("`$slimCs = @'"); $b = $src.IndexOf('function Read-FullRecord')
 check 'the script under test has the slim reader' ($a -ge 0 -and $b -gt $a)
 if ($a -ge 0 -and $b -gt $a) {
   Invoke-Expression $src.Substring($a, $b - $a)
+  check 'the slim reader compiles, under a name carrying its source hash' ($null -ne $slimType -and $slimType.Name -match '^SyncSlimRecord_[0-9A-F]{12}$')
   $xf = @(Get-ChildItem -LiteralPath "$sb\app" -Recurse -File -Filter 'local_*.json' | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -match [regex]::Escape($X) -and (Get-Content -LiteralPath $_.FullName -Raw) -match 'isStarred' })[0].FullName
-  $slimX = [SyncSlimRecord]::Read($xf) | ConvertFrom-Json
+  $slimX = $slimType::Read($xf) | ConvertFrom-Json
   check 'the helper nulls the big values and keeps their keys' ($null -ne $slimX.PSObject.Properties['remoteMcpServersConfig'] -and $null -eq $slimX.remoteMcpServersConfig -and $null -ne $slimX.PSObject.Properties['promptAppendSnapshot'] -and $null -eq $slimX.promptAppendSnapshot -and $slimX.title -ceq 'Session 2026-12-01 10:00')
-  $slimY = [SyncSlimRecord]::Read($yf) | ConvertFrom-Json
+  $slimY = $slimType::Read($yf) | ConvertFrom-Json
   check 'the helper keeps a small value ([] on the fabricated shape)' ($slimY.remoteMcpServersConfig -is [array] -and $slimY.remoteMcpServersConfig.Count -eq 0)
-  $odd = 0; foreach ($p in "$dirA\local_empty.json", $sf, $df) { try { $null = [SyncSlimRecord]::Read($p) } catch { $odd++ } }
+  $odd = 0; foreach ($p in "$dirA\local_empty.json", $sf, $df) { try { $null = $slimType::Read($p) } catch { $odd++ } }
   "    (the helper refused $odd of the 3 odd records; Read-Record reads those through the whole parse)"
-  $tRefused = $false; try { $null = [SyncSlimRecord]::Read($tf) } catch { $tRefused = $true }
+  $tRefused = $false; try { $null = $slimType::Read($tf) } catch { $tRefused = $true }
   check 'the helper refuses a lone surrogate in the title, so the pinned record is read whole and still written' ($tRefused -and @($recsNew | Where-Object { $_.j.cliSessionId -eq $S2 -and $_.rel -like '*\B\ws\*' -and $_.j.isStarred -eq $true }).Count -eq 1)
   # a big value the whole parse would reject is never nulled (the helper throws, so Read-Record parses it whole and fails as before); an empty list stays []
   $ud = Join-Path $root 'unit'; New-Item -ItemType Directory $ud -Force | Out-Null
@@ -173,16 +177,17 @@ if ($a -ge 0 -and $b -gt $a) {
     'case-colliding keys' = ('{"a":1,"remoteMcpServersConfig":{"Auth":"' + $pad + '","auth":1}}')
     'an empty key' = ('{"a":1,"promptAppendSnapshot":{"":"' + $pad + '"}}')
     'case-colliding keys nested in a list' = ('{"a":1,"remoteMcpServersConfig":[{"q":{"Z":1,"z":"' + $pad + '"}}]}')
+    'a key PowerShell reserves' = ('{"a":1,"remoteMcpServersConfig":[{"q":{"PSBase":1,"p":"' + $pad + '"}}]}')
     'a 381-digit integer' = ('{"a":1,"remoteMcpServersConfig":{"n":' + ('9' * 381) + ',"p":"' + $pad + '"}}')
   }
   foreach ($k in $cases.Keys) {
     $up = Join-Path $ud "c$([array]::IndexOf(@($cases.Keys), $k)).json"; [IO.File]::WriteAllText($up, $cases[$k])
-    $thrown = $false; try { $null = [SyncSlimRecord]::Read($up) } catch { $thrown = $true }
+    $thrown = $false; try { $null = $slimType::Read($up) } catch { $thrown = $true }
     $wholeFails = $false; try { $null = $cases[$k] | ConvertFrom-Json -DateKind String } catch { $wholeFails = $true }
     check "the helper refuses a big value with $k (the whole parse rejects it: $wholeFails)" ($thrown -and $wholeFails)
   }
   $up = Join-Path $ud 'padded.json'; [IO.File]::WriteAllText($up, '{"a":1,"remoteMcpServersConfig":[' + (' ' * 400) + ']}')
-  $pj = [SyncSlimRecord]::Read($up) | ConvertFrom-Json
+  $pj = $slimType::Read($up) | ConvertFrom-Json
   check 'the helper keeps an empty list padded past 256 bytes' ($pj.remoteMcpServersConfig -is [array] -and $pj.remoteMcpServersConfig.Count -eq 0)
   # a write re-reads the file; one that is no longer a JSON object (emptied, "null", [] since pass 1) throws, so nothing is written over it
   $fm = [regex]::Match($src, '(?ms)^function Read-FullRecord\(\$r\) \{.*?^\}')

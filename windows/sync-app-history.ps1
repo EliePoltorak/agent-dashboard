@@ -111,7 +111,7 @@
     pwsh -File sync-app-history.ps1 -AssumeAppClosed    # testing only: skip the app-running check (a sandbox index)
     pwsh -File sync-app-history.ps1 -Foreground     # run at Normal priority, not Idle (the rotator's seat switch, which waits on it)
 
-  TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (wall/CPU seconds per stage, how many record
+  TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (elapsed wall/CPU seconds when each stage started, how many record
   reads the slim reader handed to the whole parse -- a few per run is normal: unreadable records, a lone surrogate --, the
   process's peak memory). Past 2000 lines it is cut back to the newest 1000.
 
@@ -153,12 +153,13 @@ $selfProc = Get-Process -Id $PID
 $prevPriority = $selfProc.PriorityClass
 $runLock = $null
 try { $selfProc.PriorityClass = $(if ($Foreground) { 'Normal' } else { 'Idle' }) } catch { }
-# One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (wall s/CPU s), the slim reader's fallbacks and the process's peak memory, so a slow
+# One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (elapsed wall s/CPU s since the run began: a stage
+# took the next stage's figure minus its own), the slim reader's fallbacks and the process's peak memory, so a slow
 # seat switch can be traced to its stage (judge by CPU: at Idle on a busy machine wall time says little).
 $runWatch = [Diagnostics.Stopwatch]::StartNew(); $cpu0 = $selfProc.TotalProcessorTime.TotalSeconds
 $stageLog = New-Object System.Collections.Generic.List[string]
 $slimFallbacks = 0   # record reads the slim reader handed to the whole parse: in the timing line, so a reader that stops working shows (a few per run is normal)
-function Add-Stage([string]$name) { $selfProc.Refresh(); $stageLog.Add(('{0} {1:n0}/{2:n0}' -f $name, $runWatch.Elapsed.TotalSeconds, ($selfProc.TotalProcessorTime.TotalSeconds - $cpu0))) }
+function Add-Stage([string]$name) { $selfProc.Refresh(); $stageLog.Add([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} {1:0}/{2:0}', $name, $runWatch.Elapsed.TotalSeconds, ($selfProc.TotalProcessorTime.TotalSeconds - $cpu0))) }
 try {
 
 if (-not $PSBoundParameters.ContainsKey('Cwd')) {
@@ -551,18 +552,21 @@ $appUp = Test-AppUp
 # (handing it the text from PowerShell costs as much as parsing it) and nulls those two fields' values when longer than 256
 # bytes, keeping every key (Test-Fabricated counts the keys and reads remoteMcpServersConfig = []). A record is written back
 # only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
-if (-not ('SyncSlimRecord' -as [type])) {
-  try { Add-Type -TypeDefinition @'
+# The type's name carries a hash of its source: a .NET type can't be unloaded, so a shell that ran an older copy of this script
+# (the rotator runs it in-process) would otherwise keep that copy's reader after an update.
+$slimCs = @'
 using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web; using System.Collections.Generic;
-public static class SyncSlimRecord {
+public static class SYNC_SLIM_TYPE {
   // a value nulled here is never seen by ConvertFrom-Json, so refuse (throw -> whole parse) what it is known to reject: an
-  // empty key, two keys of one object equal ignoring case, an integer literal of more than 380 digits. Exact duplicate keys
-  // (which pwsh 7.7 accepts, last wins) and any number over 300 characters are refused too: the safe direction, only slower
+  // empty key, two keys of one object equal ignoring case, a key PowerShell reserves (psobject, psbase, psadapted,
+  // psextended, pstypenames, any case), an integer literal of more than 380 digits. Exact duplicate keys (which pwsh 7.7
+  // accepts, last wins) and any number over 300 characters are refused too: the safe direction, only slower
+  static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "psobject", "psbase", "psadapted", "psextended", "pstypenames" };
   static void Check(JsonElement e) {
     if (e.ValueKind == JsonValueKind.Object) {
       var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
       foreach (var p in e.EnumerateObject()) {
-        if (p.Name.Length == 0 || !seen.Add(p.Name)) throw new InvalidDataException("a key the whole parse rejects");
+        if (p.Name.Length == 0 || Reserved.Contains(p.Name) || !seen.Add(p.Name)) throw new InvalidDataException("a key the whole parse rejects");
         Check(p.Value);
       }
     } else if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) Check(x); }
@@ -594,14 +598,19 @@ public static class SyncSlimRecord {
     }
   }
 }
-'@ }
+'@
+$slimName = 'SyncSlimRecord_' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($slimCs))).Substring(0, 12)
+# a test's reference run defines SyncSlimRecordWholeParseOnly (its Read always throws): every record then takes the whole parse
+$slimType = if ('SyncSlimRecordWholeParseOnly' -as [type]) { [type]'SyncSlimRecordWholeParseOnly' } else { $slimName -as [type] }
+if (-not $slimType) {
+  try { Add-Type -TypeDefinition $slimCs.Replace('SYNC_SLIM_TYPE', $slimName); $slimType = $slimName -as [type] }
   catch { Write-Warning "the slim record reader could not be compiled ($($_.Exception.Message)); every record is read whole (slower, more memory)" }
 }
 # -> the record as the whole-file parse below gives it, those two fields nulled when large. A record the helper or the slim parse
 # can't handle (bad JSON, not an object, a lone surrogate, a big value holding something the whole parse rejects: see Check) goes
 # through that whole-file parse, so it reads, or fails, as before.
 function Read-Record([string]$path) {
-  $slim = $null; try { $slim = [SyncSlimRecord]::Read($path) | ConvertFrom-Json -DateKind String } catch { }
+  $slim = $null; try { $slim = $slimType::Read($path) | ConvertFrom-Json -DateKind String } catch { }   # no $slimType: throws, whole parse
   if ($slim -is [System.Management.Automation.PSCustomObject]) { return $slim }
   $script:slimFallbacks++
   Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
