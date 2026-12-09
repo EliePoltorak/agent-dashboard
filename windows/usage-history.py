@@ -1128,7 +1128,20 @@ def update_outcome(rc, out):
         why = lines[-1] if lines else "it gave no reason"
         return False, "The update did not install (%s). Nothing was changed." % why[:200], False
     done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
-    return True, "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date.", any(f in done for f in SERVER_FILES)
+    text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
+    if done:       # rotator-sync's follow-up instructions (restart the proxy, re-run the installer): the plain status lines are the page's own business
+        text += "".join(" " + scrub_update(x)[:500] for x in lines if x.startswith("rotator-sync:") and not x.startswith(UPDATE_PLAIN))
+    return True, text, any(f in done for f in SERVER_FILES)
+
+
+UPDATE_PLAIN = ("rotator-sync: nothing to pull", "rotator-sync: the usage dashboard's files changed", "rotator-sync: the usage dashboard's page is updated")
+
+
+def scrub_update(t):
+    """One line of rotator-sync's output made safe to show or log: no colour codes, tokens or email addresses."""
+    t = re.sub(r"sk-ant-[A-Za-z0-9_\-]+", "[redacted]", ANSI.sub("", t))
+    t = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", t)
+    return EMAIL_RE.sub("[email]", re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", t))
 
 
 SERVER_FILES = ("usage-history.py", "dashboard_settings.py")      # the server's own code (the second is imported once at start): a running server keeps the old code until it restarts
@@ -3240,7 +3253,9 @@ class Store:
         try:
             try:
                 r = run(PY + [script, "--pull", "--state", os.path.join(STATE, ".rotator-drift.json")], 300, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
-                ok, text, restarting = update_outcome(r.returncode, (r.stdout or "") + "\n" + (r.stderr or ""))
+                out = (r.stdout or "") + "\n" + (r.stderr or "")
+                ok, text, restarting = update_outcome(r.returncode, out)
+                applog("update output: " + " | ".join([scrub_update(x.strip())[:300] for x in out.splitlines() if x.strip()][-40:]))
             except (OSError, subprocess.SubprocessError) as e:
                 ok, text = False, "The update did not run: %s. Nothing was changed." % type(e).__name__
             applog("update%s: %s" % (" (automatic)" if auto else "", text))
@@ -5195,6 +5210,11 @@ def selftest():
             assert ok_ and txt_ == "Updated 1 file." and rs_ is False
             ok_, txt_, rs_ = update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the usage dashboard's files changed")        # imported once at start: the server restarts for it too
             assert ok_ and txt_ == "Updated 1 file." and rs_ is True
+            ok_, txt_, rs_ = update_outcome(0, "replaced rotator_access.py\nrotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched\n")
+            assert ok_ and txt_ == "Updated 1 file. rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched" and rs_ is False, txt_
+            assert update_outcome(0, "replaced usage-sim.js\nrotator-sync: the usage dashboard's page is updated (reload)")[1] == "Updated 1 file."      # the plain status is not repeated
+            assert update_outcome(0, "replaced x.py\nrotator-sync: see a@b.example\n")[1] == "Updated 1 file. rotator-sync: see [email]"
+            assert update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the dashboard installer changed; re-run it\n")[1].endswith("re-run it")
             assert update_outcome(0, "rotator-sync: nothing to pull, live already matches the ref") == (True, "Already up to date.", False)
             ok_, txt_, rs_ = update_outcome(1, "rotator-sync: another update is running; nothing was changed\n")
             assert not ok_ and "another update is running" in txt_ and "Nothing was changed" in txt_ and rs_ is False and not update_outcome(2, "")[0]
