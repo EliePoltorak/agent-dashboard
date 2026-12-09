@@ -418,7 +418,7 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.ok(bad.includes('The last update did not install: another update is running') && bad.includes('data-a="update"'), bad);
   assert.ok(driftRow(null, { state: 'failed', text: 'x' }, { app: true }).includes('did not install'));
   // installed but the restart could not happen: the server's own sentence, never "did not install"
-  const rf = driftRow(null, { state: 'restart_failed', text: 'Installed, but the dashboard could not restart itself: it gave no reason. Restart it from Task Scheduler.' }, { app: true });
+  const rf = driftRow(null, { state: 'restart_failed', text: 'Installed, but the dashboard could not restart itself: it gave no reason. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again).' }, { app: true });
   assert.ok(rf.includes('Installed, but the dashboard could not restart itself: it gave no reason.') && !rf.includes('did not install') && rf.includes('data-a="update"'), rf);
   // done: "Updated to <sha>" for ten minutes, until dismissed
   const dn = { done: { at: 1000, sha: 'abc1234' } };

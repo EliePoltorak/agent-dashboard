@@ -1300,8 +1300,9 @@ def popen_detached(argv, popen=subprocess.Popen):
     try:
         return popen(argv, creationflags=DETACH_FLAGS | BREAKAWAY_FLAG, **kw)
     except OSError as e:
-        applog("update: the new server could not be started outside the task's job (%s); starting it without breakaway" % e)
-        return popen(argv, creationflags=DETACH_FLAGS, **kw)
+        kid = popen(argv, creationflags=DETACH_FLAGS, **kw)      # refused this way too: that OSError goes to restart(), which logs it (this one is not the reason)
+        applog("update: the new server could not be started outside the task's job (%s); it was started without breakaway" % e)
+        return kid
 
 
 RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
@@ -1332,6 +1333,35 @@ def write_ready(path):
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(str(os.getpid()))
     os.replace(tmp, path)
+
+
+def server_pid_path():
+    """STATE/.server-pid: the running server's own record, {"pid", "started", "port"}. usage-app-install.ps1 reads it to stop a server that a self-update started outside the scheduled task (Task Scheduler's Stop cannot)."""
+    return os.path.join(STATE, ".server-pid")
+
+
+def write_server_pid(port, path=None):
+    """Record this process as the server (all at once: written aside, then renamed). Best effort: the server does not depend on it, only the installer's stop does."""
+    path = path or server_pid_path()
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "started": time.time(), "port": port}, fh)
+        os.replace(tmp, path)
+    except OSError as e:
+        applog("cannot write %s: %s" % (path, e))
+
+
+def clear_server_pid(path=None):
+    """Remove the record on a clean exit, but only when it is still this process's (a replacement server has overwritten it)."""
+    path = path or server_pid_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            mine = json.load(fh).get("pid") == os.getpid()
+        if mine:
+            os.remove(path)
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def read_drift():
@@ -3487,7 +3517,7 @@ class Store:
             applog("update: restart failed: %s: %s" % (type(e).__name__, e))
             ok, why = False, type(e).__name__
         if not ok:
-            UPDATE.update(state="restart_failed", text="Installed, but the dashboard could not restart itself: %s. Restart it from Task Scheduler." % (why or "it gave no reason"), restart=False)
+            UPDATE.update(state="restart_failed", text="Installed, but the dashboard could not restart itself: %s. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." % (why or "it gave no reason"), restart=False)
             try:
                 self.publish_update()      # before the lock is given back: a page polling /api/data sees the failure now, not at the next rebuild
             finally:
@@ -3899,7 +3929,7 @@ def make_handler(store, port):
             if path == "/":
                 return self.send(200, page_html(store.blob), "text/html; charset=utf-8")
             if path == "/api/data":
-                return self.js(200, store.blob)
+                return self.js(200, dict(store.blob or {}, pid=os.getpid()))      # `pid`: which process answered (usage-app-install.ps1 compares it with .server-pid)
             if path == "/manifest.webmanifest":
                 return self.send(200, json.dumps(manifest()), "application/manifest+json")
             if path in ctype:
@@ -4175,7 +4205,7 @@ def serve(port, wait=0, ready_file=None):
         that does not even load or build) or the time runs out (it is then ended), this server stays up; only when the file appears does this one let go of the port and exit, and the new one
         takes it over (--wait-port). It is detached from this process and asks to be broken away from the task's job object (popen_detached); whether it then survives the task run ending has not
         been checked on Windows.
-        shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon."""
+        shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon. usage-app-install.ps1 (also -Uninstall) stops it through .server-pid."""
         with store.lock:                # the sampler is not in the middle of a save
             ready = os.path.join(STATE, ".server-ready-%d" % os.getpid())
             argv = new_server_argv(ready_file=ready)
@@ -4215,12 +4245,15 @@ def serve(port, wait=0, ready_file=None):
             srv.server_close()
             os._exit(0)
     store.restart = restart
+    write_server_pid(port)      # after the bind: whoever reads it finds the process that owns the port
     threading.Thread(target=sampler, daemon=True).start()
     applog("serving on 127.0.0.1:%d" % port)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        clear_server_pid()      # a restart leaves through os._exit, so the replacement's record is never removed by this one
 
 
 # ---------------------------------------------------------------- icons (pure python, no PIL)
@@ -5261,17 +5294,36 @@ def selftest():
         assert "could not be started outside the task's job (" in open(APPLOG).read() and "Access is denied" in open(APPLOG).read()
         calls_.clear()
         assert popen_detached(["x"], lambda argv, **kw: (calls_.append(kw["creationflags"]), "ok")[1]) == "ok" and calls_ == [DETACH_FLAGS | 0x01000000]      # allowed: one start, with the flag
+        log_len_ = len(open(APPLOG).read())
         try:
             popen_detached(["x"], lambda argv, **kw: (_ for _ in ()).throw(FileNotFoundError("no python")))
             assert False
         except FileNotFoundError:
             pass                                                                                           # refused both ways: restart() sees the OSError and keeps this server
+        assert len(open(APPLOG).read()) == log_len_, open(APPLOG).read()[log_len_:]                        # ... and nothing is logged here: "could not be started outside the task's job" would blame the breakaway for an error that is not its
         globals()["BREAKAWAY_FLAG"] = 0
         calls_.clear()
         assert popen_detached(["x"], fake_popen_) == "kid" and calls_ == [DETACH_FLAGS]                    # no such flag here (not Windows): started once
     finally:
         globals()["BREAKAWAY_FLAG"] = bf_
     assert (BREAKAWAY_FLAG == 0x01000000) == (os.name == "nt")
+    # .server-pid: the server records itself (pid, start time, port), a clean exit removes it only while it is still its own, a replacement's is left alone
+    with tempfile.TemporaryDirectory() as spd_:
+        sp_ = os.path.join(spd_, ".server-pid")
+        write_server_pid(8787, sp_)
+        d_ = json.load(open(sp_))
+        assert d_["pid"] == os.getpid() and d_["port"] == 8787 and abs(d_["started"] - time.time()) < 60 and not os.path.exists(sp_ + ".tmp")
+        clear_server_pid(sp_)
+        assert not os.path.exists(sp_)
+        json.dump({"pid": os.getpid() + 1, "started": 1, "port": 8787}, open(sp_, "w"))
+        clear_server_pid(sp_)
+        assert json.load(open(sp_))["pid"] == os.getpid() + 1                                              # a replacement server's record survives the old one's exit
+        open(sp_, "w").write("not json")
+        clear_server_pid(sp_)                                                                              # unreadable: left alone, no error
+        clear_server_pid(os.path.join(spd_, "missing"))
+        assert server_pid_path() == os.path.join(STATE, ".server-pid")
+    srv_src_ = __import__("inspect").getsource(serve)
+    assert srv_src_.index("srv = server_class()") < srv_src_.index("write_server_pid(port)") < srv_src_.index("srv.serve_forever()") < srv_src_.index("        clear_server_pid()"), "serve(): record after the bind, remove on exit"
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
@@ -5779,13 +5831,13 @@ def selftest():
                     time.sleep(0.02)
                 assert not us.refreshing.locked() and UPDATE["state"] == "restart_failed" and "could not restart" in UPDATE["text"]
                 assert us.blob["update"]["state"] == "restart_failed" and us.blob["update"]["text"] == UPDATE["text"] and us.blob["serverStale"] is True and ub_ == []      # served at once, without a sampler rebuild
-                assert UPDATE["text"] == "Installed, but the dashboard could not restart itself: it gave no reason. Restart it from Task Scheduler." and "did not install" not in UPDATE["text"]      # installed: not "the last update did not install"
+                assert UPDATE["text"] == "Installed, but the dashboard could not restart itself: it gave no reason. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." and "did not install" not in UPDATE["text"]      # installed: not "the last update did not install"
                 us.restart_why = "the new server was not ready in 90 s"
                 us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
                 end_ = time.time() + 5
                 while us.refreshing.locked() and time.time() < end_:
                     time.sleep(0.02)
-                assert UPDATE["state"] == "restart_failed" and "itself: the new server was not ready in 90 s. Restart" in UPDATE["text"]
+                assert UPDATE["state"] == "restart_failed" and "itself: the new server was not ready in 90 s. Re-run usage-app-install.ps1" in UPDATE["text"]
                 us.restart_why = ""
                 # Update now after that failed restart: nothing is left to pull, but the files on disk are not the ones this server loaded, so the restart is tried again
                 globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
@@ -5925,6 +5977,10 @@ def selftest():
                     assert upost_(app=None)[0] == 403 and upost_(host="evil.example")[0] == 403 and not got_
                     assert upost_(body=b"{}") == (200, {"outcome": "ok", "text": "Updated 1 file.", "restart": True, "waitS": 145}) and got_ == [1.0] and restart_wait_s() == RESTART_READY_WAIT + RESTART_PORT_WAIT + 15 == 145       # the restart waits a second: the answer is out first
                     assert upost_()[0] == 409 and upost_()[0] == 500 and upost_()[0] == 500
+                    cn_u = hc_.HTTPConnection("127.0.0.1", uport, timeout=10)
+                    cn_u.request("GET", "/api/data", headers={"Host": "127.0.0.1:%d" % uport})
+                    assert json.loads(cn_u.getresponse().read())["pid"] == os.getpid()                    # which process answered: the installer compares it with .server-pid
+                    cn_u.close()
                 finally:
                     usrv.shutdown()
                     usrv.server_close()

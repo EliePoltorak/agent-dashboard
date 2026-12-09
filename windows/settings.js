@@ -127,7 +127,7 @@
         const u = d.update;      // the old server is still answering: when its restart fails it puts that in /api/data at once, and waiting longer will not help. A failure from an EARLIER attempt (attempt older than the one this click started) is not this one's
         if (u && (u.state === 'failed' || u.state === 'restart_failed') && !(att && (u.attempt || 0) < att)) why = u.text || 'The update could not restart the dashboard.';
       }
-      S.wait = false; S.note = { text: why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.', ok: false };
+      S.wait = false; S.note = { text: why || 'The update installed, but the dashboard has not come back. Reload this page, or re-run usage-app-install.ps1 (it stops the running dashboard and starts it again).', ok: false };
     }
     S.upd = null; await load();
   }

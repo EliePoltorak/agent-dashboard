@@ -419,11 +419,12 @@ def pull_locked(repo, live, ref, state, jpath):
     if not (differing or missing):
         print("rotator-sync: nothing to pull, live already matches the ref")
     if any(rel in SERVER_FILES for rel, _ in staged):
-        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match "
-              "(Task Scheduler task \"%s\", or: Stop-ScheduledTask / Start-ScheduledTask -TaskName '%s'), and reload any open dashboard windows" % (DASHBOARD_TASK, DASHBOARD_TASK))
+        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match: "
+              "re-run, from a PowerShell prompt, pwsh -File %s with the same -Port and QUOTA_STATE_DIR as at install (it stops the running dashboard, wherever it was started from, and starts it again; the logon task is \"%s\"), "
+              "and reload any open dashboard windows" % (ps_quote(os.path.join(live, INSTALL_FILE)), DASHBOARD_TASK))
     elif any(rel in PAGE_FILES for rel, _ in staged):
         print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py or dashboard_settings.py changed in an earlier pull and the dashboard "
-              "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
+              "was not restarted since, re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)")
     if any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged):      # replaced, not added: an installer new to this folder cannot have registered a task from it
         print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run, from a PowerShell prompt, "
               "pwsh -File %s with the same -Port and the same QUOTA_STATE_DIR (the absolute folder after --state-dir in the task's arguments; none there: leave it unset) as at install; "

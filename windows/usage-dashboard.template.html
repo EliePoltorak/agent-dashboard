@@ -473,7 +473,7 @@ async function updateNow() {
           if (u && (u.state === 'failed' || u.state === 'restart_failed') && !(att && (u.attempt || 0) < att)) why = u.text || 'The update could not restart the dashboard.';
         } catch (e) {}
       }
-      msg = why || 'The update installed, but the dashboard has not come back. Reload this page, or restart it from Task Scheduler.';
+      msg = why || 'The update installed, but the dashboard has not come back. Reload this page, or re-run usage-app-install.ps1 (it stops the running dashboard and starts it again).';
     }
   } catch (e) { msg = 'Update failed: could not reach the app.'; }
   updating = false;
