@@ -735,8 +735,9 @@ def main(argv):
     if len(a) != 2:
         print(__doc__.strip().splitlines()[0])
         return 2
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # UTF-8 (the rotator reads it so), and a title outside it must not stop the copies
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):      # UTF-8 (the rotator reads it so), and a title outside it must not stop the copies; a stream that is None or cannot be reconfigured is left alone
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     dry = "--dry-run" in argv
     info = {}
     copied, archived = mirror(root, a[0], a[1], dry, info)

@@ -528,7 +528,7 @@ async function doSwitch() {
     } catch (e2) {}
   }
   if (d.open) d.close();
-  if (outcome === 'running') [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0, mine);
+  if (outcome === 'running' && mine != null) [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0, mine);     // a 202 without since (an older server) has nothing to poll: its own text is the final message
   sw = null;
   toast(text, outcome, false, true); loadData();
 }
@@ -542,7 +542,10 @@ async function waitSwitch(what, t0, mine) {
   for (;;) {
     await new Promise(r => setTimeout(r, 3000));
     try {
-      const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
+      const r = await fetch('/api/switch', { cache: 'no-store' });
+      if (r.status === 404) return ['Still switching; the dashboard will update when it finishes.', 'running'];     // an older server has no GET /api/switch: nothing to poll (the caller clears the sticky toast with this final message)
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
       fails = 0;
       const other = ['Another switch ran meanwhile; check which seat is in use.', 'error'];
       if (j.running) {

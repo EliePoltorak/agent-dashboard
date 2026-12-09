@@ -1010,9 +1010,9 @@ keeps its `request_id` in the provider cache, however old, until a resend settle
 still applies. `POST /api/switch` `{provider, role, seat}` (same Host and `X-Quota-App` guards, one action at a time across Refresh, the resets and the
 switches) runs, with no window. It waits up to 240 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
 aside but not replaced): the POST answers 202 "Still switching; the dashboard will update when it finishes." (with `since`, the switch's start time, which identifies that
-switch), and the page then polls `GET /api/switch` (`{running, what, since, result}`) every 3 s, and once on load, showing "Still switching (to …)" until it ends, then
-its outcome; a poll or result carrying another `since` is another switch's and is reported as such. A Claude switch can now take up to 3 more minutes, while its session carry
-waits for a running history sync. Refresh, the resets and the switches stay refused (409) until it exits, when its outcome is logged and the data rebuilt:
+switch), and the page then polls `GET /api/switch` (`{running, what, since, result}`) every 3 s, and once on load, showing "Still switching (…)" until it ends, then
+its outcome; a poll or result carrying another `since` is another switch's and is reported as such. Refresh, the resets and the switches stay refused (409) until the switch exits, when its outcome is logged and the
+data rebuilt. A Claude app switch can take up to 3 more minutes than before when its session carry waits for a running history sync.
 
 | Button | Runs | Asks first |
 |---|---|---|

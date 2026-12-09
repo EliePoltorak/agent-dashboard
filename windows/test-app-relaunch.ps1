@@ -455,10 +455,18 @@ foreach ($a in 1, 0, 2, 4, 5) {
   New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
   function Get-AppProcs { New-FakeProc 140 }
   $said = @(Copy-SeatSessions $ua $uc 6>&1 | ForEach-Object { "$_" }) -join "`n"
-  Check 'Copy-SeatSessions: with the app reopened nothing is carried and the skip is said' (-not (Test-Path (Join-Path $ccs $uc)) -and $said -match 'reopened during the switch') $said
+  Check 'Copy-SeatSessions: with the app reopened nothing is carried and the skip is said' (-not (Test-Path (Join-Path $ccs $uc)) -and $said -match 'reopened during the switch' -and $said -match 'switch back to the previous seat') $said
   $lk = $null
   try { $lk = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {}
   Check 'Copy-SeatSessions: the lock is released after that skip' ($null -ne $lk)
+  if ($lk) { $lk.Dispose() }
+  # the app check itself throws: the carry is skipped with a line saying why, and the lock is still released
+  function Get-AppProcs { throw 'process list unavailable' }
+  $said = @(Copy-SeatSessions $ua $uc 6>&1 | ForEach-Object { "$_" }) -join "`n"
+  Check 'Copy-SeatSessions: an app check that throws skips the carry with a line saying so' (-not (Test-Path (Join-Path $ccs $uc)) -and $said -match 'carrying the previous seat''s sessions skipped: process list unavailable') $said
+  $lk = $null
+  try { $lk = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {}
+  Check 'Copy-SeatSessions: the lock is released after a throwing app check' ($null -ne $lk)
   if ($lk) { $lk.Dispose() }
   function Get-AppProcs { }      # closed again, for the carry below
   $env:LOCALAPPDATA, $env:USERPROFILE = $envSnap['LOCALAPPDATA'], $envSnap['USERPROFILE']     # the py launcher finds Python through them; the folder is passed as --root
