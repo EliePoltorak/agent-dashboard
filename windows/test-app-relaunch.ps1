@@ -34,6 +34,8 @@ try {
   Check '--relaunch without --switch exits 2' ($LASTEXITCODE -eq 2 -and $out -match 'with --switch') "rc=$LASTEXITCODE out=$out"
   $out = & pwsh -NoProfile -File $script_ --relaunch 2>&1 | Out-String
   Check '--relaunch alone exits 2' ($LASTEXITCODE -eq 2) "rc=$LASTEXITCODE"
+  $help = @(& pwsh -NoProfile -File $script_ --help 2>&1 | ForEach-Object { "$_" })
+  Check '--help prints the whole header: through TYPICAL SETUP to its closing #>' ($LASTEXITCODE -eq 0 -and ($help -contains 'TYPICAL SETUP') -and ($help -match 'Thereafter: quit app, run --switch').Count -eq 1 -and $help[-1] -eq '#>') "rc=$LASTEXITCODE last=$($help[-1])"
 
   . $script_          # functions only (the dot-source guard returns before any mode runs)
   $realWait = $script:CloseWaitSec     # the rotator's real wait, before the tests shorten it
@@ -440,6 +442,39 @@ foreach ($a in 1, 0, 2, 4, 5) {
   Check 'real messages, two refusing windows: only the first is asked, and only it gets the cancel' ($out -match 'R 4 0 1 11 16') $out
   Check 'real messages: the PID re-check sends nothing to a process that is not the app' ($out -match 'R recheck -1') $out
   } else { Write-Host '  SKIP  real window messages (Windows only)' -ForegroundColor DarkYellow }
+
+  # Copy-SeatSessions: a session the seat left showed reaches the new seat's bucket (sandbox APPDATA); a bad uuid runs nothing
+  $ua, $ub = '11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222'
+  $ccs = Join-Path $env:APPDATA 'Claude\claude-code-sessions'
+  New-Item -ItemType Directory -Path (Join-Path $ccs "$ua\W") -Force | Out-Null
+  '{"sessionId":"local_s1","cliSessionId":"c1","title":"open on A"}' | Set-Content (Join-Path $ccs "$ua\W\local_s1.json")
+  New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
+  $said = @(Copy-SeatSessions $ua '(unknown)' 6>&1 | ForEach-Object { "$_" }) -join "`n"
+  Check 'Copy-SeatSessions: a bad uuid copies nothing and says why' (@(Get-ChildItem $ccs -Directory).Count -eq 1 -and $said -match 'unknown account id for this or the previous seat') $said
+  # the app reopened while the switch waited for the history-sync lock: nothing is carried, the lock is released, the skip is said
+  $uc = '33333333-3333-3333-3333-333333333333'
+  New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
+  function Get-AppProcs { New-FakeProc 140 }
+  $said = @(Copy-SeatSessions $ua $uc 6>&1 | ForEach-Object { "$_" }) -join "`n"
+  Check 'Copy-SeatSessions: with the app reopened nothing is carried and the skip is said' (-not (Test-Path (Join-Path $ccs $uc)) -and $said -match 'reopened during the switch' -and $said -match 'switch back to the previous seat') $said
+  $lk = $null
+  try { $lk = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {}
+  Check 'Copy-SeatSessions: the lock is released after that skip' ($null -ne $lk)
+  if ($lk) { $lk.Dispose() }
+  # the app check itself throws: the carry is skipped with a line saying why, and the lock is still released
+  function Get-AppProcs { throw 'process list unavailable' }
+  $said = @(Copy-SeatSessions $ua $uc 6>&1 | ForEach-Object { "$_" }) -join "`n"
+  Check 'Copy-SeatSessions: an app check that throws skips the carry with a line saying so' (-not (Test-Path (Join-Path $ccs $uc)) -and $said -match 'carrying the previous seat''s sessions skipped: process list unavailable') $said
+  $lk = $null
+  try { $lk = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') } catch {}
+  Check 'Copy-SeatSessions: the lock is released after a throwing app check' ($null -ne $lk)
+  if ($lk) { $lk.Dispose() }
+  function Get-AppProcs { }      # closed again, for the carry below
+  $env:LOCALAPPDATA, $env:USERPROFILE = $envSnap['LOCALAPPDATA'], $envSnap['USERPROFILE']     # the py launcher finds Python through them; the folder is passed as --root
+  New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
+  try { $null = Copy-SeatSessions $ua $ub } finally { $env:LOCALAPPDATA, $env:USERPROFILE = (Join-Path $root 'Local'), $root }
+  $got = @(Get-ChildItem (Join-Path $ccs "$ub\W") -Filter 'local_*.json' -ErrorAction SilentlyContinue)
+  Check 'Copy-SeatSessions: the open session is copied to the new seat, under a new id' ($got.Count -eq 1 -and $got[0].Name -ne 'local_s1.json' -and (Get-Content $got[0].FullName -Raw) -match '"cliSessionId":"c1"') "$($got.Name)"
 
   # the whole --relaunch path with a stuck app, in a child pwsh: ABORTED, exit 1, nothing switched, nothing launched
   $seat = Join-Path $root '.claude-app-seats\B'

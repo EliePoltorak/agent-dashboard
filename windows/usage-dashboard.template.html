@@ -448,9 +448,13 @@ function openClear(label, pid, kind) {
     `<div class="dact"><button data-a="rscancel" autofocus>Cancel</button><button class="primary" data-a="rsgo">Clear</button></div>`;
   d.showModal();
 }
-function toast(text, outcome) {
+// sticky (only waitSwitch): stays up until replaced. Another toast meanwhile (the copy button) shows 9 s, then the sticky one is restored; a final
+// result (4th param: doSwitch, the reload path) ends it.
+function toast(text, outcome, sticky, final) {
   const t = $('toast'); t.textContent = text; t.dataset.outcome = outcome; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 9000);
+  if (sticky) toast.sticky = { text, outcome }; else if (final) toast.sticky = null;
+  clearTimeout(toast.t);
+  if (!sticky) toast.t = setTimeout(() => { const s = toast.sticky; if (s) { t.textContent = s.text; t.dataset.outcome = s.outcome; } else t.hidden = true; }, 9000);
 }
 async function copyText(text) {
   let ok = false;
@@ -506,19 +510,49 @@ function openSwitch(pid, role, seat) {
 async function doSwitch() {
   if (!sw || sw.busy) return;
   sw.busy = true;
-  const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]');
+  const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]'), t0 = Date.now();
   if (d.open) { for (const b of d.querySelectorAll('button')) b.disabled = true; go.textContent = 'Switching…'; }
   render();
-  let text = 'Switch failed: could not reach the app.', outcome = 'error';
+  let text = 'Switch failed: could not reach the app.', outcome = 'error', mine;
   try {
     const r = await fetch('/api/switch', { method: 'POST', headers: { 'X-Quota-App': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify(sw.seat ? { provider: sw.pid, role: sw.role, seat: sw.seat } : { provider: sw.pid, role: sw.role }) });
     const j = await r.json().catch(() => ({}));
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
-  } catch (e) {}
-  sw = null;
+    if (j.since != null) mine = j.since;      // the POST names its own switch
+  } catch (e) {
+    try {      // the POST may have landed: a running switch is waited for, a result this switch just produced is shown, neither is reported failed
+      const j = await (await fetch('/api/switch', { cache: 'no-store' })).json();
+      if (j.running && j.since * 1000 >= t0 - 2000) { outcome = 'running'; mine = j.since; }     // this tab's switch only (the server is local: one clock)
+      else if (!j.running && j.result && j.result.since * 1000 >= t0 - 2000) { text = j.result.text; outcome = j.result.outcome; }
+    } catch (e2) {}
+  }
   if (d.open) d.close();
-  toast(text, outcome); loadData();
+  if (outcome === 'running' && mine != null) [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0, mine);     // a 202 without since (an older server) has nothing to poll: its own text is the final message
+  sw = null;
+  toast(text, outcome, false, true); loadData();
+}
+// A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]. t0: when it started (ms).
+// mine: that switch's `since` (the server's id for it), always given: by the POST reply or the failed-POST probe, or by the reload path's poll. A poll
+// showing a different since, or a result carrying one, is another switch, never reported as this one's.
+async function waitSwitch(what, t0, mine) {
+  const at = new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running', true);    // announced again when it is restored after another toast
+  let fails = 0;
+  for (;;) {
+    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const r = await fetch('/api/switch', { cache: 'no-store' });
+      if (r.status === 404) return ['Still switching; the dashboard will update when it finishes.', 'running'];     // an older server has no GET /api/switch: nothing to poll (the caller clears the sticky toast with this final message)
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      fails = 0;
+      const other = ['Another switch ran meanwhile; check which seat is in use.', 'error'];
+      if (j.running) { if (j.since !== mine) return other; }
+      else if (j.result && j.result.since != null && j.result.since !== mine) return other;
+      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The dashboard restarted and lost track of the switch; it may still be running. Check which seat is in use before switching again.', 'error'];
+    } catch (e) { if (++fails >= 5) return ['Lost contact with the dashboard server; the switch may still be running.', 'error']; }
+  }
 }
 
 function act(a, v, el) {
@@ -559,6 +593,13 @@ addEventListener('resize', () => { if (innerWidth === lastW) return; lastW = inn
 
 if (D.app) {
   const m = document.querySelector('meta[http-equiv="refresh"]'); if (m) m.remove();
+  // a page opened or reloaded mid-switch picks the running switch up again
+  fetch('/api/switch', { cache: 'no-store' }).then(r => r.json()).then(async j => {
+    if (!j.running || sw) return;
+    sw = { busy: true }; render();
+    const [text, outcome] = await waitSwitch(j.what, j.since ? j.since * 1000 : Date.now(), j.since);
+    sw = null; toast(text, outcome, false, true); loadData();
+  }).catch(() => {});
   setInterval(() => { if (!busy) loadData(); }, 60000);
 }
 render();

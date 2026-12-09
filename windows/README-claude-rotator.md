@@ -563,8 +563,18 @@ re-captured into the seat that *actually* matches it (by account UUID) — never
 `.active` claims. **Habit rule:** switch accounts only via `claude-account`, not the app's own
 Settings → Log out; if you do log in manually, quit and `--capture <label>` it right away.
 
-After a successful `--switch`/`--rotate` it automatically runs `sync-app-history.ps1` (below),
-so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
+After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies the sessions the seat
+you left was showing (and the new seat lacks) into the new seat, so the app shows nearly the same list after the switch.
+It does not carry: records in the shape the history sync writes for terminal-only sessions (unless pinned, or a real un-archived record on the seat you left names one as its parent or chain root: it is then carried), sessions the new seat has
+archived (if the history sync runs next, it un-archives them on every seat if they were un-archived since its last run, otherwise they
+stay archived), sessions with no session id, sessions whose copy fails or that wait for a parent whose copy failed (printed), a
+session whose damaged record on the new seat still names its session id (a damaged record that names none does not stop a copy),
+or anything at all when the new seat's folder or a record there can't be listed or opened (a folder that does not exist, or a
+plain file in its place, does not count).
+The carry waits up to 3 min for a running history sync (scheduled, hook or manual), then is skipped; the sync that follows is then skipped too if that lock is
+still held. The carry is also skipped if the Claude app was reopened during the switch (checked again once the lock is taken), or, with its message printed, if checking for the app fails. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
+(known limitation; tracked: #90);
+then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (the sync adds a record in the shape it writes for terminal-only sessions only for a pin it has resolved, or when a real record on any seat, archived or not, names it as a parent or chain root; see the sync's header and its FAMILIES section). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
 snapshot; from then on it sticks.) Then reopen the app.
@@ -695,7 +705,9 @@ another seat the app may archive such a session again, and the next sync then sp
 
 The script itself lives at `%USERPROFILE%\.grok\bin\sync-app-history.ps1` (the scheduled task and
 `claude-app-rotator.ps1` point there); `windows/sync-app-history.ps1` in this repo is its source: copy it
-there to deploy a change. `rotator-sync --pull` does not deploy it: it copies the file into the live rotator folder,
+there to deploy a change. This version of the rotator expects the sync redeployed alongside it: after a seat switch whose session carry
+already waited for the sync's lock it runs the deployed copy with `-NoWait`, and an older copy lacks that switch, so the rotator then
+falls back to `-Quiet` (a silent run) and says so. `rotator-sync --pull` does not deploy it: it copies the file into the live rotator folder,
 which nothing runs it from, so a clean `rotator-sync --check` does not mean the running copy is current.
 
 Before deploying this version, save the absolute workspace path as a single unquoted UTF-8 line in
@@ -998,8 +1010,10 @@ keeps its `request_id` in the provider cache, however old, until a resend settle
 `usage-history.py`, never a copy of their logic, so every rotator check (integrity gate, seat lock, VM-shared block, re-capture of the seat being left)
 still applies. `POST /api/switch` `{provider, role, seat}` (same Host and `X-Quota-App` guards, one action at a time across Refresh, the resets and the
 switches) runs, with no window. It waits up to 240 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
-aside but not replaced): the page is told "Still switching; the dashboard will update when it finishes.", and Refresh, the resets and the switches stay
-refused (409) until it exits, when its outcome is logged and the data rebuilt:
+aside but not replaced): the POST answers 202 "Still switching; the dashboard will update when it finishes." (with `since`, the switch's start time, which identifies that
+switch), and the page then polls `GET /api/switch` (`{running, what, since, result}`) every 3 s, and once on load, showing "Still switching (…)" until it ends, then
+its outcome (an older server with no `GET /api/switch` (404), or a 202 without `since`, ends the wait at once with "Still switching; the dashboard will update when it finishes."); a poll or result carrying another `since` is another switch's and is reported as such. Refresh, the resets and the switches stay refused (409) until the switch exits, when its outcome is logged and the
+data rebuilt. A Claude app switch can take up to 3 more minutes than before when its session carry waits for a running history sync.
 
 | Button | Runs | Asks first |
 |---|---|---|

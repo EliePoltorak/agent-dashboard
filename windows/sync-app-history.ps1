@@ -107,6 +107,7 @@
     pwsh -File sync-app-history.ps1 -Cwd 'C:\path\to\project'
     -NoPrune is still accepted and does nothing (records are never removed now)
     pwsh -File sync-app-history.ps1 -Quiet          # for the launcher hook / scheduled task
+    pwsh -File sync-app-history.ps1 -NoWait         # do not wait for a running sync's lock (a seat switch that already waited for it)
     pwsh -File sync-app-history.ps1 -AssumeAppRunning   # testing: act as if the app were open (flags not synced)
     pwsh -File sync-app-history.ps1 -AssumeAppClosed    # testing only: skip the app-running check (a sandbox index)
 
@@ -125,7 +126,8 @@
     changed records are backed up to ~/.claude-app-seats\.flag-sync-backups\<ts>\ (newest 10 kept).
     Sidebar groups and the pin list are not synced (claude-rotator issue #10).
   - One run at a time (~/.claude-app-seats\.sync-history.lock): an interactive run waits up to 3 min for it;
-    -Quiet (the scheduled task) skips at once. The flag step runs only when -Cwd has transcripts.
+    -Quiet (the scheduled task) skips at once; so does -NoWait, which keeps every output line (a seat switch that already gave up
+    waiting for the lock, 3 min in its session carry, runs the sync with it). The flag step runs only when -Cwd has transcripts.
   - Classification is cached in ~/.claude-app-seats\.sync-classify-cache.json keyed by file
     size+mtime, so repeated runs don't re-read every transcript.
 #>
@@ -138,6 +140,7 @@ param(
   [switch]$DryRun,
   [switch]$NoPrune,           # no-op, kept so old invocations still work (records are never removed)
   [switch]$Quiet,
+  [switch]$NoWait,            # do not wait for another run's lock (as -Quiet), but keep all output
   [switch]$AssumeAppRunning,  # for the test: behave as if the desktop app were running
   [switch]$AssumeAppClosed    # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
 )
@@ -222,8 +225,9 @@ function Test-IsWorkspace($recCwd) { $recCwd -is [string] -and [string]::Equals(
 $lockDir = Join-Path $env:USERPROFILE '.claude-app-seats'
 $null = New-Item -ItemType Directory -Path $lockDir -Force
 # Interactive runs (a seat switch, claude-sync-history) wait up to 3 min for a run already in progress, so the
-# user isn't told to reopen the app while it is still writing; -Quiet (the scheduled task) skips at once.
-$lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet) { 0 } else { 3 })); $lockSaid = $false
+# user isn't told to reopen the app while it is still writing; -Quiet (the scheduled task) skips at once, and so does -NoWait
+# (output kept), which a seat switch that already gave up waiting for the lock (3 min, in its session carry) runs this with.
+$lockUntil = [DateTime]::UtcNow.AddMinutes($(if ($Quiet -or $NoWait) { 0 } else { 3 })); $lockSaid = $false
 while (-not $runLock) {
   try { $runLock = [IO.File]::Open((Join-Path $lockDir '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
   catch [IO.IOException] {
@@ -275,6 +279,7 @@ if ($transcripts.Count -eq 0) { if (-not $Quiet) { "no transcripts for $Cwd ($pr
 # only ours and the lock means no other run is mid-write, so any found now is a leftover
 if (-not $DryRun -and (Test-Path -LiteralPath $ccs)) {
   Get-ChildItem -LiteralPath $ccs -Recurse -File -Filter '*.sync-tmp' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $ccs -Recurse -File -Filter '*.mirror-tmp' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue   # app-seat-mirror.py's, same story
 }
 $cachePath  = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-classify-cache.json'
 $DateTitleRx = '^Session \d{4}-\d{2}-\d{2}'
@@ -345,6 +350,13 @@ function Test-EndsClean([string]$raw) {
   return $true   # no real messages at all -> nothing worth resuming
 }
 
+# Whole-file read, shared like Get-Content's (ReadWrite, Delete: a file the CLI or app has open still reads, and the app can still rename or delete it) but about 25x faster on
+# records of ~100 KB: Get-Content -Raw made pass 1 take most of a seat switch. An empty file reads as '' (Get-Content: $null).
+function Read-Raw([string]$path) {
+  $sr = [IO.StreamReader]::new([IO.FileStream]::new($path, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete'))
+  try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+}
+
 # ---- classification cache (size+mtime keyed) --------------------------------
 $cache = @{}
 if (Test-Path -LiteralPath $cachePath) {
@@ -359,7 +371,7 @@ function Get-Class($file) {
   $key = 'v3|{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
   $hit = $cache[$file.BaseName]
   if ($hit -and $hit.k -eq $key) { return $hit }
-  $raw = Get-Content -LiteralPath $file.FullName -Raw
+  $raw = Read-Raw $file.FullName
   if ($null -eq $raw) { $raw = '' }   # an empty transcript is readable: 0 turns, not kept
   $fi = Get-FirstInstruction $raw 40
   $entry = [pscustomobject]@{
@@ -404,7 +416,7 @@ function Get-TitleFor([string]$cliId) {
   $t = ''
   $tf = $tFile[$cliId]
   if ($tf) {
-    try { $t = Get-BestTitle (Get-Content -LiteralPath $tf.FullName -Raw) $cliId } catch { $t = '' }
+    try { $t = Get-BestTitle (Read-Raw $tf.FullName) $cliId } catch { $t = '' }
   }
   if ($t) { $t = ($t -replace '\s+', ' ').Trim(); if ($t.Length -gt 60) { $t = $t.Substring(0, 60) } }
   $titleCache[$cliId] = $t
@@ -557,7 +569,7 @@ foreach ($acct in $accts) {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
       $rawRec = $null; $j = $null
-      try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { $unreadableRecs++; continue }
+      try { $rawRec = Read-Raw $f.FullName; $j = ConvertFrom-Json -InputObject $rawRec -DateKind String } catch { $unreadableRecs++; continue }   # an empty file parses to $null: unreadable, next line
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $isFab = [bool](Test-Fabricated $j)   # once per record; reused below and by the parent loop (FAMILIES)
       $list.Add(@{ file = $f; j = $j; fab = $isFab })
@@ -927,7 +939,7 @@ foreach ($cli in @($byCli.Keys)) {
   $cRank = if ($cloneSrc -and ([string]$cloneSrc.j.title).Trim()) { 2 } else { 1 }
   # (a linkless tip record is fine: pass 2 grafts the link another record of the session carries)
   if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].rank -ge 1 -and $cRank -ge $recIndex[$cli].rank) {
-    try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = ($cRank -eq 2); rank = $cRank } }
+    try { $recIndex[$cli] = @{ raw = (Read-Raw $cloneSrc.file.FullName); good = ($cRank -eq 2); rank = $cRank } }
     catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the older copy" }
   }
  } catch { Write-Warning "could not reconcile session $cli ($($_.Exception.Message)); retried next run" }
@@ -1139,7 +1151,7 @@ if (-not $DryRun -and -not $flagSkip) {
       if ($idx) { foreach ($sid in @($idx.archived)) { if ($sid) { $have.Add([string]$sid) } } }
       $seen = @{}; $on = New-Object System.Collections.Generic.List[string]
       foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter 'local_*.json') {
-        try { $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+        try { $j = ConvertFrom-Json -InputObject (Read-Raw $f.FullName) } catch { continue }
         if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject] -or -not $j.sessionId) { continue }
         $seen[[string]$j.sessionId] = $true
         if ([bool]$j.isArchived) { $on.Add([string]$j.sessionId) }
