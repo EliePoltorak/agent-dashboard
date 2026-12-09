@@ -780,7 +780,7 @@ seat's `usage-cache[-fable].json` (it never probes), appends a line to
 `.usage-history.jsonl` (35 days kept) in its state folder (`~/.claude-cli-accounts`, or `QUOTA_STATE_DIR` / `--state-dir`), and rewrites
 `usage-dashboard.html` there from `usage-dashboard.template.html`. The page shows
 the weekly quota left (all models or Fable) as a share of the whole pool (100 % = every seat full; the headline says how many seats), the usage rate in % of the whole pool per hour, and a projection of
-when the pool runs out, with each seat refilled at its weekly reset. It reloads itself every 5 min.
+when the pool runs out, with each seat refilled at its weekly reset (a Muse limit whose reset time is unknown shows no projection). It reloads itself every 5 min.
 **Refresh** (app only) probes every Claude seat (`claude-cli-account.ps1 --status`) and samples again. It updates Codex too when
 `codexUsageScript` (and `codexUsageArgs`) in `rotator.local.json` name your Codex usage command (a `.ps1` runs under pwsh, a `.py`
 under `py -3`; see `rotator.local.example.json`): Refresh runs it first, at Idle and never killed; still running after 120 s, the page

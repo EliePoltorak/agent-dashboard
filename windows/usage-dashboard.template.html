@@ -275,6 +275,7 @@ function chart(p, lim, W) {
     notes.push('Solid: recorded');
     if (anyB) notes.push('dotted: rebuilt from the rotation log');
     if (pr) notes.push('dashed: projected at ' + (mult === 0 ? 'no further usage' : rf.proj + ' ×' + ui.mult));
+    else if (lim.noProj) notes.push('no projection: a reset time is unknown');
   } else notes.push('Usage rate over ' + wk + 'h, evaluated hourly');
   const young = !drain && hist.length < 2 ? `<p class="note">History starts ${lim.hist.length ? esc(fmtDT(lim.hist[0][0])) : 'now'}; the line fills in as readings arrive every 5 minutes.</p>` : '';
   return `<div class="chart" data-p="${esc(p.id)}"><svg class="c" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}"><defs><linearGradient id="g-${esc(p.id)}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--acc)" stop-opacity=".32"/><stop offset="1" stop-color="var(--acc)" stop-opacity=".02"/></linearGradient></defs>${s.join('')}</svg><div class="tip"></div></div><p class="note">${notes.join(' · ')}</p>${young}`;
