@@ -442,7 +442,7 @@ errors, so this usually shows up as a pause, not a failure.
 | `claude-rotator <args>` | The rotator CLI (table above) |
 | `claude-cli-account <args>` | Same as `claude-rotator` |
 | `claude-usage [--refresh]` | Usage table for all accounts |
-| `claude-sync-history [-Cwd <path>]` | Backfill the **desktop app** session history with CLI / other-account sessions it never recorded, and archives old sessions on every seat (see "Desktop app session history" below) |
+| `claude-sync-history [-Cwd <path>]` | Copy the **desktop app**'s session records to every seat that lacks them (sessions run only in the terminal are never added), and archives old sessions on every seat (see "Desktop app session history" below) |
 | `claude-account <args>` | Switch the **desktop-app** login (separate tool: `claude-app-rotator.ps1`) |
 | `claude-kill` | Kill background CLI `claude` processes (leaves the desktop app alone) |
 
@@ -544,7 +544,7 @@ a Claude session.
 |---|---|
 | `claude-account --status` | App state, live account + account UUID, captured profiles |
 | `claude-account --switch <label>` | Back up the current login, load profile `<label>` |
-| `claude-account --switch <label> --relaunch` | Close the running app first (asks its windows to close, waits up to 30 s, and aborts without force-closing if it is still running, telling you to quit it from the system tray if that is where it lives), switch, then reopen the installed app (the Squirrel `claude.exe` the Start-menu shortcut runs, else `Update.exe --processStart claude.exe`, else the MSIX package). A refused switch reopens the app on its old login. If the switch stood but the app could not be reopened it says so and exits 3. The app is started without the calling Claude session's environment: for every `CLAUDE_CODE_*`, `MERGE_PR_*` and `CODEX_COMPANION_*` variable, and `CLAUDECODE`, `AI_AGENT`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `TRACEPARENT`, `TRACESTATE`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_CONFIG_DIR`, `PR_REVIEW_CHILD`, `ORCHESTRATOR_SESSION`, `SHELL`, `GIT_EDITOR`, `TMPDIR`, `TMPPREFIX` and the rotate proxy's `ANTHROPIC_BASE_URL`, it gets what a Start-menu launch would: the user-scope value, else the machine-scope one, else nothing, including for a name the calling process does not have. `CLAUDE_CODE_ENTRYPOINT` is always dropped. So a relaunch from a terminal session cannot switch the app subagent guard off, and settings persisted at user or machine scope survive. `CLAUDE_CODE_OAUTH_TOKEN` follows the same rule, so the app gets the user-scope token `claude-cli-account` persists for the active CLI seat (or a machine-scope one), exactly as on a Start-menu launch. Every other variable passes through, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` included. Tests: `test-app-relaunch.ps1` |
+| `claude-account --switch <label> --relaunch` | Close the running app first (asks it to quit with the end-session messages Windows sends at log-off, WM_QUERYENDSESSION then WM_ENDSESSION, flagged ENDSESSION_CLOSEAPP as the Restart Manager sends them to close an app for an installer, to the app's windows, hidden ones included, because a plain window close only hides the app to the tray; each window gets up to 5 s to answer, and once all agree the quit is delivered even to a window busy at that moment, and a window that refuses or does not answer cancels the quit at once (like Windows, the query stops at the first refusal); with no app window to ask, such as an app still starting or a crash reporter still exiting, it waits, and for the first 60 s it looks every 5 s for a window of any app instance not yet asked (a second instance too) and asks it once one appears; this is the app's own quit, the same code as its tray Exit, and no quit of the app saves cookies it set in its last ~30 s; then waits up to 150 s from the last yes (so about 60 + 150 s at most, plus up to 5 s for each window a late ask queries), since the app's own quit can take ~100 s and its crash reporter outlives it; aborts without force-closing if it is still running, and when what is left is only a windowless helper of an app that agreed to quit (none of the processes the quit reached, nothing started during the wait, and each one an Electron helper by its `--type=` switch), or a later instance refused after the first had quit, it reopens the app on its old login first; run from a session the app started, whose quit could end the run, it stops before asking; it sees this through the run's parent processes, and says so when it cannot fully open one; a parent it cannot open even to read its start time ends the check silently), switch, then reopen the installed app (the Squirrel `claude.exe` the Start-menu shortcut runs, else `Update.exe --processStart claude.exe`, else the MSIX package). A label with no seat folder (a typo), a short 8.3 name of another seat's folder (also refused by --capture), or a seat whose snapshot holds another account, is refused before the app is asked to quit, so the app keeps running (a seat folder staged for a first sign-in is a valid seat, and closes the app like any other); the app running in another Windows session also stops the switch before anything is asked; a switch refused after the app closed reopens it on its old login. Every running process of the installed app is asked to quit (a second instance with its own data folder too), and only the default instance is reopened. If the switch stood but the app could not be reopened it says so and exits 3. The app is started without the calling Claude session's environment: for every `CLAUDE_CODE_*`, `MERGE_PR_*` and `CODEX_COMPANION_*` variable, and `CLAUDECODE`, `AI_AGENT`, `CLAUDE_PID`, `CLAUDE_EFFORT`, `TRACEPARENT`, `TRACESTATE`, `CLAUDE_PLUGIN_DATA`, `CLAUDE_CONFIG_DIR`, `PR_REVIEW_CHILD`, `ORCHESTRATOR_SESSION`, `SHELL`, `GIT_EDITOR`, `TMPDIR`, `TMPPREFIX` and the rotate proxy's `ANTHROPIC_BASE_URL`, it gets what a Start-menu launch would: the user-scope value, else the machine-scope one, else nothing, including for a name the calling process does not have. `CLAUDE_CODE_ENTRYPOINT` is always dropped. So a relaunch from a terminal session cannot switch the app subagent guard off, and settings persisted at user or machine scope survive. `CLAUDE_CODE_OAUTH_TOKEN` follows the same rule, so the app gets the user-scope token `claude-cli-account` persists for the active CLI seat (or a machine-scope one), exactly as on a Start-menu launch. Every other variable passes through, `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` included. Tests: `test-app-relaunch.ps1` |
 | `claude-account --rotate [label]` | Cycle to the next profile (or switch straight to `<label>`) |
 | `claude-account --capture <label>` | Save the CURRENT app login as profile `<label>` |
 | `claude-account --list` / `--help` | List profiles / print help |
@@ -564,7 +564,7 @@ re-captured into the seat that *actually* matches it (by account UUID) — never
 Settings → Log out; if you do log in manually, quit and `--capture <label>` it right away.
 
 After a successful `--switch`/`--rotate` it automatically runs `sync-app-history.ps1` (below),
-so the account you land on shows your CLI sessions. It also **re-captures the login you're
+so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale
 snapshot; from then on it sticks.) Then reopen the app.
@@ -582,15 +582,19 @@ switch/capture waits for it (up to 90 s). Why it exists, and what it does NOT fi
 The **CLI** (`claude --resume`) sees every session, because all accounts share one
 `~/.claude/projects` transcript store. The **desktop app does not scan that store** — it
 lists only sessions it has a small *pointer record* for, in its own private index under
-`%APPDATA%\Claude\claude-code-sessions`. So CLI sessions — and sessions started under
-another account/seat — never appear in the app's history on their own.
+`%APPDATA%\Claude\claude-code-sessions`. So sessions started under another account/seat never
+appear in a seat's history on their own, and sessions run only in the terminal are never added (records
+earlier versions of the sync fabricated for them stay until you delete them in the app).
 
-`claude-sync-history` adds pointer records for sessions worth keeping and **never removes a record**
-(pruning was removed 2026-11-16). A session is copied to the seats that lack it only if it is **recent**
+`claude-sync-history` copies pointer records of the app's sessions worth keeping and **never removes a record**
+(pruning was removed 2026-11-16). A session is copied to the seats that lack it only if some seat already has an
+**app record** of it (not one this script fabricated on an earlier run), a real record names it as its parent or chain
+root, or it is pinned (as a run with flags synced resolved it: with the app open, or the flag state file in use or
+unreadable, such a session waits for the next synced run), and only if it is **recent**
 (last activity within `-MaxAgeDays`, **default 7**; `0` = no age limit) AND matches a keep category.
 A session pinned on any seat that belongs to the synced workspace (`-Cwd`), with its transcript on this
 machine, is copied too, whatever its age, and so is every session linked to a kept or pinned one by `spawnedFrom`
-that has its transcript on this machine (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
+that has its transcript on this machine and an app record on some seat (see *Side sessions and families* below). Pinning follows the records' `isStarred` flag, which the sync
 spreads to every seat, not the sidebar's own pin list (see below).
 
 **Old sessions are archived (2026-11-16).** A `-Cwd` session whose transcript is on this machine
@@ -638,9 +642,9 @@ typed prompt (`~/.claude/history.jsonl`) → summary record → first instructio
 transcript → datestamp as last resort. Old `Session <datestamp>` records are retitled in
 place. It writes to **every account bucket** — accounts that never tracked the workspace get
 seeded with the shared workspace guid (fixed 2026-07-06: they used to be silently skipped,
-which is why a fresh seat showed an empty history). App-started sessions propagate the same
-way: their transcripts land in the shared store, so the next sync copies them into every
-other seat's bucket. Idempotent — re-running is safe.
+which is why a fresh seat showed an empty history). An app session recorded on one seat is
+copied by the next sync into every other seat's bucket; a session run only in the terminal is
+left out. Idempotent — re-running is safe.
 
 **Stale records are reconciled (2026-10-05).** Each seat has its own record per session, and the
 app resumes from the record's `lastAssistantUuid`. Records used to be created once and never
@@ -717,9 +721,10 @@ pwsh -NoProfile -Command {
 }
 ```
 
-Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If a CLI
-session that meets the copy rules above is missing from the app, the preview should plan an addition
-or a clone. Zero is expected when every eligible session is already present or none qualify. If the
+Confirm that the `WOULD: added … record(s) for …` summary names the intended workspace. If an app
+session that meets the copy rules above is missing from a seat, the preview should plan a clone (or an
+addition when no seat holds a usable record). A session run only in the terminal is never added: when it
+otherwise qualifies (recent, a keep category) and some seat of a recognised workspace lacks it, the run counts it as left out. Zero is expected when every eligible session is already present or none qualify. If the
 preview says `no transcripts`, check the path and that the workspace has CLI transcripts for this user.
 If it says `no app record on any seat has workspace`, the app has not recorded this path (letter case
 aside: new records take the spelling the app already uses on that seat, or the shared one where the
@@ -745,20 +750,28 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
 ```
 
 - Script: `%USERPROFILE%\.grok\bin\sync-app-history.ps1`
+- **Only app sessions.** A session is copied only when some seat already has an app record of it. A session that exists only as a
+  CLI transcript (run in the terminal) is never added to the app, nor is one whose only records this script fabricated on
+  earlier runs (the app rewrites a record once a turn is run there; a session pinned as a synced run resolved it, a record that differs from what the
+  sync writes in a field it fixes (permission mode, effort, title source, turn count, the four lists and so on), has any
+  other key (pin and archive flags aside), or lacks one -- and a session a real record names as its parent
+  or chain root, count as the app's); the run reports how
+  many it left out. Records earlier runs fabricated are not removed.
 - Records it creates are tagged `permissionMode:"default"`; transcripts are never touched.
 - **Side sessions and families.** A kept (or pinned) session brings every session connected to it through `spawnedFrom.sessionId`
-  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine, whatever their length. Sessions whose transcript
+  (its side sessions, what it was spawned from, their siblings and so on) whose transcript is on this machine and that some seat has an
+  app record of (a session the app started a side session from counts as having one), whatever their length. Sessions whose transcript
   is only in an app worktree folder of `-Cwd` are classified and kept like any other, with or without a parent, but are not archived for age; they (transcripts only under `~/.claude/projects/` folders named after `<-Cwd>\.claude\worktrees\<name>`, `<enc>--claude-worktrees-*` except at a drive or share root) are carried too, only from a worktree-cwd record (so
   they keep their worktree folder, its repo part respelled the way the destination seat spells the workspace), and are never fabricated (no well-titled worktree record on any seat: skipped, and counted
-  when some seat has a record of them). A session whose transcript is in
+  when some seat has an app record of them). A session whose transcript is in
   the repo folder is copied as before, from a record whose cwd is `-Cwd` (a blank-titled one as a last resort, rather than
   fabricating). Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = `-Cwd`
   records only; issue #31).
   Every copy gets a new session id, as before: the same id on two seats would share state the app keys by session id for
   the whole machine (`git-worktrees.json` leases a worktree to one, `side-session-notes\<id>`, `claude_desktop_config.json`).
   A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is. A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
-  each seat. A family member deleted on one seat comes back on the next run while its family is kept, as a kept session
-  always has.
+  each seat. A family member deleted on one seat comes back on the next run while its family is kept and another seat has an
+  app record of it, as a kept session always has.
 - **No record is moved or deleted.** Runs before 2026-11-16 moved pruned records to
   `~/.claude-app-seats\.pruned-history-backups\<timestamp>\`. Tune what's "substantive" via
   `-MinAssistant` and the `$AutoSignature` list at the top of the script; `-NoPrune` is still
@@ -833,9 +846,10 @@ Consequently all five match **both** app paths, so they keep working with either
   title; `claude-desktop` sessions all pass). Exceptions that can never reach the CLI: remote/
   cloud sessions and cowork agent-mode sessions (no local transcript), and plain chat (non-Code)
   conversations. The desktop app's history GUI is the opposite: it only lists sessions it has a
-  pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so CLI
-  sessions appear there only after `claude-sync-history` runs (automatic on every
-  `claude-account` switch, or run it manually).
+  pointer record for (its private index under `%APPDATA%\Claude\claude-code-sessions`), so a session
+  run only in the terminal is not added there: `claude-sync-history` (automatic on every
+  `claude-account` switch, or run it manually) only copies the app's own records to the seats that lack them. Records
+  that earlier versions of the sync fabricated for terminal sessions stay until you delete them in the app.
 - **Desktop-app login is separate.** `claude-account` (`claude-app-rotator.ps1`) swaps the
   Electron app's own login under `%APPDATA%\Claude`; this CLI rotator does not touch it.
 
@@ -983,7 +997,7 @@ keeps its `request_id` in the provider cache, however old, until a resend settle
 **Switching seats from the dashboard.** In the app, each seat row has a Switch column and each provider header a button; they run the rotators next to
 `usage-history.py`, never a copy of their logic, so every rotator check (integrity gate, seat lock, VM-shared block, re-capture of the seat being left)
 still applies. `POST /api/switch` `{provider, role, seat}` (same Host and `X-Quota-App` guards, one action at a time across Refresh, the resets and the
-switches) runs, with no window. It waits up to 120 s for the rotator; one still running then is never killed (a kill mid-switch can leave a login moved
+switches) runs, with no window. It waits up to 240 s for a Claude app `--relaunch` (which can wait about 60 + 150 s for the app to quit, plus up to 5 s per window it asks) and up to 120 s for any other rotator call; one still running then is never killed (a kill mid-switch can leave a login moved
 aside but not replaced): the page is told "Still switching; the dashboard will update when it finishes.", and Refresh, the resets and the switches stay
 refused (409) until it exits, when its outcome is logged and the data rebuilt:
 
