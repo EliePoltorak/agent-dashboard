@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """rotator-sync: keep the running rotator folder identical to this repo's windows/ folder.
 
-  --check [--quiet]   compare every file under windows/ at the ref with the live folder
+  --check [--quiet] [--fetch | --no-fetch]   compare every file under windows/ at the ref with the live folder (--fetch: fetch first even when it did so recently; --no-fetch: never fetch, compare with the clone as it is)
   --pull              copy differing / missing files from the ref into the live folder (backs up first)
   --selftest          run the built-in checks
 
@@ -17,6 +17,7 @@ import fnmatch
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -85,16 +86,43 @@ def is_remote_ref(repo, ref):
     return git(repo, "show-ref", "--verify", "--quiet", "refs/remotes/" + ref, check=False).returncode == 0
 
 
+def short_error(text):
+    """The last two lines of a git error, short and safe to store and show: credentials in a URL (the whole user:password part, whatever characters the password holds),
+    token and password values in a query string, the user's home folder (written as ~), long token-like runs and control characters removed. At most 200 characters."""
+    lines = [x.strip() for x in (text or "").splitlines() if x.strip()]
+    t = " ".join(lines[-2:]) or "it gave no reason"
+    t = re.sub(r"[\x00-\x1f\x7f]", " ", t)
+    home = os.path.expanduser("~")
+    if len(home.rstrip("/\\")) > 1:
+        t = re.sub("|".join(re.escape(h) for h in {home, home.replace("\\", "/"), home.replace("/", "\\")}), "~", t, flags=re.I)
+    t = re.sub(r"://[^/\s]*@", "://", t)           # greedy: a password may hold an "@"; the host starts after the last one
+    t = re.sub(r"(?i)([A-Za-z0-9_-]*(?:token|password|secret|api[_-]?key))=[^&\s'\"]+", r"\1=[redacted]", t)      # private_token=, client-secret=, api-key=, api_key=, access_token=, password=
+    t = re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", t)
+    return t[:200]
+
+
 def maybe_fetch(repo, ref, state, force=False):
+    """Fetch the clone when `ref` is a remote ref and the last fetch is older than FETCH_EVERY, or `force`, or the last fetch failed (fetchFailed: the next check tries again
+    instead of waiting out the interval). A failed fetch leaves the clone as it is, forced (--fetch: the dashboard's Check now; --pull always forces) or not (the dashboard's own 6-hourly check): the state says so
+    (fetchFailed, fetchError, and fetchFailedAt, which is the latest failed attempt), so the page does not call the result "up to date with GitHub". A successful fetch clears all three."""
     if not is_remote_ref(repo, ref):
         return
-    if not force and time.time() - float(load_json(state).get("fetched", 0)) < FETCH_EVERY:
+    st = load_json(state)
+    if not force and st.get("fetchFailed") is not True and time.time() - float(st.get("fetched", 0)) < FETCH_EVERY:
         return
     p = git(repo, "fetch", check=False)
     if p.returncode:  # offline etc.: compare against what the clone already has
-        sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % p.stderr.decode("utf-8", "replace").strip())
+        err = p.stderr.decode("utf-8", "replace").strip()
+        sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % err)
+        update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err), "fetchFailedAt": int(time.time())}))
         return
-    update_state(state, lambda st: st.__setitem__("fetched", int(time.time())))
+
+    def ok(st):
+        st["fetched"] = int(time.time())
+        st.pop("fetchFailed", None)
+        st.pop("fetchError", None)
+        st.pop("fetchFailedAt", None)
+    update_state(state, ok)
 
 
 def write_state(state, data):
@@ -160,12 +188,35 @@ def resolve(repo, ref):
     return git(repo, "rev-parse", "--verify", ref + "^{commit}").stdout.decode().strip()
 
 
+def server_blobs(repo, ref):
+    """The git blob id of each dashboard server file (SERVER_FILES) at `ref`, {name: id}, null for one the commit does not have (git answered, and the path is not in the commit); None when git itself failed for any of them
+    (not known: the caller leaves serverBlobs out, and the dashboard falls back to comparing commits). The dashboard keys its hold on a commit whose new server code would not start
+    on these: a later commit that leaves the server files as they are is still the same code."""
+    out = {}
+    for name in SERVER_FILES:
+        p = git(repo, "ls-tree", ref, "--", PREFIX + name, check=False)
+        if p.returncode:
+            return None
+        parts = p.stdout.decode().split()      # "<mode> blob <id>\t<path>", or nothing when the commit has no such path
+        out[name] = parts[2] if len(parts) >= 3 and parts[1] == "blob" else None
+    return out
+
+
 def record(repo, live, ref, state, at=None):
-    """Compare live with `at` (a resolved commit; default `ref`) and write the drift state, labelled with `ref`."""
-    differing, missing = compare(repo, live, at or ref)
-    sha = git(repo, "rev-parse", "--short", at or ref).stdout.decode().strip()
-    update_state(state, lambda st: st.update({"checked": int(time.time()), "ref": "%s %s" % (ref, sha), "differing": sorted(differing + missing),
-                                              "missingLive": missing}))
+    """Compare live with `at` (a resolved commit; default: `ref` resolved here, once, for the compare, the short sha and the blobs alike) and write the drift state, labelled with `ref`;
+    `serverBlobs`: server_blobs of that commit, left out (and any older one removed) when git failed to give them."""
+    at = at or resolve(repo, ref)
+    differing, missing = compare(repo, live, at)
+    sha = git(repo, "rev-parse", "--short", at).stdout.decode().strip()
+    blobs = server_blobs(repo, at)
+
+    def change(st):
+        st.update({"checked": int(time.time()), "ref": "%s %s" % (ref, sha), "differing": sorted(differing + missing), "missingLive": missing})
+        if blobs is None:
+            st.pop("serverBlobs", None)
+        else:
+            st["serverBlobs"] = blobs
+    update_state(state, change)
     return differing, missing, sha
 
 
@@ -218,7 +269,8 @@ def update_finished(j):
 
 def roll_back_journal(jpath):
     """Roll back the journal at `jpath` and delete it (a delete that fails leaves it, with a warning). The caller holds the journal's lock. -> (put back, could not), or None when there is none, when every swap
-    happened (no planned .tmp-sync is left: it is only deleted, nothing is restored), or when it cannot be read (left in place, with a warning: --pull stops on it)."""
+    happened (no planned .tmp-sync is left: it is only deleted, nothing is restored), or when it cannot be read (left in place, with a warning: --pull stops on it).
+    The tuple carries a third item: {path: its backup (None for a file the update added, which has none)} for the files that could not be put back, so the line that asks for a restore by hand can name each one's copy."""
     if not os.path.exists(jpath):
         return None                                     # the pull finished meanwhile and took its journal away
     j = load_json(jpath)
@@ -227,34 +279,46 @@ def roll_back_journal(jpath):
                          " If it stays unreadable, check the live files, delete it by hand, then run --pull\n" % jpath)
         return None
     if update_finished(j):
-        drop_journal(jpath)
+        if drop_journal(jpath):      # a delete that failed has already said so, and "it was removed" would contradict it
+            sys.stderr.write("rotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n")      # say so: the dashboard reads a silent recovery as "there was no journal"
         return None
-    res = roll_back([tuple(e) for e in j.get("files") or []])
+    plan = [tuple(e) for e in j.get("files") or []]
+    done, bad = roll_back(plan)
     drop_journal(jpath)                                 # one that cannot be deleted stays, with a warning; --pull checks for it
-    return res
+    return done, bad, {dest: bak for dest, bak in plan if dest in bad}
 
 
 def drop_journal(jpath, tries=3, pause=0.2):
     """Delete a pull's journal, trying `tries` times (a Windows handle without share-delete is usually gone a moment later); one that still cannot be deleted is
-    warned about, never an error (an update that is already in place must still report success)."""
+    warned about, never an error (an update that is already in place must still report success). -> True when the journal is gone, False when it could not be deleted."""
     for n in range(tries):
         try:
             os.remove(jpath)
-            return
+            return True
         except FileNotFoundError:
-            return
+            return True
         except OSError as e:
             err = e
             if n + 1 < tries:
                 time.sleep(pause)
     sys.stderr.write("rotator-sync: warning: could not delete the update journal %s (%s: %s); delete it by hand, or the next --check deletes it, since no swap is left to undo\n"
                      % (jpath, type(err).__name__, err))
+    return False
+
+
+def restore_note(dest, backups):
+    """One file that a recovery could not put back, for the line that asks for a restore by hand: with the backup to restore it from, or (an added file has none) the plain advice to delete it. `backups`: roll_back_journal's third item (None: not known)."""
+    if not backups or dest not in backups:
+        return dest
+    bak = backups[dest]
+    return "%s (from %s)" % (dest, os.path.basename(bak)) if bak else "%s (added by the update: delete it)" % dest
 
 
 def say_recovered(res):
     if res:
-        done, bad = res
-        sys.stderr.write("rotator-sync: recovered an interrupted update: %d file(s) put back%s\n" % (done, "; restore by hand: " + ", ".join(bad) if bad else ""))
+        done, bad, backups = res
+        sys.stderr.write("rotator-sync: recovered an interrupted update: %d file(s) put back%s\n"
+                         % (done, "; restore by hand: " + ", ".join(restore_note(d, backups) for d in bad) if bad else ""))
 
 
 def journal_path(live):
@@ -275,13 +339,15 @@ def recover(live):
         with state_lock(jpath, wait=0):
             res = roll_back_journal(jpath)
     except TimeoutError:
+        sys.stderr.write("rotator-sync: an update's journal is held by a running update; not recovered\n")      # not silence: "no line" means there was no journal
         return
     say_recovered(res)
 
 
-def cmd_check(repo, live, ref, state, quiet):
+def cmd_check(repo, live, ref, state, quiet, fetch=False, no_fetch=False):
     recover(live)
-    maybe_fetch(repo, ref, state)
+    if not no_fetch:       # --no-fetch: the dashboard's recovery check after a timed-out pull, which must not wait on the network that probably made it time out
+        maybe_fetch(repo, ref, state, force=fetch)       # --fetch: the dashboard's "Check now" must look at GitHub, not at a fetch from under FETCH_EVERY ago
     differing, missing, sha = record(repo, live, ref, state)
     if not quiet:
         if not (differing or missing):
@@ -313,8 +379,8 @@ def cmd_pull(repo, live, ref, state):
         lock.__exit__(None, None, None)
 
 
-SERVER_FILE = "usage-history.py"                  # the dashboard's server code: a running server keeps the old version until it is restarted
-PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js")      # re-read on every request: new as soon as they are replaced
+SERVER_FILES = ("usage-history.py", "dashboard_settings.py")      # the dashboard's server code (the second is imported once at start): a running server keeps the old version until it is restarted
+PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js", "settings.js")      # re-read on every request: new as soon as they are replaced
 DASHBOARD_TASK = "Claude usage dashboard"           # the logon task usage-app-install.ps1 registers
 
 
@@ -380,23 +446,25 @@ def pull_locked(repo, live, ref, state, jpath):
     if err:
         e = err
         sys.stderr.write("rotator-sync: the update failed (%s: %s); %s\n" % (type(e).__name__, e, "every file was put back as it was" if not bad else
-                         "these could not be put back, restore them from their .bak-sync-%s copies: %s" % (stamp, ", ".join(bad))))
+                         "these could not be put back, restore by hand: %s" % ", ".join(restore_note(d, {dest: bak for dest, bak in plan}) for d in bad)))
         record(repo, live, ref, state, at)
         return 1
     for rel, _ in staged:
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
+    if differing:      # for a person reading the output or the log: which stamp the backups carry (the dashboard finds the backup to name by comparing bytes with the running code, not from this line)
+        print("rotator-sync: replaced files were backed up as <name>.bak-sync-%s" % stamp)
     if not (differing or missing):
         print("rotator-sync: nothing to pull, live already matches the ref")
-    if any(rel == SERVER_FILE for rel, _ in staged):
-        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match "
-              "(Task Scheduler task \"%s\", or: Stop-ScheduledTask / Start-ScheduledTask -TaskName '%s'), and reload any open dashboard windows" % (DASHBOARD_TASK, DASHBOARD_TASK))
+    if any(rel in SERVER_FILES for rel, _ in staged):
+        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match: "
+              "re-run, from a PowerShell prompt, pwsh -File %s (it keeps the task's port and state folder, stops the running dashboard, wherever it was started from, and starts it again; the logon task is \"%s\"), "
+              "and reload any open dashboard windows" % (ps_quote(os.path.join(live, INSTALL_FILE)), DASHBOARD_TASK))
     elif any(rel in PAGE_FILES for rel, _ in staged):
-        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py changed in an earlier pull and the dashboard "
-              "was not restarted since, restart it (Task Scheduler task \"%s\")" % DASHBOARD_TASK)
+        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py or dashboard_settings.py changed in an earlier pull and the dashboard "
+              "was not restarted since, re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)")
     if any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged):      # replaced, not added: an installer new to this folder cannot have registered a task from it
         print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run, from a PowerShell prompt, "
-              "pwsh -File %s with the same -Port and the same QUOTA_STATE_DIR (the absolute folder after --state-dir in the task's arguments; none there: leave it unset) as at install; "
-              "a re-run without them moves the task to the default port and state folder" % (DASHBOARD_TASK, ps_quote(os.path.join(live, INSTALL_FILE))))
+              "pwsh -File %s (a re-run keeps the task's port and state folder; give -Port, or set QUOTA_STATE_DIR, only to change them)" % (DASHBOARD_TASK, ps_quote(os.path.join(live, INSTALL_FILE))))
     if any(rel in PROXY_FILES for rel, _ in staged):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
         print("rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"%s\") and it is "
@@ -577,10 +645,13 @@ def selftest():
         th_ = threading.Thread(target=holder_)
         th_.start()
         held_.wait(5)
-        recover(live)
+        held_err_ = io.StringIO()
+        with contextlib.redirect_stderr(held_err_):
+            recover(live)
         go_.set()
         th_.join()
         check("a running pull's journal is left alone", os.path.exists(journal_path(live)))
+        check("... and recovery says it is held by a running update and not recovered", "held by a running update; not recovered" in held_err_.getvalue())
         cmd_check(repo, live, "HEAD", state, True)
         check("the next --check rolls the interrupted update back", not os.path.exists(journal_path(live))
               and {n: open(os.path.join(live, n), "rb").read() for n in before_} == before_ and not os.path.exists(os.path.join(live, "missing.txt"))
@@ -649,6 +720,59 @@ def selftest():
         check("an unreadable journal is left in place, not deleted as finished", roll_back_journal(jp_) is None and os.path.exists(jp_))
         check("... and a --pull stops on it", cmd_pull(repo, live, "HEAD", state) == 1 and os.path.exists(jp_))
         os.remove(jp_)
+        # a file that could not be put back is named with the backup to restore it from; one the update added has none and is to be deleted
+        stamp_bak_ = os.path.join(live, "keep.py.bak-sync-20260102-030405")
+        write(stamp_bak_, b"OLD")
+        write(os.path.join(live, "later.py.tmp-sync"), b"x")      # a swap still to come: the journal is not "finished"
+        write_state(jp_, {"files": [[os.path.join(live, "no-such-folder", "keep.py"), stamp_bak_], [os.path.join(live, "later.py"), None]]})      # keep.py's folder is missing: the restore cannot copy there
+        res_j = roll_back_journal(jp_)
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            say_recovered(res_j)
+        check("a recovery that could not put a file back asks for a restore by hand and names its backup once, with no 'copies' sentence after the list",
+              res_j[0] == 0 and len(res_j[1]) == 1 and "recovered an interrupted update: 0 file(s) put back; restore by hand: " in err_j.getvalue()
+              and err_j.getvalue().count(".bak-sync-20260102-030405") == 1 and "keep.py (from keep.py.bak-sync-20260102-030405)" in err_j.getvalue() and "copies" not in err_j.getvalue() and not os.path.exists(jp_))
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            say_recovered((1, [], None))
+            say_recovered((0, ["x.py"], None))
+        check("with no backup list the line names the files only; a clean recovery asks for nothing",
+              err_j.getvalue().count("\n") == 2 and "put back\n" in err_j.getvalue() and "restore by hand: x.py\n" in err_j.getvalue() and ".bak-sync" not in err_j.getvalue())
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            say_recovered((0, ["a.py", "b.py"], {"a.py": "a.py.bak-sync-S", "b.py": None}))
+        check("the stamp goes only with a file that has a backup; an added file is to be deleted",
+              err_j.getvalue() == "rotator-sync: recovered an interrupted update: 0 file(s) put back; restore by hand: a.py (from a.py.bak-sync-S), b.py (added by the update: delete it)\n")
+        # a journal whose swaps all happened (no .tmp-sync left) is only deleted, and says so: silence means there was no journal
+        write(os.path.join(live, "swapped.txt"), b"already in place\n")
+        write_state(jp_, {"files": [[os.path.join(live, "swapped.txt"), None]]})
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            res_j = roll_back_journal(jp_)
+        check("a journal with no swap left to undo is deleted, nothing is put back, and the output says so",
+              res_j is None and not os.path.exists(jp_) and "no swap left to undo" in err_j.getvalue() and os.path.exists(os.path.join(live, "swapped.txt")))
+        # ... but "it was removed" is only said when the delete worked: with one that fails, the warning stands alone
+        write_state(jp_, {"files": [[os.path.join(live, "swapped.txt"), None]]})
+        real_remove_ = os.remove
+        os.remove = lambda path, *a, **k: (_ for _ in ()).throw(PermissionError("locked")) if path == jp_ else real_remove_(path, *a, **k)
+        real_sleep_ = time.sleep
+        time.sleep = lambda s_: None
+        err_j = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err_j):
+                res_j = roll_back_journal(jp_)
+                dj_ = drop_journal(jp_)
+        finally:
+            os.remove, time.sleep = real_remove_, real_sleep_
+        check("a journal that cannot be deleted gets the warning and no \"it was removed\"; drop_journal says False",
+              res_j is None and os.path.exists(jp_) and "could not delete the update journal" in err_j.getvalue() and "it was removed" not in err_j.getvalue() and dj_ is False)
+        check("drop_journal says True when the journal is gone (or never there)", drop_journal(os.path.join(live, "nope.json")) is True)
+        os.remove(jp_)
+        os.remove(os.path.join(live, "swapped.txt"))
+        err_j = io.StringIO()
+        with contextlib.redirect_stderr(err_j):
+            recover(live)
+        check("recovery with no journal at all prints nothing", err_j.getvalue() == "")
         # a stale journal is rolled back by a --pull itself, under the lock that pull already holds (the lock is not re-entrant)
         write(os.path.join(live, "stale-added.txt"), b"added by a killed pull\n")
         write_state(jp_, {"files": [[os.path.join(live, "stale-added.txt"), None], [os.path.join(live, "pending.txt"), None]]})   # the second was never swapped
@@ -660,7 +784,9 @@ def selftest():
                 os.remove(os.path.join(live, n))
 
         # --pull: live is overwritten from the ref, each overwritten file backed up, local files untouched
-        cmd_pull(repo, live, "HEAD", state)
+        out_pl_ = io.StringIO()
+        with contextlib.redirect_stdout(out_pl_):
+            cmd_pull(repo, live, "HEAD", state)
         names = os.listdir(live)
         check("pull restored the files", compare(repo, live, "HEAD") == ([], []))
         check("a pull rolls back a stale journal first (and does not deadlock on its own lock)",
@@ -669,6 +795,8 @@ def selftest():
               not any(n.endswith(".tmp-sync") for n in os.listdir(live)))
         check("pull backed up what it overwrote", sum(n.startswith("b.py.bak-sync-") for n in names) == 1
               and sum(n.startswith("a.ps1.bak-sync-") for n in names) == 1)
+        stamp_pl_ = [n for n in names if n.startswith("b.py.bak-sync-")][0][len("b.py"):]
+        check("... and prints that backups' stamp once, on a line of its own, for a person reading the output", out_pl_.getvalue().count("rotator-sync: replaced files were backed up as <name>" + stamp_pl_ + "\n") == 1)
         check("pull left live-only and local files", "live-only.ps1" in names and "rotator.local.json" in names)
         check("state reset after pull", load_json(state)["differing"] == [])
         # a pull whose every swap succeeded but whose journal can be neither deleted nor rewritten (os.remove and os.replace on it both fail, as a Windows handle without
@@ -702,7 +830,7 @@ def selftest():
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
             recover(live)
-        check("the next --check deletes that journal, restores nothing and keeps the user's edit", not os.path.exists(jp_) and buf.getvalue() == ""
+        check("the next --check deletes that journal, restores nothing and keeps the user's edit", not os.path.exists(jp_) and "no swap left to undo" in buf.getvalue() and "put back" not in buf.getvalue()
               and {n: open(os.path.join(live, n), "rb").read() for n in os.listdir(live) if os.path.isfile(os.path.join(live, n)) and not n.startswith(".rotator-sync.pull-journal")} == live_before_)
         # a journal that recovery cannot delete stops the next --pull before it stages anything (a new journal would be written over it)
         write_state(jp_, {"files": [[os.path.join(live, "b.py"), None]]})
@@ -849,6 +977,95 @@ def selftest():
         th.join()
         st = load_json(state)
         check("an overlapping --check neither loses the other run's write nor its own result", st["fetched"] == 12345 and st["checked"] > 0 and st["ref"].startswith("HEAD "))
+        # --check normally skips a fetch made less than FETCH_EVERY ago; --fetch (the dashboard's Check now) fetches regardless
+        import types
+        fetches, real_git, real_remote = [], git, is_remote_ref
+        globals().update(is_remote_ref=lambda r, ref: True,
+                         git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+        try:
+            st_f = os.path.join(root, "fetch-state.json")
+            write_state(st_f, {"fetched": int(time.time())})                 # fetched just now
+            cmd_check(repo, live, "HEAD", st_f, True)
+            check("an unforced --check skips the fetch made a moment ago", fetches == [])
+            cmd_check(repo, live, "HEAD", st_f, True, fetch=True)
+            check("a forced --check fetches even so", fetches == [("fetch",)])
+            main(["--check", "--quiet", "--fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
+            check("--check --fetch on the command line forces it", len(fetches) == 2)
+            main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
+            check("--check alone on the command line still skips it", len(fetches) == 2)
+            st_n = os.path.join(root, "nofetch-state.json")
+            write_state(st_n, {"fetched": 777})                                # a fetch is long due
+            n0_ = len(fetches)
+            main(["--check", "--quiet", "--no-fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_n])
+            check("--check --no-fetch never fetches, even when the last fetch is old, and still compares", len(fetches) == n0_ and load_json(st_n)["checked"] > 0 and load_json(st_n)["fetched"] == 777)
+            cmd_check(repo, live, "HEAD", st_n, True, fetch=True, no_fetch=True)
+            check("--no-fetch wins over a forced fetch in cmd_check", len(fetches) == n0_)
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    main(["--check", "--fetch", "--no-fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_n])
+                both_ = 0
+            except SystemExit as e:
+                both_ = e.code
+            check("--fetch and --no-fetch together are refused (argparse exit 2)", both_ == 2)
+            main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_n])
+            check("an ordinary --check with an old fetch still fetches", len(fetches) == n0_ + 1)
+            # a forced fetch that fails (GitHub unreachable) is written to the state, short and without the URL's credentials; a successful one clears it
+            fail_ = types.SimpleNamespace(returncode=128, stderr=b"fatal: unable to access 'https://user:secrettoken@github.com/x/y.git/': Could not resolve host: github.com\n")
+            globals().update(git=lambda r, *a, **k: fail_ if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            st_x = os.path.join(root, "fetch-fail-state.json")
+            write_state(st_x, {"fetched": 777})
+            with contextlib.redirect_stderr(io.StringIO()):
+                cmd_check(repo, live, "HEAD", st_x, True)                    # an unforced check, due (fetched is old): it fetches, the fetch fails, and that is recorded too
+                st0_ = load_json(st_x)
+                time.sleep(1.1)                                              # fetchFailedAt is whole seconds
+                cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
+            st1_ = load_json(st_x)
+            check("an unforced --check whose fetch fails records it too (the ordinary offline case: the sampler's own check)",
+                  st0_.get("fetchFailed") is True and "Could not resolve host" in st0_.get("fetchError", "") and st0_["fetched"] == 777 and abs(st0_.get("fetchFailedAt", 0) - time.time()) < 60)
+            check("a later failed attempt moves fetchFailedAt (it is the latest attempt, not the first failure)", st1_["fetchFailedAt"] > st0_["fetchFailedAt"])
+            check("a failed forced fetch records fetchFailed and a short scrubbed error, and keeps `fetched`",
+                  st1_.get("fetchFailed") is True and "Could not resolve host" in st1_.get("fetchError", "") and "secrettoken" not in st1_["fetchError"] and len(st1_["fetchError"]) <= 200
+                  and st1_["fetched"] == 777 and st1_["checked"] > 0 and abs(st1_.get("fetchFailedAt", 0) - time.time()) < 60)
+            # a recorded failure makes the next UNFORCED check fetch again, however recent the last good fetch was; a success clears it
+            write_state(st_x, dict(st1_, fetched=int(time.time())))
+            tried_ = []
+            globals().update(git=lambda r, *a, **k: (tried_.append(a), fail_)[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            with contextlib.redirect_stderr(io.StringIO()):
+                cmd_check(repo, live, "HEAD", st_x, True)
+            check("fetchFailed makes the next unforced check retry the fetch although `fetched` is recent (and a failed retry leaves it recorded)", tried_ == [("fetch",)] and load_json(st_x).get("fetchFailed") is True)
+            retried_ = []
+            globals().update(git=lambda r, *a, **k: (retried_.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            cmd_check(repo, live, "HEAD", st_x, True)
+            st3_ = load_json(st_x)
+            check("... and its success clears fetchFailed, fetchError and fetchFailedAt", retried_ == [("fetch",)] and not ({"fetchFailed", "fetchError", "fetchFailedAt"} & set(st3_)))
+            write_state(st_x, {"fetched": 777, "fetchFailed": True, "fetchError": "x", "fetchFailedAt": 5})
+            globals().update(git=lambda r, *a, **k: fail_ if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            globals().update(git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
+            cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
+            st2_ = load_json(st_x)
+            check("a successful fetch clears fetchFailed", "fetchFailed" not in st2_ and "fetchError" not in st2_ and st2_["fetched"] > 777)
+        finally:
+            globals().update(is_remote_ref=real_remote, git=real_git)
+        # short_error: what a git failure leaves in the drift file and on the page
+        se_ = short_error("fatal: unable to access 'https://user:pa@ss@github.com/x/y.git/': Could not resolve host: github.com")
+        check("short_error: a password holding @ leaves no part of the credentials", "ss@" not in se_ and "user" not in se_ and "pa@" not in se_ and "https://github.com/x/y.git/" in se_)
+        se_ = short_error("fatal: unable to access 'https://github.com/x/y.git/?access_token=abc123&x=1&password=hunter2': The requested URL returned error: 403")
+        check("short_error: token and password values in a query string go, the rest stays", "abc123" not in se_ and "hunter2" not in se_ and "access_token=[redacted]" in se_ and "x=1" in se_ and "403" in se_)
+        se_ = short_error("fatal: unable to access 'https://gitlab.example/x/y.git/?private-token=abc1&Api-Key=K2&client-secret=cs3&x-access-token=at4&a=1': 403")
+        check("short_error: hyphenated names (private-token=, api-key=, client-secret=, x-access-token=) are redacted too, other parameters stay",
+              not any(v in se_ for v in ("abc1", "K2", "cs3", "at4")) and "private-token=[redacted]" in se_ and "Api-Key=[redacted]" in se_ and "client-secret=[redacted]" in se_ and "x-access-token=[redacted]" in se_ and "a=1" in se_)
+        se_ = short_error("fatal: unable to access 'https://gitlab.example/x/y.git/?private_token=abc123&a=1&api_key=SECRET1&client_secret=s3cr3t&API_KEY=UP&apikey=ak9&token=t0': 403")
+        check("short_error: private_token=, api_key=, apikey=, client_secret= (any case) are redacted too, other parameters stay",
+              not any(v in se_ for v in ("abc123", "SECRET1", "s3cr3t", "=UP", "ak9", "t0'")) and "private_token=[redacted]" in se_ and "api_key=[redacted]" in se_ and "client_secret=[redacted]" in se_
+              and "API_KEY=[redacted]" in se_ and "apikey=[redacted]" in se_ and "token=[redacted]" in se_ and "a=1" in se_)
+        home_ = os.path.expanduser("~")
+        probe_ = "fatal: detected dubious ownership in repository at '%s/clone'" % home_.replace("\\", "/")
+        se_ = short_error(probe_ + "\n\tgit config --global --add safe.directory %s" % home_.replace("/", "\\") + "\\clone")
+        check("short_error: the user's home folder is written as ~, in either slash style, and both of the last two lines are kept", home_ not in se_ and home_.replace("\\", "/") not in se_ and "'~/clone'" in se_ and "safe.directory ~\\clone" in se_)
+        check("short_error: the home folder is replaced whatever its case", home_.upper() not in short_error("at " + home_.upper() + "/x") and short_error("at " + home_.upper() + "/x") == "at ~/x")
+        se_ = short_error("remote: some noise\ngit@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.\n\n")
+        check("short_error: an ssh failure keeps its last two lines, cause included", se_ == "git@github.com: Permission denied (publickey). fatal: Could not read from remote repository.")
+        check("short_error: capped at 200, and an empty error still says something", len(short_error("x " * 300)) == 200 and short_error("") == "it gave no reason" and len(short_error("a/" * 120)) <= 200)
         # roll_back of an added file (backup None) must not remove a relative "None.part" from the working directory
         cwd_, nd = os.getcwd(), os.path.join(root, "nonepart")
         write(os.path.join(nd, "None.part"), b"unrelated")
@@ -917,8 +1134,8 @@ def selftest():
         with contextlib.redirect_stdout(buf):
             cmd_pull(repo2, live2, "HEAD", st2)
         out_ = buf.getvalue()
-        check("a pull that replaces the installer says to re-run it, keeping -Port and QUOTA_STATE_DIR",
-              "re-run" in out_ and ps_quote(os.path.join(live2, INSTALL_FILE)) in out_ and "-Port" in out_ and "QUOTA_STATE_DIR" in out_ and "restart" not in out_)
+        check("a pull that replaces the installer says to re-run it, and that a re-run keeps the task's port and state folder (-Port and QUOTA_STATE_DIR only change them)",
+              "re-run" in out_ and ps_quote(os.path.join(live2, INSTALL_FILE)) in out_ and "keeps the task's port and state folder" in out_ and "-Port" in out_ and "QUOTA_STATE_DIR" in out_ and "same -Port" not in out_ and "restart" not in out_)
         # only the page (template / usage-sim.js) replaced: already live, no restart; the server file as well: restart
         write(os.path.join(repo2, "windows", "usage-dashboard.template.html"), b"t\n")
         write(os.path.join(repo2, "windows", "usage-sim.js"), b"s\n")
@@ -940,6 +1157,86 @@ def selftest():
             cmd_pull(repo2, live2, "HEAD", st2)
         check("... and one that replaces the server file too says to restart, and to reload open windows", "restart it now" in buf.getvalue() and "reload any open dashboard windows" in buf.getvalue()
               and "changed in an earlier pull" not in buf.getvalue())
+        # dashboard_settings.py is server code too (restart); settings.js is page code (reload only)
+        write(os.path.join(repo2, "windows", "dashboard_settings.py"), b"ds\n")
+        write(os.path.join(repo2, "windows", "settings.js"), b"js\n")
+        git(repo2, "add", "--", "windows/dashboard_settings.py", "windows/settings.js")
+        git(repo2, "commit", "-q", "-m", "settings")
+        write(os.path.join(live2, "dashboard_settings.py"), b"old\n")
+        write(os.path.join(live2, "settings.js"), b"old\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_pull(repo2, live2, "HEAD", st2)
+        check("a pull that replaces dashboard_settings.py says to restart the dashboard", "restart it now" in buf.getvalue() and DASHBOARD_TASK in buf.getvalue())
+        write(os.path.join(live2, "settings.js"), b"old\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_pull(repo2, live2, "HEAD", st2)
+        check("... and one that replaces only settings.js says to reload, not to restart", "reload any open dashboard windows" in buf.getvalue() and "restart it now" not in buf.getvalue())
+        # the drift state carries the git blob ids of the server files at the commit it was compared with (the dashboard keys its hold on a commit whose server code would not start on them)
+        bl_ = {n_: git(repo2, "rev-parse", "HEAD:windows/" + n_).stdout.decode().strip() for n_ in SERVER_FILES}
+        check("the drift state records the blob ids of the server files at the ref", load_json(st2).get("serverBlobs") == bl_ and all(re.fullmatch(r"[0-9a-f]{40}", v_) for v_ in bl_.values()))
+        check("... null for a server file the commit does not have", server_blobs(repo2, "HEAD~2") == {"usage-history.py": bl_["usage-history.py"], "dashboard_settings.py": None})
+        write(os.path.join(repo2, "windows", "other.ps1"), b"o2\n")
+        git(repo2, "add", "--", "windows/other.ps1")
+        git(repo2, "commit", "-q", "-m", "other only")
+        check("a commit that leaves the server files alone has the same blob ids", server_blobs(repo2, "HEAD") == bl_)
+        write(os.path.join(repo2, "windows", "usage-history.py"), b"newer\n")
+        git(repo2, "add", "--", "windows/usage-history.py")
+        git(repo2, "commit", "-q", "-m", "server changes")
+        check("... one that changes a server file has a different id for it", server_blobs(repo2, "HEAD")["usage-history.py"] != bl_["usage-history.py"] and server_blobs(repo2, "HEAD")["dashboard_settings.py"] == bl_["dashboard_settings.py"])
+        check("a git failure is not 'path not in commit': server_blobs gives None for an unknown ref", server_blobs(repo2, "no-such-ref") is None)
+        write(st2 + ".fail", json.dumps({"serverBlobs": {"usage-history.py": "old"}}).encode())
+        real_blobs_ = server_blobs
+        globals()["server_blobs"] = lambda repo_, ref_: None
+        try:
+            record(repo2, live2, "HEAD", st2 + ".fail")
+        finally:
+            globals()["server_blobs"] = real_blobs_
+        check("record() leaves serverBlobs out (and drops an older one) when git failed", "serverBlobs" not in load_json(st2 + ".fail") and "differing" in load_json(st2 + ".fail"))
+        check("a check records them (--check)", cmd_check(repo2, live2, "HEAD", st2, True) in (0, 1) and load_json(st2)["serverBlobs"] == server_blobs(repo2, "HEAD"))
+        # a failed pull whose rollback fails too lists each file like the recovered line: a replaced file with the backup to restore it from, an added one to be deleted
+        repo3, live3, st3 = (os.path.join(root, n) for n in ("repo3", "live3", "state3.json"))
+        os.makedirs(repo3)
+        git(repo3, "init", "-q")
+        for k_, v_ in (("user.name", "Self Test"), ("user.email", "selftest@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+            git(repo3, "config", k_, v_)
+        for n_ in ("a.py", "usage-history.py", "y.py"):
+            write(os.path.join(repo3, "windows", n_), b"new\n")
+        git(repo3, "add", "--", "windows/a.py", "windows/usage-history.py", "windows/y.py")
+        git(repo3, "commit", "-q", "-m", "init")
+        for n_ in ("usage-history.py", "y.py"):
+            write(os.path.join(live3, n_), b"old\n")
+        real_replace3, real_copy3, real_remove3, n_sw_ = os.replace, shutil.copy2, os.remove, []
+
+        def replace3(src, dst):
+            if str(src).endswith(".tmp-sync"):
+                n_sw_.append(dst)
+                if len(n_sw_) == 3:
+                    raise PermissionError("in use")
+            return real_replace3(src, dst)
+
+        def copy3(src, dst, *a, **k):
+            if str(dst).endswith(".restore-sync"):
+                raise PermissionError("locked")
+            return real_copy3(src, dst, *a, **k)
+
+        def remove3(path, *a, **k):
+            if os.path.basename(str(path)) == "a.py":
+                raise PermissionError("locked")
+            return real_remove3(path, *a, **k)
+        os.replace, shutil.copy2, os.remove = replace3, copy3, remove3
+        err3 = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err3):
+                rc_f = cmd_pull(repo3, live3, "HEAD", st3)
+        finally:
+            os.replace, shutil.copy2, os.remove = real_replace3, real_copy3, real_remove3
+        line3 = [x for x in err3.getvalue().splitlines() if "could not be put back" in x]
+        bak3 = [n_ for n_ in os.listdir(live3) if n_.startswith("usage-history.py.bak-sync-")]
+        check("a failed pull's list of files it could not put back names each file's backup (and an added file's deletion), not one stamp for all",
+              rc_f == 1 and len(line3) == 1 and len(bak3) == 1 and "restore by hand: " in line3[0] and "copies" not in line3[0]
+              and "usage-history.py (from %s)" % bak3[0] in line3[0] and "a.py (added by the update: delete it)" in line3[0])
         # Idle priority. No test process is ever raised above Idle (this selftest runs at Idle, as main() lowered it, and so does every child it starts), so nothing is started at Normal
         # here: lower_priority is checked by what it asks Windows for (the calls mocked), and by a real call leaving this process at Idle; the profile's rotator-sync function is run
         # from an Idle shell (a copy of the function runs a stand-in script that prints its own class) and must start the script at Idle and leave the shell's class as it found it
@@ -1004,6 +1301,9 @@ def main(argv=None):
     g.add_argument("--pull", action="store_true")
     g.add_argument("--selftest", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="with --check: print nothing")
+    fg = ap.add_mutually_exclusive_group()
+    fg.add_argument("--fetch", action="store_true", help="with --check: fetch even when the last fetch was less than %d hours ago" % (FETCH_EVERY // 3600))
+    fg.add_argument("--no-fetch", action="store_true", help="with --check: never fetch, compare with the clone as it is")
     ap.add_argument("--repo", help="local clone of the repo (default: repoClone in rotator.local.json)")
     ap.add_argument("--live", help="the rotator folder (default: liveDir in rotator.local.json, else this script's folder)")
     ap.add_argument("--ref", default="origin/main")
@@ -1026,7 +1326,7 @@ def main(argv=None):
             (sys.stdout if a.check else sys.stderr).write((IN_REPO % (live, repo)) + "\n")
         return 0 if a.check else 1
     if a.check:
-        return cmd_check(repo, live, a.ref, a.state, a.quiet)
+        return cmd_check(repo, live, a.ref, a.state, a.quiet, a.fetch, a.no_fetch)
     return cmd_pull(repo, live, a.ref, a.state)
 
 

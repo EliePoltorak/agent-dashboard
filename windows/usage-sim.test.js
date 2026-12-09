@@ -1,5 +1,5 @@
 const assert = require('assert');
-const { quotaProject, quotaWeight, quotaMeasure, quotaFragment, quotaSuggest, quotaSeat, quotaInUse, quotaShare, quotaPointShare, quotaLevel, quotaIn, quotaBankedCell, quotaBankedTotal, QUOTA_RESET_KINDS, QUOTA_SWITCH, quotaSwitchAsks, quotaSwitchBtn, quotaSwitchBtns, quotaBestBtn } = require('./usage-sim.js');
+const { quotaTabs, quotaProject, quotaWeight, quotaMeasure, quotaFragment, quotaSuggest, quotaSeat, quotaInUse, quotaShare, quotaPointShare, quotaLevel, quotaIn, quotaBankedCell, quotaBankedTotal, quotaBankedChip, QUOTA_RESET_KINDS, QUOTA_SWITCH, quotaSwitchAsks, quotaSwitchBtn, quotaSwitchBtns, quotaBestBtn } = require('./usage-sim.js');
 const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
 
 // two seats at 50% used, far resets, 50 %/h: 100% left, drains empty after 2 h
@@ -105,9 +105,9 @@ const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
 {
   const esc = s => String(s).replace(/</g, '&lt;');
   assert.strictEqual(quotaMeasure({ label: 'A' }, esc), '');
-  assert.strictEqual(quotaMeasure({ label: 'A', ratio: { n: 3 } }, esc), '<small class="ms" title="Needs 5 token measurements from the last 21 days; 3 so far">measured: not enough data</small>');
+  assert.strictEqual(quotaMeasure({ label: 'A', ratio: { n: 3 } }, esc), `<small class="ms" title="Needs 5 token measurements on this seat's current plan; 3 so far">Measured: not enough data</small>`);
   const line = a => quotaMeasure(a, esc);
-  assert.ok(line({ w: 5, ratio: { x: 4.6, n: 12 } }).includes('>measured ≈ ×4.6 (12 samples)</small>'));
+  assert.ok(line({ w: 5, ratio: { x: 4.6, n: 12 } }).includes('>Measured ≈ ×4.6 (12 samples)</small>'));
   assert.ok(!line({ w: 5, ratio: { x: 4.6, n: 12 } }).includes('warn'));                   // 5 / 4.6 = 1.09
   assert.ok(!line({ ratio: { x: 1.29, n: 6 } }).includes('warn'));                          // weight 1: 1.29 is within 30 %
   assert.ok(line({ ratio: { x: 1.31, n: 6 } }).includes('class="ms warn"'));
@@ -117,6 +117,11 @@ const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
   assert.ok(off.includes('class="ms warn"') && off.includes('differs from the configured weight (×5) by more than 30 %') && off.includes('×2.9 (14 samples)'));
   assert.ok(!line({ w: 0, ratio: { x: 3, n: 9 } }).includes('warn'));                       // weight 0: nothing to compare
   assert.ok(line({ ratio: { x: 1, n: 8 } }).includes('×1 (8 samples)'));
+  // too quiet for 21 days: the samples' age shows (same month: "Nov 1–3"; across months: "Oct 30 – Nov 2"; one day: "Nov 1"), and the tip says all samples were used
+  const at = (y, m, d) => new Date(y, m - 1, d, 12).getTime() / 1000, wide = (f, t) => line({ ratio: { x: 2.9, n: 8, wide: true, from: f, to: t } });
+  assert.ok(wide(at(2026, 11, 1), at(2026, 11, 3)).includes('>Measured ≈ ×2.9 (8 samples, Nov 1–3)</small>') && wide(at(2026, 11, 1), at(2026, 11, 3)).includes('over all this seat'));
+  assert.ok(wide(at(2026, 10, 30), at(2026, 11, 2)).includes('(8 samples, Oct 30 – Nov 2)') && wide(at(2026, 11, 1), at(2026, 11, 1)).includes('(8 samples, Nov 1)'));
+  assert.ok(!line({ ratio: { x: 2.9, n: 8 } }).includes('Nov') && line({ ratio: { x: 2.9, n: 8 } }).includes('over the last 21 days'));
   // under the seat name: email, then plan (underscores read as spaces), then the measured line
   assert.strictEqual(quotaSeat({ label: 'B', email: 'b@x.org', plan: 'self_serve_business_prolite', ratio: { n: 0 } }, true, esc),
     'B<small>b@x.org</small><small class="pl">Plan: self serve business prolite</small>' + quotaMeasure({ ratio: { n: 0 } }, esc));
@@ -133,7 +138,7 @@ const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
   // under the seat: after the measured line, which stays as it is (amber included)
   const seat = { label: 'B', w: 1, ratio: { x: 3.1, n: 24 }, suggest: { w: 3, n: 24 } };
   assert.strictEqual(quotaSeat(seat, false, esc), 'B' + quotaMeasure(seat, esc) + quotaSuggest(seat, esc));
-  assert.ok(quotaSeat(seat, false, esc).includes('class="ms warn"') && quotaSeat(seat, false, esc).indexOf('measured') < quotaSeat(seat, false, esc).indexOf('Suggested'));
+  assert.ok(quotaSeat(seat, false, esc).includes('class="ms warn"') && quotaSeat(seat, false, esc).indexOf('Measured') < quotaSeat(seat, false, esc).indexOf('Suggested'));
 }
 // seat name: the letter always, the email under it only when shown and known
 {
@@ -141,6 +146,11 @@ const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
   assert.strictEqual(quotaSeat({ label: 'A', email: 'a@x.org' }, false, esc), 'A');
   assert.strictEqual(quotaSeat({ label: 'A', email: 'a@x.org' }, true, esc), 'A<small>a@x.org</small>');
   assert.strictEqual(quotaSeat({ label: 'B', email: null }, true, esc), 'B');
+  // a provider's own single login is named by its program, or by the address when emails are shown; a seat letter is left as it is
+  assert.strictEqual(quotaSeat({ label: 'antigravity', email: 'g@x.org' }, false, esc), 'Antigravity');
+  assert.strictEqual(quotaSeat({ label: 'antigravity', email: 'g@x.org' }, true, esc), 'g@x.org');
+  assert.strictEqual(quotaSeat({ label: 'antigravity', email: null }, true, esc), 'Antigravity');
+  assert.strictEqual(quotaSeat({ label: 'kimi' }, false, esc) + quotaSeat({ label: 'grok' }, false, esc) + quotaSeat({ label: 'muse' }, false, esc), 'KimiGrokMuse');
   assert.strictEqual(quotaSeat({ label: '<', email: '<e>' }, true, esc), '&lt;<small>&lt;e></small>');
   const cli = '<span class="bdg cli" role="img" title="Claude Code CLI is on this seat" aria-label="Claude Code CLI is on this seat">CLI</span>';
   const app = '<span class="bdg app" role="img" title="Desktop app is on this seat" aria-label="Desktop app is on this seat">App</span>';
@@ -173,6 +183,18 @@ const now = 1000000, far = now + 30 * 86400, W = 7 * 86400;
   assert.strictEqual(quotaBankedCell({ bankedNote: 'sign-in needed' }, now, fmt, id), '<small>sign-in needed</small>');     // why there is no count is shown, not only in a tooltip
   assert.strictEqual(quotaBankedTotal({ accounts: [two, { banked: 1 }, {}] }), 3);
   assert.strictEqual(quotaBankedTotal({ accounts: [{}, {}] }), null);
+  // the header chip: Claude's split by kind (a kind with none left out, a single kind short, a count above the lists as plain resets), Codex's one total, nothing when unreported
+  const cl = accounts => ({ id: 'claude', accounts });
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 5, bankedList: [{ title: 'Fable reset', n: 3 }, { title: 'Full reset', n: 2 }] }])), '2 full resets · 3 Fable resets');
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 3, bankedList: [{ title: 'Fable reset', n: 3 }] }])), '3 Fable resets');
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 1, bankedList: [{ title: 'Fable reset' }] }])), '1 Fable reset');
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 1, bankedList: [{ title: 'Full reset' }] }, { banked: 2, bankedList: [{ title: 'Fable reset' }, { title: 'Full reset' }] }, { banked: 0, bankedList: [] }])), '2 full resets · 1 Fable reset');
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 4, bankedList: [{ title: 'Weekly reset' }, { title: '5-hour reset' }, { title: 'Full reset' }] }])), '1 full reset · 1 weekly reset · 1 5-hour reset · 1 reset');
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 2 }, { banked: 1 }])), '3 banked resets');       // counts without a credit list: the plain total
+  assert.strictEqual(quotaBankedChip(cl([{ banked: 0, bankedList: [] }])), '0 banked resets');
+  assert.strictEqual(quotaBankedChip(cl([{}, {}])), '');
+  assert.strictEqual(quotaBankedChip({ id: 'codex', accounts: [{ banked: 2, bankedList: [{ title: 'Fable reset' }] }, { banked: 1 }] }), '3 banked resets');   // Codex's titles are its own: one total
+  assert.strictEqual(quotaBankedChip({ id: 'codex', accounts: [{ banked: 1 }] }), '1 banked reset');
 }
 // Claude's Apply kinds: the four the server accepts (usage-history.py RESET_KINDS), the owner's wording for Fable and full, a window each
 {
@@ -202,10 +224,10 @@ assert.strictEqual(quotaShare(600, 600), 100);
   const cl = { id: 'claude', best: true }, cx = { id: 'codex' };
   assert.strictEqual(quotaSwitchBtns(cl, { label: 'B', switch: ['cli', 'app'] }, false, e),
     '<button class="sw" data-a="sw" data-p="claude" data-r="cli" data-v="B" title="Switch the Claude CLI to this seat">Use for CLI</button>' +
-    '<button class="sw" data-a="sw" data-p="claude" data-r="app" data-v="B" title="Switch the Claude desktop app to this seat">Use for App</button>');
+    '<button class="sw" data-a="sw" data-p="claude" data-r="app" data-v="B" title="Switch the Claude desktop app to this seat">Use for app</button>');
   assert.strictEqual(quotaSwitchBtns(cl, { label: 'B' }, false, e), '');
   assert.strictEqual(quotaSwitchBtns(cx, { label: 'A', switch: ['both', 'cli'] }, true, e),
-    '<button class="sw" data-a="sw" data-p="codex" data-r="both" data-v="A" title="Another action is running" disabled>Use for CLI + App</button>');   // an unknown role draws nothing
+    '<button class="sw" data-a="sw" data-p="codex" data-r="both" data-v="A" title="Another action is running" disabled>Use for CLI + app</button>');   // an unknown role draws nothing
   assert.strictEqual(quotaBestBtn(cl, false, e), '<button class="sw" data-a="sw" data-p="claude" data-r="best" title="Switch the Claude CLI to the seat with the most headroom">Best seat</button>');
   assert.strictEqual(quotaBestBtn(cx, false, e), '');
   assert.ok(quotaBestBtn({ id: 'codex', best: true }, false, e).includes('>Next seat<'));
@@ -221,11 +243,19 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.strictEqual(quotaNoPool({ accounts: [] }), '');
   const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
   const src = tpl.slice(tpl.indexOf('function panel(p, W) {'), tpl.indexOf('\nfunction render('));
-  const deps = { ui: { lim: {} }, D: { app: true }, esc: s => String(s), sh: x => x, quotaBankedTotal: () => null, quotaInUse: () => '', quotaBestBtn: () => '',
+  const nsrc = tpl.slice(tpl.indexOf('const nacc = '), tpl.indexOf('\n', tpl.indexOf('const nacc = ')));
+  const nacc = new Function(nsrc + '\nreturn nacc;')();
+  const deps = { nacc, ui: { lim: {} }, D: { app: true }, esc: s => String(s), sh: x => x, quotaBankedChip: () => '', quotaInUse: () => '', quotaBestBtn: () => '',
     swBusy: () => false, rateFor: () => ({}), seatsTxt: () => '', fr: x => x, chart: () => '', nm: a => a.label, accounts: () => '<ACCOUNTS>', quotaNoPool };
   const panel = new Function(...Object.keys(deps), src + '\nreturn panel;')(...Object.values(deps));
   const zero = panel({ id: 'claude', name: 'Claude', total: 2, limits: [], accounts: [{ label: 'A', w: 0, note: '' }, { label: 'B', w: 0, note: '' }] }, 600);
   assert.ok(zero.includes('<ACCOUNTS>') && zero.includes('No seats counted in the pool (all weights are 0).') && !zero.includes('No usage data yet.'), zero);
+  // a signed-out program (Kimi, Muse) is 0 accounts, not its placeholder row; a blob without `signed` falls back to total
+  assert.strictEqual(nacc({ total: 1, signed: 0 }), 0);
+  assert.strictEqual(nacc({ total: 3, signed: 2 }), 2);
+  assert.strictEqual(nacc({ total: 3 }), 3);
+  assert.ok(panel({ id: 'kimi', name: 'Kimi', total: 1, signed: 0, limits: [], accounts: [{ label: 'kimi', note: 'x' }] }, 600).includes('0 accounts'));
+  assert.ok(panel({ id: 'grok', name: 'xAI', total: 1, signed: 1, limits: [], accounts: [{ label: 'grok', note: '' }] }, 600).includes('1 account<'));
   const none = panel({ id: 'grok', name: 'xAI', total: 1, limits: [], accounts: [{ label: 'grok', note: '' }] }, 600);
   assert.ok(none.includes('<ACCOUNTS>') && none.includes('No usage data yet.'), none);
 }
@@ -363,15 +393,178 @@ assert.strictEqual(quotaShare(600, 600), 100);
   g.openClear('A', 'claude', 'full');
   g.doReset().then(() => assert.deepStrictEqual(toasts, [['usage-cache.json cannot be read. Check the seats limits first.', 'error']])).catch(e => { console.error(e); process.exit(1); });
 }
-// the update notice speaks to an end user: what is out of date and the one command that fixes it; no --push
+// the update notice says what is happening and offers the one button; no command to type, no --push
 {
   const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
-  const src = tpl.slice(tpl.indexOf('function driftRow(d) {'), tpl.indexOf('\nfunction applyTheme('));
+  const src = tpl.slice(tpl.indexOf('function driftRow(d, up, ctx) {'), tpl.indexOf('\nfunction applyTheme('));
   const driftRow = new Function('closed', 'ico', 'esc', 'ago', src + '\nreturn driftRow;')({}, () => '', s => String(s), String);
-  const two = driftRow({ n: 2, names: ['a.ps1', 'b.py'], checked: 5 });
-  assert.ok(two.includes('Update available from GitHub (2 files differ)') && two.includes('<code>rotator-sync --pull</code>') && two.includes('<li>a.ps1</li>'), two);
-  assert.ok(driftRow({ n: 1, names: ['a.ps1'] }).includes('(1 file differs)'));
-  assert.ok(!/--push|--check/.test(tpl.slice(tpl.indexOf('function driftRow(d) {'), tpl.indexOf('\nfunction applyTheme('))));
+  const d2 = { n: 2, names: ['a.ps1', 'b.py'], checked: 5 };
+  // files differ, automatic updates on: says so, lists the files, offers Update now; nothing about a terminal
+  const two = driftRow(d2, { auto: true, state: 'idle' }, { app: true, now: 100 });
+  assert.ok(two.includes('Update available from GitHub (2 files differ)') && two.includes('<li>a.ps1</li>') && two.includes('data-a="update"') && two.includes('Update now')
+    && two.includes('installs by itself when nothing else is running') && !/rotator-sync|terminal/.test(two), two);
+  assert.ok(driftRow({ n: 1, names: ['a.ps1'] }, null, { app: true }).includes('(1 file differs)'));
+  assert.ok(driftRow(d2, { auto: false }, { app: true }).includes('Automatic updates are off.'));
+  // a held-back update (its new dashboard code did not start): the page says automatic updates skip it, with the date, and does not promise that it installs by itself; Update now stays
+  const heldAt = 1767225600, heldDay = new Date(heldAt * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+  const hold = driftRow(d2, { auto: true, state: 'idle', held: { at: heldAt } }, { app: true, now: 100 });
+  assert.ok(hold.includes('Automatic updates skip this version: its new dashboard code did not start on ' + heldDay + '. Update now installs it anyway.') && !hold.includes('installs by itself') && hold.includes('data-a="update"'), hold);
+  assert.ok(hold.includes('<span>Update available from GitHub (2 files differ) — automatic updates skip this version</span>'), hold);      // the visible line, not only the closed details
+  assert.ok(!driftRow(d2, { auto: true, state: 'idle', held: null }, { app: true }).includes('automatic updates skip this version') && !driftRow(d2, { auto: false, held: { at: heldAt } }, { app: true }).includes('automatic updates skip this version') && !driftRow(d2, { auto: true, held: { at: heldAt }, checkout: true }, { app: true }).includes('skip this version'));
+  assert.ok(driftRow(d2, { auto: true, state: 'idle', held: { at: null } }, { app: true }).includes('did not start. Update now installs it anyway.'));                    // no date known: no "on"
+  assert.ok(driftRow(d2, { auto: false, held: { at: heldAt } }, { app: true }).includes('Automatic updates are off.') && !driftRow(d2, { auto: false, held: { at: heldAt } }, { app: true }).includes('skip this version'));
+  assert.ok(driftRow(d2, { auto: true, state: 'idle', held: null }, { app: true }).includes('installs by itself when nothing else is running'));
+  // Settings > Updates says the same, and does not call the held commit installed
+  const sjs = require('fs').readFileSync(require('path').join(__dirname, 'settings.js'), 'utf8');
+  const updSrc = sjs.slice(sjs.indexOf('  function updView() {'), sjs.indexOf('\n  function render() {'));
+  assert.ok(updSrc.startsWith('  function updView()') && updSrc.includes('Installed commit'), 'the Updates view was found in settings.js');
+  const updView = u => new Function('S', 'dis', 'esc', updSrc + '\nreturn updView;')({ upd: { update: u }, wait: false }, () => '', s => String(s == null ? '' : s))();      // the real view function, rendered
+  const base = { auto: true, state: 'idle', differing: ['usage-history.py'], checked: 5, installed: 'abc1234', held: { at: heldAt } };
+  const sHeld = updView(base);
+  assert.ok(sHeld.includes('Automatic updates skip this version: its new dashboard code did not start on ' + heldDay + '. Update now installs it anyway.') && !sHeld.includes('installs by itself') && sHeld.includes('Last installed (did not start)') && !sHeld.includes('Installed commit'), sHeld);
+  const sCo = updView(Object.assign({}, base, { checkout: true }));
+  assert.ok(!sCo.includes('skip this version') && !sCo.includes('Last installed (did not start)') && sCo.includes('Installed commit') && sCo.includes('On: it installs by itself'), sCo);      // a git checkout is updated with git: never held
+  const sFree = updView(Object.assign({}, base, { held: null }));
+  assert.ok(!sFree.includes('skip this version') && sFree.includes('Installed commit') && !sFree.includes('Last installed (did not start)') && sFree.includes('On: it installs by itself when nothing else is running'), sFree);
+  assert.ok(!updView(Object.assign({}, base, { auto: false })).includes('skip this version'));      // automatic updates off: nothing to skip
+  assert.ok(!driftRow(d2, { auto: true }, { app: false }).includes('data-a="update"'));                           // the page opened from its file has no server to ask
+  // a git checkout is updated with git: no Update now button, and no promise that it installs by itself
+  const co = driftRow(d2, { auto: true, state: 'idle', checkout: true }, { app: true, now: 100 });
+  assert.ok(co.includes('git checkout: update it with git pull there.') && !co.includes('data-a="update"') && !co.includes('Update now') && !co.includes('installs by itself'), co);
+  // installing: no button, the dashboard says it restarts and reloads by itself
+  const run = driftRow(d2, { state: 'running' }, { app: true });
+  assert.ok(run.includes('Updating…') && run.includes('reloads by itself') && !run.includes('<button'), run);
+  assert.ok(driftRow(d2, { state: 'idle' }, { app: true, updating: true }).includes('Updating…'));
+  // a restart on its way (installed, the old server still answering): the same row, on a page that did not start the update
+  const rs = driftRow(d2, { state: 'idle', restart: true }, { app: true });
+  assert.ok(rs.includes('Updating…') && rs.includes('reloads by itself') && !rs.includes('<button'), rs);
+  assert.ok(driftRow(d2, { state: 'idle', restart: false }, { app: true }).includes('data-a="update"'));
+  // a failed one says why and offers it again
+  const bad = driftRow(d2, { state: 'failed', text: 'another update is running' }, { app: true });
+  assert.ok(bad.includes('The last update did not install: another update is running') && bad.includes('data-a="update"'), bad);
+  assert.ok(driftRow(null, { state: 'failed', text: 'x' }, { app: true }).includes('did not install'));
+  // installed but the restart could not happen: the server's own sentence, never "did not install"
+  const rf = driftRow(null, { state: 'restart_failed', text: 'Installed, but the dashboard could not restart itself: it gave no reason. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again).' }, { app: true });
+  assert.ok(rf.includes('Installed, but the dashboard could not restart itself: it gave no reason.') && !rf.includes('did not install') && rf.includes('data-a="update"'), rf);
+  // done: "Updated to <sha>" for ten minutes, until dismissed
+  const dn = { done: { at: 1000, sha: 'abc1234' } };
+  const ok = driftRow(null, dn, { app: true, now: 1100, dismissed: '' });
+  assert.ok(ok.includes('Updated to abc1234.') && ok.includes('data-a="updone"'), ok);
+  assert.strictEqual(driftRow(null, dn, { app: true, now: 1700, dismissed: '' }), '');
+  assert.strictEqual(driftRow(null, dn, { app: true, now: 1100, dismissed: '1000' }), '');
+  assert.strictEqual(driftRow(null, {}, { app: true, now: 1100 }), '');
+  // follow-up steps from the update (restart the proxy, re-run the installer) are in the banner, which then stays past ten minutes until dismissed or replaced
+  const dnn = { done: { at: 1000, sha: 'abc1234', notes: ['rotator-sync: the dashboard installer changed; re-run it'] } };
+  const withNotes = driftRow(null, dnn, { app: true, now: 1100, dismissed: '' });
+  assert.ok(withNotes.includes('Updated to abc1234.') && withNotes.includes('the dashboard installer changed; re-run it'), withNotes);
+  assert.ok(driftRow(null, dnn, { app: true, now: 90000, dismissed: '' }).includes('re-run it'));
+  assert.strictEqual(driftRow(null, dnn, { app: true, now: 90000, dismissed: '1000' }), '');
+  assert.strictEqual(driftRow(null, { done: { at: 1000, sha: 'abc1234', notes: [] } }, { app: true, now: 90000, dismissed: '' }), '');
+  assert.ok(!/--push|--check/.test(tpl.slice(tpl.indexOf('function driftRow('), tpl.indexOf('\nfunction applyTheme('))));
+}
+// one Refresh button for everything; no Reload data icon, no meta refresh; the app polls /api/data quietly every minute and reloads itself on a new build
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  assert.ok(!tpl.includes('Reload data') && !tpl.includes('data-a="reload"') && !tpl.includes('http-equiv="refresh"') && (tpl.match(/data-a="refresh"/g) || []).length === 1, 'the extra reload control is back');
+  assert.ok(/setInterval\(\(\) => \{ if \(!busy && !updating\) loadData\(true\); \}, 60000\)/.test(tpl) && /else setInterval\(\(\) => location\.reload\(\), 300000\)/.test(tpl));
+  // the quiet poll: unchanged data is not redrawn, a failed poll says nothing, a different build reloads the page
+  const src = tpl.slice(tpl.indexOf('async function loadData(silent) {'), tpl.indexOf('\nasync function refreshOne('));
+  const calls = { render: 0, reload: 0 }, texts = [];
+  const env = { D: { app: true }, BUILD: 'b1', SB_LOAD: 'sb1', lastText: '', msg: 'keep', render: () => calls.render++, location: { reload: () => calls.reload++ },
+    fetch: async () => { const t = texts.shift(); if (t instanceof Error) throw t; return { ok: true, text: async () => t }; } };
+  const mk = () => new Function('D', 'BUILD', 'SB_LOAD', 'render', 'location', 'fetch', 'let lastText = "", msg = "keep";\n' + src + '\nreturn { loadData, msg: () => msg, D: () => D };')(env.D, env.BUILD, env.SB_LOAD, env.render, env.location, env.fetch);
+  (async () => {
+    let s = mk();
+    texts.push(JSON.stringify({ app: true, build: 'b1', n: 1 })); await s.loadData(true);
+    assert.deepStrictEqual([calls.render, s.D().n], [1, 1]);                                       // new data: drawn
+    texts.push(JSON.stringify({ app: true, build: 'b1', n: 1 })); await s.loadData(true);
+    assert.strictEqual(calls.render, 1);                                                            // the same again: not redrawn
+    texts.push(new Error('offline')); await s.loadData(true);
+    assert.ok(calls.render === 1 && s.msg() === 'keep');                                            // a failed poll is silent
+    texts.push(new Error('offline')); await s.loadData(false);
+    assert.ok(calls.render === 2 && s.msg() === 'Could not reload data.');                          // a failed click says so
+    texts.push(JSON.stringify({ app: true, build: 'b2' })); await s.loadData(true);
+    assert.ok(calls.reload === 1 && calls.render === 2);                                            // the dashboard was updated: the page reloads itself
+    // serverStale: a new page build is not run against old server code. Reload only once the server itself has restarted (serverBuild moved)
+    const poll = async (o, st = s) => { texts.push(JSON.stringify(Object.assign({ app: true }, o))); const r0 = calls.reload; await st.loadData(true); return calls.reload - r0; };
+    s = mk();
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb1', serverStale: true }), 0);     // new build, server not restarted yet (same serverBuild): no reload
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb2', serverStale: true }), 1);     // the server changed under a stale flag: reload
+    s = mk();
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb1', serverStale: false }), 1);    // not stale, new build: reload
+    s = mk();
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb1', serverStale: true, n: 1 }) + await poll({ build: 'b2', serverBuild: 'sb1', serverStale: true, n: 2 }), 0);      // stale polls, however many, never reload
+    assert.strictEqual(await poll({ build: 'b2', serverBuild: 'sb2', serverStale: false }), 1);    // the restarted server answers: reload, once
+    assert.strictEqual(await poll({ build: 'b1', serverBuild: 'sb1' }), 0);                         // the same build again: nothing
+  })().catch(e => { console.error(e); process.exit(1); });
+}
+// Update now (main page): after the server answers "restarting" the page polls /api/data. It reloads only when the SERVER changed, and takes a failure as this click's only when its attempt id is not older than the one /api/update returned
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  const src = tpl.slice(tpl.indexOf('async function updateNow() {'), tpl.indexOf('\nasync function refreshAll() {'));
+  assert.ok(src.length > 200 && src.includes("fetch('/api/update'"), 'the updateNow slice moved');
+  const run = async (post, polls, D0 = { serverBuild: 'sb1', build: 'b1' }) => {
+    const calls = { reload: 0, polls: 0 }, st = { msg: '' };
+    const fetchStub = async (url, o) => {
+      if (url === '/api/update') return { ok: true, status: 200, json: async () => post };
+      const d = polls[Math.min(calls.polls++, polls.length - 1)];
+      return { ok: true, json: async () => d };
+    };
+    const fn = new Function('D', 'BUILD', 'render', 'toast', 'fetch', 'location', 'setTimeout', 'loadData', 'let updating = false, msg = "";\n' + src + '\nreturn updateNow().then(() => ({ msg }));');
+    const out = await fn(D0, D0.build, () => {}, () => {}, fetchStub, { reload: () => calls.reload++ }, f => f(), async () => {});
+    return { msg: out.msg, reload: calls.reload, polls: calls.polls };
+  };
+  const OLD = { state: 'restart_failed', text: 'OLD failure', attempt: 100 }, NEW = { state: 'restart_failed', text: 'NEW failure', attempt: 200 };
+  const restart = { outcome: 'ok', restart: true, waitS: 6, attempt: 200 };       // 4 polls
+  (async () => {
+    // the blob still carries an older attempt's failure: it is not this click's, the wait goes on until the real one arrives
+    let r = await run(restart, [{ serverBuild: 'sb1', build: 'b1', update: OLD }, { serverBuild: 'sb1', build: 'b1', update: OLD }, { serverBuild: 'sb1', build: 'b1', update: NEW }]);
+    assert.deepStrictEqual([r.msg, r.reload, r.polls], ['NEW failure', 0, 3]);
+    r = await run(restart, [{ serverBuild: 'sb1', build: 'b1', update: OLD }]);                    // only the old failure, all wait long: the generic text, not the old failure
+    assert.ok(r.msg.startsWith('The update installed, but the dashboard has not come back') && r.reload === 0 && r.polls === 4, JSON.stringify(r));
+    r = await run(Object.assign({}, restart, { attempt: undefined }), [{ serverBuild: 'sb1', build: 'b1', update: OLD }]);      // an old server sends no attempt id: the failure is taken as before
+    assert.deepStrictEqual([r.msg, r.polls], ['OLD failure', 1]);
+    r = await run(restart, [{ serverBuild: 'sb1', build: 'b1', update: { state: 'running', text: '', attempt: 200 } }, { serverBuild: 'sb2', build: 'b2', update: { state: 'idle', text: '', attempt: 1 } }]);
+    assert.deepStrictEqual([r.reload, r.polls, r.msg], [1, 2, '']);                                // the restarted server (new serverBuild) answers: reload, and stop waiting
+    r = await run(restart, [{ serverBuild: 'sb1', build: 'b2', update: { state: 'idle' } }, { serverBuild: 'sb1', build: 'b2' }, { serverBuild: 'sb1', build: 'b2' }, { serverBuild: 'sb1', build: 'b2' }]);
+    assert.ok(r.reload === 0 && r.msg.startsWith('The update installed, but'), JSON.stringify(r));  // a page file changed (build) while the old server still answers: no reload
+    // no serverBuild when the click started (the first read failed, or an old server): the new serverBuild is not a change of the server, build decides
+    r = await run(restart, [{ serverBuild: 'sb9', build: 'b1' }, { serverBuild: 'sb9', build: 'b1' }, { serverBuild: 'sb9', build: 'b1' }, { serverBuild: 'sb9', build: 'b1' }], { build: 'b1' });
+    assert.ok(r.reload === 0, JSON.stringify(r));
+    r = await run(restart, [{ serverBuild: 'sb9', build: 'b2' }], { build: 'b1' });
+    assert.strictEqual(r.reload, 1);
+  })().catch(e => { console.error(e); process.exit(1); });
+}
+// each provider tab has its own small refresh icon (not in the file page), spinning while that provider refreshes; Gemini's groups and Kimi are on the page
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  assert.ok(tpl.includes('data-a="prefresh"') && tpl.includes("if (a === 'prefresh') return refreshOne(v);") && /@keyframes spin/.test(tpl) && /prefers-reduced-motion/.test(tpl));
+  assert.ok(/body: JSON\.stringify\(\{ provider: pid \}\)/.test(tpl) && tpl.includes("--c-kimi:#f472b6") && tpl.includes("--c-kimi:#be185d"));
+  const src = tpl.slice(tpl.indexOf('async function refreshOne(pid) {'), tpl.indexOf('\n// Update now:'));
+  const calls = [], prb = {};
+  const sent = [];
+  const refreshOne = new Function('prb', 'busy', 'D', 'msg', 'render', 'fetch', 'let M = msg;\n' + src.replace(/\bmsg\b/g, 'M') + '\nreturn refreshOne;')(
+    prb, false, { app: true }, '', () => calls.push(Object.assign({}, prb)), async (u, o) => (sent.push([u, JSON.parse(o.body)]), { status: 200, ok: true, json: async () => ({ providers: [] }) }));
+  refreshOne('gemini').then(() => {
+    assert.deepStrictEqual(sent, [['/api/refresh', { provider: 'gemini' }]]);
+    assert.deepStrictEqual(calls, [{ gemini: true }, {}]);                                          // a spinner while it runs, gone after
+  }).catch(e => { console.error(e); process.exit(1); });
+}
+// Gemini's quota groups: windows named "<group> · <kind>" share one column with one bar each; other providers keep one column per window
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  const tblSrc = tpl.slice(tpl.indexOf('const resetBtn = '), tpl.indexOf('\nfunction panel('));
+  const accounts = new Function('D', 'esc', 'QUOTA_RESET_KINDS', 'quotaBankedTotal', 'quotaBankedCell', 'quotaLevel', 'quotaSwitchBtns', 'swBusy', 'nm', 'bkTitle',
+    'readAge', 'ago', 'fmtRS', 'closed', 'fmtDT', 'winAge', tblSrc + '\nreturn accounts;')({ app: true, now: 1000 }, s => String(s), QUOTA_RESET_KINDS, quotaBankedTotal, () => '–',
+    quotaLevel, () => '', () => false, a => a.label, () => '', () => '', String, String, {}, String, () => '');
+  const w = (id, label, used) => ({ id, label, used, reset: 2000 });
+  const gem = accounts({ id: 'gemini', limits: [], accounts: [{ label: 'antigravity', note: '', windows: [w('pool-1', 'Gemini Models · Weekly', 0.41), w('pool-2', 'Gemini Models · 5-hour', 1), w('pool-3', 'Claude and GPT models · Weekly', 0), w('pool-4', 'Gemini 4 Argon · Weekly', 0.2)] }] });
+  assert.ok(gem.includes('<th>Gemini Models</th><th>Claude and GPT models</th><th>Gemini 4 Argon</th>') && !gem.includes('<th>Gemini Models · Weekly</th>'), gem);
+  const cell = gem.slice(gem.indexOf('<td><div class="gw'), gem.indexOf('</td>', gem.indexOf('<td><div class="gw')));
+  assert.ok(cell.includes('<span class="gl">Weekly</span>') && cell.includes('<span class="gl">5-hour</span>') && cell.includes('41%') && cell.includes('capped') && cell.includes('gw lv-bad') && cell.includes('gw lv-ok'), cell);
+  assert.strictEqual((gem.match(/class="bar"/g) || []).length, 4);                                   // one bar per window
+  const plain = accounts({ id: 'kimi', limits: [], accounts: [{ label: 'kimi', note: '', windows: [w('s', '5-hour', 0.1), w('w', 'Weekly', 0.2), w('c', 'Monthly (coding)', 0.3), w('m', 'Monthly', 0.4)] }] });
+  assert.ok(plain.includes('<th>5-hour</th><th>Weekly</th><th>Monthly</th><th>Monthly (coding)</th>') && !plain.includes('class="gw'), plain);       // Kimi's windows in their own order
 }
 // the emails button names what a click does: Show while hidden, Hide while shown
 {
@@ -439,5 +632,31 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.ok(line, 'the chart no longer defines sc');
   const sc = new Function('lim', 'quotaPointShare', 'sh', line.trim() + '\nreturn sc;')({ cap: 100 }, quotaPointShare, (v, lim) => quotaShare(v, lim.cap));      // sh: the page's own
   assert.deepStrictEqual(sc([[1, 100, 0, 200], [2, 50, 1, 100], [3, 40]]), [[1, 50, 0, 200], [2, 50, 1, 100], [3, 40]]);
+}
+// a provider the server marks signedOut gets no tab (owner 2026-12-08: hide Kimi); one whose reader fails, or that has an account, keeps it
+{
+  const ps = [{ id: 'claude', signed: 3 }, { id: 'kimi', signed: 0, signedOut: true }, { id: 'gemini', signed: 0 }, { id: 'muse', signed: 1 }];
+  assert.deepStrictEqual(quotaTabs(ps).map(p => p.id), ['claude', 'gemini', 'muse']);
+  assert.deepStrictEqual(quotaTabs(undefined), []);
+}
+// Settings tabs: a tab-only provider shows only while the main page lists it and it is not signed out; absent (not installed) hides it, Claude/Codex never hide
+{
+  const sjs2 = require('fs').readFileSync(require('path').join(__dirname, 'settings.js'), 'utf8');
+  const i0 = sjs2.indexOf('  function tabShown(p, page) {');
+  assert.ok(i0 > 0, 'tabShown was found in settings.js');
+  const tabShown = new Function(sjs2.slice(i0, sjs2.indexOf('\n  }', i0) + 4) + '\nreturn tabShown;')();
+  const kimi = { id: 'kimi', kind: 'later', seats: [] }, muse = { id: 'muse', kind: 'unsupported', seats: [] }, gem = { id: 'gemini', kind: 'later', seats: [] };
+  const claude = { id: 'claude', kind: 'claude', seats: [] }, codex = { id: 'codex', kind: 'codex', seats: [] };
+  const page = { providers: [{ id: 'claude' }, { id: 'kimi', signedOut: true }, { id: 'muse', signed: 1 }] };
+  assert.strictEqual(tabShown(muse, { providers: [{ id: 'claude' }] }), false);                // absent from the page data: not installed, no tab
+  assert.strictEqual(tabShown(kimi, { providers: [{ id: 'claude' }] }), false);
+  assert.strictEqual(tabShown(gem, page), false);
+  assert.strictEqual(tabShown(muse, page), true);                                              // present and signed in: shown
+  assert.strictEqual(tabShown(kimi, { providers: [{ id: 'kimi', signed: 1 }] }), true);
+  assert.strictEqual(tabShown(kimi, page), false);                                             // present but signedOut: hidden
+  assert.strictEqual(tabShown(claude, { providers: [] }), true);                               // Claude and Codex never hide
+  assert.strictEqual(tabShown(codex, { providers: [{ id: 'codex', signedOut: true }] }), true);
+  assert.strictEqual(tabShown({ id: 'kimi', kind: 'later', seats: [{ label: 'x' }] }, { providers: [] }), true);      // one with seats keeps its tab
+  assert.strictEqual(tabShown(kimi, null), true);                                              // no page data at all: nothing known, show
 }
 console.log('usage-sim tests passed');

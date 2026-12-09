@@ -25,13 +25,16 @@ steps hide real burn.
 import bisect
 import contextlib
 import glob
+import hashlib
 import http.client
+import http.server
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import socket
 import statistics
 import struct
 import subprocess
@@ -40,8 +43,14 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
+
+try:
+    import dashboard_settings          # the Settings panel (dashboard_settings.py + settings.js); the page works without it
+except ImportError:
+    dashboard_settings = None
 
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".claude-cli-accounts")
@@ -75,6 +84,8 @@ IDLE_PRIORITY_CLASS = 0x40
 BELOW_NORMAL_PRIORITY_CLASS = 0x4000   # --serve only: above the Idle test and build runs agents start, still below the desktop
 THREAD_PRIORITY_NORMAL = 0
 CHILD_FLAGS = 0x08000000 | IDLE_PRIORITY_CLASS if os.name == "nt" else 0     # every child: no console window, Idle CPU priority (Below Normal under --serve: raise_priority)
+DETACH_FLAGS = (CHILD_FLAGS | 0x00000008 | 0x00000200) if os.name == "nt" else 0     # the restarted server: CHILD_FLAGS plus DETACHED_PROCESS and CREATE_NEW_PROCESS_GROUP: it has no console and is not in this process's Ctrl-C group. That does not take it out of a job object
+BREAKAWAY_FLAG = 0x01000000 if os.name == "nt" else 0     # CREATE_BREAKAWAY_FROM_JOB: the one flag that controls job membership. popen_detached adds it; a job that forbids breakaway refuses it (access denied) and the server is started without it
 BOUND_GRACE = 1.0           # run_bounded: how long output still held by a grandchild's copy of the pipe is waited for once the child itself is done
 
 
@@ -184,6 +195,9 @@ def raise_priority():
 BUCKET5 = 300               # imported history keeps one point per 5 minutes
 GROK_EVERY, SAMPLE_EVERY = 900, 300
 
+# the usage payload's quotas -> (window id, label, default period s); used_ratio is read as a 0-1 fraction, as Kimi Code's own /usage does
+KIMI_WINDOWS = (("limit_5h", "s", "5-hour", 18000), ("limit_7d", "w", "Weekly", WEEK), ("limit_month_total", "m", "Monthly", 30 * DAY), ("limit_month_code", "c", "Monthly (coding)", 30 * DAY))
+
 # provider id -> (name, [(window id, window label, default period s)], [(limit window id, limit label)])
 PROVIDERS = {
     "claude": ("Claude", [("s", "5-hour", 18000), ("w", "Weekly", WEEK), ("f", "Fable weekly", WEEK)],
@@ -191,6 +205,8 @@ PROVIDERS = {
     "codex": ("Codex", [("s", "5-hour", 18000), ("w", "Weekly", WEEK)], [("w", "Weekly")]),
     "grok": ("xAI", [("w", "Weekly", WEEK)], [("w", "Weekly credits")]),
     "gemini": ("Gemini", None, None),      # its windows are whatever the language server reports
+    "muse": ("Muse (Meta)", [("s", "5-hour", 18000), ("w", "Weekly", WEEK)], [("s", "5-hour"), ("w", "Weekly")]),     # Muse Code, the muse terminal CLI (not the muse.ai agent)
+    "kimi": ("Kimi", [(w, lbl, per) for _, w, lbl, per in KIMI_WINDOWS], [(w, lbl) for _, w, lbl, _ in KIMI_WINDOWS]),     # Kimi Code (the kimi terminal CLI): 5-hour and weekly, plus the monthly caps when the plan has them
 }
 BADGE = {"cli": "CLI", "app": "App"}     # which seat is in use: the key under a provider's "inUse" -> the pill on the seat
 PROVIDER_NOTE = {"grok": "Cursor's Grok usage counts against this same xAI quota."}
@@ -339,11 +355,11 @@ def _newer(c, old):
 
 
 def codex_homes_gone(cdir=None):
-    """True when there is provably no saved Codex home: the homes folder is missing, or lists with no folder in it. A folder that cannot be listed
+    """True when there is provably no saved Codex home: the homes folder is missing, or lists with no folder in it (.removed and .pending, which the Settings panel keeps there, are not homes). A folder that cannot be listed
     (locked by a sync or a scanner for a moment) is not proof, so False: glob() swallows that error and would otherwise read as "every home removed"."""
     homes = os.path.join(cdir or os.path.join(HOME, ".codex"), "homes")
     try:
-        return not any(os.path.isdir(os.path.join(homes, e)) for e in os.listdir(homes))
+        return not any(os.path.isdir(os.path.join(homes, e)) for e in os.listdir(homes) if not e.startswith("."))
     except FileNotFoundError:
         return True
     except OSError:
@@ -447,7 +463,7 @@ def fetch_grok(now):
             a = next(iter(json.load(fh).values()))
         key, email = a["key"], a.get("email")
     except (OSError, ValueError, KeyError, StopIteration, AttributeError, TypeError):      # TypeError: the first value in auth.json is not an object
-        return {"ok": False, "note": "not signed in to Grok: run grok to sign in"}, None
+        return {"ok": False, "note": GROK_SIGNED_OUT}, None
     req = urllib.request.Request("https://cli-chat-proxy.grok.com/v1/billing?format=credits",
                                  headers={"Authorization": "Bearer " + key})
     code, j = http_json(req)
@@ -458,6 +474,190 @@ def fetch_grok(now):
         return {"ok": False, "note": "Grok usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, email
     seat["ts"] = int(now)
     return seat, email
+
+
+MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
+
+
+def muse_reset_at(text, now):
+    """A relative reset ("in 4h 51m", "in 2d 3h") -> epoch seconds, else None (an absolute date stays free text in the note)."""
+    m = re.fullmatch(r"\s*in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*", text or "") if isinstance(text, str) else None
+    if not m or not any(m.groups()):
+        return None
+    d, h, mi = (int(x or 0) for x in m.groups())
+    return int(now) + d * 86400 + h * 3600 + mi * 60
+
+
+def muse_seat(j, now):
+    """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed; the reset text it found is free text,
+    so it goes in the note rather than into a timestamp."""
+    if not isinstance(j, dict):
+        return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
+    if not j.get("ok"):
+        return {"ok": False, "note": str(j.get("error") or "Muse usage unavailable")[:300]}
+    seat = {"ts": int(now)}
+    for key, field in (("s", "five_hour_used_percent"), ("w", "weekly_used_percent")):
+        v = _f(j.get(field))
+        if v is not None:
+            seat[key] = v / 100
+    if "s" not in seat and "w" not in seat:
+        return {"ok": False, "note": "Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or [])[:300]}
+    if isinstance(j.get("tier"), str) and j["tier"]:
+        seat["plan"] = j["tier"][:60]
+    for key, field, period in (("s", "five_hour_resets_at", 18000), ("w", "weekly_resets_at", WEEK)):
+        at = muse_reset_at(j.get(field), now)
+        if key in seat and at:
+            seat[key + "r"], seat[key + "p"] = at, period
+    resets = ["%s resets %s" % (n, j[f]) for n, f in (("5-hour", "five_hour_resets_at"), ("Weekly", "weekly_resets_at"))
+              if isinstance(j.get(f), str) and j[f] and not muse_reset_at(j[f], now)]
+    if resets or j.get("parse_notes"):
+        seat["note"] = " · ".join(resets + [str(x) for x in j.get("parse_notes") or []])[:400]
+    return seat
+
+
+def muse_python():
+    """The python.exe to run the Muse script with: next to this interpreter on Windows (the server's is usually pythonw.exe), else this interpreter unless it is pythonw, else `python` on PATH."""
+    if os.name == "nt" and sys.executable:
+        beside = os.path.join(os.path.dirname(sys.executable), "python.exe")
+        if os.path.isfile(beside):
+            return beside
+    if sys.executable and os.path.basename(sys.executable).lower() != "pythonw.exe":
+        return sys.executable
+    return shutil.which("python")
+
+
+MUSE_TMP = "muse-read-"      # the prefix of fetch_muse's per-call --out files
+
+
+def sweep_stale(folder, prefix, max_age=3600):
+    """Best effort: delete the files in `folder` whose name starts with `prefix` and that were last written more than `max_age` s ago (a server killed mid-read leaves its temp file)."""
+    try:
+        for name in os.listdir(folder):
+            path = os.path.join(folder, name)
+            try:
+                if name.startswith(prefix) and time.time() - os.path.getmtime(path) > max_age:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def fetch_muse(now):
+    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text, no network, no credentials read) with --out to a file of its own for this call (so two reads at
+    once cannot delete each other's result), and reads its JSON. The interpreter is python.exe, never pythonw (the server runs as pythonw): the child needs working std streams,
+    and CHILD_FLAGS keeps its console hidden."""
+    if not shutil.which("muse"):
+        return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
+    if not os.path.isfile(MUSE_SCRIPT):
+        return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
+    exe = muse_python()
+    if not exe:
+        return {"ok": False, "note": "Muse usage unavailable (no python.exe to run the script)"}, None
+    out = None
+    try:
+        sweep_stale(STATE, MUSE_TMP)
+        fd, out = tempfile.mkstemp(dir=STATE, prefix=MUSE_TMP, suffix=".json")       # a fresh empty file: a child that writes nothing is "could not run", never an old reading
+        os.close(fd)
+        run_bounded([exe, MUSE_SCRIPT, "--out", out, "--timeout", "30"], timeout=60, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+        with open(out, encoding="utf-8") as fh:
+            j = json.load(fh)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
+    finally:
+        if out:
+            with contextlib.suppress(OSError):
+                os.remove(out)
+    return muse_seat(j, now), None
+
+
+KIMI_EVERY = 300
+KIMI_SIGNED_OUT = "Kimi isn't signed in — open Kimi and log in"
+KIMI_EXPIRED = "Kimi sign-in has expired — open Kimi to refresh it"
+KIMI_BASES = {"mainland-cn": "https://api.kimi.com/coding/v1", "global": "https://api.kimi.ai/coding/v1"}      # what Kimi Code itself uses per region (its `region` file)
+
+
+def kimi_home():
+    return os.environ.get("KIMI_CODE_HOME") or os.path.join(HOME, ".kimi-code")
+
+
+def kimi_installed(home=None, which=None):
+    """Kimi Code is installed: `kimi` on PATH, or its own bin folder in the Kimi home (the installer does not always touch PATH)."""
+    return bool((which or shutil.which)("kimi")) or os.path.isfile(os.path.join(home or kimi_home(), "bin", "kimi.exe" if os.name == "nt" else "kimi"))
+
+
+def kimi_token(now, home=None):
+    """-> ("ok", access token) | ("expired", None) | ("none", None): Kimi Code's own saved login, <home>/credentials/kimi-code.json (its file token store:
+    access_token, refresh_token, expires_at in epoch seconds), read by that name and no other file in the folder (a newer *.json there could be another service's token,
+    which must never be sent to Kimi's host): absent, unreadable or empty (a revoked login) is "none", expired is "expired". Never logged.
+    shortcut: an expired token is NOT refreshed here. Kimi's refresh replaces the refresh token, so refreshing without writing the file back would sign the CLI out and
+    writing the CLI's credential is not this dashboard's job; Kimi Code refreshes it itself the next time it runs. Upgrade only if a stale login turns out common."""
+    try:
+        with open(os.path.join(home or kimi_home(), "credentials", "kimi-code.json"), encoding="utf-8-sig") as fh:
+            t = json.load(fh)
+    except (OSError, ValueError):
+        return "none", None
+    a, exp = (t.get("access_token") if isinstance(t, dict) else None), _f(t.get("expires_at")) if isinstance(t, dict) else None
+    if not isinstance(a, str) or not a:
+        return "none", None
+    return ("ok", a) if exp is None or exp > now + 30 else ("expired", None)
+
+
+def kimi_base(home=None):
+    """Kimi Code's API base: KIMI_CODE_BASE_URL when set, else by the region file (global -> api.kimi.ai, anything else -> api.kimi.com).
+    None when the override is not https: the saved bearer token then goes nowhere (not in clear, and not to the official host either, since it may be the custom service's).
+    shortcut: a login made against a custom host (a scoped token) is treated like the default one."""
+    env = os.environ.get("KIMI_CODE_BASE_URL")
+    if env:
+        return env.rstrip("/") if env.lower().startswith("https://") else None
+    try:
+        with open(os.path.join(home or kimi_home(), "region"), encoding="utf-8") as fh:
+            return KIMI_BASES.get(fh.read().strip(), KIMI_BASES["mainland-cn"])
+    except OSError:
+        return KIMI_BASES["mainland-cn"]
+
+
+def kimi_seat(j, now):
+    """GET {base}/usages -> seat dict with one window per quota that has a usable used_ratio, or None when the shape is not the expected one.
+    A reset_time that is not an ISO timestamp is left out (the window has no reset shown), never guessed."""
+    try:
+        q = j["usages"]
+        seat = {"ts": int(now)}
+        for key, wid, _, period in KIMI_WINDOWS:
+            e = q.get(key)
+            u = _f(e.get("used_ratio")) if isinstance(e, dict) else None
+            if u is None:
+                continue
+            seat[wid], seat[wid + "p"] = round(min(max(u, 0.0), 1.0), 4), period
+            if isinstance(e.get("reset_time"), str):
+                try:
+                    seat[wid + "r"] = int(_fromiso(e["reset_time"]).timestamp())
+                except ValueError:
+                    pass
+    except (AttributeError, KeyError, TypeError):
+        return None
+    return seat if any(wid in seat for _, wid, _, _ in KIMI_WINDOWS) else None
+
+
+def fetch_kimi(now, home=None, post=http_json):
+    """-> (seat, None) like fetch_muse: no seat at all (so no tab) when Kimi Code is not installed; installed but with no usable login, a note that says to log in."""
+    if not kimi_installed(home):
+        return None, None
+    state, tok = kimi_token(now, home)
+    if state == "none":
+        return {"ok": False, "note": KIMI_SIGNED_OUT}, None
+    if state == "expired":
+        return {"ok": False, "note": KIMI_EXPIRED}, None
+    base = kimi_base(home)
+    if base is None:
+        return {"ok": False, "note": "Kimi usage not read: KIMI_CODE_BASE_URL is not an https address"}, None
+    code, j = post(urllib.request.Request(base + "/usages", headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}), 10)
+    if code in (401, 403):
+        return {"ok": False, "note": KIMI_EXPIRED}, None
+    seat = kimi_seat(j, now) if code == 200 else None
+    if not seat:
+        return {"ok": False, "note": "Kimi usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, None
+    return seat, None
 
 
 LS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
@@ -593,6 +793,232 @@ def read_gemini(now, probe=ls_probe, query=query_ls):
     return None, LS_ADMIN if hidden else LS_AGY if bare else LS_OFF
 
 
+GEMINI_CRED = "gemini:antigravity"          # Antigravity's login in the Windows Credential Manager (a generic credential)
+GEMINI_API = "https://daily-cloudcode-pa.googleapis.com/v1internal"     # not cloudcode-pa: that host answered stale 100 % values
+GEMINI_VER = "2.34.0"                       # shortcut: used when the installed app's version cannot be read; nothing else depends on it, bump it with the app
+GEMINI_NO_LOGIN = "Sign in to Antigravity once"
+GROK_SIGNED_OUT = "not signed in to Grok: run grok to sign in"
+MUSE_SIGNED_OUT = "Muse isn't signed in — open Settings → Muse to sign in."     # muse_usage_for_dashboard.py's error, which muse_seat keeps as the note
+SIGNED_OUT_NOTES = (KIMI_SIGNED_OUT, GEMINI_NO_LOGIN, GROK_SIGNED_OUT, MUSE_SIGNED_OUT)     # the notes that mean "no account here", not "could not read it"
+GEMINI_EXPIRED = "Antigravity sign-in expired — open Antigravity"
+GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket windows -> seconds
+GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
+GEMINI_TOKEN = {}                           # a refreshed access token, in memory only: the credential is never written back
+GEMINI_PAIRS = []                           # the OAuth client id/secret pairs found in the installed app (see gemini_pairs for when it is scanned)
+GEMINI_SCAN = {"scanned": False, "sig": None, "lock": threading.Lock()}     # "scanned"/"sig": the installed app was scanned, and language_server.exe then had this (mtime, size): it is scanned again only once that changes, whether the scan found pairs or none
+GEMINI_PROJECT = {}                         # email -> Cloud Code companion project
+
+
+def cred_read(target):
+    """The bytes of one Windows Credential Manager generic credential, or None (not there, not Windows). Never logged."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class CRED(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                    ("LastWritten", wintypes.FILETIME), ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
+                    ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+    adv = ctypes.WinDLL("advapi32")
+    adv.CredReadW.argtypes, adv.CredReadW.restype = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CRED))), wintypes.BOOL
+    adv.CredFree.argtypes = (ctypes.c_void_p,)
+    p = ctypes.POINTER(CRED)()
+    if not adv.CredReadW(target, 1, 0, ctypes.byref(p)):
+        return None
+    try:
+        return ctypes.string_at(p.contents.CredentialBlob, p.contents.CredentialBlobSize)
+    finally:
+        adv.CredFree(p)
+
+
+def gemini_login(blob):
+    """The credential's JSON -> {"access", "refresh", "exp" (epoch s), "email"}, or None when it is not the expected shape."""
+    try:
+        j = json.loads(blob.decode("utf-8-sig"))
+        t = j["token"]
+        access, refresh = t["access_token"], t.get("refresh_token")
+        if not isinstance(access, str) or not access:
+            return None
+        exp = int(_fromiso(t["expiry"]).timestamp()) if t.get("expiry") else 0
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    email = j.get("id_token_email")
+    return {"access": access, "refresh": refresh if isinstance(refresh, str) and refresh else None, "exp": exp, "email": email if isinstance(email, str) and email else None}
+
+
+def gemini_version(path=None):
+    """The installed Antigravity app's version (its exe's file version), else GEMINI_VER."""
+    exe = path or os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs", "Antigravity", "Antigravity.exe")
+    if os.name != "nt" or not os.path.isfile(exe):
+        return GEMINI_VER
+    try:
+        import ctypes
+        from ctypes import wintypes
+        v = ctypes.WinDLL("version")
+        v.GetFileVersionInfoSizeW.argtypes, v.GetFileVersionInfoSizeW.restype = (wintypes.LPCWSTR, ctypes.c_void_p), wintypes.DWORD
+        v.GetFileVersionInfoW.argtypes, v.GetFileVersionInfoW.restype = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p), wintypes.BOOL
+        v.VerQueryValueW.argtypes, v.VerQueryValueW.restype = (ctypes.c_void_p, wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.UINT)), wintypes.BOOL
+        n = v.GetFileVersionInfoSizeW(exe, None)
+        buf = ctypes.create_string_buffer(n)
+        pv, ln = ctypes.c_void_p(), wintypes.UINT()
+        if not n or not v.GetFileVersionInfoW(exe, 0, n, buf) or not v.VerQueryValueW(buf, "\\", ctypes.byref(pv), ctypes.byref(ln)):
+            return GEMINI_VER
+        ms, ls = struct.unpack("<II", ctypes.string_at(pv.value + 8, 8))       # VS_FIXEDFILEINFO.dwFileVersionMS / LS
+        return "%d.%d.%d" % (ms >> 16, ms & 0xFFFF, ls >> 16) if ms >> 16 else GEMINI_VER
+    except (OSError, ValueError, struct.error):
+        return GEMINI_VER
+
+
+def gemini_exe():
+    return os.path.join(os.environ.get("LOCALAPPDATA") or "", "Programs", "Antigravity", "resources", "bin", "language_server.exe")
+
+
+def gemini_exe_sig(path=None):
+    """(mtime, size) of the installed language server, None when it cannot be read: what tells an app update from the same file."""
+    try:
+        st = os.stat(path or gemini_exe())
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def gemini_oauth_pairs(path=None):
+    """[(client id, client secret)] found inside the installed language server (every id with every secret), or [].
+    Read at run time on purpose: no client secret is kept in this repo. The file is ~200 MB, so gemini_pairs runs this once (and again only when the file has changed), and only when a token has to be refreshed."""
+    exe = path or gemini_exe()
+    idr, sr = re.compile(rb"\d{6,}-[a-z0-9]{20,}\.apps\.googleusercontent\.com"), re.compile(rb"GOCSPX-[A-Za-z0-9_-]{28}")
+    ids, secs, tail = [], [], b""
+    try:
+        with open(exe, "rb") as fh:
+            while True:
+                chunk = fh.read(8 << 20)
+                if not chunk:
+                    break
+                data = tail + chunk
+                ids += [m.group().decode() for m in idr.finditer(data)]
+                secs += [m.group().decode() for m in sr.finditer(data)]
+                tail = data[-200:]              # a match cut by the chunk edge is whole in the next scan (and found twice: de-duplicated below)
+    except OSError:
+        return []
+    return [(i, s) for i in dict.fromkeys(ids) for s in dict.fromkeys(secs)]
+
+
+def gemini_pairs(scan=gemini_oauth_pairs, stat=gemini_exe_sig):
+    """GEMINI_PAIRS, scanning the installed app for them: once, and again only when language_server.exe's (mtime, size) differs from what it was for the last scan (an app update can
+    change the client pairs, and a scan that hit a file busy during an update finds none), never while it is unchanged; never by two threads at once. A rescan that finds some replaces the
+    pairs; one that finds none keeps the ones already known."""
+    with GEMINI_SCAN["lock"]:
+        sig = stat()                    # taken before the scan, so an update that lands during it is seen as a change next time
+        if not GEMINI_SCAN["scanned"] or sig != GEMINI_SCAN["sig"]:
+            found = scan()
+            if found:
+                GEMINI_PAIRS[:] = found
+            GEMINI_SCAN.update(scanned=True, sig=sig)
+    return GEMINI_PAIRS
+
+
+def gemini_refresh(refresh_token, post=http_json, pairs=None):
+    """A new access token for the saved refresh token -> (token, exp) | ("expired", 0) when Google refuses it | (None, 0) when it could not be asked.
+    Tries each client pair found in the installed app until one is accepted; the working pair goes first the next time."""
+    if pairs is None:
+        pairs = gemini_pairs()
+    refused = False
+    for i, (cid, sec) in enumerate(list(pairs)):
+        body = urllib.parse.urlencode({"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": cid, "client_secret": sec}).encode()
+        code, j = post(urllib.request.Request("https://oauth2.googleapis.com/token", data=body, method="POST",
+                                              headers={"Content-Type": "application/x-www-form-urlencoded"}), 15)
+        if code == 200 and isinstance(j, dict) and isinstance(j.get("access_token"), str):
+            if i:
+                pairs.insert(0, pairs.pop(i))
+            return j["access_token"], int(time.time()) + int(_f(j.get("expires_in")) or 3000)
+        if code == 0:
+            return None, 0
+        refused = refused or code in (400, 401)     # invalid_grant (a revoked login) and invalid_client (the wrong pair) look alike: expired only once every pair refused
+    return ("expired", 0) if refused else (None, 0)
+
+
+def parse_gemini_quota(j, now):
+    """retrieveUserQuotaSummary -> seat dict with one window per (group, bucket), or None when the shape is not the expected one.
+    The window id is a stable hash of the group's name and the bucket's window; the label is "<group> · Weekly" or "<group> · 5-hour". A bucket with no
+    remainingFraction is 0 left (the API leaves a zero out). A bucket whose window is neither weekly nor 5h is skipped, never guessed at."""
+    try:
+        seat = {"ts": int(now), "n": {}}
+        for g in j["groups"]:
+            name = str(g["displayName"]).strip()
+            for b in g.get("buckets") or []:
+                period = GEMINI_PERIOD.get(b.get("window"))
+                frac = _f(b.get("remainingFraction") or 0)
+                if period is None or frac is None or not name:
+                    continue
+                wid = gemini_pool_id([name, b["window"]])
+                seat["n"][wid] = "%s · %s" % (name, GEMINI_WLABEL[b["window"]])
+                seat[wid], seat[wid + "p"] = round(1 - min(max(frac, 0.0), 1.0), 4), period
+                if b.get("resetTime"):
+                    seat[wid + "r"] = int(_fromiso(b["resetTime"]).timestamp())
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    return seat if seat["n"] else None
+
+
+def read_gemini_api(now, cred=cred_read, post=http_json, version=None, refresh=gemini_refresh):
+    """(seat, note) from Antigravity's own login and Google's Cloud Code quota API, no running app needed; (None, None) when there is no credential at all
+    (the caller then tries the running language server). The access token lasts an hour: an expired one is refreshed IN MEMORY (GEMINI_TOKEN), the
+    credential is never written back. No token and no address is logged."""
+    login = gemini_login(cred(GEMINI_CRED) or b"")
+    if not login:
+        return None, None
+    tok, exp = login["access"], login["exp"]
+    if GEMINI_TOKEN.get("for") == login["refresh"] and GEMINI_TOKEN.get("exp", 0) > exp:
+        tok, exp = GEMINI_TOKEN["access"], GEMINI_TOKEN["exp"]
+    ua = "antigravity/hub/%s windows/amd64" % (version or gemini_version())      # the user agent decides which quota groups come back: this one has all three
+    for attempt in (0, 1):
+        if exp <= now + 60 or attempt:             # expired (or the API just refused the token): ask for a new one
+            if not login["refresh"]:
+                return None, GEMINI_EXPIRED
+            new, nexp = refresh(login["refresh"], post)
+            if new == "expired":
+                return None, GEMINI_EXPIRED
+            if new is None:
+                return None, "Antigravity usage unavailable (could not refresh the sign-in)"
+            GEMINI_TOKEN.update({"for": login["refresh"], "access": new, "exp": nexp})
+            tok, exp = new, nexp
+        hdr = {"Authorization": "Bearer " + tok, "Content-Type": "application/json", "User-Agent": ua}
+        proj = GEMINI_PROJECT.get(login["email"] or "")
+        if not proj:
+            code, j = post(urllib.request.Request(GEMINI_API + ":loadCodeAssist", data=b'{"metadata":{"ideType":"ANTIGRAVITY"}}', method="POST", headers=hdr), 15)
+            p = j.get("cloudaicompanionProject") if isinstance(j, dict) else None
+            proj = p if isinstance(p, str) and p else p.get("id") if isinstance(p, dict) else None
+            if code in (401, 403) and not attempt:
+                continue
+            if code != 200 or not proj:
+                return None, "Antigravity usage unavailable (%s)" % (_bad(code, j) if code != 200 else "no Cloud Code project on this account")
+            GEMINI_PROJECT[login["email"] or ""] = proj
+        code, j = post(urllib.request.Request(GEMINI_API + ":retrieveUserQuotaSummary", data=json.dumps({"project": proj}).encode(), method="POST", headers=hdr), 15)
+        if code in (401, 403) and not attempt:
+            GEMINI_PROJECT.pop(login["email"] or "", None)      # the remembered project may be what it refused: look it up again with the new token
+            continue
+        if code != 200:
+            return None, "Antigravity usage unavailable (%s)" % _bad(code, j)
+        seat = parse_gemini_quota(j, now)
+        if not seat:
+            return None, "Antigravity usage unavailable (unexpected response)"
+        if login["email"]:
+            seat["email"] = login["email"]      # sample() takes it out again: it is the provider cache's, never the history's
+        return seat, ""
+    return None, GEMINI_EXPIRED
+
+
+def read_gemini_any(now, api=None, ls=None):
+    """The Gemini seat: Antigravity's own login first; only a PC with no such credential falls back to the running language server (the older IDE)."""
+    seat, why = (api or read_gemini_api)(now)
+    if seat or why is not None:
+        return seat, why
+    seat, why = (ls or read_gemini)(now)
+    return (seat, "") if seat else (None, GEMINI_NO_LOGIN if why == LS_OFF else why)       # "not running" says nothing useful once we know there is no login; an admin or agy note still does
+
+
 class PcacheError(Exception):
     """The provider cache exists but cannot be read as a JSON object: a read-modify-write must not carry on from an empty one and replace it."""
 
@@ -645,11 +1071,11 @@ def save_pcache(c):
 
 
 @contextlib.contextmanager
-def pcache_txn():
-    """A read-modify-write of the provider cache (the app, a one-shot sample and --backfill all write it): under pcache_lock(), the
+def pcache_txn(wait=None):
+    """A read-modify-write of the provider cache (the app, a one-shot sample and --backfill all write it): under pcache_lock() (`wait` s at most, LOCK_WAIT when None), the
     file as it is now, then saved. Keep the body short and off the network; a long read uses pcache_merge() instead. A cache that exists but cannot be
     parsed raises PcacheError here (nothing is saved): see load_pcache."""
-    with pcache_lock():
+    with pcache_lock(LOCK_WAIT if wait is None else wait):
         c = load_pcache(strict=True)
         yield c
         save_pcache(c)
@@ -711,6 +1137,411 @@ def credits_enabled(cfg=None):
             return json.load(fh).get("claudeResetCredits") is not False
     except (OSError, ValueError, AttributeError):
         return True
+
+
+def autoupdate_enabled(cfg=None):
+    """`autoUpdate` in rotator.local.json (next to this script): false stops the dashboard installing updates by itself (it then offers an Update now button). Default on."""
+    try:
+        with open(cfg or os.path.join(HERE, "rotator.local.json"), encoding="utf-8-sig") as fh:
+            return json.load(fh).get("autoUpdate") is not False
+    except (OSError, ValueError, AttributeError):
+        return True
+
+
+UPDATE_RETRY = 6 * 3600     # an update that failed is not tried again by itself for the same set of files before this
+UPDATE = {"state": "idle", "text": "", "attempt": 0, "restart": False}     # in memory: "running" while an update installs, "failed" (with why) after one that did not, "restart_failed" (the whole sentence) after one that installed but whose restart could not happen; the last good one is in the provider cache ("updated"). `attempt`: when the latest update started (epoch ms), so a page can tell its own attempt's outcome from an older one's; `restart`: a restart has been handed off and has not failed (yet)
+
+
+def drift_blobs(drift):
+    """The git blob ids of the server files at the commit a drift state was compared with (its `serverBlobs`, rotator-sync's server_blobs; the update_hold record, update_hold_of, carries the same key) -> {name: id or None}, None when it has none (an older rotator-sync wrote it) or when it has no id at all (a git failure: a real commit holds the server files, so all-None means unknown, and the commit compare decides)."""
+    b = (drift or {}).get("serverBlobs")
+    got = {str(k): (str(v) if v else None) for k, v in b.items()} if isinstance(b, dict) and b else None
+    return got if got and any(got.values()) else None
+
+
+def update_hold_of(cache):
+    """The hold in a provider cache (`update_hold`: {at, sig, sha, serverBlobs, code}, written when an update installed server code that crashed at start), or None. An update_try an older build wrote with
+    restartFailed in it is read as the hold it was (migrate_hold moves it, under the lock)."""
+    cache = cache if isinstance(cache, dict) else {}
+    h = cache.get("update_hold")
+    if isinstance(h, dict):
+        return h
+    t = cache.get("update_try")
+    if isinstance(t, dict) and t.get("restartFailed") and not t.get("ok"):
+        return {k: t[k] for k in ("at", "sig", "sha", "serverBlobs") if k in t}
+    return None
+
+
+def migrate_hold(c):
+    """Inside pcache_txn: move a hold an older build kept in update_try (restartFailed) into update_hold, and leave update_try as the plain last attempt. That record has no `code`: when the server files it replaced
+    (its `files`) are exactly the ones whose content on disk is not what this server loaded, the code on disk is the held code, and its id (the formula of server_build_id) is set, so a server running it clears the hold;
+    otherwise it is left without one (clear_update_hold never clears it; an update that installs different server files does). -> the hold, or None."""
+    h = update_hold_of(c)
+    if h is not None and not isinstance(c.get("update_hold"), dict):
+        t = c.get("update_try")
+        legacy = [str(x) for x in (t.get("files") if isinstance(t, dict) else None) or [] if isinstance(x, str)]
+        if legacy and sorted(legacy) == sorted(changed_server_files()):
+            h["code"] = hashlib.sha1(read_server_sig()).hexdigest()[:10]
+        c["update_hold"] = h
+        if isinstance(t, dict) and t.get("restartFailed"):
+            c["update_try"] = {"at": t.get("at"), "ok": False, "sig": t.get("sig")}
+    return h
+
+
+def clear_update_hold(wait=3):
+    """Called once the server is up (serve), and again by every auto_update (so a clear that could not take the lock then is retried): the hold (update_hold) goes when its `code` is the code this process runs (server_build_id),
+    i.e. a restart into the held code worked after all. Not on a crash (the process never gets here), not on a restart that was only slow (the old server is still the one running). Waits at most `wait` s for the cache lock."""
+    try:
+        if str((load_pcache().get("update_hold") or {}).get("code")) == server_build_id():      # a cheap look first: the lock and a rewrite only when it is going to change
+            with pcache_txn(wait) as c:
+                if str((c.get("update_hold") or {}).get("code")) == server_build_id():
+                    c.pop("update_hold", None)
+                    return True
+    except (PcacheError, OSError, TimeoutError, AttributeError) as e:
+        applog("could not clear the update hold: %s" % e)
+    return False
+
+
+def hold_applies(hold, names, ref="", blobs=None):
+    """True when `hold` (the stored update_hold: an update that installed but whose new server code would not start) is what GitHub has now: the same server files when both sides know their git blob
+    ids (`blobs`: drift_blobs of the drift state; a later commit that leaves them alone is the same code, one that changes one is new code), else the same commit (`ref`) when both are known, else the same files that differed."""
+    if not isinstance(hold, dict):
+        return False
+    held = drift_blobs(hold)
+    if held and blobs:
+        return held == blobs
+    if hold.get("sha") and ref:
+        return hold.get("sha") == ref
+    return hold.get("sig") == "|".join(sorted(names))
+
+
+def hold_superseded(hold, ref="", blobs=None):
+    """True when what is installed now (`ref`, `blobs`: the commit and server blob ids an update just installed) is known to differ from the held code: the hold has nothing left to hold back. Unknown is not different."""
+    held = drift_blobs(hold)
+    if held and blobs:
+        return held != blobs
+    if isinstance(hold, dict) and hold.get("sha") and ref:
+        return hold.get("sha") != ref
+    return False
+
+
+def update_decision(names, auto, busy, tried, now, ref="", blobs=None, hold=None):
+    """What the dashboard does about the files that differ from GitHub (`names`; `ref`: the commit GitHub is at now, ref_sha of the drift state; `blobs`: drift_blobs of it; `tried`: the provider cache's update_try, the last attempt;
+    `hold`: its update_hold, update_hold_of): "none" (nothing differs), "manual" (autoUpdate is off: the page offers Update now),
+    "wait" (a refresh, switch or reset is running: not while anything else is), "hold" (an update installed but its new server code would not start: never again by itself while GitHub's server files are those, see hold_applies),
+    "backoff" (the same files failed to install less than UPDATE_RETRY ago) or "apply"."""
+    if not names:
+        return "none"
+    if not auto:
+        return "manual"
+    if busy:
+        return "wait"
+    if hold_applies(hold, names, ref, blobs):
+        return "hold"
+    if isinstance(tried, dict) and not tried.get("ok") and not tried.get("restartFailed"):
+        if tried.get("sig") == "|".join(sorted(names)) and now - (_f(tried.get("at")) or 0) < UPDATE_RETRY:
+            return "backoff"
+    return "apply"
+
+
+def ref_sha(drift):
+    """The commit a drift state (rotator-sync's .rotator-drift.json) was compared with: its `ref` ("origin/main <sha>") cut to the short sha, "" when there is none."""
+    return (str((drift or {}).get("ref") or "")).split(" ")[-1][:12]
+
+
+def held_state(drift, cache):
+    """The hold the page tells the owner about, {"at": when the new code failed to start (epoch s, None when not known)},
+    or None: the drift state (`drift`) shows files differing from GitHub and the provider cache's update_hold (`cache`) is a held-back update (hold_applies) of what GitHub has now."""
+    drift, tried = drift if isinstance(drift, dict) else {}, update_hold_of(cache)
+    if not drift.get("differing") or not hold_applies(tried, [str(x) for x in drift.get("differing") or []], ref_sha(drift), drift_blobs(drift)):
+        return None
+    return {"at": int(_f(tried.get("at")) or 0) or None}
+
+
+def in_checkout(here=None):
+    """This script sits in a git checkout (its own folder or the one above holds a .git: a clone, or a worktree of one) -> True. Such a copy is updated with git, never with
+    rotator-sync: rotator-sync only refuses its own clone, so a developer's other worktree would have its working files replaced with GitHub's."""
+    here = here or HERE
+    return any(os.path.exists(os.path.join(d, ".git")) for d in (here, os.path.dirname(os.path.abspath(here))))
+
+
+UPDATE_CHECKOUT = "This copy of the dashboard is a git checkout: update it with git pull there."
+
+
+def update_outcome(rc, out):
+    """rotator-sync --pull's exit code and output -> (ok, text for the page, a server file (usage-history.py or dashboard_settings.py) was replaced, so the server has to restart). Its output lists
+    "replaced <file>" / "added <file>" per file; its last line is its error when it failed."""
+    lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
+    if rc:
+        why = lines[-1] if lines else "it gave no reason"
+        bad = [x for x in lines if "could not be put back" in x or "restore by hand" in x]
+        if bad:      # the rollback itself failed for some files: "Nothing was changed" would be the opposite of the truth, and the list of files is what the owner needs
+            lst = re.search(r"(?:copies|restore by hand): (.*)$", bad[-1])
+            stamp = None if lst and ".bak-sync-" in lst.group(1) else re.search(r"\.bak-sync-[\w-]+", bad[-1])      # which backups to restore from: the backups are the only copy of the old files. A recovered pull's list names each file's own backup already; a failed pull's list does not, so its stamp is added here
+            return False, "The update failed and some files could not be put back%s: %s" % ("; restore them from their %s copies" % stamp.group(0) if stamp else "", scrub_update(lst.group(1) if lst else bad[-1])[:900]), False
+        return False, "The update did not install (%s). Nothing was changed." % scrub_update(why)[:200], False
+    done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
+    text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
+    text += "".join(" " + x for x in update_notes(out))      # rotator-sync's follow-up instructions (restart the proxy, re-run the installer, restore by hand after a recovered pull), also when no file was replaced: the plain status lines are the page's own business
+    return True, text, any(f in done for f in SERVER_FILES)
+
+
+def server_backup_for_running(name):
+    """The `<name>.bak-sync-*` copy in the live folder (HERE) whose bytes are what this process loaded of the server file `name` (SERVER_SIGS), the newest such, as a file name; None when there is none. rotator-sync keeps the
+    copy of every file an update replaces and never prunes them, so the running code's own copy is there unless the owner removed it. The candidates are read whole (the files are small), after a cheap size check."""
+    want = SERVER_SIGS.get(name)
+    if not want:
+        return None
+    try:
+        names = sorted((x for x in os.listdir(HERE) if x.startswith(name + ".bak-sync-")), reverse=True)      # the stamp is YYYYMMDD-HHMMSS: the name sorts by time
+    except OSError:
+        return None
+    for n in names:
+        try:
+            p = os.path.join(HERE, n)
+            if os.path.getsize(p) == len(want):
+                with open(p, "rb") as fh:
+                    if fh.read() == want:
+                        return n
+        except OSError:
+            continue
+    return None
+
+
+def restart_failed_text(why, changed=None):
+    """The page's sentence when an update installed but the new server code crashed at start (RESTART_EXITED): why, that the old server carries on and automatic updates skip this version, that the next sign-in would start the
+    crashing code, and how to go back. The way back is per server file whose content on disk is not what this server loaded (`changed`, changed_server_files() when None): the backup that holds
+    the RUNNING code (server_backup_for_running), not the newest one, which after a second crashing update is a copy of the first crashing code. A file with no such backup is told to be restored from the copy that was
+    this dashboard is running (the rotator clone's git history; the commit is not recorded, so the text says so). When no server file differs from what is running, the text says nothing needs restoring and drops the sign-in warning. The page files the same pull
+    may have replaced are not known here (the pull's output is not kept), so the text always says to restore each from its newest backup (the one before it after two failed updates)."""
+    changed = changed_server_files() if changed is None else changed
+    got, lost = [], []
+    for f in changed:
+        b = server_backup_for_running(f)
+        (got.append("%s from %s" % (f, b)) if b else lost.append(f))
+    steps = []
+    if got:
+        steps.append("restore " + " and ".join(got))
+    for f in lost:
+        steps.append("no saved copy matches the running %s; restore the copy of %s this dashboard is running (for example from your rotator clone: git show <the commit you were running>:windows/%s)" % (f, f, f))
+    back = "To go back, %s." % "; ".join(steps) if steps else "Nothing needs restoring: the server files on disk already match the running code."
+    sign = " Until you go back, the dashboard will not start at your next sign-in." if steps else ""      # nothing differs: the next sign-in starts the code that is running now
+    return ("Installed, but the new dashboard code did not start: %s. The old one is still running, and automatic updates will skip this version.%s See .usage-app-log.txt. %s "
+            "If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore each from its newest .bak-sync copy (after two failed updates in a row, the one before it).") % (why, sign, back)
+
+
+def restart_slow_text():
+    """The page's sentence when an update installed but the new server was not ready in RESTART_READY_WAIT s (RESTART_NOT_READY): new code that hangs, or a slow start on a busy PC. The old server carries on; nothing is held back, since that is not known to be the code's fault."""
+    return "Installed, but the new dashboard did not become ready in %d s (new code, or a slow start on a busy PC); the old one is still running. See .usage-app-log.txt; Update now tries the restart again." % RESTART_READY_WAIT
+
+
+def update_notes(out):
+    """rotator-sync's follow-up lines in its output that tell the owner to act (UPDATE_NOTES: restart the proxy, re-run the installer; and a recovered interrupted update that asks to
+    restore files by hand), scrubbed. Every other line (the plain status lines, a failed fetch, a recovered update that put everything back, a journal warning) is not a note; the server logs those itself."""
+    lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
+    return [scrub_update(x)[:900] for x in lines if x.startswith(UPDATE_NOTES) or (x.startswith(RECOVERED_NOTE) and "restore by hand" in x)]
+
+
+def partial_output(exc):
+    """What a child killed at its time limit had printed (subprocess.TimeoutExpired's stdout and stderr, bytes or text), decoded with replacement -> one string."""
+    return "".join((x.decode("utf-8", "replace") if isinstance(x, bytes) else x or "") + "\n" for x in (exc.stdout, exc.stderr))
+
+
+def timeout_text(exc, rec):
+    """The failure text after a pull killed at its time limit. What the pull did is not known: it may have finished its swaps and been killed before it said so, so nothing here says that nothing was changed. `rec` is the output of the recovery check
+    that followed (a list of texts, empty when it did not complete): its lines about the journal, files put back or files to restore by hand are the owner's, scrubbed and capped; with none, the neutral sentence says where to look."""
+    lines = [x.strip() for x in "\n".join(rec).splitlines() if x.strip()]
+    keep = [scrub_update(x) for x in lines if "journal" in x or "put back" in x or "restore by hand" in x]
+    if keep:
+        return "The update did not finish (%s). %s" % (exc, " ".join(keep)[:900])
+    return "The update did not finish (%s); it is not known whether any file was replaced. See .usage-app-log.txt, or run rotator-sync --check." % exc
+
+
+UPDATE_NOTES = ("rotator-sync: the rotate proxy's files changed", "rotator-sync: the dashboard installer changed")      # the start of the two lines rotator-sync --pull prints that ask the owner to do something
+RECOVERED_NOTE = "rotator-sync: recovered an interrupted update"      # also asks the owner to act, but only when it says "restore by hand" (some file could not be put back)
+
+
+def scrub_update(t):
+    """One line of rotator-sync's output made safe to show or log: no colour codes, tokens or email addresses."""
+    t = re.sub(r"sk-ant-[A-Za-z0-9_\-]+", "[redacted]", ANSI.sub("", t))
+    t = re.sub(r"(?i)bearer\s+\S+", "Bearer [redacted]", t)
+    parts = BACKUP_NAME.split(t)      # a backup's name (usage-history.py.bak-sync-20260102-030405) is a long run of token characters and the owner needs it as it is: the odd parts are such names, kept
+    t = "".join(p if i % 2 else re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", p) for i, p in enumerate(parts))
+    return EMAIL_RE.sub("[email]", t)
+
+
+BACKUP_NAME = re.compile(r"(?<![A-Za-z0-9_\-.+=])([A-Za-z0-9_\-.]{1,60}\.bak-sync-\d{8}-\d{6})(?![A-Za-z0-9_\-])")      # rotator-sync's backup of a file an update replaced: <name>.bak-sync-<YYYYmmdd-HHMMSS>, the whole name (a longer run of token characters around it is not one)
+
+
+SERVER_FILES = ("usage-history.py", "dashboard_settings.py")      # the server's own code (the second is imported once at start): a running server keeps the old code until it restarts
+
+
+def build_id(here=None):
+    """What the page compares to decide it is out of date: a short hash of the server code this process started with and of the page files as they are now
+    (the page is read again on every request, so a replaced page changes it at once; a replaced server changes it when the new server is up)."""
+    h = hashlib.sha1(SERVER_SIG)
+    for name in ("usage-dashboard.template.html", "usage-sim.js", "settings.js"):
+        try:
+            with open(os.path.join(here or HERE, name), "rb") as fh:
+                h.update(fh.read())
+        except OSError:
+            pass
+    return h.hexdigest()[:10]
+
+
+def server_stale():
+    """True when the server's files on disk differ from the ones this process loaded (an update replaced them and this process has not restarted yet), or an update is installing, or its restart is on the way or
+    failed: the page files may already be new while the server code is not. A page that sees a new build while this is True would run its new script against old server code."""
+    if UPDATE["state"] in ("running", "restart_failed") or UPDATE["restart"]:
+        return True
+    try:
+        return read_server_sig() != SERVER_SIG
+    except Exception:
+        return False
+
+
+def server_build_id():
+    """A short hash of the server code this process started with and nothing else: unlike build_id() it does not change when only a page file is replaced, so it changes exactly when a restarted server answers. Update now waits for it."""
+    return hashlib.sha1(SERVER_SIG).hexdigest()[:10]
+
+
+def read_server_sigs():
+    """The bytes of each of the server's files (SERVER_FILES) now on disk, {name: bytes} (empty for a missing one)."""
+    sigs = {}
+    for name, path in zip(SERVER_FILES, (os.path.abspath(__file__), os.path.join(HERE, "dashboard_settings.py"))):
+        try:
+            with open(path, "rb") as fh:
+                sigs[name] = fh.read()
+        except OSError:
+            sigs[name] = b""
+    return sigs
+
+
+def read_server_sig():
+    """The bytes of the server's files as this process loaded them (dashboard_settings.py is empty when it is missing)."""
+    return b"".join(read_server_sigs().values())
+
+
+SERVER_SIGS = read_server_sigs()
+SERVER_SIG = read_server_sig()
+
+
+def changed_server_files():
+    """The server files (SERVER_FILES) whose content on disk is not what this process loaded: the ones an update replaced that this server has not restarted into."""
+    now = read_server_sigs()
+    return [f for f in SERVER_FILES if now.get(f) != SERVER_SIGS.get(f)]
+
+
+RESTART_PORT_WAIT = 40      # s (--wait-port) the new server keeps trying for the port the old one is giving up
+
+
+def new_server_argv(argv=None, exe=None, wait=RESTART_PORT_WAIT, ready_file=None):
+    """The command that starts this same server again: the same interpreter, the script by its full path, every argument as it was (port, state folder), plus
+    --wait-port so it can take the port over from this one, and --ready-file when given (the file the new server writes once it is built, see serve())."""
+    argv = list(sys.argv if argv is None else argv)
+    keep, skip = [], False
+    for a in argv[1:]:
+        if skip:
+            skip = False
+        elif a in ("--wait-port", "--ready-file"):
+            skip = True
+        else:
+            keep.append(a)
+    return [exe or sys.executable, os.path.abspath(argv[0])] + keep + ["--wait-port", str(wait)] + (["--ready-file", ready_file] if ready_file else [])
+
+
+def popen_detached(argv, popen=subprocess.Popen):
+    """Start the replacement server: detached from this process (DETACH_FLAGS) and, on Windows, broken away from the job object the scheduled task put this process in (BREAKAWAY_FLAG),
+    so that the task's job ending does not end it. When the job does not allow breakaway CreateProcess fails with an OSError (access denied): it is started again without the flag, and that is logged.
+    Not verified on Windows: whether Task Scheduler ends a job's remaining processes when the task's action process exits, so whether the replacement outlives the task run is not known."""
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, start_new_session=os.name != "nt")
+    if not BREAKAWAY_FLAG:
+        return popen(argv, creationflags=DETACH_FLAGS, **kw)
+    try:
+        return popen(argv, creationflags=DETACH_FLAGS | BREAKAWAY_FLAG, **kw)
+    except OSError as e:
+        kid = popen(argv, creationflags=DETACH_FLAGS, **kw)      # refused this way too: that OSError goes to restart(), which logs it (this one is not the reason)
+        applog("update: the new server could not be started outside the task's job (%s); it was started without breakaway" % e)
+        return kid
+
+
+RESTART_EXITED = "the new server stopped before it was ready"      # restart()'s why when the replacement died (exit code appended): the new code itself failed to start
+RESTART_NOT_READY = "the new server was not ready in"      # restart()'s why when the replacement did not become ready in time (" 90 s" appended): not ready in time: a hang or a slow start; not held back (see restart_job)
+RESTART_READY_WAIT = 90      # s the old server gives the new one to build its Store and icons before it lets go of the port
+
+
+def restart_wait_s():
+    """How long a page may wait for the restarted server to answer: the build wait, then the port takeover, plus 15 s margin. /api/update tells the page (waitS), so no page copies the numbers."""
+    return RESTART_READY_WAIT + RESTART_PORT_WAIT + 15
+
+
+def wait_ready(poll, ready, timeout, clock=time.time, sleep=time.sleep, step=0.25):
+    """Wait for a started server to be ready -> "exited" (poll() says it ended; checked first, so one that wrote its file and then died is not trusted), "ready" (ready() is true) or
+    "timeout" (after `timeout` s of `clock`)."""
+    end = clock() + timeout
+    while True:
+        if poll() is not None:
+            return "exited"
+        if ready():
+            return "ready"
+        if clock() >= end:
+            return "timeout"
+        sleep(step)
+
+
+def write_ready(path):
+    """The new server's signal to the old one: this file appears (all at once: written aside, then renamed) when its Store and icons are built, just before it binds."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(tmp, path)
+
+
+def server_pid_path(port):
+    """STATE/.server-pid-<port>: the running server's own record, {"pid", "started", "port"}; one file per port, so a second server on another port (a dev copy) never overwrites it or removes it.
+    usage-app-install.ps1 reads it to check that the server answering is the one its task started."""
+    return os.path.join(STATE, ".server-pid-%d" % port)
+
+
+def write_server_pid(port, path=None, tries=3, pause=0.2):
+    """Record this process as the server (all at once: written aside, then renamed; the rename is tried `tries` times, since on Windows an installer reading the file at that moment makes it fail with
+    PermissionError). Best effort: the server does not depend on it, only the installer's check does."""
+    path = path or server_pid_path(port)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "started": time.time(), "port": port}, fh)
+        for n in range(tries):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if n + 1 >= tries:
+                    raise
+                time.sleep(pause)
+    except OSError as e:
+        applog("cannot write %s: %s" % (path, e))
+
+
+def clear_server_pid(port, path=None):
+    """Remove the record on a clean exit, but only when it is still this process's (a replacement server has overwritten it)."""
+    path = path or server_pid_path(port)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            mine = json.load(fh).get("pid") == os.getpid()
+        if mine:
+            os.remove(path)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def read_drift():
+    try:
+        with open(os.path.join(STATE, ".rotator-drift.json"), encoding="utf-8-sig") as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def claude_version(now, run=run_bounded, which=shutil.which, home=None):
@@ -1055,19 +1886,10 @@ def lift_awaits(codex, seen):
     return cleared
 
 
-def sample(now, force=False):
-    rec = {"t": int(now), "s": read_claude()}
-    cache = load_pcache()
-    before = json.loads(json.dumps(cache))      # the provider reads below are slow: only what they change is merged back, under the lock
-    codex, cemails = read_codex()
-    for label, fresh in (cache.get("codex_fresh") or {}).items():     # a reading taken after an applied reset, until the cache catches up
-        if label in codex and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
-            codex[label] = fresh
-    lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: `cache` is left as read, so the merge below neither re-adds nor drops a mark
-    if codex or codex_homes_gone():     # recorded even when empty once the last saved home is removed: that snapshot must win in latest_of over the older seats
-        rec["codex"] = codex
-    if codex:
-        cache.setdefault("emails", {})["codex"] = cemails
+GEMINI_EVERY = 240          # s: under SAMPLE_EVERY, so the sampler always reads again, but a Refresh moments before a sample is not asked twice
+
+
+def _live_grok(rec, cache, now, force):
     try:
         seat = read_live("grok", "grok", fetch_grok, GROK_EVERY, now, force, cache)
     except Exception as e:              # one provider's surprise must not cost the whole sample: it becomes that provider's note (not cached, so the next sample retries)
@@ -1075,11 +1897,42 @@ def sample(now, force=False):
         seat = {"ok": False, "note": "Grok usage unavailable (%s)" % type(e).__name__}
     if seat:
         rec["grok"] = {"grok": seat}
+
+
+def _live_muse(rec, cache, now, force):
     try:
-        seat, why = read_gemini(now)        # local call: read on every sample
+        seat = read_live("muse", "muse", fetch_muse, MUSE_EVERY, now, force, cache)
     except Exception as e:
-        applog("sample: gemini read failed: %s: %s" % (type(e).__name__, e))
-        seat, why = None, "Antigravity usage unavailable (%s)" % type(e).__name__
+        applog("sample: muse read failed: %s: %s" % (type(e).__name__, e))
+        seat = {"ok": False, "note": "Muse usage unavailable (%s)" % type(e).__name__}
+    if seat:
+        rec["muse"] = {"muse": seat}
+        if seat.get("plan"):
+            cache.setdefault("pnote", {})["muse"] = "Plan: " + seat["plan"]
+
+
+def _live_kimi(rec, cache, now, force):
+    try:
+        seat = read_live("kimi", "kimi", fetch_kimi, KIMI_EVERY, now, force, cache)
+    except Exception as e:
+        applog("sample: kimi read failed: %s: %s" % (type(e).__name__, e))
+        seat = {"ok": False, "note": "Kimi usage unavailable (%s)" % type(e).__name__}
+    if seat:
+        rec["kimi"] = {"kimi": seat}
+
+
+def _live_gemini(rec, cache, now, force):
+    c = cache.get("gemini_read") or {}
+    if not force and c.get("at") and now - c["at"] < GEMINI_EVERY:
+        seat, why = c.get("seat"), c.get("why") or ""
+    else:
+        try:
+            seat, why = read_gemini_any(now)    # one short call to Google (the app's own login)
+        except Exception as e:
+            applog("sample: gemini read failed: %s: %s" % (type(e).__name__, e))
+            seat, why = None, "Antigravity usage unavailable (%s)" % type(e).__name__
+        cache["gemini_read"] = json.loads(json.dumps({"at": int(now), "seat": seat, "why": why}))      # the address stays in the provider cache, as the cache's own emails do
+    seat = json.loads(json.dumps(seat)) if seat else seat       # a copy: the email is taken out of it below, and must stay in the cached one
     if seat:
         email = seat.pop("email", None)             # before the seat is recorded: no address lands in the usage history
         if isinstance(email, str) and email:
@@ -1093,6 +1946,53 @@ def sample(now, force=False):
     else:                               # not readable: recorded as a failed read, so the history marks the outage (carry_good, the rates and the profile need the failure
         cache.setdefault("notes", {})["gemini"] = {"antigravity": why}      # records to bridge a short one and break at a long one); the last good reading stays on show (latest_of), its age the Read column
         rec["gemini"] = {"antigravity": {"ok": False, "note": why}}
+
+
+LIVE = {"grok": _live_grok, "muse": _live_muse, "kimi": _live_kimi, "gemini": _live_gemini}      # the providers read over the network or a child process, in the order the page lists them
+
+
+def run_live(pids, rec, cache, now, force):
+    """The live providers' reads, one thread each (every one bounded by its own timeouts): the wall clock is the slowest, not the sum. Each writes its own keys of `rec`
+    and `cache` (`setdefault` on the shared parents is atomic), so no lock is needed."""
+    def one(pid):
+        try:
+            LIVE[pid](rec, cache, now, force)
+        except Exception as e:   # shortcut: each reader catches its own; this is only the last net, so one thread's surprise never loses the others' readings
+            applog("sample: %s read crashed: %s: %s" % (pid, type(e).__name__, e))
+    ts = [threading.Thread(target=one, args=(p,), daemon=True) for p in pids]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+
+
+def refresh_live(pid, now):
+    """One live provider read, forced, into the provider cache (the slow part of refreshing that provider); sample() then finds it fresh and does not read it again."""
+    before = load_pcache()
+    cache = json.loads(json.dumps(before))
+    LIVE[pid]({}, cache, now, True)
+    try:
+        pcache_merge(before, cache)
+    except PcacheError as e:
+        applog("refresh: provider cache not updated: %s" % e)
+
+
+def sample(now, force=False, only=None):
+    """One reading of every provider -> the record to save. `only` (a set of provider ids) limits the live reads (Grok, Muse, Kimi, Gemini) to those: the others are not read
+    and not recorded this time, and keep their cached values. None reads them all."""
+    rec = {"t": int(now), "s": read_claude()}
+    cache = load_pcache()
+    before = json.loads(json.dumps(cache))      # the provider reads below are slow: only what they change is merged back, under the lock
+    codex, cemails = read_codex()
+    for label, fresh in (cache.get("codex_fresh") or {}).items():     # a reading taken after an applied reset, until the cache catches up
+        if label in codex and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
+            codex[label] = fresh
+    lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: `cache` is left as read, so the merge below neither re-adds nor drops a mark
+    if codex or codex_homes_gone():     # recorded even when empty once the last saved home is removed: that snapshot must win in latest_of over the older seats
+        rec["codex"] = codex
+    if codex:
+        cache.setdefault("emails", {})["codex"] = cemails
+    run_live([p for p in LIVE if only is None or p in only], rec, cache, now, force)
     try:
         pcache_merge(before, cache)
     except PcacheError as e:                    # the provider cache is unreadable and was left alone: this sample's Claude reading is still worth recording
@@ -1376,6 +2276,12 @@ def build_limit(hist, latest, pid, wid, label, now, dflt):
     return lim
 
 
+def cap_note(s):
+    """A note as a sentence: its first word capitalised when it is a plain lowercase word ("sign-in needed" -> "Sign-in needed"). The stored notes keep their wording
+    (some are compared with each other, and an older cache holds the lowercase ones), so the page's text is capitalised here. A file name or a code word is left alone."""
+    return s[:1].upper() + s[1:] if isinstance(s, str) and re.match(r"[a-z][a-z-]*(?=[\s:;,]|$)", s) else s
+
+
 def build_provider(hist, pid, emails, now, extra):
     latest = latest_of(hist, pid)
     seats = seats_of(latest, pid)
@@ -1388,7 +2294,7 @@ def build_provider(hist, pid, emails, now, extra):
     for label in sorted(seats):
         s = seats[label]
         a = {"label": label, "email": (emails.get(pid) or {}).get(label), "ok": s.get("ok") is not False,
-             "note": s.get("note") or ((extra.get("notes") or {}).get(pid) or {}).get(label) or "", "readAt": int(s["ts"]) if s.get("ts") else None, "windows": []}
+             "note": cap_note(s.get("note") or ((extra.get("notes") or {}).get(pid) or {}).get(label) or ""), "readAt": int(s["ts"]) if s.get("ts") else None, "windows": []}
         for wid, wlabel, dp in wins:
             u = util_at(s, wid, now)
             if u is None:
@@ -1422,7 +2328,7 @@ def build_provider(hist, pid, emails, now, extra):
                 a["banked"] = sum(g["left"] for g in gs)
                 a["bankedList"] = [dict({"title": CREDIT_KINDS.get(g["kind"], "Reset"), "expiresAt": g["endsAt"]}, **({"n": g["left"]} if g["left"] > 1 else {})) for g in gs]
         if cr.get("note"):
-            a["bankedNote"] = cr["note"]
+            a["bankedNote"] = cap_note(cr["note"])
         acts = [r for r in sw if r != "best" and label in sw[r] and use.get("app" if r == "both" else r) != label]
         if pid == "codex" and label in (extra.get("codexPending") or ()):
             a["resetPending"] = True        # its last reset is unconfirmed: no Apply reset until a reading settles it
@@ -1443,15 +2349,18 @@ def build_provider(hist, pid, emails, now, extra):
         meas = measured_ratios((extra.get("codex") or {}).get("pairs") or {}, now)
         sug = weight_suggestions((extra.get("codex") or {}).get("pairs") or {}, now)
         for a in accounts:
-            x, n = meas.get(a["label"], (None, 0))
-            a["ratio"] = dict({"n": n}, **({"x": round(x, 2)} if x is not None else {}))
+            x, n, wide = meas.get(a["label"], (None, 0, {}))
+            a["ratio"] = dict({"n": n}, **({"x": round(x, 2)} if x is not None else {}), **wide)
             if a["label"] in sug:
                 a["suggest"] = {"w": sug[a["label"]][0], "n": sug[a["label"]][1]}
     dflt = {w: p for w, _, p in wins}
     ch = carry_good(hist, pid)                 # a failed read keeps the seat in the pool, as the headline (latest_of) already has it
     limits = [x for x in (build_limit(ch, latest, pid, wid, lbl, now, dflt) for wid, lbl in lims) if x]
     out = {"id": pid, "name": name, "total": len(accounts), "loaded": sum(a["ok"] for a in accounts),
+           "signed": sum(1 for a in accounts if a["ok"] or a["windows"] or a["email"]),        # what the tabs count: a placeholder row for a signed-out program (no reading, no address) is not an account
            "accounts": accounts, "limits": limits}
+    if not out["signed"] and all(a.get("note") in {cap_note(n) for n in SIGNED_OUT_NOTES} for a in accounts):     # a row's note is already through cap_note
+        out["signedOut"] = True     # no account at all, only a "not signed in" row: the page hides its tab (owner 2026-12-08: "hide tabs without any accounts (in my case Kimi)"); a reader that fails keeps its tab and note
     if use:
         out["inUse"] = use
     if ("cli" if pid == "claude" else "both") in sw:
@@ -1477,6 +2386,12 @@ def build(hist, now, emails=None, app=False, extra=None):
     set_weights(extra.get("weights"))
     provs = [p for p in (build_provider(hist, pid, emails or {}, now, extra) for pid in PROVIDERS) if p]
     out = {"now": int(now), "app": app, "first": hist[0]["t"] if hist else None, "providers": provs}
+    if extra.get("build"):
+        out["build"], out["update"] = extra["build"], extra.get("update")       # the page reloads itself when `build` changes; `update` says what the banner shows
+        if extra.get("serverBuild"):
+            out["serverBuild"] = extra["serverBuild"]       # the server's own code only: Update now's wait reloads when this changes (a replaced page file changes `build` while the old server still answers)
+            if "serverStale" in extra:
+                out["serverStale"] = bool(extra["serverStale"])       # the server's files on disk differ from what it loaded: the page does not reload on a new `build` until the server has restarted
     d = extra.get("drift")
     if d and d.get("differing"):
         out["drift"] = {"n": len(d["differing"]), "names": [str(x) for x in d["differing"]], "checked": int(_f(d.get("checked")) or 0) or None}
@@ -1601,10 +2516,12 @@ def load_extra():
             drift = json.load(fh)
     except (OSError, ValueError):
         pass
+    bid, stale = build_id(), server_stale()      # one snapshot: the page files first, then whether the server files still match what it loaded (a swap between the two reads can only make this say stale)
     return {"notes": c.get("notes"), "pnote": c.get("pnote"), "credits": c.get("credits") if credits_enabled() else None, "claims": pending_claims(c), "claudeReset": credits_enabled(), "drift": drift if isinstance(drift, dict) else None, "canReset": redeem_script() is not None, "inUse": in_use(), "switch": switch_targets(),
             "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
-            "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr}
+            "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
+            "build": bid, "serverBuild": server_build_id(), "serverStale": stale, "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "attempt": UPDATE["attempt"], "restart": UPDATE["restart"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None, "held": held_state(drift, c)}}
 
 
 LOCK_WAIT = 30                      # s: how long a writer waits for the history or provider-cache lock
@@ -2009,19 +2926,56 @@ def token_pairs(events):
     return out
 
 
+def merged_events(chunks):
+    """[(t, None, weekly used %, weekly reset, tokens so far)] for ONE seat from all its chunks (each a list of one log's, or one active-login run's, events).
+    A weekly % is one meter per seat, but a seat often runs several Codex sessions at once, each with its own cumulative token counter: measured per log, a log's
+    tokens between two ticks are only its share of what moved the meter. So each event contributes the tokens its own log added since that log's previous event (0 for a
+    log's first event and when its counter goes back), the events of every chunk are put in time order, and the tokens are summed across them. Weekly used is the running
+    maximum within a window (a log that lags behind another reads lower), and an event of a window older than the newest seen is dropped. token_pairs then runs on that."""
+    ev = []
+    for c in chunks:
+        prev = None
+        for t, _, used, reset, tok in c:
+            if tok is None:
+                continue
+            ev.append((t, used, reset, 0 if prev is None or tok < prev else tok - prev))
+            prev = tok
+    out, cum, win, top = [], 0, None, 0
+    for t, used, reset, d in sorted(ev, key=lambda e: e[0]):
+        cum += d
+        if used is None or reset is None:
+            continue
+        if win is None or reset > win + SLOP:
+            win, top = reset, 0
+        elif reset < win - SLOP:
+            continue
+        top = max(top, used)
+        out.append((t, None, top, win, cum))
+    return out
+
+
 def measured_ratios(pairs, now, days=21, minn=5):
-    """{seat: (ratio or None, samples)} from codex_measure's pairs: a seat's median tokens per 1 % over the last `days` days (at least `minn` pairs, else no ratio),
-    divided by the median of that figure over the weight-1 seats that have one. A sanity check on the configured weights, not an input to them."""
-    recent, med, base = _measured(pairs, now, days, minn)
-    return {s: (med[s] / base if s in med and base else None, len(v)) for s, v in recent.items()}
+    """{seat: (ratio or None, samples, info)} from codex_measure's pairs: a seat's median tokens per 1 % over the last `days` days, divided by that figure for
+    the smallest weight-1 seat that has one (the unit the weights count in). With fewer than `minn` pairs in the window (a rarely used seat) it falls back to ALL the seat's current-plan pairs, and info says
+    so ({"wide": True, "from": oldest t, "to": newest t}) so the page can show how old they are; fewer than `minn` pairs altogether: no ratio.
+    A sanity check on the configured weights, not an input to them."""
+    recent, med, base = _measured(pairs, now, days, minn, True)
+    out = {}
+    for s, v in recent.items():
+        wide = bool(v) and sum(t >= now - days * DAY for t, _ in pairs[s]) < minn
+        out[s] = (med[s] / base if s in med and base else None, len(v), {"wide": True, "from": min(t for t, _ in v), "to": max(t for t, _ in v)} if wide and s in med and base else {})
+    return out
 
 
-def _measured(pairs, now, days, minn):
-    """(recent {seat: [(t, tokens per 1 %)]}, median {seat: tokens per 1 %} of the seats with `minn`, reference: the median over the weight-1 seats among them or None)."""
+def _measured(pairs, now, days, minn, wide=False):
+    """(recent {seat: [(t, tokens per 1 %)]}, median {seat: tokens per 1 %} of the seats with `minn`, reference: the tokens per 1 % of the smallest weight-1 seat among them, or None).
+    `wide`: a seat with fewer than `minn` pairs in the last `days` days is measured on all of its pairs instead."""
     recent = {s: [(t, v) for t, v in p if t >= now - days * DAY] for s, p in pairs.items()}
+    if wide:
+        recent = {s: r if len(r) >= minn else list(pairs[s]) for s, r in recent.items()}
     med = {s: statistics.median(v for _, v in r) for s, r in recent.items() if len(r) >= minn}
     ref = [m for s, m in med.items() if wt("codex", s)[0] == 1]
-    return recent, med, statistics.median(ref) if ref else None
+    return recent, med, min(ref) if ref else None     # the smallest weight-1 seat is the unit the weights count in; a median would let a bigger seat left at 1 by mistake drag it up
 
 
 def nice_weight(x):
@@ -2084,13 +3038,14 @@ def codex_measure(cdir=None, now=None):
     for f, seat in files:
         if not seat:
             chunks += seat_runs(rollout_cached(f), known)
-    plans, newest, pairs = {}, {}, {}
+    plans, newest, by = {}, {}, {}
     for seat, ev in chunks:
         for t, plan, *_ in ev:
             if plan and t >= newest.get(seat, 0):
                 plans[seat], newest[seat] = plan, t
-        pairs.setdefault(seat, []).extend(token_pairs(ev))
-    return plans, pairs
+    for seat, ev in chunks:             # only the seat's current plan is measured: an older plan's tokens per 1 % are another figure
+        by.setdefault(seat, []).append([e for e in ev if e[1] == plans.get(seat)])
+    return plans, {seat: token_pairs(merged_events(cs)) for seat, cs in by.items()}
 
 
 # ---------------------------------------------------------------- backfill from .rotate-log.txt
@@ -2391,8 +3346,7 @@ EMAIL_RE = re.compile(r"[^\s@()<>\"',;]+@[^\s@()<>\"',;]+\.[A-Za-z]{2,}")
 
 def switch_targets(here=None, cli_root=None, app_root=None, codex_dir=None):
     """{provider: {role: [seats]}}: the seats each rotator can switch to (letters-only names): Claude CLI seats with a token.txt, Claude app seats with a
-    captured config.json, Codex homes with a saved auth.json. A role is left out when its rotator script is not next to this one (the Codex rotators are
-    not in the public repo)."""
+    captured config.json, Codex homes with a saved auth.json. A role is left out when its rotator script is not next to this one."""
     here = here or HERE
 
     def seats(d, need):
@@ -2485,8 +3439,70 @@ class Store:
     def __init__(self):
         self.lock = threading.RLock()
         self.hist = load()
-        self.refreshing = threading.Lock()
+        self.refreshing = threading.Lock()      # the exclusive actions (a switch, a reset): one at a time, and never while a provider is refreshing (refresh_running)
+        self.plocks = {pid: threading.Lock() for pid in PROVIDERS}      # one per provider: a refresh holds only the providers it reads
         self.blob = build(self.hist, time.time(), load_emails(), True, load_extra())
+
+    def plock(self, pid):
+        """The refresh lock of one provider (a Store built without __init__, the selftest's, makes its locks here)."""
+        return self.__dict__.setdefault("plocks", {}).setdefault(pid, threading.Lock())
+
+    def refresh_running(self):
+        return any(l.locked() for l in self.__dict__.get("plocks", {}).values())
+
+    def refresh_one(self, pid, now):
+        """The live part of refreshing one provider -> (what it did, for the log; a Codex usage command still running, else None). The providers do not wait for each other."""
+        if pid == "claude":
+            try:
+                return "probe %s" % probe_claude(), None
+            except (OSError, subprocess.SubprocessError) as e:
+                return type(e).__name__, None
+        if pid == "codex":
+            cmd = codex_usage_argv()
+            err, p = run_codex_usage(cmd) if cmd else (None, None)     # first, so this refresh's sample reads its caches
+            if err:
+                applog("refresh: %s" % err)
+            return "still running" if p else err or ("updated" if cmd else "not set up"), p
+        refresh_live(pid, now)
+        return "read", None
+
+    def refresh(self, pids):
+        """Refresh the named providers AT ONCE, one thread and one lock each, then rebuild from what they wrote -> (blob, note, handed), or None when nothing could start
+        (a switch or reset is running, or every named provider is already refreshing). A provider already refreshing is left to that run. A Codex usage command that outlives its
+        wait is never killed: `handed` is then True, and its waiter keeps the Codex lock until it ends, the request included (codex_usage_wait)."""
+        if self.refreshing.locked():
+            return None
+        got = [pid for pid in pids if self.plock(pid).acquire(blocking=False)]
+        handed, mine, res = False, threading.Event(), {}
+        try:
+            if not got or self.refreshing.locked():     # the second look (the finally gives the locks back): a switch that took its lock after the first look has seen these held, or this stops
+                return None
+            now, procs = time.time(), {}
+
+            def one(pid):
+                try:
+                    res[pid], procs[pid] = self.refresh_one(pid, now)
+                except Exception as e:   # shortcut: one provider's failure is its own note in the log; the others and the rebuild still happen
+                    applog("refresh: %s failed: %s: %s" % (pid, type(e).__name__, e))
+                    res[pid], procs[pid] = "failed (%s)" % type(e).__name__, None
+            ts = [threading.Thread(target=one, args=(pid,), daemon=True) for pid in got]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            p = procs.get("codex")
+            if p is not None:               # never killed: from here its waiter owns the Codex lock, whatever happens below, until it and this request end
+                handed = True
+                threading.Thread(target=self.codex_usage_wait, args=(p, mine, self.plock("codex")), daemon=True).start()
+            blob = self.take(only=set(got)) if len(got) < len(PROVIDERS) else self.take()      # the others keep their cached values: a refresh of one provider reads only that one
+            applog("refresh: %s, %d providers" % (", ".join("%s %s" % kv for kv in res.items()), len(blob["providers"])))
+            note = res.get("codex") if "codex" in res and res["codex"] not in ("updated", "not set up", "still running") else None     # a Codex command that could not run or failed is shown, not only logged
+            return blob, note, handed
+        finally:
+            mine.set()
+            for pid in got:
+                if not (handed and pid == "codex"):
+                    self.plock(pid).release()
 
     def import_codex(self, now, cdir=None):
         """Recorded points from the rollout logs modified since the last import (the mtime watermark lives in the provider cache)."""
@@ -2539,18 +3555,201 @@ class Store:
                 append_lines(new)
                 self.hist = _read_hist()[0] if stale else sorted(self.hist + new, key=lambda h: h["t"])
 
-    def drift_check(self, now, here=None, py=None):
-        """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); its exit code and output are ignored."""
+    def drift_check(self, now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False):
+        """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); its exit code (1: files differ) is not looked at, except that 2 (argparse: an older rotator-sync that does not know --fetch or --no-fetch) runs the check once more without that flag. `force` ignores the interval (Settings' Check now; the recovery check after a timed-out update). `fetch` (Check now only) also passes --fetch: GitHub is asked, not just the clone as the last fetch left it. `nofetch` (the recovery check) passes --no-fetch: the clone is compared as it is, however old the last fetch, because the network is the likeliest reason the pull timed out. `out`, a list, gets rotator-sync's output text (stdout and stderr) appended, also when the check timed out (what it printed up to then): the recovery check reads its notes from it."""
         script = os.path.join(here or HERE, "rotator-sync.py")
         with self.lock, pcache_txn() as cache:
-            if not os.path.isfile(script) or now - (cache.get("drift_run") or 0) < DRIFT_EVERY:
+            if not os.path.isfile(script) or (not force and now - (cache.get("drift_run") or 0) < DRIFT_EVERY):
                 return False
             cache["drift_run"] = int(now)           # first, so a hang or crash is not retried every sample
         try:
-            run_bounded((py or PY) + [script, "--check", "--quiet", "--state", os.path.join(STATE, ".rotator-drift.json")], 120, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            argv = (py or PY) + [script, "--check", "--quiet"]
+            tail = ["--state", os.path.join(STATE, ".rotator-drift.json")]
+            r = run_bounded(argv + (["--fetch"] if fetch else ["--no-fetch"] if nofetch else []) + tail, 120, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            if (fetch or nofetch) and r.returncode == 2:         # argparse: this rotator-sync is older than the dashboard and has no --fetch / --no-fetch
+                r = run_bounded(argv + tail, 120, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+            if out is not None:
+                out.append((r.stdout or "") + "\n" + (r.stderr or ""))
+        except subprocess.TimeoutExpired as e:      # killed at the limit: what it printed before that (its recovery line comes first) is still the answer to "were the files put back"
+            got = partial_output(e)
+            if out is not None and got.strip():      # nothing printed before the limit says nothing: `out` stays empty, which the caller reads as "the check did not complete"
+                out.append(got)
         except (OSError, subprocess.SubprocessError):
             pass
         return True
+
+    def update_info(self):
+        """What the Settings page's Updates section shows: autoUpdate, the installer's state, when GitHub was last compared, what differs, and the installed commit
+        (a git checkout's HEAD; otherwise the commit the files match, else the last one an update installed)."""
+        d, c = read_drift(), load_pcache()
+        names = [str(x) for x in d.get("differing") or []]
+        held = held_state(d, c)
+        done = c.get("updated") if isinstance(c.get("updated"), dict) else None
+        ref = str(d.get("ref") or "")
+        checkout = in_checkout()
+        sha = ""
+        if checkout:
+            try:
+                r = run_bounded(["git", "-C", HERE, "rev-parse", "--short", "HEAD"], 5, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+                sha = (r.stdout or "").strip() if r.returncode == 0 else ""
+            except (OSError, subprocess.SubprocessError):
+                pass
+        elif not names and ref:
+            sha = ref.split(" ")[-1]
+        elif done and done.get("sha"):
+            sha = str(done["sha"])
+        return {"auto": autoupdate_enabled(), "state": UPDATE["state"], "text": UPDATE["text"], "restart": UPDATE["restart"], "checkout": checkout, "installed": sha, "held": held, "differing": names,
+                "checked": int(_f(d.get("checked")) or 0) or None, "done": done, "fetched": int(_f(d.get("fetched")) or 0) or None,
+                "fetchFailed": d.get("fetchFailed") is True, "fetchError": scrub_update(str(d.get("fetchError") or ""))[:200], "fetchFailedAt": int(_f(d.get("fetchFailedAt")) or 0) or None}
+
+    def publish_update(self):
+        """/api/data serves self.blob, which only a rebuild replaces: copy the live UPDATE state (state, text, attempt, restart) and the serverStale flag into the served blob now, so a page waiting on an update sees what is true
+        now and not what the last rebuild saw. Under self.lock, so an older copy never overwrites a rebuild's."""
+        with self.lock:
+            b = getattr(self, "blob", None)
+            if isinstance(b, dict) and isinstance(b.get("update"), dict):
+                b["update"] = dict(b["update"], state=UPDATE["state"], text=UPDATE["text"], attempt=UPDATE["attempt"], restart=UPDATE["restart"], held=held_state(read_drift(), load_pcache()))      # restart: a restart is on its way, so another page does not offer Update now meanwhile; held: a failed restart has just been recorded, or the hold has been cleared (update_hold: by an update that installed different server files, or by a server running the held code once it has started)
+                if "serverStale" in b:
+                    b["serverStale"] = server_stale()
+
+    restart = None      # serve() sets it: a callable that swaps this server for a new one; the selftest's fakes have none
+    restart_why = ""    # serve()'s restart sets it when it returns False: why, for the page
+    wait_logged = 0.0   # auto_update: when it last logged that the provider cache cannot be read (epoch s)
+
+    def update(self, auto=False, run=run_bounded, delay=0.0, now=None):
+        """Install what GitHub has: rotator-sync --pull (all or nothing, with its journal and backups: it is not reimplemented here), then, when a server file (usage-history.py or dashboard_settings.py) was replaced,
+        restart the server `delay` s later (so a request's answer is out first). One at a time and never beside a refresh, switch or reset -> {"outcome": "ok" | "error" | "busy" | "none",
+        "text", "restart", "attempt"} ("attempt" only once the update has started: the id the page compares with /api/data's update.attempt). The exclusive lock is kept while a restart is on its way; the restart gives it
+        back only when it could not happen. Every change of UPDATE is published to the served blob (publish_update)."""
+        now = time.time() if now is None else now
+        script = os.path.join(HERE, "rotator-sync.py")
+        if in_checkout():
+            return {"outcome": "error", "text": UPDATE_CHECKOUT, "restart": False}
+        if not os.path.isfile(script):
+            return {"outcome": "error", "text": "rotator-sync.py is missing next to the dashboard.", "restart": False}
+        if not self.refreshing.acquire(blocking=False):
+            return {"outcome": "busy", "text": "Another action is running; try again in a minute.", "restart": False}
+        if self.refresh_running():
+            self.refreshing.release()
+            return {"outcome": "busy", "text": "A refresh is running; try again in a minute.", "restart": False}
+        restarting, handed, names, attempt = False, False, [], 0
+        try:      # everything from here on is inside it: whatever raises (publishing the state, reading the drift file) must give `refreshing` back and not leave "running"
+            UPDATE.update(state="running", text="", attempt=int(time.time() * 1000), restart=False)
+            attempt = UPDATE["attempt"]
+            self.publish_update()
+            names = [str(x) for x in read_drift().get("differing") or []]
+            try:
+                r = run(PY + [script, "--pull", "--state", os.path.join(STATE, ".rotator-drift.json")], 300, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
+                out = (r.stdout or "") + "\n" + (r.stderr or "")
+                ok, text, restarting = update_outcome(r.returncode, out)
+                if ok and not restarting and read_server_sig() != SERVER_SIG:
+                    restarting = True      # the server files on disk are not the ones this process loaded: an earlier update's restart failed, so this one retries it
+                applog("update output: " + " | ".join([scrub_update(x.strip())[:900] for x in out.splitlines() if x.strip()][-40:]))
+            except (OSError, subprocess.SubprocessError) as e:
+                ok, text = False, "The update did not run: %s. Nothing was changed." % type(e).__name__
+                if isinstance(e, subprocess.TimeoutExpired):
+                    rec = []
+                    applog("update output (timed out): " + " | ".join([scrub_update(x.strip())[:900] for x in partial_output(e).splitlines() if x.strip()][-40:]))      # the killed pull's own words: the only record of what it did
+                    try:
+                        self.drift_check(now, force=True, nofetch=True, out=rec)      # the killed --pull may have left a swap half done: this --check runs rotator-sync's journal recovery now, not at the next 6-hourly check, and does not fetch (the network is the likeliest reason the pull hung)
+                    except Exception as e2:   # shortcut: best effort, the failure text is already set
+                        applog("update: recovery check failed: %s: %s" % (type(e2).__name__, e2))
+                    applog("update recovery output: " + " | ".join([scrub_update(x.strip())[:900] for x in "\n".join(rec).splitlines() if x.strip()][-40:]))
+                    text = timeout_text(type(e).__name__, rec)
+            applog("update%s: %s" % (" (automatic)" if auto else "", text))
+            after = read_drift()
+            sha, blobs = ref_sha(after), drift_blobs(after)      # the commit this pull installed (the pull records it as the drift state's ref), and its server files' blob ids
+            try:
+                with pcache_txn() as c:
+                    held = migrate_hold(c)      # read here, strictly and under the lock; the hold is its own key, so this record is only the last attempt and the backoff always works
+                    c["update_try"] = {"at": int(now), "ok": ok, "sig": "|".join(sorted(names))}
+                    if ok and held and hold_superseded(held, sha, blobs):
+                        c.pop("update_hold", None)      # what was installed is not the held code: nothing left to hold back (installing the held code again leaves it: restart_job and the new server's start settle that)
+                    if ok and text != "Already up to date.":
+                        c["updated"] = {"at": int(now), "sha": sha, "restart": restarting, "notes": update_notes(out)}
+            except (PcacheError, OSError, TimeoutError) as e:
+                applog("update: not recorded: %s" % e)
+            UPDATE.update(state="idle" if ok else "failed", text="" if ok else text, restart=restarting)
+            self.publish_update()
+            if restarting:
+                threading.Thread(target=self.restart_job, args=(delay, "|".join(sorted(names)), sha, blobs), daemon=True).start()
+                handed = True
+            else:
+                try:
+                    with self.lock:
+                        self.rebuild(time.time())       # the drift banner goes, the page files are new already
+                except Exception as e:   # shortcut: the update is done; a page that cannot be rebuilt now is rebuilt at the next sample
+                    applog("update: page rebuild failed: %s: %s" % (type(e).__name__, e))
+            return {"outcome": "ok" if ok else "error", "text": text, "restart": restarting, "attempt": attempt}
+        finally:
+            if not handed:
+                if UPDATE["state"] == "running":      # an exception nothing above expected: the banner must not say "Updating" for good
+                    et = sys.exc_info()[0]
+                    UPDATE.update(state="failed", text="The update stopped unexpectedly (%s)." % (et.__name__ if et else "no reason known"))
+                UPDATE["restart"] = False
+                try:
+                    self.publish_update()
+                except Exception as e3:   # shortcut: the lock below must come back whatever happens here
+                    applog("update: could not publish the update state: %s: %s" % (type(e3).__name__, e3))
+                self.refreshing.release()
+
+    def restart_job(self, delay, sig="", sha="", blobs=None):
+        """The restart after an update. Never returns when it works (the process is replaced); when it cannot, the old server carries on and says so. `sig`, `sha`, `blobs`: the files that differed, the commit installed,
+        and drift_blobs of that commit. When the new code crashed at start (RESTART_EXITED), the update is recorded as a held-back bad one
+        (update_hold, with those server files' blob ids and the code's id), so auto_update does not install that code again; a server that was only not ready in time (RESTART_NOT_READY) is not held, and a hold already there is left as it is.
+        The way back the page names is worked out from the files on disk (restart_failed_text), not stored. The hold is cleared by an update that installs different server files (update), and by a server running the held code once it
+        has started (a retry that works, or the next sign-in: serve, then every auto_update, clear_update_hold); a retry that does not start keeps it."""
+        time.sleep(delay)
+        why = ""
+        try:
+            ok = bool(self.restart and self.restart())
+            if not ok:
+                why = self.restart_why if self.restart else "this copy has no restart"
+        except Exception as e:   # shortcut: whatever goes wrong, the old server must stay up and the lock must come back
+            applog("update: restart failed: %s: %s" % (type(e).__name__, e))
+            ok, why = False, type(e).__name__
+        if not ok:
+            if why.startswith(RESTART_EXITED):      # the new code crashed at start: re-running the installer would stop the working server and start that code again, and the next automatic update would do the same; going back is the way out
+                try:
+                    with pcache_txn() as c:
+                        c["update_hold"] = {"at": int(time.time()), "sig": sig, "sha": sha, "serverBlobs": blobs, "code": hashlib.sha1(read_server_sig()).hexdigest()[:10]}
+                except (PcacheError, OSError, TimeoutError) as e:
+                    applog("update: could not record the failed restart: %s" % e)
+                text = restart_failed_text(why)
+            elif why.startswith(RESTART_NOT_READY):      # not ready in time: new code that hangs, or a slow start; the old server carries on and Update now tries again, nothing is held back
+                text = restart_slow_text()
+            else:
+                text = "Installed, but the dashboard could not restart itself: %s. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." % (why or "it gave no reason")
+            UPDATE.update(state="restart_failed", text=text, restart=False)
+            try:
+                self.publish_update()      # before the lock is given back: a page polling /api/data sees the failure now, not at the next rebuild
+            finally:
+                self.refreshing.release()
+
+    def auto_update(self, now, cfg=None):
+        """The sampler's share: install what GitHub has once the drift check has found something, unless autoUpdate is off, anything else is running, or the same files
+        failed less than UPDATE_RETRY ago, or an update installed server files that would not start and GitHub still has those files. -> what update_decision said. Every call first retries clear_update_hold (a clear that could not take the
+        cache lock at the server's start): this server may be running the held code."""
+        if in_checkout():
+            return "checkout"
+        clear_update_hold(3)
+        drift = read_drift()
+        names = [str(x) for x in drift.get("differing") or []]
+        auto, busy, ref, blobs = autoupdate_enabled(cfg), self.refreshing.locked() or self.refresh_running(), ref_sha(drift), drift_blobs(drift)
+        act = update_decision(names, auto, busy, None, now, ref, blobs, None)      # nothing differs, autoUpdate is off, something else is running: decided without the cache
+        if act != "apply":
+            return act
+        try:
+            c = load_pcache(strict=True)      # a cache that cannot be read is not "no hold": wait, do not install code that may be held
+        except PcacheError as e:
+            if time.time() - self.wait_logged >= 3600:      # the cache stays broken until the owner repairs it: said once an hour, not at every sample
+                self.wait_logged = time.time()
+                applog("update: not decided, the provider cache cannot be read: %s" % e)
+            return "wait"
+        act = update_decision(names, auto, busy, c.get("update_try"), now, ref, blobs, update_hold_of(c))
+        if act == "apply":
+            self.update(auto=True, now=now)
+        return act
 
     def credits_read(self, label, now, fetch=http_json, force=False, ver=None, login=app_login):
         """Read one Claude seat's reset credits into the provider cache (`credits`: {seat: {ts, eligible, grants, next, hold, sig, note}}; `sig` only with a scope hold). `next` is claimed before the
@@ -2632,10 +3831,11 @@ class Store:
         render(dict(self.blob, app=False))
         return self.blob
 
-    def take(self, force=False):
+    def take(self, force=False, only=None):
+        """Sample, merge with the session logs, save, rebuild. `only`: the providers whose live reads this take may do (a refresh of some providers); None reads them all."""
         with self.lock:
             now = time.time()
-            rec = sample(now, force)
+            rec = sample(now, force, only) if only is not None else sample(now, force)
             new = self.read_rollouts(now, mark=False)       # first, and every point of them, so the sample is merged with all the logs saw
             rec = newest_codex(rec, self.hist, new or [])
             self.hist = save(self.hist, rec, now)
@@ -2775,9 +3975,10 @@ class Store:
         finally:
             self.refreshing.release()
 
-    def codex_usage_wait(self, p, handler=None):
+    def codex_usage_wait(self, p, handler=None, lock=None):
         """The waiter for a Codex usage command that outlived SWITCH_TIMEOUT: wait for it with no upper bound (and for the refresh `handler` event,
-        so the lock outlives the request's own work too), sample again so its caches are read, then `refreshing` back, whatever happens."""
+        so the lock outlives the request's own work too), sample again so its caches are read, then the lock back (the Codex refresh lock; `refreshing` by default),
+        whatever happens."""
         try:
             try:
                 p.wait()
@@ -2790,7 +3991,7 @@ class Store:
         except Exception as e:   # shortcut: same broad catch as the handlers
             applog("refresh error: %s: %s" % (type(e).__name__, e))
         finally:
-            self.refreshing.release()
+            (lock or self.refreshing).release()
 
     def switch_done(self, what, res):
         applog("switch: %s -> %s" % (what, res["text"]))
@@ -2924,27 +4125,31 @@ def make_handler(store, port):
         def log_message(self, *a):
             pass                                   # pythonw has no stderr
 
-        def send(self, code, body=b"", ct="text/plain; charset=utf-8"):
+        def send(self, code, body=b"", ct="text/plain; charset=utf-8", headers=()):
             if isinstance(body, str):
                 body = body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", ct)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for k, v in headers:
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def js(self, code, obj):
-            self.send(code, json.dumps(finite(obj), separators=(",", ":")), "application/json")
+        def js(self, code, obj, headers=()):
+            self.send(code, json.dumps(finite(obj), separators=(",", ":")), "application/json", headers)
 
         def do_GET(self):
             if not host_ok(self.headers.get("Host"), port):
                 return self.send(403, "forbidden")
             path = self.path.split("?")[0]
+            if dashboard_settings and dashboard_settings.owns(path):
+                return dashboard_settings.serve(self, "GET", store, applog, lambda: CHILD_FLAGS)
             if path == "/":
                 return self.send(200, page_html(store.blob), "text/html; charset=utf-8")
             if path == "/api/data":
-                return self.js(200, store.blob)
+                return self.js(200, store.blob or {}, (("X-Server-Pid", str(os.getpid())),))      # which process answered (usage-app-install.ps1 compares it with the pid in .server-pid-<port>)
             if path == "/manifest.webmanifest":
                 return self.send(200, json.dumps(manifest()), "application/manifest+json")
             if path in ctype:
@@ -2954,6 +4159,15 @@ def make_handler(store, port):
                 except OSError:
                     pass
             self.send(404, "not found")
+
+        def grab(self):
+            """The exclusive actions' lock: refused while a provider is being refreshed too (refresh() looks at this lock after taking its own)."""
+            if not store.refreshing.acquire(blocking=False):
+                return False
+            if store.refresh_running():
+                store.refreshing.release()
+                return False
+            return True
 
         def refuse(self, code, msg):
             """Read a small request body before refusing: replying unread lets Windows abort the connection before the client sees the code."""
@@ -2969,7 +4183,9 @@ def make_handler(store, port):
             if not host_ok(self.headers.get("Host"), port):
                 return self.refuse(403, "forbidden")
             path = self.path.split("?")[0]
-            if path not in ("/api/refresh", "/api/codex-reset", "/api/codex-reset-clear", "/api/claude-reset", "/api/claude-reset-clear", "/api/switch"):
+            if dashboard_settings and dashboard_settings.owns(path):
+                return dashboard_settings.serve(self, "POST", store, applog, lambda: CHILD_FLAGS)
+            if path not in ("/api/refresh", "/api/codex-reset", "/api/codex-reset-clear", "/api/claude-reset", "/api/claude-reset-clear", "/api/switch", "/api/update"):
                 return self.refuse(404, "not found")
             if self.headers.get("X-Quota-App") != "1":
                 return self.refuse(403, "forbidden")
@@ -2983,34 +4199,46 @@ def make_handler(store, port):
                 return self.claude_reset_clear()
             if path == "/api/switch":
                 return self.switch()
-            if not store.refreshing.acquire(blocking=False):
-                return self.send(409, "a refresh is already running")
-            handed, mine = False, threading.Event()
+            if path == "/api/update":
+                return self.update()
             try:
-                cmd = codex_usage_argv()
-                err, p = run_codex_usage(cmd) if cmd else (None, None)     # first, so this refresh's sample reads its caches
-                if err:
-                    applog("refresh: %s" % err)
-                if p is not None:               # never killed: from here its waiter owns the lock, whatever happens below, until it and this request end
-                    handed = True
-                    threading.Thread(target=store.codex_usage_wait, args=(p, mine), daemon=True).start()
-                try:
-                    rc = probe_claude()
-                except (OSError, subprocess.SubprocessError) as e:
-                    rc = type(e).__name__
-                blob = store.take(force=True)
-                applog("refresh: claude probe -> %s, codex -> %s, %d providers" % (rc, "still running" if p else err or ("updated" if cmd else "not set up"),
-                                                                                  len(blob["providers"])))
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if 0 < n <= 1024 else {}
+                pid = body.get("provider") if isinstance(body, dict) else None
+            except (ValueError, AttributeError):
+                return self.js(400, {"error": "bad request"})
+            if pid is not None and (not isinstance(pid, str) or pid not in PROVIDERS):        # {"provider": "<id>"} refreshes that one provider; no body refreshes every one
+                return self.js(400, {"error": "unknown provider"})
+            try:
+                r = store.refresh([pid] if pid is not None else list(PROVIDERS))
+                if r is None:
+                    return self.send(409, "a refresh is already running")
+                blob, note, handed = r
                 if handed:
                     return self.js(202, dict(blob, refreshNote=CODEX_STILL))
-                self.js(200, dict(blob, refreshNote=err) if err else blob)     # a Codex command that could not run or failed is shown, not only logged
+                self.js(200, dict(blob, refreshNote=note) if note else blob)
             except Exception as e:   # shortcut: broad catch so one bad request never kills the server thread
                 applog("refresh error: %s: %s" % (type(e).__name__, e))
                 self.js(500, {"error": type(e).__name__})
-            finally:
-                mine.set()
-                if not handed:
-                    store.refreshing.release()
+
+        def update(self):
+            """Install what GitHub has now, then restart: the answer is sent first, and the page reloads itself when the new server's build id arrives."""
+            self.refuse_body()
+            try:
+                res = store.update(delay=1.0)
+                self.js({"ok": 200, "none": 200, "busy": 409}.get(res["outcome"], 500), dict(res, waitS=restart_wait_s()))
+            except Exception as e:   # shortcut: same broad catch as refresh
+                applog("update error: %s: %s" % (type(e).__name__, e))
+                self.js(500, {"outcome": "error", "text": "The update did not run: %s." % type(e).__name__, "restart": False})
+
+        def refuse_body(self):
+            """Read (and drop) a small request body, so the connection is not reset under the client."""
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if 0 < n <= 1024:
+                    self.rfile.read(n)
+            except (ValueError, OSError):
+                pass
 
         def codex_reset(self):
             try:
@@ -3023,7 +4251,7 @@ def make_handler(store, port):
                 return self.js(404, {"outcome": "error", "text": "The reset script was not found on this PC."})
             if not valid_seat(seat, codex_homes()):
                 return self.js(400, {"outcome": "error", "text": "Unknown Codex seat."})
-            if not store.refreshing.acquire(blocking=False):
+            if not self.grab():
                 return self.js(409, {"outcome": "error", "text": "A refresh is running; try again in a minute."})
             handed = False
             try:
@@ -3049,7 +4277,7 @@ def make_handler(store, port):
                 seat = rid = None
             if not valid_seat(seat, codex_homes()) or not (rid is None or isinstance(rid, str)):
                 return self.js(400, {"outcome": "error", "text": "Unknown Codex seat."})
-            if not store.refreshing.acquire(blocking=False):
+            if not self.grab():
                 return self.js(409, {"outcome": "error", "text": "Another action is running; try again in a minute."})
             try:
                 self.js(200, store.codex_reset_clear(seat, rid))
@@ -3073,7 +4301,7 @@ def make_handler(store, port):
                 return self.js(404, {"outcome": "error", "text": "Claude resets are switched off on this PC (claudeResetCredits in rotator.local.json)."})
             if not valid_claude_seat(seat, token_seats()) or not isinstance(kind, str) or kind not in RESET_KINDS or (b.get("resend") is True and not isinstance(rid, str)):
                 return self.js(400, {"outcome": "error", "text": "Unknown Claude seat or reset kind."})
-            if not store.refreshing.acquire(blocking=False):
+            if not self.grab():
                 return self.js(409, {"outcome": "error", "text": "A refresh or another reset is running; try again in a minute."})
             try:
                 self.js(200, store.claude_reset(seat, kind, resend_rid=rid) if rid is not None else store.claude_reset(seat, kind))
@@ -3095,7 +4323,7 @@ def make_handler(store, port):
                 seat = kind = rid = None
             if not valid_claude_seat(seat, token_seats()) or not isinstance(kind, str) or kind not in RESET_KINDS or not isinstance(rid, str):
                 return self.js(400, {"outcome": "error", "text": "Unknown Claude seat or reset kind."})
-            if not store.refreshing.acquire(blocking=False):
+            if not self.grab():
                 return self.js(409, {"outcome": "error", "text": "Another action is running; try again in a minute."})
             try:
                 self.js(200, store.claude_reset_clear(seat, kind, rid))
@@ -3117,7 +4345,7 @@ def make_handler(store, port):
             ok = switch_check(b, switch_targets())
             if not ok:
                 return self.js(400, {"outcome": "error", "text": "Unknown provider, role or seat."})
-            if not store.refreshing.acquire(blocking=False):
+            if not self.grab():
                 return self.js(409, {"outcome": "error", "text": "Another action is running; try again in a minute."})
             handed = False
             try:
@@ -3134,36 +4362,119 @@ def make_handler(store, port):
     return H
 
 
-def serve(port):
+class NoReuseHTTPServer(http.server.ThreadingHTTPServer):
+    """On Windows the SO_REUSEADDR that http.server sets lets a second server bind a port that is still being listened on, so the --wait-port retry never waited and two servers
+    could run at once; without it the bind fails while the port is in use, which is what the retry loop expects. (SO_EXCLUSIVEADDRUSE is not used: it can keep the port
+    unusable for minutes after the old server closes.)"""
+    allow_reuse_address = False
+
+
+def server_class(os_name=os.name):
+    """The HTTP server class serve() binds with: NoReuseHTTPServer on Windows (see it), the stock threading one elsewhere."""
+    return NoReuseHTTPServer if os_name == "nt" else http.server.ThreadingHTTPServer
+
+
+def ensure_icons():
+    """Build the icons when icon-512.png (the last one written) is missing. A folder that cannot be written is logged and the server starts without them: an icon never stops it."""
+    if not os.path.isfile(os.path.join(ICONS, "icon-512.png")):
+        try:
+            make_icons()
+        except OSError as e:
+            applog("cannot write the icons to %s: %s: %s" % (ICONS, type(e).__name__, e))
+
+
+def serve(port, wait=0, ready_file=None):
+    """The app. `wait` (--wait-port): keep trying for the port that many seconds, for a server started to take over from the one that is shutting down. `ready_file` (--ready-file):
+    written once the Store and icons are built, just before the bind loop, so the server being replaced knows this one is up."""
     note = raise_priority()
     if note:
         applog(note)
-    from http.server import ThreadingHTTPServer
+    sweep_stale(STATE, ".server-ready-")      # a ready file left by a server that was ended mid-restart
     store = Store()
     H = make_handler(store, port)
 
     def sampler():
         while True:
-            for step in (store.drift_check, store.credits_tick, lambda now: store.take()):      # each on its own: one failing (a provider cache that cannot be read) must not stop the others
+            for step in (store.drift_check, store.auto_update, store.credits_tick, lambda now: store.take()):      # each on its own: one failing (a provider cache that cannot be read) must not stop the others
                 try:
                     step(time.time())
                 except Exception as e:   # shortcut: same, the loop must keep sampling
                     applog("sample error: %s: %s" % (type(e).__name__, e))
             time.sleep(SAMPLE_EVERY)
 
-    if not os.path.isfile(os.path.join(ICONS, "icon-512.png")):
-        make_icons()
-    try:
-        srv = ThreadingHTTPServer(("127.0.0.1", port), H)
-    except OSError as e:
-        applog("cannot listen on 127.0.0.1:%d (%s)" % (port, e))
-        return 1
+    ensure_icons()
+    if ready_file:
+        try:
+            write_ready(ready_file)
+        except OSError as e:
+            applog("cannot write the ready file %s: %s" % (ready_file, e))        # the old server then times out and keeps itself
+    end = time.time() + wait
+    while True:
+        try:
+            srv = server_class()(("127.0.0.1", port), H)
+            break
+        except OSError as e:
+            if time.time() >= end:
+                applog("cannot listen on 127.0.0.1:%d (%s)" % (port, e))
+                return 1
+            time.sleep(0.5)
+
+    def restart():
+        """Swap this server for a new one running the files now on disk -> False when it cannot (this server then carries on). The new one is started FIRST and told a ready file
+        (--ready-file) to write once its Store and icons are built, just before it binds. This server waits up to RESTART_READY_WAIT s for that file: if the new one ends first (an update
+        that does not even load or build) or the time runs out (it is then ended), this server stays up; only when the file appears does this one let go of the port and exit, and the new one
+        takes it over (--wait-port). It is detached from this process and asks to be broken away from the task's job object (popen_detached); whether it then survives the task run ending has not
+        been checked on Windows.
+        shortcut: the replacement is not a child of the scheduled task, so Task Scheduler's own Stop does not stop it; Task Manager does, and so does the next logon. usage-app-install.ps1 (also -Uninstall) stops it by its command line (usage-history.py --serve --port N); .server-pid-<port> is only what it checks the new task's server against after it starts."""
+        with store.lock:                # the sampler is not in the middle of a save
+            ready = os.path.join(STATE, ".server-ready-%d" % os.getpid())
+            argv = new_server_argv(ready_file=ready)
+            try:
+                os.remove(ready)
+            except OSError:
+                pass
+            try:
+                kid = popen_detached(argv)
+            except OSError as e:
+                applog("update: could not start the new server: %s" % e)
+                store.restart_why = "the new server could not be started"
+                return False
+            res = wait_ready(kid.poll, lambda: os.path.exists(ready), RESTART_READY_WAIT)
+            try:
+                os.remove(ready)
+            except OSError:
+                pass
+            if res == "exited":
+                applog("update: the new server stopped before it was ready (exit %s); keeping this one" % kid.returncode)
+                store.restart_why = "%s (exit %s)" % (RESTART_EXITED, kid.returncode)
+                return False
+            if res == "timeout":
+                applog("update: the new server was not ready in %d s; stopping it and keeping this one" % RESTART_READY_WAIT)
+                store.restart_why = "%s %d s" % (RESTART_NOT_READY, RESTART_READY_WAIT)
+                try:
+                    kid.terminate()
+                except OSError as e:
+                    applog("update: could not stop the new server: %s" % e)
+                try:
+                    os.remove(ready)      # it may have written the file between the check and the stop
+                except OSError:
+                    pass
+                return False
+            applog("update: restarting (new server pid %s)" % kid.pid)
+            srv.shutdown()
+            srv.server_close()
+            os._exit(0)
+    store.restart = restart
+    write_server_pid(port)      # after the bind: whoever reads it finds the process that owns the port
+    clear_update_hold()      # this server is up: if it runs the code an earlier update could not start, that code starts after all
     threading.Thread(target=sampler, daemon=True).start()
     applog("serving on 127.0.0.1:%d" % port)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        clear_server_pid(port)      # a restart too gets here (srv.shutdown() lets serve_forever return before restart() reaches os._exit): the record is removed only while it is still this process's, so a replacement's, written once it has bound, is left alone
 
 
 # ---------------------------------------------------------------- icons (pure python, no PIL)
@@ -3216,18 +4527,76 @@ SVG = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect widt
 
 
 def make_icons():
+    """Each icon goes to a temp file in the same folder and is moved into place, so a server ended mid-build leaves no truncated icon. icon-512.png is last: serve() builds the set
+    again while it is missing."""
     os.makedirs(ICONS, exist_ok=True)
-    for name, data in (("icon-192.png", png(192)), ("icon-512.png", png(512)), ("icon.ico", ico(png(256))),
-                       ("icon.svg", SVG.encode("utf-8"))):
-        with open(os.path.join(ICONS, name), "wb") as fh:
-            fh.write(data)
+    sweep_stale(ICONS, ".icon-tmp-")
+    for name, data in (("icon-192.png", png(192)), ("icon.ico", ico(png(256))), ("icon.svg", SVG.encode("utf-8")), ("icon-512.png", png(512))):
+        fd, tmp = tempfile.mkstemp(dir=ICONS, prefix=".icon-tmp-")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, os.path.join(ICONS, name))
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
     say("icons written to " + ICONS)
 
 
 # ---------------------------------------------------------------- selftest
 
 def selftest():
+    nr_h = __import__("http.server").server.BaseHTTPRequestHandler
+    a_srv = NoReuseHTTPServer(("127.0.0.1", 0), nr_h)                                               # a second server on a port already listened on must fail to bind
+    try:
+        try:
+            NoReuseHTTPServer(("127.0.0.1", a_srv.server_address[1]), nr_h).server_close()
+            raise AssertionError("a second server bound a port that is in use")
+        except OSError:
+            pass
+    finally:
+        a_srv.server_close()
+    assert server_class("nt") is NoReuseHTTPServer and server_class("posix") is __import__("http.server").server.ThreadingHTTPServer       # Windows must not reuse a port that is in use; serve() binds with this choice
+    assert "server_class()(" in __import__("inspect").getsource(serve) and "ensure_icons()" in __import__("inspect").getsource(serve)                                  # serve() binds with server_class(), the choice just checked, not a hard-wired class
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
+    ic_ = __import__("tempfile").mkdtemp()                                                                  # the icons are written whole or not at all: no temp file is left, and a failed write leaves the old icon
+    keep_ic_, keep_say_ = ICONS, say
+    globals().update(ICONS=os.path.join(ic_, "usage-app"), say=lambda *a, **k: None)
+    try:
+        make_icons()
+        assert sorted(os.listdir(ICONS)) == ["icon-192.png", "icon-512.png", "icon.ico", "icon.svg"] and os.path.getsize(os.path.join(ICONS, "icon-512.png")) > 0, os.listdir(ICONS)
+        with open(os.path.join(ICONS, "icon.svg"), "wb") as fh_:
+            fh_.write(b"old")
+        real_replace_ = os.replace
+        os.replace = lambda *a: (_ for _ in ()).throw(OSError("no"))
+        try:
+            make_icons()
+            raise AssertionError("a failed move was ignored")
+        except OSError:
+            pass
+        finally:
+            os.replace = real_replace_
+        assert sorted(os.listdir(ICONS)) == ["icon-192.png", "icon-512.png", "icon.ico", "icon.svg"] and open(os.path.join(ICONS, "icon.svg"), "rb").read() == b"old"
+        # serve() builds the icons through ensure_icons: a folder that cannot be written is logged and the server goes on; present icons are not rebuilt
+        keep_mk_, keep_al_, logged_, built_ = make_icons, applog, [], []
+        globals().update(applog=logged_.append, make_icons=lambda: built_.append(1))
+        try:
+            ensure_icons()
+            assert built_ == []                                                                              # icon-512.png is there: nothing to build
+            os.remove(os.path.join(ICONS, "icon-512.png"))
+            ensure_icons()
+            assert built_ == [1] and logged_ == []
+            globals()["make_icons"] = lambda: (_ for _ in ()).throw(OSError("read-only folder"))
+            ensure_icons()                                                                                   # must not raise
+            assert len(logged_) == 1 and "cannot write the icons" in logged_[0] and "read-only folder" in logged_[0], logged_
+        finally:
+            globals().update(make_icons=keep_mk_, applog=keep_al_)
+    finally:
+        globals().update(ICONS=keep_ic_, say=keep_say_)
+        shutil.rmtree(ic_, ignore_errors=True)
     T, R = 1_800_000_000, 1_800_000_000 + 3 * 86400
 
     def rec(t, **seats):
@@ -3350,6 +4719,226 @@ def selftest():
     assert g["w"] == 0.22 and g["wp"] == WEEK and g["wr"] - 1_700_000_000 > 0, g
     assert parse_grok({"error": 1}) is None and parse_grok(None) is None
     assert "cursor" not in PROVIDERS and not any(n in globals() for n in ("fetch_cursor", "parse_cursor"))     # A: Cursor is gone
+    # Muse Code: unknown fields stay unknown, a failed read is a note, never a zero
+    ms = muse_seat({"ok": True, "tier": "Power Usage", "five_hour_used_percent": 12.0, "five_hour_resets_at": "11 PM", "weekly_used_percent": None, "weekly_resets_at": None, "parse_notes": ["Weekly usage % not found in text."]}, 50)
+    assert ms["s"] == 0.12 and "w" not in ms and ms["ts"] == 50 and ms["plan"] == "Power Usage" and "5-hour resets 11 PM" in ms["note"], ms
+    assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
+    assert muse_seat({"ok": True, "parse_notes": ["x"]}, 1)["ok"] is False and muse_seat(None, 1)["ok"] is False
+    ms = muse_seat({"ok": True, "tier": "T", "five_hour_used_percent": 5, "weekly_used_percent": 1, "five_hour_resets_at": "in 4h 51m", "weekly_resets_at": "in 10h 27m"}, 1000)
+    assert (ms["sr"], ms["sp"], ms["wr"], ms["wp"], "note" in ms) == (1000 + 4 * 3600 + 51 * 60, 18000, 1000 + 10 * 3600 + 27 * 60, WEEK, False), ms
+    assert muse_reset_at("Nov 24 at 2:00 PM", 0) is None and muse_reset_at("in 2d 3h", 0) == 2 * 86400 + 3 * 3600 and muse_reset_at("in ", 0) is None
+    assert fetch_muse.__doc__ and (shutil.which("muse") or fetch_muse(1) == (None, None))      # no muse CLI: no seat is recorded, so the provider has no account
+    # a child that writes nothing is "could not run", never an old reading; each call has its own --out file, removed after
+    mo_ = tempfile.mkdtemp()
+    keep_mu_, keep_which_ = {k: globals()[k] for k in ("run_bounded", "STATE")}, shutil.which
+    try:
+        shutil.which = lambda *a_, **k_: "x"
+        open(os.path.join(mo_, ".muse_usage.json"), "w").write(json.dumps({"ok": True, "five_hour_used_percent": 50.0}))       # an old reading lying about
+        outs_ = []
+        for n_, age_ in (("muse-read-old.json", 7200), ("muse-read-new.json", 60), ("other-old.json", 7200)):          # a killed server's leftovers are swept after an hour; nothing else is touched
+            open(os.path.join(mo_, n_), "w").write("{}")
+            os.utime(os.path.join(mo_, n_), (time.time() - age_, time.time() - age_))
+        globals().update(STATE=mo_, run_bounded=lambda argv_, *a_, **k_: outs_.append(argv_[argv_.index("--out") + 1]))
+        assert fetch_muse(1)[0]["ok"] is False and not os.path.exists(outs_[0]) and os.path.basename(outs_[0]).startswith(MUSE_TMP)
+        assert sorted(os.listdir(mo_)) == [".muse_usage.json", "muse-read-new.json", "other-old.json"], os.listdir(mo_)
+        def wrote_(argv_, *a_, **k_):
+            outs_.append(argv_[argv_.index("--out") + 1])
+            open(outs_[-1], "w").write(json.dumps({"ok": True, "five_hour_used_percent": 25.0}))
+        globals().update(run_bounded=wrote_)
+        assert fetch_muse(1)[0]["s"] == 0.25 and not os.path.exists(outs_[1]) and outs_[0] != outs_[1]
+    finally:
+        globals().update(keep_mu_)
+        shutil.which = keep_which_
+        shutil.rmtree(mo_, ignore_errors=True)
+    mb = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
+    assert mb["id"] == "muse" and mb["name"] == "Muse (Meta)" and [x["label"] for x in mb["limits"]] == ["5-hour", "Weekly"], mb
+    # Gemini through Google's Cloud Code quota API (the response shape of retrieveUserQuotaSummary, as observed 2026-11-22)
+    GQ_ = {"groups": [
+        {"displayName": "Gemini Models", "description": "d", "buckets": [
+            {"bucketId": "a", "displayName": "Weekly", "window": "weekly", "resetTime": "2026-11-29T10:00:00Z", "remainingFraction": 0.41},
+            {"bucketId": "b", "displayName": "5 hour", "window": "5h", "resetTime": "2026-11-22T15:00:00Z"}]},                    # no remainingFraction: 0 left
+        {"displayName": "Claude and GPT models", "buckets": [
+            {"window": "weekly", "resetTime": "2026-11-29T10:00:00Z", "remainingFraction": 1}, {"window": "5h", "resetTime": "2026-11-22T15:00:00Z", "remainingFraction": 1}]},
+        {"displayName": "Gemini 4 Argon", "buckets": [{"window": "weekly", "resetTime": "2026-11-29T10:00:00.1234567Z", "remainingFraction": 1}, {"window": "monthly", "remainingFraction": 0.5}]}]}
+    gq = parse_gemini_quota(GQ_, 1000)
+    gw = lambda g, w: gemini_pool_id([g, w])
+    assert [gq["n"][k] for k in gq["n"]] == ["Gemini Models · Weekly", "Gemini Models · 5-hour", "Claude and GPT models · Weekly", "Claude and GPT models · 5-hour", "Gemini 4 Argon · Weekly"], gq["n"]
+    assert gq[gw("Gemini Models", "weekly")] == 0.59 and gq[gw("Gemini Models", "weekly") + "p"] == WEEK and gq[gw("Gemini Models", "5h")] == 1.0 and gq[gw("Gemini Models", "5h") + "p"] == 18000
+    assert gq[gw("Gemini 4 Argon", "weekly")] == 0.0 and gq[gw("Gemini Models", "weekly") + "r"] > 1_700_000_000 and gq["ts"] == 1000       # the unknown "monthly" bucket is skipped
+    assert parse_gemini_quota({"groups": []}, 1) is None and parse_gemini_quota({}, 1) is None and parse_gemini_quota(None, 1) is None and parse_gemini_quota({"groups": [{"buckets": []}]}, 1) is None
+    gqb = build([{"t": 1000, "gemini": {"antigravity": gq}}], 1100, {}, False, {})["providers"][0]
+    assert gqb["id"] == "gemini" and len(gqb["accounts"][0]["windows"]) == 5 and gqb["accounts"][0]["windows"][0]["label"] == "Gemini Models · Weekly", gqb["accounts"][0]["windows"][0]
+    assert gqb["accounts"][0]["windows"][4]["used"] == 0.0 and gqb["accounts"][0]["windows"][0]["used"] == 0.59
+    cred_ = lambda exp, rt="R1": json.dumps({"token": {"access_token": "A1", "refresh_token": rt, "expiry": exp}, "id_token_email": "me@x.example"}).encode()
+    gl = gemini_login(cred_("2026-11-22T07:53:34.3845412-05:00"))
+    assert gl["access"] == "A1" and gl["refresh"] == "R1" and gl["email"] == "me@x.example" and gl["exp"] == 1_795_352_014, gl
+    assert gemini_login(b"nope") is None and gemini_login(b"{}") is None and gemini_login(b'{"token":{"access_token":""}}') is None and gemini_login(b'{"token":{"access_token":"a","expiry":"x"}}') is None
+    calls_ = []
+
+    def fake_post(req, timeout=10):
+        calls_.append((req.full_url.split(":")[-1], req.get_header("Authorization"), req.get_header("User-agent")))
+        u = req.full_url
+        if u.endswith("loadCodeAssist"):
+            return 200, {"cloudaicompanionProject": "proj-1"}
+        if u.endswith("retrieveUserQuotaSummary"):
+            assert json.loads(req.data) == {"project": "proj-1"}
+            return (401, {}) if req.get_header("Authorization") == "Bearer BAD" else (200, GQ_)
+        return 200, {"access_token": "A2", "expires_in": 3599}
+    GEMINI_TOKEN.clear(), GEMINI_PROJECT.clear()
+    far_ = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3000))
+    seat_, why_ = read_gemini_api(time.time(), lambda t: cred_(far_), fake_post, "9.9.9")
+    assert why_ == "" and seat_["email"] == "me@x.example" and len(seat_["n"]) == 5 and [c[0] for c in calls_] == ["loadCodeAssist", "retrieveUserQuotaSummary"], calls_
+    assert calls_[0][1] == "Bearer A1" and calls_[0][2] == "antigravity/hub/9.9.9 windows/amd64"        # the saved token while it lasts, the user agent that returns every group
+    calls_.clear()
+    seat_, why_ = read_gemini_api(time.time(), lambda t: cred_("2020-01-01T00:00:00Z"), fake_post, "9.9.9", refresh=lambda rt, post: ("A2", int(time.time()) + 3000))
+    assert why_ == "" and calls_[-1][1] == "Bearer A2" and [c[0] for c in calls_] == ["retrieveUserQuotaSummary"] and GEMINI_TOKEN["access"] == "A2"      # expired: refreshed, project remembered
+    calls_.clear()
+    read_gemini_api(time.time(), lambda t: cred_("2020-01-01T00:00:00Z"), fake_post, "9.9.9", refresh=lambda rt, post: 1 / 0)
+    assert calls_[-1][1] == "Bearer A2"                                                                  # the refreshed token is reused from memory, no second refresh
+    assert read_gemini_api(5, lambda t: None, fake_post) == (None, None) and read_gemini_api(5, lambda t: b"junk", fake_post) == (None, None)       # no credential
+    assert read_gemini_api(time.time(), lambda t: cred_("2020-01-01T00:00:00Z", None), fake_post)[1] == GEMINI_EXPIRED            # expired and no refresh token
+    GEMINI_TOKEN.clear()
+    assert read_gemini_api(time.time(), lambda t: cred_("2020-01-01T00:00:00Z"), fake_post, refresh=lambda rt, post: ("expired", 0)) == (None, GEMINI_EXPIRED)
+    assert "could not refresh" in read_gemini_api(time.time(), lambda t: cred_("2020-01-01T00:00:00Z"), fake_post, refresh=lambda rt, post: (None, 0))[1]
+    GEMINI_TOKEN.clear()
+    far_ = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3000))
+    calls_.clear()
+    stale_ = lambda t: json.dumps({"token": {"access_token": "BAD", "refresh_token": "R1", "expiry": far_}}).encode()
+    seat_, why_ = read_gemini_api(time.time(), stale_, fake_post, "9.9.9", refresh=lambda rt, post: ("A2", int(time.time()) + 3000))
+    assert why_ == "" and [c[1] for c in calls_ if c[0] == "retrieveUserQuotaSummary"] == ["Bearer BAD", "Bearer A2"]       # the API refuses a token that looked valid: one refresh, one retry
+    assert [c[0] for c in calls_] == ["loadCodeAssist", "retrieveUserQuotaSummary", "loadCodeAssist", "retrieveUserQuotaSummary"], calls_      # and the project cached by the first call is looked up again for the retry
+    scans_ = []                                                                                          # the installed app is scanned one thread at a time, and again only when language_server.exe changed (whatever the last scan found)
+    sig_ = [("m1", 10)]
+    gp_ = [threading.Thread(target=gemini_pairs, args=(lambda: (scans_.append(1), time.sleep(0.05), [])[2], lambda: sig_[0])) for _ in range(4)]
+    keep_gs_, keep_gp_ = dict(GEMINI_SCAN), list(GEMINI_PAIRS)
+    GEMINI_SCAN.update(scanned=False, sig=None)
+    try:
+        [t_.start() for t_ in gp_]
+        [t_.join() for t_ in gp_]
+        assert scans_ == [1] and gemini_pairs(lambda: scans_.append(2) or [], lambda: sig_[0]) == GEMINI_PAIRS and scans_ == [1]       # four threads, one scan; the file is unchanged: no rescan
+        assert gemini_pairs(lambda: scans_.append(3) or [], lambda: sig_[0]) == [] and scans_ == [1]
+        sig_[0] = ("m2", 10)                                                                                 # an app update changed the file: scanned again, and it finds them
+        assert gemini_pairs(lambda: scans_.append(4) or [("i", "s")], lambda: sig_[0]) == [("i", "s")] and scans_ == [1, 4]
+        assert gemini_pairs(lambda: scans_.append(5) or [("x", "y")], lambda: sig_[0]) == [("i", "s")] and scans_ == [1, 4]            # found, and the file is unchanged: not scanned again
+        sig_[0] = ("m3", 11)                                                                                 # another app update: scanned again even though pairs are known
+        assert gemini_pairs(lambda: scans_.append(6) or [("j", "t")], lambda: sig_[0]) == [("j", "t")] and scans_ == [1, 4, 6]        # and what it finds replaces them
+        sig_[0] = ("m4", 12)
+        assert gemini_pairs(lambda: scans_.append(7) or [], lambda: sig_[0]) == [("j", "t")] and scans_ == [1, 4, 6, 7]                # a scan that finds none (a busy file) keeps the known pairs ...
+        assert gemini_pairs(lambda: scans_.append(8) or [("k", "u")], lambda: sig_[0]) == [("j", "t")] and scans_ == [1, 4, 6, 7]       # ... and is not repeated while the file is unchanged
+        GEMINI_PAIRS[:] = []
+        GEMINI_SCAN.update(scanned=False, sig=None)
+        assert gemini_pairs(lambda: scans_.append(9) or [], lambda: None) == [] and GEMINI_SCAN["sig"] is None and GEMINI_SCAN["scanned"]      # no file at all
+        assert gemini_pairs(lambda: scans_.append(10) or [], lambda: None) == [] and scans_ == [1, 4, 6, 7, 9]       # still none: not rescanned
+        assert gemini_pairs(lambda: scans_.append(11) or [], lambda: ("m5", 1)) == [] and scans_ == [1, 4, 6, 7, 9, 11]    # it appeared: scanned
+    finally:
+        GEMINI_SCAN.update(keep_gs_)
+        GEMINI_PAIRS[:] = keep_gp_
+    assert read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (500, {}))[1] == "Antigravity usage unavailable (HTTP 500)"
+    assert read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (0, "URLError"))[1] == "Antigravity usage unavailable (network error (URLError))"
+    GEMINI_PROJECT.clear()
+    assert "unexpected response" in read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (200, {"cloudaicompanionProject": "p"}))[1]
+    GEMINI_PROJECT.clear()
+    assert "no Cloud Code project" in read_gemini_api(5, lambda t: cred_(far_), lambda req, timeout=10: (200, {}))[1]
+    GEMINI_PROJECT.clear()
+    # the OAuth refresh: client pairs are read from the installed app at run time; the first pair Google accepts is remembered
+    with tempfile.TemporaryDirectory() as ld_:
+        fakeexe_ = os.path.join(ld_, "language_server.exe")
+        cid_ = lambda n: ("123456789012-" + "abcdefghijklmnopqrstuvwxyz012345"[:30 + n % 2] + ".apps.googleusercontent.com").encode()
+        open(fakeexe_, "wb").write(b"\0" * (9 << 20) + b"junk" + cid_(0) + b"\0" + b"GOCSPX-" + b"s" * 28 + b"\0xx" + cid_(1) + b"GOCSPX-" + b"t" * 28 + b"\0")      # past one 8 MB read
+        prs_ = gemini_oauth_pairs(fakeexe_)
+        assert len(prs_) == 4 and prs_[0][1] == "GOCSPX-" + "s" * 28 and gemini_oauth_pairs(os.path.join(ld_, "missing.exe")) == []
+    tried_ = []
+
+    def tok_post(req, timeout=10):
+        body = urllib.parse.parse_qs(req.data.decode())
+        tried_.append((body["client_id"][0][-8:], body["client_secret"][0][7:9]))
+        return (200, {"access_token": "N1", "expires_in": 100}) if body["client_secret"][0][7] == "t" else (400, {"error": "invalid_client"})
+    pl2_ = list(prs_)
+    got_ = gemini_refresh("R1", tok_post, pl2_)
+    assert got_[0] == "N1" and len(tried_) == 2 and got_[1] > time.time() and pl2_[0][1][7] == "t"           # one pair refused, the second accepted, and tried first next time
+    pl_ = list(prs_)
+    assert gemini_refresh("R1", lambda r, t=10: (400, {"error": "invalid_grant"}), pl_) == ("expired", 0) and gemini_refresh("R1", lambda r, t=10: (0, "x"), pl_) == (None, 0)
+    assert gemini_refresh("R1", lambda r, t=10: (500, None), pl_) == (None, 0) and gemini_refresh("R1", tok_post, []) == (None, 0)
+    # the fallback: no credential asks the running language server (the older IDE); neither -> sign in once
+    assert read_gemini_any(1, lambda n: (None, None), lambda n: ({"ts": 1}, "")) == ({"ts": 1}, "")
+    assert read_gemini_any(1, lambda n: (None, None), lambda n: (None, LS_OFF)) == (None, GEMINI_NO_LOGIN)
+    assert read_gemini_any(1, lambda n: (None, GEMINI_EXPIRED), lambda n: ({"ts": 1}, "")) == (None, GEMINI_EXPIRED)      # a credential that does not work is not hidden by the fallback
+    assert read_gemini_any(1, lambda n: ({"ts": 2}, ""), lambda n: 1 / 0) == ({"ts": 2}, "")
+    assert gemini_version(os.path.join(tempfile.gettempdir(), "no-such-antigravity.exe")) == GEMINI_VER and re.fullmatch(r"\d+\.\d+\.\d+", gemini_version())
+    # Kimi Code: fixture-tested only (no account to read a real answer from)
+    KJ_ = {"usages": {"limit_5h": {"used_ratio": 0.25, "reset_time": "2026-11-22T15:00:00Z"}, "limit_7d": {"used_ratio": "0.5", "reset_time": "2026-11-29T10:00:00.5Z"},
+                      "limit_month_total": {"used_ratio": 1.7, "reset_time": "soon"}, "limit_month_code": {"reset_time": "2026-12-01T00:00:00Z"}}, "boosterWallet": {"balance": {"type": "BOOSTER"}}}
+    ks = kimi_seat(KJ_, 1000)
+    assert ks["s"] == 0.25 and ks["sp"] == 18000 and ks["w"] == 0.5 and ks["wp"] == WEEK and ks["m"] == 1.0 and "mr" not in ks and "c" not in ks and ks["sr"] > 1_700_000_000 and ks["ts"] == 1000, ks
+    assert kimi_seat({"usages": {}}, 1) is None and kimi_seat({}, 1) is None and kimi_seat(None, 1) is None and kimi_seat({"usages": {"limit_5h": {"used_ratio": "x"}}}, 1) is None
+    kb_ = build([{"t": 1000, "kimi": {"kimi": ks}}], 1100, {}, False, {})["providers"][0]
+    assert kb_["id"] == "kimi" and kb_["name"] == "Kimi" and [x["label"] for x in kb_["limits"]] == ["5-hour", "Weekly", "Monthly"] and len(kb_["accounts"][0]["windows"]) == 3, kb_["limits"]
+    with tempfile.TemporaryDirectory() as kh_:
+        cd_ = os.path.join(kh_, "credentials")
+        os.makedirs(cd_)
+        wk_ = lambda name, tok, exp, age=0: (open(os.path.join(cd_, name), "w").write(json.dumps({"access_token": tok, "refresh_token": "r", "expires_at": exp})), os.utime(os.path.join(cd_, name), (time.time() - age,) * 2))
+        assert kimi_token(100, kh_) == ("none", None) and not kimi_installed(kh_, lambda n: None)
+        wk_("kimi-code.json", "", 0)                                                                    # a revoked login (empty access token)
+        assert kimi_token(100, kh_) == ("none", None)
+        wk_("kimi-code.json", "T1", 50, age=10)
+        assert kimi_token(100, kh_) == ("expired", None) and kimi_token(10, kh_) == ("ok", "T1")        # 30 s of margin
+        wk_("other.json", "T2", 5000)                                                                    # ANOTHER file, newer and with a good token: only kimi-code.json is Kimi's login, never this one
+        assert kimi_token(100, kh_) == ("expired", None) and kimi_token(10, kh_) == ("ok", "T1")
+        open(os.path.join(cd_, "kimi-code.json"), "w").write("not json")                                 # Kimi's own file is unreadable: none, not another file's token
+        assert kimi_token(100, kh_) == ("none", None) and kimi_token(10, kh_) == ("none", None)
+        os.remove(os.path.join(cd_, "kimi-code.json"))                                                  # absent: signed out, although other.json holds a good token
+        assert kimi_token(100, kh_) == ("none", None) and kimi_token(10, kh_) == ("none", None)
+        wk_("kimi-code.json", "", 5000, age=1)                                                          # a revoked login (empty access token)
+        assert kimi_token(100, kh_) == ("none", None)
+        wk_("kimi-code.json", "T3", 5000, age=500)                                                      # older than other.json, and still the one that is used
+        assert kimi_token(100, kh_) == ("ok", "T3")
+        assert kimi_installed(kh_, lambda n: "x") and kimi_base(kh_) == KIMI_BASES["mainland-cn"]
+        os.makedirs(os.path.join(kh_, "bin"))                                                           # installed in its own bin folder, so fetch_kimi below does not depend on a real `kimi` on this machine's PATH
+        open(os.path.join(kh_, "bin", "kimi.exe" if os.name == "nt" else "kimi"), "w").close()
+        open(os.path.join(kh_, "region"), "w").write("global\n")
+        assert kimi_base(kh_) == KIMI_BASES["global"]
+        os.environ["KIMI_CODE_BASE_URL"] = "https://k.example/coding/v1/"
+        try:
+            assert kimi_base(kh_) == "https://k.example/coding/v1"
+            os.environ["KIMI_CODE_BASE_URL"] = "http://k.example/coding/v1"                               # plain http: the token goes nowhere, not in clear and not to the official host
+            assert kimi_base(kh_) is None
+            nreq_ = []
+            assert fetch_kimi(1000, kh_, lambda r, t=10: (nreq_.append(r), (200, KJ_))[1])[0]["note"].startswith("Kimi usage not read") and nreq_ == []
+            os.environ["KIMI_CODE_BASE_URL"] = "HTTPS://K.example/v1"
+            assert kimi_base(kh_) == "HTTPS://K.example/v1"
+        finally:
+            del os.environ["KIMI_CODE_BASE_URL"]
+        kreq_ = []
+
+        def kpost(req, timeout=10):
+            kreq_.append((req.full_url, req.get_header("Authorization")))
+            return 200, KJ_
+        seat_, em_ = fetch_kimi(1000, kh_, kpost)
+        assert em_ is None and seat_["s"] == 0.25 and kreq_ == [("https://api.kimi.ai/coding/v1/usages", "Bearer T3")], kreq_
+        assert fetch_kimi(1000, kh_, lambda r, t=10: (401, {}))[0] == {"ok": False, "note": KIMI_EXPIRED} and fetch_kimi(1000, kh_, lambda r, t=10: (500, None))[0]["note"] == "Kimi usage unavailable (HTTP 500)"
+        assert fetch_kimi(1000, kh_, lambda r, t=10: (200, {"usages": {}}))[0]["note"] == "Kimi usage unavailable (unexpected response)"
+        assert fetch_kimi(1000, kh_, lambda r, t=10: (0, "URLError"))[0]["note"] == "Kimi usage unavailable (network error (URLError))"
+        assert fetch_kimi(10**10, kh_, kpost)[0] == {"ok": False, "note": KIMI_EXPIRED} and len(kreq_) == 1                  # an expired login is not sent
+        for f_ in glob.glob(os.path.join(cd_, "*.json")):
+            os.remove(f_)
+        assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in
+        nb_ = build([{"t": 5, "kimi": {"kimi": {"ok": False, "note": KIMI_SIGNED_OUT}}}], 9, {}, False, {})["providers"][0]
+        assert nb_.get("signedOut") is True, nb_     # never signed in: the page hides its tab
+        for pid_, note_ in (("gemini", GEMINI_NO_LOGIN), ("grok", GROK_SIGNED_OUT), ("muse", muse_seat({"ok": False, "error": MUSE_SIGNED_OUT}, 5)["note"])):
+            assert build([{"t": 5, pid_: {pid_: {"ok": False, "note": note_}}}], 9, {}, False, {})["providers"][0].get("signedOut") is True, pid_     # each not-signed-in note, as the page gets it
+        assert MUSE_SIGNED_OUT in open(MUSE_SCRIPT, encoding="utf-8").read()     # the script's wording and this constant must not drift apart
+        fb_ = build([{"t": 5, "gemini": {"g": {"ok": False, "note": "Antigravity is running as administrator"}}}], 9, {}, False, {})["providers"][0]
+        assert fb_["signed"] == 0 and "signedOut" not in fb_, fb_     # a reader that fails is not signed out: its tab and note stay
+        assert nb_["id"] == "kimi" and nb_["accounts"][0]["ok"] is False and nb_["accounts"][0]["note"] == KIMI_SIGNED_OUT and nb_["loaded"] == 0 and nb_["signed"] == 0     # a signed-out Kimi has no accounts to count
+        sb_ = build([{"t": 5, "s": {"A": {"ok": False, "note": "probe failed"}, "B": {"ok": True, "w": 0.1, "wr": 9999, "ts": 5}}}], 9, {"claude": {"A": "a@x.org"}}, False, {})["providers"][0]
+        assert sb_["total"] == 2 and sb_["loaded"] == 1 and sb_["signed"] == 2 and "signedOut" not in sb_, sb_     # a real seat whose read failed (its address is known) still counts
+    with tempfile.TemporaryDirectory() as kh2_:
+        keep_which_ = shutil.which
+        shutil.which = lambda n, *a, **k: None
+        try:
+            assert fetch_kimi(1, kh2_, kpost) == (None, None)                                                           # not installed: no seat, so no tab
+        finally:
+            shutil.which = keep_which_
     assert PROVIDERS["grok"][0] == "xAI" and PROVIDERS["gemini"][0] == "Gemini" and manifest()["name"] == manifest()["short_name"] == "Agent Dashboard" and "same xAI quota" in PROVIDER_NOTE["grok"]
 
     # A: history lines and the provider cache lose the retired cursor key, on disk
@@ -3648,7 +5237,8 @@ def selftest():
         cn_ = build([dict(rec_, codex={"C": got_["C"]})], N + 9, {}, False, {})["providers"][0]["accounts"]
         assert cn_[0]["ok"] and cn_[0]["note"] == "" and cn_[0]["windows"], cn_       # the reading shows on the page
         # the desktop app's page does not carry the meta refresh (removing the tag in script does not cancel the reload the browser already scheduled)
-        assert '<meta http-equiv="refresh"' not in page_html({"app": True}) and '<meta http-equiv="refresh" content="300">' in page_html({"app": False}) and '<meta http-equiv="refresh"' in page_html({})
+        assert '<meta http-equiv="refresh"' not in page_html({"app": True}) and '<meta http-equiv="refresh"' not in page_html({"app": False}) and '<meta http-equiv="refresh"' not in page_html({})
+        assert "setInterval(() => location.reload(), 300000)" in page_html({"app": False}) and "loadData(true)" in page_html({"app": True})       # the app polls /api/data; a page opened from its file reloads itself
         calls_, keep_ = [], (sample, load, save)                                        # the one-shot run (no --serve): sample first, then load, then reconcile
         try:
             globals()["sample"] = lambda now, force=False: calls_.append("sample") or {"t": N + 9, "codex": {"A": {"ts": N - 100, "w": 0.1}}}
@@ -3909,8 +5499,72 @@ def selftest():
     with open(__file__, encoding="utf-8-sig") as fh:     # -sig: a live copy an editor saved with a BOM must still parse below
         own_src = fh.read()
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
-    assert len(flags) >= 6 and set(flags) == {"CHILD_FLAGS"}, flags
-    assert "def serve(port):\n    note = raise_priority()\n" in own_src      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
+    assert len(flags) >= 6 and set(flags) <= {"CHILD_FLAGS", "DETACH_FLAGS", "DETACH_FLAGS | BREAKAWAY_FLAG"} and sum(x.startswith("DETACH_FLAGS") for x in flags) == 3 and DETACH_FLAGS & CHILD_FLAGS == CHILD_FLAGS, flags
+    assert re.search(r'def serve\(port, wait=0, ready_file=None\):\n    """[^\n]*\n[^\n]*"""\n    note = raise_priority\(\)\n', own_src)      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
+    # popen_detached: the replacement server asks to leave the task's job object; a job that forbids breakaway refuses, and it is started again without the flag
+    bf_, calls_ = BREAKAWAY_FLAG, []
+
+    def fake_popen_(argv, **kw):
+        calls_.append(kw["creationflags"])
+        if kw["creationflags"] & 0x01000000:
+            raise PermissionError("[WinError 5] Access is denied")
+        return "kid"
+    globals()["BREAKAWAY_FLAG"] = 0x01000000
+    try:
+        assert popen_detached(["x"], fake_popen_) == "kid" and calls_ == [DETACH_FLAGS | 0x01000000, DETACH_FLAGS], calls_
+        assert "could not be started outside the task's job (" in open(APPLOG).read() and "Access is denied" in open(APPLOG).read()
+        calls_.clear()
+        assert popen_detached(["x"], lambda argv, **kw: (calls_.append(kw["creationflags"]), "ok")[1]) == "ok" and calls_ == [DETACH_FLAGS | 0x01000000]      # allowed: one start, with the flag
+        log_len_ = len(open(APPLOG).read())
+        try:
+            popen_detached(["x"], lambda argv, **kw: (_ for _ in ()).throw(FileNotFoundError("no python")))
+            assert False
+        except FileNotFoundError:
+            pass                                                                                           # refused both ways: restart() sees the OSError and keeps this server
+        assert len(open(APPLOG).read()) == log_len_, open(APPLOG).read()[log_len_:]                        # ... and nothing is logged here: "could not be started outside the task's job" would blame the breakaway for an error that is not its
+        globals()["BREAKAWAY_FLAG"] = 0
+        calls_.clear()
+        assert popen_detached(["x"], fake_popen_) == "kid" and calls_ == [DETACH_FLAGS]                    # no such flag here (not Windows): started once
+    finally:
+        globals()["BREAKAWAY_FLAG"] = bf_
+    assert (BREAKAWAY_FLAG == 0x01000000) == (os.name == "nt")
+    # .server-pid: the server records itself (pid, start time, port), a clean exit removes it only while it is still its own, a replacement's is left alone
+    with tempfile.TemporaryDirectory() as spd_:
+        sp_ = os.path.join(spd_, ".server-pid-8787")
+        write_server_pid(8787, sp_)
+        d_ = json.load(open(sp_))
+        assert d_["pid"] == os.getpid() and d_["port"] == 8787 and abs(d_["started"] - time.time()) < 60 and not os.path.exists(sp_ + ".tmp")
+        clear_server_pid(8787, sp_)
+        assert not os.path.exists(sp_)
+        json.dump({"pid": os.getpid() + 1, "started": 1, "port": 8787}, open(sp_, "w"))
+        clear_server_pid(8787, sp_)
+        assert json.load(open(sp_))["pid"] == os.getpid() + 1                                              # a replacement server's record survives the old one's exit
+        open(sp_, "w").write("not json")
+        clear_server_pid(8787, sp_)                                                                        # unreadable: left alone, no error
+        clear_server_pid(8787, os.path.join(spd_, "missing"))
+        assert server_pid_path(8787) == os.path.join(STATE, ".server-pid-8787") and server_pid_path(8788) != server_pid_path(8787)      # one file per port
+        # the rename is tried three times when it is refused (an installer reading the file at that moment): the third try lands; a fourth refusal is logged, nothing is raised
+        real_replace_, real_sleep_, n_replace_ = os.replace, time.sleep, []
+        def flaky_replace_(a_, b_, fails_=2):
+            n_replace_.append(1)
+            if len(n_replace_) <= fails_:
+                raise PermissionError("in use")
+            return real_replace_(a_, b_)
+        os.replace, time.sleep = flaky_replace_, lambda s_: None
+        try:
+            write_server_pid(8787, sp_)
+            assert len(n_replace_) == 3 and json.load(open(sp_))["pid"] == os.getpid() and not os.path.exists(sp_ + ".tmp")
+            n_replace_.clear()
+            os.remove(sp_)
+            os.replace = lambda a_, b_: (n_replace_.append(1), (_ for _ in ()).throw(PermissionError("in use")))
+            write_server_pid(8787, sp_)
+            assert len(n_replace_) == 3 and not os.path.exists(sp_)
+        finally:
+            os.replace, time.sleep = real_replace_, real_sleep_
+    srv_src_ = __import__("inspect").getsource(serve)
+    assert srv_src_.index("srv = server_class()") < srv_src_.index("write_server_pid(port)") < srv_src_.index("srv.serve_forever()") < srv_src_.index("        clear_server_pid(port)"), "serve(): record after the bind, remove on exit"
+    assert srv_src_.index("write_server_pid(port)") < srv_src_.index("clear_update_hold()") < srv_src_.index("threading.Thread(target=sampler"), "serve(): the update hold is cleared once the server is up (bound and recorded), before the sampler starts"
+    assert "clear_update_hold(3)" in __import__("inspect").getsource(Store.auto_update), "the sampler's auto_update retries the clear, with a short lock wait"
     import ast
     callers = [fn.name for fn in ast.walk(ast.parse(own_src)) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "raise_priority"]
@@ -3958,6 +5612,71 @@ def selftest():
             assert st.drift_check(1000 * DRIFT_EVERY, td, [sys.executable]) and open(mark).read() == "--check --quiet --state " + os.path.join(STATE, ".rotator-drift.json") + chr(10)
             assert not st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY - 1, td, [sys.executable]) and open(mark).read().count("--check") == 1
             assert st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY, td, [sys.executable]) and open(mark).read().count("--check") == 2
+            assert not st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable]) and st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable], force=True)     # force ignores the interval and passes no --fetch (rotator-sync itself still fetches when its last fetch is over 6 h old; the recovery check after a timed-out update passes --no-fetch, below)
+            assert open(mark).read().count("--check") == 3 and "--fetch" not in open(mark).read()
+            assert st.drift_check(1000 * DRIFT_EVERY + DRIFT_EVERY + 5, td, [sys.executable], force=True, fetch=True)
+            runs_ = open(mark).read().splitlines()
+            assert runs_[-1] == "--check --quiet --fetch --state " + os.path.join(STATE, ".rotator-drift.json") and not any("--fetch" in r for r in runs_[:-1])      # only Check now (fetch=True) makes the check fetch (rotator-sync skips a fetch under 6 h old); the sampler's own check and a bare force do not
+            # an older rotator-sync that does not know --fetch exits 2 (argparse): the check runs again without it, once
+            td2_ = os.path.join(td, "old")
+            os.makedirs(td2_)
+            mark2_ = os.path.join(td, "ran-old.txt")
+            open(os.path.join(td2_, "rotator-sync.py"), "w").write("import sys;a=sys.argv[1:];open(%r,'a').write(' '.join(a) + chr(10));sys.exit(2 if '--fetch' in a else 0)" % mark2_)
+            assert st.drift_check(500 * DRIFT_EVERY, td2_, [sys.executable], force=True, fetch=True)
+            old_runs_ = open(mark2_).read().splitlines()
+            assert len(old_runs_) == 2 and "--fetch" in old_runs_[0] and "--fetch" not in old_runs_[1] and old_runs_[1].startswith("--check --quiet --state "), old_runs_
+            assert st.drift_check(500 * DRIFT_EVERY + 1, td2_, [sys.executable], force=True) and len(open(mark2_).read().splitlines()) == 3      # no --fetch asked: no retry
+            # `out` receives rotator-sync's output, stderr included
+            td3_ = os.path.join(td, "rec")
+            os.makedirs(td3_)
+            open(os.path.join(td3_, "rotator-sync.py"), "w").write("import sys;sys.stderr.write('rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py' + chr(10))")
+            got_ = []
+            assert st.drift_check(500 * DRIFT_EVERY, td3_, [sys.executable], force=True, out=got_) and update_notes(got_[0]) == ["rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py"]
+            # nofetch (the recovery check): --no-fetch, and not --fetch; an older rotator-sync that exits 2 on it is run again without it
+            assert st.drift_check(501 * DRIFT_EVERY, td, [sys.executable], force=True, nofetch=True)
+            assert open(mark).read().splitlines()[-1] == "--check --quiet --no-fetch --state " + os.path.join(STATE, ".rotator-drift.json")
+            open(os.path.join(td2_, "rotator-sync.py"), "w").write("import sys;a=sys.argv[1:];open(%r,'a').write(' '.join(a) + chr(10));sys.exit(2 if '--no-fetch' in a else 0)" % mark2_)
+            n_old_ = len(open(mark2_).read().splitlines())
+            assert st.drift_check(502 * DRIFT_EVERY, td2_, [sys.executable], force=True, nofetch=True)
+            old_runs_ = open(mark2_).read().splitlines()[n_old_:]
+            assert len(old_runs_) == 2 and "--no-fetch" in old_runs_[0] and "--no-fetch" not in old_runs_[1] and old_runs_[1].startswith("--check --quiet --state "), old_runs_
+            # a check killed at its time limit: what it printed before is not lost (bytes, as run_bounded raises them)
+            run_was_ = globals()["run_bounded"]
+
+            def hung_(argv, timeout, **kw):
+                raise subprocess.TimeoutExpired(argv, timeout, "caf\u00e9 out".encode("utf-8"), b"rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n\xff")
+            globals()["run_bounded"] = hung_
+            try:
+                got_ = []
+                assert st.drift_check(503 * DRIFT_EVERY, td3_, [sys.executable], force=True, nofetch=True, out=got_) and len(got_) == 1
+                assert "caf\u00e9 out" in got_[0] and update_notes(got_[0]) == ["rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py"], got_
+                globals()["run_bounded"] = lambda argv, timeout, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, timeout))
+                got_ = []
+                assert st.drift_check(504 * DRIFT_EVERY, td3_, [sys.executable], force=True, nofetch=True, out=got_) and got_ == []      # a hang that printed nothing leaves `out` empty: "did not complete"
+            finally:
+                globals()["run_bounded"] = run_was_
+            # update_info: what the Settings page's Updates section shows
+            keep_st_, keep_chk_ = globals()["STATE"], globals()["in_checkout"]
+            globals()["STATE"], globals()["in_checkout"] = td, lambda here=None: False
+            try:
+                dp_ = os.path.join(td, ".rotator-drift.json")
+                open(dp_, "w").write(json.dumps({"checked": 1234, "ref": "origin/main abc1234", "differing": []}))
+                ui_ = st.update_info()
+                assert ui_["installed"] == "abc1234" and ui_["differing"] == [] and ui_["checked"] == 1234 and ui_["checkout"] is False and ui_["auto"] is autoupdate_enabled()
+                assert ui_["fetchFailed"] is False and ui_["fetched"] is None and ui_["fetchError"] == "" and ui_["fetchFailedAt"] is None
+                open(dp_, "w").write(json.dumps({"checked": 1234, "fetched": 1200, "fetchFailed": True, "fetchFailedAt": 1230, "fetchError": "Could not resolve host: github.com sk-ant-abc123", "ref": "origin/main abc1234", "differing": []}))
+                ui_ = st.update_info()
+                assert ui_["fetchFailed"] is True and ui_["fetched"] == 1200 and ui_["fetchFailedAt"] == 1230 and ui_["fetchError"] == "Could not resolve host: github.com [redacted]"
+                open(dp_, "w").write(json.dumps({"checked": 5, "ref": "origin/main def5678", "differing": ["a.py", "b.ps1"]}))
+                ui_ = st.update_info()
+                assert ui_["installed"] == "" and ui_["differing"] == ["a.py", "b.ps1"]            # files differ: the matching commit is not known
+                with pcache_txn() as c_:
+                    c_["updated"] = {"at": 9, "sha": "0011223", "restart": False}
+                assert st.update_info()["installed"] == "0011223" and st.update_info()["done"]["at"] == 9
+                os.remove(dp_)
+                assert st.update_info()["checked"] is None
+            finally:
+                globals()["STATE"], globals()["in_checkout"] = keep_st_, keep_chk_
             # both child runs go through run_bounded (a grandchild holding the pipe must not hold the sampler): a recorder in its place sees each call and its deadline
             real_rb_, seen_rb_ = globals()["run_bounded"], []
 
@@ -3966,7 +5685,7 @@ def selftest():
                 raise subprocess.TimeoutExpired(argv, timeout)           # a hung child: both callers must absorb it
             globals()["run_bounded"] = rb_rec_
             try:
-                assert st.drift_check(1000 * DRIFT_EVERY + 2 * DRIFT_EVERY, td, [sys.executable]) and seen_rb_[-1][1] == 120 and seen_rb_[-1][0][-4:] == ["--check", "--quiet", "--state", os.path.join(STATE, ".rotator-drift.json")]
+                assert st.drift_check(1000 * DRIFT_EVERY + 3 * DRIFT_EVERY, td, [sys.executable]) and seen_rb_[-1][1] == 120 and seen_rb_[-1][0][-4:] == ["--check", "--quiet", "--state", os.path.join(STATE, ".rotator-drift.json")]
                 if os.name == "nt":
                     assert ls_probe() == [] and seen_rb_[-1][1] == 30 and seen_rb_[-1][0][0] == "powershell"
             finally:
@@ -4032,7 +5751,7 @@ def selftest():
         wst.refreshing.acquire()
         wst.codex_usage_wait(p_)
         assert p_.returncode == 0 and took == [True] and not wst.refreshing.locked() and seen_[-1] is None     # waited with no limit, sampled, lock back
-        # /api/refresh with a Codex command still running: even when the request's own sample fails, the lock is held until the command ends
+        # /api/refresh with a Codex command still running: even when the request's own sample fails, the Codex lock is held until the command ends (the other providers' are not)
         gate_ = threading.Event()
 
         class Slow_:
@@ -4050,28 +5769,747 @@ def selftest():
             if len(boom_) == 1:
                 raise RuntimeError("sample failed")
         rst.take = take_
-        keep_r = {k: globals()[k] for k in ("codex_usage_argv", "run_codex_usage", "probe_claude")}
+        keep_r = {k: globals()[k] for k in ("codex_usage_argv", "run_codex_usage", "probe_claude", "refresh_live")}
         rsrv = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
         rport = rsrv.server_address[1]
         rsrv.RequestHandlerClass = make_handler(rst, rport)
         threading.Thread(target=rsrv.serve_forever, daemon=True).start()
         try:
-            globals().update(codex_usage_argv=lambda cfg=None: ["codex-usage"], run_codex_usage=lambda argv, popen=None: (None, Slow_()), probe_claude=lambda: 0)
+            globals().update(codex_usage_argv=lambda cfg=None: ["codex-usage"], run_codex_usage=lambda argv, popen=None: (None, Slow_()), probe_claude=lambda: 0, refresh_live=lambda pid, now: None)
             cn_ = __import__("http.client").client.HTTPConnection("127.0.0.1", rport, timeout=10)
             cn_.request("POST", "/api/refresh", b"", {"Host": "127.0.0.1:%d" % rport, "X-Quota-App": "1"})
             st_ = cn_.getresponse().status
             cn_.close()
             time.sleep(0.3)
-            assert st_ == 500 and rst.refreshing.locked()                      # the sample failed, the Codex command still runs: the lock stays
+            assert st_ == 500 and rst.plock("codex").locked() and not rst.plock("claude").locked() and not rst.plock("grok").locked()      # the sample failed, the Codex command still runs: only its lock stays
+            assert not rst.refreshing.locked() and rst.refresh_running()
             gate_.set()
             end_ = time.time() + 5
-            while rst.refreshing.locked() and time.time() < end_:
+            while rst.plock("codex").locked() and time.time() < end_:
                 time.sleep(0.02)
-            assert not rst.refreshing.locked() and len(boom_) == 2             # the command ended: the waiter sampled again and gave the lock back
+            assert not rst.plock("codex").locked() and not rst.refresh_running() and len(boom_) == 2      # the command ended: the waiter sampled again and gave the lock back
         finally:
             globals().update(keep_r)
             rsrv.shutdown()
             rsrv.server_close()
+        # A3: providers refresh AT ONCE (the wall clock is the slowest, not the sum), each under its own lock; a body {"provider": id} refreshes one
+        import http.client as hc_
+        pst = Store.__new__(Store)
+        pst.lock, pst.refreshing, pst.blob = threading.RLock(), threading.Lock(), {"providers": []}
+        pcalls_ = []
+        pst.take = lambda force=False, only=None: pcalls_.append(("take", force)) or {"providers": [1]}
+
+        def prov_(pid, now):
+            pcalls_.append(pid)
+            time.sleep(0.4)
+        keep_p = {k: globals()[k] for k in ("probe_claude", "refresh_live", "codex_usage_argv")}
+        psrv = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
+        pport = psrv.server_address[1]
+        psrv.RequestHandlerClass = make_handler(pst, pport)
+        threading.Thread(target=psrv.serve_forever, daemon=True).start()
+
+        def post_(body, host=None, path="/api/refresh"):
+            cn = hc_.HTTPConnection("127.0.0.1", pport, timeout=20)
+            cn.request("POST", path, body, {"Host": host or "127.0.0.1:%d" % pport, "X-Quota-App": "1", "Content-Type": "application/json"})
+            r = cn.getresponse()
+            out = (r.status, r.read())
+            cn.close()
+            return out
+        try:
+            globals().update(probe_claude=lambda: (time.sleep(0.4), pcalls_.append("claude"), 0)[2], refresh_live=prov_, codex_usage_argv=lambda cfg=None: None)
+            t0_ = time.time()
+            st_, body_ = post_(b"")
+            took_ = time.time() - t0_
+            assert st_ == 200 and sorted(c for c in pcalls_ if c != ("take", False)) == sorted(["claude", "grok", "muse", "kimi", "gemini"]) and pcalls_[-1] == ("take", False), pcalls_
+            assert took_ < 1.8, took_                                      # five providers of 0.4 s each: in parallel, not one after another (that would be 2.0 s or more); loose enough for a slow shared runner
+            assert not pst.refresh_running()
+            pcalls_.clear()
+            st_, body_ = post_(json.dumps({"provider": "grok"}).encode())                        # one provider: the others are not read
+            assert st_ == 200 and pcalls_ == ["grok", ("take", False)], pcalls_
+            pcalls_.clear()
+            assert post_(json.dumps({"provider": "nope"}).encode())[0] == 400 and post_(b"{bad")[0] == 400 and not pcalls_
+            for bad_ in ([], ["grok"], {}, "", 0, 7):                                                    # not a provider id: refused, never "refresh everything" or a TypeError
+                assert post_(json.dumps({"provider": bad_}).encode())[0] == 400, bad_
+            assert not pcalls_
+            assert post_(b"", host="evil.example")[0] == 403 and not pcalls_
+            # per-provider locks: a provider already refreshing is left to that run; the others still refresh
+            pst.plock("grok").acquire()
+            st_, body_ = post_(b"")
+            assert st_ == 200 and "grok" not in pcalls_ and "gemini" in pcalls_, pcalls_
+            pcalls_.clear()
+            assert post_(json.dumps({"provider": "grok"}).encode())[0] == 409 and not pcalls_                  # the one asked for is busy
+            pst.plock("grok").release()
+            # a switch or reset running refuses a refresh, and a refresh running refuses them
+            pst.refreshing.acquire()
+            assert post_(b"")[0] == 409 and not pcalls_
+            pst.refreshing.release()
+            pst.plock("kimi").acquire()
+            keep_tg_ = globals()["switch_targets"]
+            globals()["switch_targets"] = lambda *a, **k: {"claude": {"app": ["A"]}}
+            try:
+                assert post_(json.dumps({"provider": "claude", "role": "app", "seat": "A"}).encode(), path="/api/switch")[0] == 409 and not pst.refreshing.locked()      # a provider refreshing: refused, lock given back
+            finally:
+                globals()["switch_targets"] = keep_tg_
+            pst.plock("kimi").release()
+            # one provider failing does not stop the others or the rebuild
+            globals().update(refresh_live=lambda pid, now: 1 / 0 if pid == "muse" else pcalls_.append(pid))
+            pcalls_.clear()
+            assert post_(b"")[0] == 200 and "gemini" in pcalls_ and pcalls_[-1] == ("take", False) and "muse failed: ZeroDivisionError" in open(APPLOG).read()
+        finally:
+            globals().update(keep_p)
+            psrv.shutdown()
+            psrv.server_close()
+        # a refresh of one provider: the real take() and sample() read only that provider's live source; a stale other one is not read (and a refresh of all reads them all)
+        with tempfile.TemporaryDirectory() as ot_:
+            keep_ot_ = {k: globals()[k] for k in ("HIST", "PCACHE", "_SIG", "read_claude", "read_codex", "fetch_grok", "fetch_muse", "fetch_kimi", "read_gemini_any", "refresh_live", "probe_claude")}
+            read_ = []
+            try:
+                globals().update(HIST=os.path.join(ot_, "h.jsonl"), PCACHE=os.path.join(ot_, "p.json"), _SIG=None, read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}),
+                                 fetch_grok=lambda now_: (read_.append("grok"), ({"ts": int(now_), "w": 0.1}, None))[1], fetch_muse=lambda now_: (read_.append("muse"), (None, None))[1],
+                                 fetch_kimi=lambda now_: (read_.append("kimi"), (None, None))[1], read_gemini_any=lambda now_: (read_.append("gemini"), (None, "x"))[1],
+                                 refresh_live=lambda pid, now_: None, probe_claude=lambda: 0)
+                ost_ = Store.__new__(Store)
+                ost_.lock, ost_.refreshing, ost_.hist = threading.RLock(), threading.Lock(), []
+                ost_.rebuild, ost_.read_rollouts, ost_.append_rollouts, ost_.mark_import = (lambda now_: {"providers": []}), (lambda *a_, **k_: []), (lambda new_: None), (lambda now_: None)
+                assert ost_.refresh(["grok"]) is not None and read_ == ["grok"], read_         # muse, kimi and gemini are stale (never read) and were left alone
+                read_.clear()
+                assert ost_.refresh(list(PROVIDERS)) is not None and sorted(read_) == ["gemini", "kimi", "muse"], read_      # every provider: the stale ones are read now (grok, read a moment ago, is fresh)
+            finally:
+                globals().update(keep_ot_)
+        # refresh_live() reads one live provider, forced, into the provider cache; a sample right after reads nothing again
+        with tempfile.TemporaryDirectory() as rl_:
+            keep_pc_, keep_f_ = PCACHE, {k: globals()[k] for k in ("fetch_grok", "read_gemini_any")}
+            globals()["PCACHE"] = os.path.join(rl_, "p.json")
+            seen_ = []
+            try:
+                globals().update(fetch_grok=lambda now_: (seen_.append(now_), ({"ts": int(now_), "w": 0.1}, "g@x.example"))[1],
+                                 read_gemini_any=lambda now_: (seen_.append("g"), ({"ts": int(now_), "email": "a@x.example", "n": {"w1": "W"}, "w1": 0.2}, ""))[1])
+                refresh_live("grok", 1000)
+                refresh_live("gemini", 1000)
+                c_ = load_pcache()
+                assert c_["grok"]["at"] == 1000 and c_["emails"]["grok"] == {"grok": "g@x.example"} and c_["gemini_read"]["at"] == 1000 and c_["emails"]["gemini"] == {"antigravity": "a@x.example"}
+                rec_, cache_ = {}, load_pcache()
+                run_live(["grok", "gemini"], rec_, cache_, 1100, False)
+                assert seen_ == [1000, "g"] and rec_["grok"]["grok"]["w"] == 0.1 and rec_["gemini"]["antigravity"]["w1"] == 0.2 and "email" not in rec_["gemini"]["antigravity"], (seen_, rec_)       # fresh: not read again
+                assert cache_["gemini_read"]["seat"]["email"] == "a@x.example"                                  # the cached read keeps the address; only the recorded copy lost it
+                run_live(["grok", "gemini"], rec_, cache_, 1000 + GEMINI_EVERY + 1, False)
+                assert seen_[2:] == ["g"], seen_                                                                # Gemini's own window is shorter than Grok's
+                run_live(["grok"], rec_, cache_, 1100, True)
+                assert seen_[-1] == 1100                                                                         # forced
+                globals().update(fetch_grok=lambda now_: 1 / 0)
+                rec_ = {}
+                run_live(["grok"], rec_, cache_, 99999, True)
+                assert rec_["grok"]["grok"] == {"ok": False, "note": "Grok usage unavailable (ZeroDivisionError)"}
+            finally:
+                globals().update(keep_f_, PCACHE=keep_pc_)
+        # A4: self-update. What to do about drift is one pure decision
+        D_ = ["usage-history.py"]
+        assert update_decision([], True, False, None, 100) == "none" and update_decision(D_, False, False, None, 100) == "manual" and update_decision(D_, True, True, None, 100) == "wait"
+        assert update_decision(D_, True, False, None, 100) == "apply" and update_decision(D_, True, False, {"ok": True, "sig": "usage-history.py", "at": 99}, 100) == "apply"
+        assert update_decision(D_, True, False, {"ok": False, "sig": "usage-history.py", "at": 100}, 100 + UPDATE_RETRY - 1) == "backoff"       # the same files failed a moment ago
+        assert update_decision(D_, True, False, {"ok": False, "sig": "usage-history.py", "at": 100}, 100 + UPDATE_RETRY) == "apply"             # ... and again after the wait
+        assert update_decision(D_ + ["x"], True, False, {"ok": False, "sig": "usage-history.py", "at": 100}, 101) == "apply"                      # other files: tried at once
+        assert update_decision(["b", "a"], True, False, {"ok": False, "sig": "a|b", "at": 100}, 101) == "backoff"                                 # order does not matter
+        RF_ = {"ok": False, "restartFailed": True, "sig": "usage-history.py", "sha": "abc1234def", "at": 100}                                     # installed, but the new code would not start
+        assert update_decision(D_, True, False, None, 100 + 10 * UPDATE_RETRY, "abc1234def", None, hold=RF_) == "hold"                                            # the same commit: never again by itself, however long ago
+        assert update_decision(D_, True, False, None, 101, "fff9999aaa", None, hold=RF_) == "apply"                                                               # a newer commit: applied as usual
+        assert update_decision(D_, True, False, None, 101, "", None, hold=dict(RF_, sha="")) == "hold" and update_decision(D_ + ["x"], True, False, None, 101, "", None, hold=dict(RF_, sha="")) == "apply"       # no commit known: the files decide
+        assert update_decision(D_, False, False, None, 101, "abc1234def", None, hold=RF_) == "manual" and update_decision([], True, False, None, 101, "abc1234def", None, hold=RF_) == "none"      # Update now is never held back
+        assert ref_sha({"ref": "origin/main abc1234def5678"}) == "abc1234def56" and ref_sha({}) == "" and ref_sha(None) == ""
+        # the hold is keyed on the server files' content: the git blob ids of usage-history.py and dashboard_settings.py at the commit
+        B1_, B2_ = {"usage-history.py": "b1", "dashboard_settings.py": None}, {"usage-history.py": "b2", "dashboard_settings.py": None}
+        RB_ = dict(RF_, serverBlobs=B1_)
+        assert update_decision(D_, True, False, None, 101, "fff9999aaa", B1_, hold=RB_) == "hold"                   # an unrelated new commit with the same server files: the same code, held
+        assert update_decision(D_, True, False, None, 101, "abc1234def", B2_, hold=RB_) == "apply"                  # a commit that changes a server file: new code, installed (even under the commit it was held for)
+        assert update_decision(D_, True, False, None, 101, "fff9999aaa", {"usage-history.py": "b1", "dashboard_settings.py": "b3"}, hold=RB_) == "apply"      # a server file that came or changed
+        assert update_decision(D_, True, False, None, 101, "abc1234def", None, hold=RB_) == "hold" and update_decision(D_, True, False, None, 101, "fff9999aaa", None, hold=RB_) == "apply"      # a drift state without blobs (an older rotator-sync): the commit decides, as before
+        assert update_decision(D_, True, False, None, 101, "abc1234def", B1_, hold=RF_) == "hold" and update_decision(D_, True, False, None, 101, "fff9999aaa", B1_, hold=RF_) == "apply"      # an old record (no blobs): the commit decides, as before
+        assert update_decision(D_, True, False, None, 101, "", B1_, hold=dict(RB_, sha="")) == "hold" and update_decision(D_, True, False, None, 101, "", B1_, hold=dict(RF_, sha="")) == "hold" and update_decision(D_ + ["x"], True, False, None, 101, "", B1_, hold=dict(RF_, sha="")) == "apply"      # neither: the same files
+        assert drift_blobs({"serverBlobs": {"a": "x", "b": None}}) == {"a": "x", "b": None} and drift_blobs({"serverBlobs": {"a": None, "b": None}}) is None and drift_blobs({}) is None and drift_blobs({"serverBlobs": {}}) is None and drift_blobs({"serverBlobs": "x"}) is None and drift_blobs(None) is None
+        NB_ = drift_blobs({"serverBlobs": {"usage-history.py": None, "dashboard_settings.py": None}})      # a git failure at record time wrote nothing but nulls: unknown, so the commit decides
+        assert NB_ is None and update_decision(D_, True, False, None, 101, "abc1234def", NB_, hold=RB_) == "hold" and update_decision(D_, True, False, None, 101, "fff9999aaa", NB_, hold=RB_) == "apply"
+        # what the page says about the way back: the crash text, with the sign-in warning; the slow-start text has no roll-back advice and no hold
+        TAIL_ = "Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, "
+        assert changed_server_files() == [] and "usage-history.py" in read_server_sigs() and b"".join(read_server_sigs().values()) == read_server_sig() == SERVER_SIG      # this process runs the files on disk
+        with tempfile.TemporaryDirectory() as bk_:      # the way back names the backup that holds the code this process loaded: found by its bytes in the live folder (HERE), not by its name or date
+            here_keep_, sigs_keep_ = HERE, SERVER_SIGS
+            try:
+                globals().update(HERE=bk_, SERVER_SIGS={"usage-history.py": b"running O", "dashboard_settings.py": b"settings O"})
+                nomatch_ = lambda f: "no saved copy matches the running %s; restore the copy of %s this dashboard is running (for example from your rotator clone: git show <the commit you were running>:windows/%s)" % (f, f, f)
+                NOMATCH_ = nomatch_("usage-history.py")
+                PAGES_ = " If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore each from its newest .bak-sync copy (after two failed updates in a row, the one before it)."      # always appended: whether the pull replaced page files is not known
+                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + NOMATCH_ + "." + PAGES_)      # no backup at all
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260101-000000"), "wb").write(b"running O")        # S1: what a pull of X saved (O, the running code)
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260102-000000"), "wb").write(b"crashing X")       # S2: what the next pull (of Y) saved over the disk: X, which crashes too
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260103-000000"), "wb").write(b"running OO")       # the same size as nothing else; and not the running code
+                assert restart_failed_text("w", changed=["usage-history.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000." + PAGES_)      # two crashing updates in a row: the copy of O, not X's and not the newest
+                open(os.path.join(bk_, "usage-history.py.bak-sync-20260104-000000"), "wb").write(b"running O")        # a later copy of the same bytes: the newest that matches
+                assert server_backup_for_running("usage-history.py") == "usage-history.py.bak-sync-20260104-000000" and server_backup_for_running("dashboard_settings.py") is None
+                os.remove(os.path.join(bk_, "usage-history.py.bak-sync-20260104-000000"))
+                open(os.path.join(bk_, "dashboard_settings.py.bak-sync-20260101-000000"), "wb").write(b"settings O")
+                rf_both_ = restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"])
+                assert rf_both_.endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000 and dashboard_settings.py from dashboard_settings.py.bak-sync-20260101-000000." + PAGES_)
+                os.remove(os.path.join(bk_, "dashboard_settings.py.bak-sync-20260101-000000"))
+                assert restart_failed_text("w", changed=["usage-history.py", "dashboard_settings.py"]).endswith(TAIL_ + "restore usage-history.py from usage-history.py.bak-sync-20260101-000000; " + nomatch_("dashboard_settings.py") + "." + PAGES_)      # one file with a copy, one without
+                NODIFF_ = "Installed, but the new dashboard code did not start: w. The old one is still running, and automatic updates will skip this version. See .usage-app-log.txt. Nothing needs restoring: the server files on disk already match the running code." + PAGES_
+                assert restart_failed_text("w", changed=[]) == NODIFF_ and "To go back" not in NODIFF_ and "usage-history.py" not in NODIFF_.replace(PAGES_, "")      # nothing differs on disk (not expected after a crash): said so, the server files are not listed
+                globals()["SERVER_SIGS"] = dict(SERVER_SIGS, **{"dashboard_settings.py": b"older"})
+                globals()["read_server_sigs"], rss_keep_ = (lambda: {"usage-history.py": b"running O", "dashboard_settings.py": b"newer"}), read_server_sigs
+                try:
+                    assert changed_server_files() == ["dashboard_settings.py"] and restart_failed_text("w").endswith("To go back, " + nomatch_("dashboard_settings.py") + "." + PAGES_)      # only the file whose content differs from what was loaded
+                finally:
+                    globals()["read_server_sigs"] = rss_keep_
+            finally:
+                globals().update(HERE=here_keep_, SERVER_SIGS=sigs_keep_)
+        assert restart_slow_text() == "Installed, but the new dashboard did not become ready in %d s (new code, or a slow start on a busy PC); the old one is still running. See .usage-app-log.txt; Update now tries the restart again." % RESTART_READY_WAIT
+        # a backup's name is not a token: the long names of the server files stay readable in what the owner is told to restore
+        BK_ = "usage-history.py.bak-sync-20260102-030405", "dashboard_settings.py.bak-sync-20260102-030405"
+        assert all(len(x_) >= 40 for x_ in BK_) and scrub_update("restore " + BK_[0] + ", " + BK_[1]) == "restore " + BK_[0] + ", " + BK_[1]
+        assert scrub_update("x " + "A" * 45 + " y") == "x [redacted] y" and scrub_update("C:/a/" + BK_[1]) == "C:/a/" + BK_[1] and "[redacted]" in scrub_update("k" * 70 + ".bak-sync-20260102-030405")      # a real token is still redacted; so is one that only ends like a backup's name
+        rec_b_ = "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: C:\\Dev\\rot\\usage-history.py (from %s), C:\\Dev\\rot\\dashboard_settings.py (from %s), n.py (added by the update: delete it)" % BK_
+        assert update_outcome(1, rec_b_)[1] == "The update failed and some files could not be put back: C:\\Dev\\rot\\usage-history.py (from %s), C:\\Dev\\rot\\dashboard_settings.py (from %s), n.py (added by the update: delete it)" % BK_, update_outcome(1, rec_b_)[1]
+        assert scrub_update(rf_both_) == rf_both_ and "dashboard_settings.py from dashboard_settings.py.bak-sync-20260101-000000" in rf_both_      # the text that names the backups survives the scrub the other texts go through
+        assert update_notes(rec_b_) == [rec_b_] and update_outcome(0, "replaced a.py\n" + rec_b_)[1] == "Updated 1 file. " + rec_b_
+        assert update_outcome(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore by hand: usage-history.py (from %s), a.py (added by the update: delete it)\n" % BK_[0])[1] == "The update failed and some files could not be put back: usage-history.py (from %s), a.py (added by the update: delete it)" % BK_[0]
+        with tempfile.TemporaryDirectory() as ut_:
+            cfg_ = os.path.join(ut_, "rotator.local.json")
+            assert autoupdate_enabled(cfg_) is True                                                       # no file: on
+            for txt_, want_ in (('{"autoUpdate": false}', False), ('{"autoUpdate": true}', True), ('{}', True), ('not json', True), ('{"autoUpdate": 0}', True)):
+                open(cfg_, "w").write(txt_)
+                assert autoupdate_enabled(cfg_) is want_, txt_
+            ok_, txt_, rs_ = update_outcome(0, "replaced usage-history.py\nadded    new.py\nrotator-sync: the usage dashboard's files changed")
+            assert ok_ and txt_ == "Updated 2 files." and rs_ is True
+            ok_, txt_, rs_ = update_outcome(0, "replaced usage-dashboard.template.html\nrotator-sync: the usage dashboard's page is updated")
+            assert ok_ and txt_ == "Updated 1 file." and rs_ is False
+            ok_, txt_, rs_ = update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the usage dashboard's files changed")        # imported once at start: the server restarts for it too
+            assert ok_ and txt_ == "Updated 1 file." and rs_ is True
+            ok_, txt_, rs_ = update_outcome(0, "replaced rotator_access.py\nrotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched\n")
+            assert ok_ and txt_ == "Updated 1 file. rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched" and rs_ is False, txt_
+            assert update_outcome(0, "replaced usage-sim.js\nrotator-sync: the usage dashboard's page is updated (reload)")[1] == "Updated 1 file."      # the plain status is not repeated
+            assert update_outcome(0, "replaced x.py\nrotator-sync: the rotate proxy's files changed; see a@b.example\n")[1] == "Updated 1 file. rotator-sync: the rotate proxy's files changed; see [email]"
+            assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: recovered an interrupted update: 1 file(s) put back\nrotator-sync: warning: could not delete the update journal\n") == []      # not for the owner to act on
+            rec_ = "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: a.py, b.ps1"
+            assert update_notes("x\n" + rec_ + "\n") == [rec_]      # it asks the owner to act
+            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "rotator-sync.py"), encoding="utf-8") as fh_:
+                rs_src_ = fh_.read()
+            assert all(p_ in rs_src_ for p_ in UPDATE_NOTES + (RECOVERED_NOTE, "restore by hand")), [p_ for p_ in UPDATE_NOTES + (RECOVERED_NOTE, "restore by hand") if p_ not in rs_src_]      # rotator-sync's wording changed: the page would silently stop showing the line
+            assert update_notes("rotator-sync: fetch failed, using the clone as it is: x\nrotator-sync: the dashboard installer changed; re-run it\nrotator-sync: the rotate proxy's files changed; stop it\n") == ["rotator-sync: the dashboard installer changed; re-run it", "rotator-sync: the rotate proxy's files changed; stop it"]
+            assert update_outcome(0, "replaced dashboard_settings.py\nrotator-sync: the dashboard installer changed; re-run it\n")[1].endswith("re-run it")
+            assert update_outcome(0, "rotator-sync: nothing to pull, live already matches the ref") == (True, "Already up to date.", False)
+            assert update_outcome(0, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n") == (True, "Already up to date. rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py", False)
+            assert update_outcome(0, "rotator-sync: recovered an interrupted update: 1 file(s) put back\n") == (True, "Already up to date.", False)      # a recovery that put everything back asks for nothing
+            ok_, txt_, rs_ = update_outcome(1, "rotator-sync: another update is running; nothing was changed\n")
+            assert not ok_ and "another update is running" in txt_ and "Nothing was changed" in txt_ and rs_ is False and not update_outcome(2, "")[0]
+            # a failed pull whose rollback could not put files back: not "Nothing was changed", the whole list (not cut at 200), scrubbed
+            many_ = ", ".join("windows/file%02d.py" % i for i in range(30))
+            ok_, txt_, rs_ = update_outcome(1, "replaced a.py\nrotator-sync: the update failed (PermissionError: [WinError 5] Access is denied: 'C:\\\\Users\\\\x\\\\a-very-long-path\\\\usage-history.py.tmp-sync' -> 'C:\\\\Users\\\\x\\\\a-very-long-path\\\\usage-history.py'); these could not be put back, restore them from their .bak-sync-20261209T1200 copies: %s\n" % many_)
+            assert ok_ is False and rs_ is False and txt_ == "The update failed and some files could not be put back; restore them from their .bak-sync-20261209T1200 copies: " + many_ and "Nothing was changed" not in txt_ and len(many_) > 200, txt_
+            ok_, txt_, _ = update_outcome(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore them from their .bak-sync-1 copies: a.py, b@example.com, sk-ant-abcdefghij\n")
+            assert txt_ == "The update failed and some files could not be put back; restore them from their .bak-sync-1 copies: a.py, [email], [redacted]", txt_
+            assert update_outcome(1, "x\nrotator-sync: the update failed (OSError: tok sk-ant-abcdefghijklmnop); every file was put back as it was\n")[1] == "The update did not install (rotator-sync: the update failed (OSError: tok [redacted]); every file was put back as it was). Nothing was changed."      # every branch is scrubbed
+            assert update_outcome(1, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n")[1] == "The update failed and some files could not be put back: x.py"
+            rec_s_ = "rotator-sync: recovered an interrupted update: 0 file(s) put back; restore by hand: a.py (from a.py.bak-sync-S1), b.py (added by the update: delete it)\n"      # the list carries each file's own backup: the stamp is not stated a second time
+            assert update_outcome(1, rec_s_)[1] == "The update failed and some files could not be put back: a.py (from a.py.bak-sync-S1), b.py (added by the update: delete it)" and update_outcome(1, rec_s_)[1].count("bak-sync") == 1
+            # the restart command: same interpreter, script by full path, the arguments as they were, no doubled --wait-port
+            nsa_ = new_server_argv(["usage-history.py", "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "5"], "pw.exe", 40)
+            assert nsa_ == ["pw.exe", os.path.abspath("usage-history.py"), "--serve", "--port", "8787", "--state-dir", "D:/s", "--wait-port", "40"], nsa_
+            nsb_ = new_server_argv(["usage-history.py", "--serve", "--ready-file", "old", "--port", "8787", "--wait-port", "5"], "pw.exe", 40, "D:/s/r")     # an old ready file is replaced, never doubled
+            assert nsb_ == ["pw.exe", os.path.abspath("usage-history.py"), "--serve", "--port", "8787", "--wait-port", "40", "--ready-file", "D:/s/r"], nsb_
+            # waiting for the new server: it ends first (keep the old one), writes its file (go ahead) or does neither in time (timeout); a fake clock, no real process
+            clk_ = [0.0]
+            wr_ = lambda poll, ready: wait_ready(poll, ready, 90, clock=lambda: clk_[0], sleep=lambda s: clk_.__setitem__(0, clk_[0] + s))
+            assert wr_(lambda: None, lambda: clk_[0] >= 30) == "ready" and 30 <= clk_[0] < 31
+            clk_[0] = 0.0
+            assert wr_(lambda: 1 if clk_[0] >= 10 else None, lambda: False) == "exited" and clk_[0] < 11
+            clk_[0] = 0.0
+            assert wr_(lambda: None, lambda: False) == "timeout" and 90 <= clk_[0] < 91
+            clk_[0] = 0.0
+            assert wr_(lambda: 0, lambda: True) == "exited"                                                   # a child that wrote its file and is already gone is not trusted
+            rf_ = os.path.join(ut_, "ready-file")
+            write_ready(rf_)
+            assert open(rf_).read() == str(os.getpid()) and not os.path.exists(rf_ + ".tmp")
+            # the build id: server code + the page files; it changes with either
+            open(os.path.join(ut_, "usage-dashboard.template.html"), "w").write("a")
+            open(os.path.join(ut_, "usage-sim.js"), "w").write("b")
+            id1_ = build_id(ut_)
+            assert re.fullmatch(r"[0-9a-f]{10}", id1_) and build_id(ut_) == id1_
+            open(os.path.join(ut_, "usage-sim.js"), "w").write("c")
+            assert build_id(ut_) != id1_ and build_id(os.path.join(ut_, "none")) not in (id1_, build_id(ut_))
+            id2_ = build_id(ut_)
+            open(os.path.join(ut_, "settings.js"), "w").write("s1")
+            id3_ = build_id(ut_)
+            assert id3_ != id2_
+            open(os.path.join(ut_, "settings.js"), "w").write("s2")
+            assert build_id(ut_) != id3_                                                                  # the Settings panel's script is part of the page
+            # serverBuild: the server's code only. It is in the /api/data payload, stays put when a page file changes and moves when the server code does
+            sb1_ = server_build_id()
+            assert re.fullmatch(r"[0-9a-f]{10}", sb1_) and server_build_id() == sb1_ and build([], 5, {}, False, {"build": "abc", "serverBuild": sb1_, "update": {}})["serverBuild"] == sb1_ and "serverBuild" not in build([], 5, {}, False, {"build": "abc"})
+            open(os.path.join(ut_, "settings.js"), "w").write("s3")
+            open(os.path.join(ut_, "usage-sim.js"), "w").write("c2")
+            assert server_build_id() == sb1_ and build_id(ut_) != id3_                                    # page files changed: build moved, serverBuild did not
+            sig_was_ = SERVER_SIG
+            try:
+                globals()["SERVER_SIG"] = sig_was_ + b"newer"
+                assert server_build_id() != sb1_ and build_id(ut_) != id3_                                # the server's code changed: serverBuild moved
+            finally:
+                globals()["SERVER_SIG"] = sig_was_
+            assert server_build_id() == sb1_ and load_extra()["serverBuild"] == sb1_ and build([], 5, {}, True, load_extra())["serverBuild"] == sb1_      # what /api/data serves
+            # serverStale: the server's files on disk differ from what this process loaded: the page must not reload onto new page code while the old server answers
+            assert server_stale() is False and build([], 5, {}, True, load_extra())["serverStale"] is False
+            keep_rs_ = read_server_sig
+            try:
+                globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
+                assert server_stale() is True and build([], 5, {}, True, load_extra())["serverStale"] is True
+                def boom_(): raise RuntimeError("x")
+                globals()["read_server_sig"] = boom_
+                assert server_stale() is False                                                            # an unreadable file is not a stale server
+            finally:
+                globals()["read_server_sig"] = keep_rs_
+            assert server_stale() is False
+            # an update installing, a restart on its way or one that failed: the page files may be new while the server code is not, so the server counts as stale whatever is on disk
+            try:
+                for kw_, want_ in ((dict(state="running"), True), (dict(state="restart_failed"), True), (dict(state="idle", restart=True), True), (dict(state="failed", restart=False), False), (dict(state="idle", restart=False), False)):
+                    UPDATE.update(dict({"state": "idle", "restart": False}, **kw_))
+                    assert server_stale() is want_ and load_extra()["serverStale"] is want_, (kw_, want_)
+                order_, bid_, ss_ = [], build_id, server_stale
+                globals().update(build_id=lambda here=None: (order_.append("build"), bid_(here))[1], server_stale=lambda: (order_.append("stale"), ss_())[1])
+                try:
+                    load_extra()
+                finally:
+                    globals().update(build_id=bid_, server_stale=ss_)
+                assert order_ == ["build", "stale"], order_                      # one snapshot: the page files are read first, the server files after, so a swap between the two reads can only make the page wait
+            finally:
+                UPDATE.update(state="idle", text="", restart=False)
+            assert SERVER_SIG.startswith(b'"""usage-history') and build([], 5, {}, False, {"build": "abc", "update": {"auto": True}})["build"] == "abc" and "build" not in build([], 5, {}, False, {})
+            # a git checkout (a clone, or a worktree of one) is never updated by the dashboard: that is git's job, and rotator-sync would replace its working files
+            gd_ = os.path.join(ut_, "co", "windows")
+            os.makedirs(gd_)
+            assert not in_checkout(gd_)
+            open(os.path.join(ut_, "co", ".git"), "w").write("gitdir: x")             # a worktree's .git is a file
+            assert in_checkout(gd_) and in_checkout(os.path.join(ut_, "co"))
+            assert not in_checkout(ut_) and in_checkout(os.path.join(os.path.dirname(HERE), "windows")) == any(os.path.exists(os.path.join(d, ".git")) for d in (HERE, os.path.dirname(HERE)))
+            # Store.update: rotator-sync --pull (injected here), then a restart only when a server file was replaced
+            sd_ = os.path.join(ut_, "state")
+            os.makedirs(sd_)
+            keep_u_ = {k: globals()[k] for k in ("STATE", "PCACHE", "HERE", "read_server_sig", "read_server_sigs")}
+            globals().update(STATE=sd_, PCACHE=os.path.join(sd_, "p.json"), HERE=ut_, read_server_sig=lambda: SERVER_SIG, read_server_sigs=lambda: SERVER_SIGS)      # the files on disk are the ones this process loaded, unless a test says otherwise
+            open(os.path.join(ut_, "rotator-sync.py"), "w").write("")
+            open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main abc1234def", "serverBlobs": {"usage-history.py": "b1", "dashboard_settings.py": None}}))
+            try:
+                us = Store.__new__(Store)
+                us.lock, us.refreshing, ub_ = threading.RLock(), threading.Lock(), []
+                us.rebuild = lambda now: ub_.append("rebuild")
+                us.blob = {"update": {"auto": True, "checkout": False, "state": "failed", "text": "an older failure", "attempt": 5, "done": None}, "serverStale": False, "build": "b"}      # what the last rebuild served
+                seen_ = []
+                runs_ = []
+
+                def fake_run(rc, out):
+                    def f(argv, timeout, **kw):
+                        runs_.append((argv, timeout))
+                        return subprocess.CompletedProcess(argv, rc, out, "")
+                    return f
+                us.restart = lambda: (ub_.append("restart"), True)[1]
+                def seeing_run_(rc, out):          # what /api/data would serve while the pull is running
+                    def f(argv, timeout, **kw):
+                        runs_.append((argv, timeout))
+                        seen_.append(dict(us.blob["update"], stale=us.blob["serverStale"]))
+                        return subprocess.CompletedProcess(argv, rc, out, "")
+                    return f
+                res_ = us.update(run=seeing_run_(0, "replaced usage-history.py\n"), delay=0)
+                assert seen_[0]["state"] == "running" and seen_[0]["text"] == "" and seen_[0]["attempt"] > 5 and seen_[0]["stale"] is True, seen_      # the served blob says "running" at once, not what the last rebuild saw, and the server counts as stale meanwhile
+                assert res_.pop("attempt") == UPDATE["attempt"] == us.blob["update"]["attempt"] == seen_[0]["attempt"] and us.blob["update"]["state"] == "idle"      # the answer carries the id the page waits for; the blob follows the outcome with no rebuild
+                assert res_ == {"outcome": "ok", "text": "Updated 1 file.", "restart": True} and runs_[0][0][-3:-1] == ["--pull", "--state"] and runs_[0][0][-1] == os.path.join(sd_, ".rotator-drift.json")
+                end_ = time.time() + 5
+                while "restart" not in ub_ and time.time() < end_:
+                    time.sleep(0.02)
+                assert ub_ == ["restart"] and us.refreshing.locked() and UPDATE["state"] == "idle"          # the lock is kept: the process is about to be replaced
+                assert seen_[0]["restart"] is False and us.blob["update"]["restart"] is True and UPDATE["restart"] is True and us.update_info()["restart"] is True      # served at once: another page sees the restart on its way, and offers no Update now
+                c_ = load_pcache()
+                assert c_["updated"]["sha"] == "abc1234def" and c_["updated"]["restart"] is True and c_["update_try"]["ok"] is True and c_["update_try"]["sig"] == "usage-history.py"
+                # a restart that cannot happen: the old server carries on, says so, and gives the lock back
+                us.refreshing.release()
+                us.restart = lambda: False
+                ub_.clear()
+                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert not us.refreshing.locked() and UPDATE["state"] == "restart_failed" and "could not restart" in UPDATE["text"]
+                assert us.blob["update"]["state"] == "restart_failed" and us.blob["update"]["text"] == UPDATE["text"] and us.blob["serverStale"] is True and ub_ == []      # served at once, without a sampler rebuild
+                assert us.blob["update"]["restart"] is False and us.update_info()["restart"] is False      # the failed restart is no longer on its way: the failure text is what is shown
+                assert UPDATE["text"] == "Installed, but the dashboard could not restart itself: it gave no reason. Re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)." and "did not install" not in UPDATE["text"]      # installed: not "the last update did not install"
+                us.restart_why = "the new server was not ready in 90 s"
+                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                SLOW_ = "Installed, but the new dashboard did not become ready in 90 s (new code, or a slow start on a busy PC); the old one is still running. See .usage-app-log.txt; Update now tries the restart again."
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == SLOW_ == restart_slow_text() and "go back" not in UPDATE["text"] and "Re-run" not in UPDATE["text"], UPDATE["text"]      # not ready in time: no roll-back advice ...
+                assert load_pcache()["update_try"].get("restartFailed") is None and held_state(read_drift(), load_pcache()) is None and update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 1, "abc1234def", drift_blobs(read_drift())) == "apply"      # ... and no hold
+                # the new code crashed and no backup holds the running code: the way back names only the server files whose content on disk is not what this server loaded, each with no saved copy
+                us.restart_why = RESTART_EXITED + " (exit 1)"
+                globals()["read_server_sigs"] = lambda: dict(SERVER_SIGS, **{"usage-history.py": b"newer"})
+                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, no saved copy matches the running usage-history.py; restore the copy of usage-history.py this dashboard is running (for example from your rotator clone: git show <the commit you were running>:windows/usage-history.py). If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore each from its newest .bak-sync copy (after two failed updates in a row, the one before it).", UPDATE["text"]
+                us.restart_why = RESTART_EXITED + " (exit 1)"      # the new code crashed: no "re-run the installer" (it would stop the working server and start the crashing one)
+                BKO_ = "usage-history.py.bak-sync-20260102-030405", "dashboard_settings.py.bak-sync-20260102-030405"      # the pull saved the running code O (what the disk held) under these names
+                open(os.path.join(ut_, BKO_[0]), "wb").write(SERVER_SIGS["usage-history.py"])
+                pull_ = "replaced usage-history.py\nadded   other.ps1\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-030405\n"
+                us.update(run=fake_run(0, pull_), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["state"] == "restart_failed" and UPDATE["text"] == "Installed, but the new dashboard code did not start: the new server stopped before it was ready (exit 1). The old one is still running, and automatic updates will skip this version. Until you go back, the dashboard will not start at your next sign-in. See .usage-app-log.txt. To go back, restore usage-history.py from usage-history.py.bak-sync-20260102-030405. If the update also replaced the page files (usage-dashboard.template.html, settings.js, usage-sim.js), restore each from its newest .bak-sync copy (after two failed updates in a row, the one before it)." and "Re-run" not in UPDATE["text"] and "((" not in UPDATE["text"], UPDATE["text"]
+                tried_ = load_pcache()["update_hold"]
+                assert load_pcache()["update_try"]["ok"] is True and "restartFailed" not in load_pcache()["update_try"]      # the last attempt is its own record: the hold is not in it
+                assert tried_["sha"] == "abc1234def" and tried_["sig"] == "usage-history.py" and tried_["code"] == hashlib.sha1(read_server_sig()).hexdigest()[:10]      # the server files' content (blob ids) of the commit the pull installed is what the hold is keyed on, and what the way back needs; `code`: the held code, which clears it when a server running it is up
+                assert tried_["serverBlobs"] == {"usage-history.py": "b1", "dashboard_settings.py": None} and "files" not in tried_ and "stamp" not in tried_, tried_      # the way back is not stored: it is worked out from the files on disk when it is told
+                assert update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 10 * UPDATE_RETRY, ref_sha(read_drift()), drift_blobs(read_drift()), tried_) == "hold"      # after the crash-restart the same server files are not installed again, however long after ...
+                assert update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 1, "0000000newer", {"usage-history.py": "b2", "dashboard_settings.py": None}, tried_) == "apply"      # ... and a commit that changes a server file is new code
+                # two crashing updates in a row over the running code O: the disk holds X (not what runs) and the next pull (of Y) saved X as the newest backup; the advice still names O's copy, the one that holds what is running
+                open(os.path.join(ut_, BKO_[1]), "wb").write(SERVER_SIGS["dashboard_settings.py"])
+                open(os.path.join(ut_, "usage-history.py.bak-sync-20260102-040405"), "wb").write(b"newer")      # X
+                globals()["read_server_sigs"] = lambda: dict(SERVER_SIGS, **{"usage-history.py": b"newer", "dashboard_settings.py": b"newer too"})
+                us.update(run=fake_run(0, "replaced usage-history.py\nreplaced dashboard_settings.py\nrotator-sync: replaced files were backed up as <name>.bak-sync-20260102-040405\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s.%s" % (BKO_ + (PAGES_,))), UPDATE["text"]
+                # Update now retries the restart and the new code crashes again: this pull replaced nothing, the way back is still the backups that hold the running code
+                globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
+                us.update(run=fake_run(0, "Already up to date.\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["text"].endswith("To go back, restore usage-history.py from %s and dashboard_settings.py from %s.%s" % (BKO_ + (PAGES_,))), UPDATE["text"]
+                tried_ = load_pcache()["update_hold"]
+                assert tried_["serverBlobs"] == drift_blobs(read_drift()) and "files" not in tried_, tried_
+                globals()["read_server_sigs"] = lambda: SERVER_SIGS
+                # a manual Update now whose pull fails keeps the hold, and records the failed attempt next to it
+                us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=4242)
+                kept_ = load_pcache()["update_hold"]
+                assert kept_ == tried_ and not us.refreshing.locked() and load_pcache()["update_try"] == {"at": 4242, "ok": False, "sig": "usage-history.py"}, (kept_, load_pcache())
+                assert update_decision(["usage-history.py"], True, False, load_pcache()["update_try"], time.time() + 10 * UPDATE_RETRY, ref_sha(read_drift()), drift_blobs(read_drift()), kept_) == "hold"
+                # the hold on blobs X, GitHub moved to Y (a server file changes) and that pull fails: the failure keeps the hold AND its own backoff (no retry at every sample)
+                drift_keep_ = open(os.path.join(sd_, ".rotator-drift.json")).read()
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main 0000000newer", "serverBlobs": {"usage-history.py": "b2", "dashboard_settings.py": None}}))
+                us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=5000)
+                cy_ = load_pcache()
+                assert cy_["update_hold"] == tried_ and cy_["update_try"] == {"at": 5000, "ok": False, "sig": "usage-history.py"}, cy_
+                assert update_decision(["usage-history.py"], True, False, cy_["update_try"], 5000 + 300, "0000000newer", {"usage-history.py": "b2", "dashboard_settings.py": None}, update_hold_of(cy_)) == "backoff"      # not "apply" every sample
+                assert update_decision(["usage-history.py"], True, False, cy_["update_try"], 5000 + UPDATE_RETRY, "0000000newer", {"usage-history.py": "b2", "dashboard_settings.py": None}, update_hold_of(cy_)) == "apply"      # ... and tried again after the wait
+                assert update_decision(["usage-history.py"], True, False, cy_["update_try"], 5000 + 300, ref_sha(read_drift()), drift_blobs({"serverBlobs": tried_["serverBlobs"]}), update_hold_of(cy_)) == "hold"      # the held code itself: held first
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(drift_keep_)
+                # a retry of the restart that is only slow (not ready in time) keeps the hold, and so does one whose process cannot be started
+                us.restart_why = RESTART_NOT_READY + " 90 s"
+                us.update(run=fake_run(0, "Already up to date.\n"), delay=0, now=6000)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert UPDATE["text"] == restart_slow_text() and load_pcache()["update_hold"] == tried_ and load_pcache()["update_try"]["ok"] is True, load_pcache()
+                us.restart_why = ""
+                us.update(run=fake_run(0, "Already up to date.\n"), delay=0, now=6001)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert load_pcache()["update_hold"] == tried_      # "installed, but could not restart" is not a verdict on the code either
+                us.restart_why = RESTART_EXITED + " (exit 1)"
+                # an update that installs different server files (blobs) than the held ones clears the hold; one that installs the held ones does not
+                us.update(run=fake_run(0, "Already up to date.\n"), delay=0, now=6002)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert load_pcache()["update_hold"]["serverBlobs"] == tried_["serverBlobs"], load_pcache()      # the retried crash refreshed the hold, same blobs
+                # the server that runs the held code and is up clears it; one that runs other code (the old server) does not
+                assert tried_["code"] != server_build_id() and clear_update_hold() is False and "update_hold" in load_pcache()
+                c_ = load_pcache()
+                c_["update_hold"]["code"] = server_build_id()
+                save_pcache(c_)
+                assert clear_update_hold() is True and "update_hold" not in load_pcache() and clear_update_hold() is False
+                c_["update_hold"]["code"] = hashlib.sha1(read_server_sig()).hexdigest()[:10]      # put back for the checks below
+                save_pcache(c_)
+                tried_ = load_pcache()["update_hold"]
+                # a hold an older build kept inside update_try (restartFailed) is read as a hold, and the next write moves it
+                c_ = load_pcache()
+                legacy_ = {k: tried_[k] for k in ("at", "sig", "sha", "serverBlobs")}
+                c_.pop("update_hold")
+                c_["update_try"] = dict(legacy_, files=["usage-history.py", "dashboard_settings.py"], stamp=".bak-sync-20260102-030405", ok=False, restartFailed=True)
+                save_pcache(c_)
+                assert update_hold_of(load_pcache()) == legacy_ and held_state(read_drift(), load_pcache()) == {"at": tried_["at"]}
+                # the migrated hold has a `code` when the files it replaced are exactly the ones that differ on disk from what this server loaded (the code on disk is then the held code); otherwise it has none
+                rs_keep_ = read_server_sigs
+                globals()["read_server_sigs"] = lambda: dict(SERVER_SIGS, **{"usage-history.py": b"newer", "dashboard_settings.py": b"newer too"})
+                try:
+                    mig_ = {"update_try": dict(c_["update_try"])}
+                    assert migrate_hold(mig_) == dict(legacy_, code=hashlib.sha1(read_server_sig()).hexdigest()[:10]) and mig_["update_hold"] == dict(legacy_, code=hashlib.sha1(read_server_sig()).hexdigest()[:10]) and mig_["update_try"] == {"at": legacy_["at"], "ok": False, "sig": legacy_["sig"]}, mig_
+                    mig_ = {"update_try": dict(c_["update_try"], files=["usage-history.py"])}      # only one of the two changed files was in the held update: the disk is not known to hold the held code
+                    assert "code" not in migrate_hold(mig_) and "code" not in mig_["update_hold"], mig_
+                    mig_ = {"update_try": {k: v for k, v in c_["update_try"].items() if k != "files"}}      # an older record with no files
+                    assert "code" not in migrate_hold(mig_), mig_
+                finally:
+                    globals()["read_server_sigs"] = rs_keep_
+                assert "code" not in migrate_hold({"update_try": dict(c_["update_try"])})      # the disk is what this server loaded: nothing to say about the held code
+                us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=7000)
+                assert load_pcache()["update_hold"] == legacy_ and load_pcache()["update_try"] == {"at": 7000, "ok": False, "sig": "usage-history.py"}, load_pcache()
+                # a pull that installs different server files clears the hold (nothing left to hold back)
+                drift_keep_ = open(os.path.join(sd_, ".rotator-drift.json")).read()
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main 0000000newer", "serverBlobs": {"usage-history.py": "b2", "dashboard_settings.py": None}}))
+                globals()["read_server_sig"] = lambda: SERVER_SIG      # the files on disk are the ones this server runs: no restart follows
+                us.update(run=fake_run(0, "Already up to date.\n"), delay=0, now=8000)
+                assert "update_hold" not in load_pcache() and load_pcache()["update_try"]["ok"] is True, load_pcache()
+                globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(drift_keep_)
+                c_ = load_pcache()
+                c_["update_hold"] = dict(legacy_)
+                save_pcache(c_)
+                assert hold_superseded(legacy_, "abc1234def", dict(B1_)) is False and hold_superseded(legacy_, "", {"usage-history.py": "b2", "dashboard_settings.py": None}) is True and hold_superseded(legacy_, "abc1234def", None) is False and hold_superseded(legacy_, "other", None) is True and hold_superseded(None, "x", B1_) is False
+                tried_ = load_pcache()["update_hold"]
+                # what the page is told: the hold, with its date (the served blob follows the update, and so does Settings)
+                held_ = {"at": tried_["at"]}
+                us.publish_update()
+                assert held_state(read_drift(), load_pcache()) == held_ and us.update_info()["held"] == held_ and us.blob["update"]["held"] == held_, (us.update_info()["held"], us.blob["update"])
+                assert held_state(dict(read_drift(), serverBlobs={"usage-history.py": "b2", "dashboard_settings.py": None}), load_pcache()) is None and held_state(dict(read_drift(), differing=[]), load_pcache()) is None      # new server code, or nothing differs: not held
+                # the wiring: Store.auto_update holds on a drift file whose server blobs are the held ones, and applies when they differ (or a newer commit changes a server file)
+                auto_ran_ = []
+                us.update = lambda auto=False, run=None, delay=0.0, now=None: auto_ran_.append(auto)
+                assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "hold" and auto_ran_ == []
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main fff9999aaa", "serverBlobs": {"usage-history.py": "b1", "dashboard_settings.py": None}}))      # an unrelated newer commit: the same server files
+                assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "hold" and auto_ran_ == []
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main abc1234def", "serverBlobs": {"usage-history.py": "b2", "dashboard_settings.py": None}}))      # the same commit label, but a server file differs
+                assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "apply" and auto_ran_ == [True]
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main abc1234def"}))      # a drift file from an older rotator-sync (no blobs): the commit decides
+                assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "hold"
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"], "ref": "origin/main abc1234def", "serverBlobs": {"usage-history.py": "b1", "dashboard_settings.py": None}}))
+                good_pc_ = open(PCACHE, "rb").read()
+                open(PCACHE, "wb").write(b"{not json")      # a cache that cannot be parsed is not "no hold": nothing is installed
+                auto_ran_.clear()
+                assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "wait" and auto_ran_ == []
+                # ... and says so once an hour, not at every sample; the outcomes that need no cache (nothing differs, autoUpdate off, something else running) are not "wait" and log nothing
+                logs_, applog_keep_ = [], applog
+                globals()["applog"] = lambda m: logs_.append(m)
+                try:
+                    us.wait_logged = 0.0
+                    for _ in range(3):
+                        assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "wait"
+                    assert len(logs_) == 1 and "cannot be read" in logs_[0], logs_
+                    us.wait_logged = time.time() - 3601
+                    assert us.auto_update(time.time() + 10 * UPDATE_RETRY, cfg=os.path.join(ut_, "none.json")) == "wait" and len(logs_) == 2, logs_
+                    open(os.path.join(ut_, "off.json"), "w").write('{"autoUpdate": false}')
+                    us.wait_logged = 0.0
+                    assert us.auto_update(1, cfg=os.path.join(ut_, "off.json")) == "manual"
+                    us.refreshing.acquire()
+                    assert us.auto_update(1, cfg=os.path.join(ut_, "none.json")) == "wait"
+                    us.refreshing.release()
+                    drift_now_ = open(os.path.join(sd_, ".rotator-drift.json")).read()
+                    open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": []}))
+                    assert us.auto_update(1, cfg=os.path.join(ut_, "none.json")) == "none"
+                    open(os.path.join(sd_, ".rotator-drift.json"), "w").write(drift_now_)
+                    assert len(logs_) == 2 and us.wait_logged == 0.0, logs_      # decided without reading the cache: no complaint about it
+                finally:
+                    globals()["applog"] = applog_keep_
+                open(PCACHE, "wb").write(good_pc_)
+                # a clear that could not take the cache lock at the server's start is retried by the sampler's next auto_update (lock wait: 3 s)
+                hcc_ = json.loads(good_pc_)
+                hcc_["update_hold"] = dict(hcc_["update_hold"], code=server_build_id())      # the hold is on the code this very process runs
+                save_pcache(hcc_)
+                waits_, lock_keep_ = [], pcache_lock
+                globals()["pcache_lock"] = lambda wait=None: (waits_.append(wait), (_ for _ in ()).throw(TimeoutError("busy")))[1]
+                try:
+                    assert clear_update_hold() is False and "update_hold" in load_pcache() and waits_ == [3], waits_
+                finally:
+                    globals()["pcache_lock"] = lock_keep_
+                us.auto_update(time.time(), cfg=os.path.join(ut_, "none.json"))
+                assert "update_hold" not in load_pcache(), load_pcache()
+                open(PCACHE, "wb").write(good_pc_)
+                del us.update
+                globals()["read_server_sig"] = lambda: SERVER_SIG
+                us.restart_why = ""
+                # Update now after that failed restart: nothing is left to pull, but the files on disk are not the ones this server loaded, so the restart is tried again
+                globals()["read_server_sig"] = lambda: SERVER_SIG + b"newer"
+                us.restart = lambda: (ub_.append("restart"), True)[1]
+                ub_.clear()
+                res_ = us.update(run=fake_run(0, "Already up to date.\n"), delay=0)
+                end_ = time.time() + 5
+                while "restart" not in ub_ and time.time() < end_:
+                    time.sleep(0.02)
+                assert res_["restart"] is True and ub_ == ["restart"] and us.refreshing.locked(), res_
+                us.refreshing.release()
+                res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=1000)
+                assert res_["restart"] is False and not us.refreshing.locked()                              # a failed pull restarts nothing, whatever is on disk
+                files_ = ", ".join("windows/file%02d.py" % n for n in range(30))                           # a list longer than the old 300-character cut of the log line
+                res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); these could not be put back, restore them from their .bak-sync-20261209-120000 copies: %s\n" % files_), delay=0, now=1001)
+                assert res_["text"] == "The update failed and some files could not be put back; restore them from their .bak-sync-20261209-120000 copies: " + files_ and "windows/file29.py" in open(APPLOG).read().split("update output: ")[-1], res_
+                globals()["read_server_sig"] = lambda: SERVER_SIG
+                # a pull killed at its time limit: the forced drift check (whose --check runs rotator-sync's journal recovery) runs at once
+                NEUTRAL_ = "The update did not finish (TimeoutExpired); it is not known whether any file was replaced. See .usage-app-log.txt, or run rotator-sync --check."
+                def timed_out_(argv, timeout, **kw):
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                dc_ = []
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: dc_.append((now, force, fetch, nofetch))      # the check did not complete (nothing in `out`)
+                res_ = us.update(run=timed_out_, delay=0, now=777)
+                assert res_["outcome"] == "error" and dc_ == [(777, True, False, True)] and not us.refreshing.locked() and UPDATE["state"] == "failed"      # forced, and not fetching
+                assert res_["text"] == NEUTRAL_ and UPDATE["text"] == res_["text"] and us.blob["update"]["state"] == "failed" and us.blob["update"]["text"] == res_["text"], res_      # not known whether anything changed
+                us.update(run=fake_run(1, "x\n"), delay=0, now=778)
+                assert dc_ == [(777, True, False, True)]                                                     # an ordinary failure does not
+                # the check ran and printed nothing, or only a line that is not about the journal: still not known (a pull killed after its last swap and its journal delete leaves no journal either)
+                for rec_out_ in ("\n", "rotator-sync: nothing to pull, live already matches the ref\n"):
+                    us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False, o_=rec_out_: out.append(o_)
+                    assert us.update(run=timed_out_, delay=0, now=777)["text"] == NEUTRAL_ and "Nothing was changed" not in UPDATE["text"]
+                # the recovery check's journal lines are the answer, scrubbed and capped; "Nothing was changed" is never said
+                for rec_out_, want_ in (("\nrotator-sync: an interrupted update's journal showed no swap left to undo; it was removed\n", "journal showed no swap left to undo; it was removed"),
+                                        ("\nrotator-sync: warning: could not delete the update journal x (OSError: y)\n", "could not delete the update journal x"),
+                                        ("rotator-sync: recovered an interrupted update: 2 file(s) put back; restore by hand: usage-history.py\n", "restore by hand: usage-history.py"),
+                                        ("rotator-sync: recovered an interrupted update: 2 file(s) put back\n", "2 file(s) put back")):
+                    us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False, o_=rec_out_: out.append(o_)
+                    res_ = us.update(run=timed_out_, delay=0, now=780)
+                    assert res_["outcome"] == "error" and res_["text"].startswith("The update did not finish (TimeoutExpired). ") and want_ in res_["text"] and "Nothing was changed" not in res_["text"] and "not known" not in res_["text"] and UPDATE["text"] == res_["text"], res_
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("rotator-sync: warning: could not delete the update journal " + "x" * 2000 + "\n")
+                assert len(us.update(run=timed_out_, delay=0, now=780)["text"]) < 1000                          # capped
+                # the killed pull's partial output and the recovery output go to the log, scrubbed
+                def timed_out_out_(argv, timeout, **kw):
+                    raise subprocess.TimeoutExpired(argv, timeout, "replaced a.py\n".encode("utf-8"), b"rotator-sync: token sk-ant-SECRET123 in use\n\xff")
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: out.append("rotator-sync: recovered an interrupted update: 1 file(s) put back\n")
+                us.update(run=timed_out_out_, delay=0, now=782)
+                log_ = open(APPLOG).read()
+                assert "update output (timed out): replaced a.py | rotator-sync: token [redacted] in use" in log_ and "SECRET123" not in log_ and "update recovery output: rotator-sync: recovered an interrupted update: 1 file(s) put back" in log_, log_[-600:]
+                # a pull that replaced nothing but recovered an earlier one's journal with "restore by hand": the note reaches the answer and the recorded update (the banner)
+                res_ = us.update(run=fake_run(0, "Already up to date.\nrotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n"), delay=0, now=782)
+                assert res_["outcome"] == "ok" and "restore by hand: x.py" in res_["text"] and not res_["restart"], res_
+                assert "restore by hand: x.py" in " ".join(load_pcache()["updated"]["notes"]), load_pcache().get("updated")
+                us.drift_check = lambda now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False: 1 / 0
+                assert us.update(run=timed_out_, delay=0, now=779)["outcome"] == "error" and "recovery check failed: ZeroDivisionError" in open(APPLOG).read() and not us.refreshing.locked()      # best effort
+                del us.drift_check
+                us.restart = lambda: 1 / 0
+                us.update(run=fake_run(0, "replaced usage-history.py\n"), delay=0)
+                end_ = time.time() + 5
+                while us.refreshing.locked() and time.time() < end_:
+                    time.sleep(0.02)
+                assert not us.refreshing.locked() and "restart failed: ZeroDivisionError" in open(APPLOG).read()
+                # an exception nothing above expects (not OSError / SubprocessError): the banner must not stay "Updating", and the lock comes back
+                def odd_(argv, timeout, **kw):
+                    raise KeyError("boom")
+                try:
+                    us.update(run=odd_, delay=0, now=900)
+                    assert False, "the exception must reach the caller"
+                except KeyError:
+                    pass
+                assert UPDATE["state"] == "failed" and UPDATE["text"] == "The update stopped unexpectedly (KeyError)." and UPDATE["restart"] is False and not us.refreshing.locked()
+                assert us.blob["update"]["state"] == "failed" and us.blob["update"]["text"] == "The update stopped unexpectedly (KeyError)." and us.blob["serverStale"] is False
+                # whatever raises before the pull starts (publishing the state, reading the drift file) is inside the same try: the lock comes back and the banner says failed, not "Updating" for good
+                rd_keep_ = globals()["read_drift"]
+                pu_keep_ = us.publish_update
+                try:
+                    for pu_stub_ in (None, lambda: None):      # read_drift raising inside publish_update (the first call), then at the drift read after it
+                        UPDATE.update(state="idle", text="", restart=False)
+                        globals()["read_drift"] = lambda: 1 / 0
+                        if pu_stub_:
+                            us.publish_update = pu_stub_
+                        try:
+                            us.update(run=fake_run(0, "Already up to date.\n"), delay=0, now=901)
+                            assert False, "the exception must reach the caller"
+                        except ZeroDivisionError:
+                            pass
+                        assert not us.refreshing.locked() and UPDATE["state"] == "failed" and UPDATE["text"] == "The update stopped unexpectedly (ZeroDivisionError)." and UPDATE["restart"] is False, (UPDATE, pu_stub_)
+                finally:
+                    globals()["read_drift"] = rd_keep_
+                    us.publish_update = pu_keep_
+                    del us.publish_update
+                # only the page changed: no restart, the page is rebuilt, the lock is back
+                ub_.clear()
+                res_ = us.update(run=fake_run(0, "replaced usage-sim.js\n"), delay=0)
+                assert res_["restart"] is False and ub_ == ["rebuild"] and not us.refreshing.locked() and UPDATE["state"] == "idle"
+                assert load_pcache()["updated"]["notes"] == []                                              # nothing was left to do
+                # an automatic update keeps rotator-sync's follow-up lines (and only those) in the record, for the banner and Settings: nothing else shows them once the text is cleared
+                us.update(auto=True, run=fake_run(0, "replaced a.ps1\nrotator-sync: the usage dashboard's page is updated\nrotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"P\") and it is relaunched\n"), delay=0, now=2000)
+                nt_ = load_pcache()["updated"]["notes"]
+                assert load_pcache()["updated"]["at"] == 2000 and len(nt_) == 1 and nt_[0].startswith("rotator-sync: the rotate proxy's files changed") and UPDATE["text"] == "", nt_
+                # a failed pull: nothing restarts, the reason is kept, and the same files are not tried again by themselves for a while (the hold of the checks above is settled: this is the plain backoff)
+                c_ = load_pcache()
+                c_.pop("update_hold", None)
+                save_pcache(c_)
+                res_ = us.update(run=fake_run(1, "rotator-sync: the update failed (OSError: x); every file was put back as it was\n"), delay=0, now=1000)
+                assert res_["outcome"] == "error" and "every file was put back" in res_["text"] and UPDATE["state"] == "failed" and not us.refreshing.locked()
+                assert load_pcache()["update_try"] == {"at": 1000, "ok": False, "sig": "usage-history.py"}
+                us.update = lambda auto=False, now=None: ub_.append(("auto", auto)) or {}
+                ub_.clear()
+                open(os.path.join(ut_, "rotator.local.json"), "w").write("{}")
+                assert us.auto_update(1000 + 60, os.path.join(ut_, "rotator.local.json")) == "backoff" and not ub_
+                assert us.auto_update(1000 + UPDATE_RETRY + 1, os.path.join(ut_, "rotator.local.json")) == "apply" and ub_ == [("auto", True)]
+                ub_.clear()
+                us.refreshing.acquire()
+                assert us.auto_update(1000 + UPDATE_RETRY + 1, os.path.join(ut_, "rotator.local.json")) == "wait" and not ub_              # a switch is running
+                us.refreshing.release()
+                us.plock("grok").acquire()
+                assert us.auto_update(1000 + UPDATE_RETRY + 1, os.path.join(ut_, "rotator.local.json")) == "wait" and not ub_              # a refresh is running
+                us.plock("grok").release()
+                open(os.path.join(ut_, "rotator.local.json"), "w").write('{"autoUpdate": false}')
+                assert us.auto_update(1000 + UPDATE_RETRY + 1, os.path.join(ut_, "rotator.local.json")) == "manual" and not ub_
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": []}))
+                assert us.auto_update(5, os.path.join(ut_, "rotator.local.json")) == "none"
+                del us.update
+                # busy: a switch or reset (the exclusive lock) or a refresh (a provider lock) is running: nothing is pulled, and the lock is given back
+                runs_.clear()
+                us.refreshing.acquire()
+                assert us.update(run=fake_run(0, ""), delay=0)["outcome"] == "busy" and not runs_
+                us.refreshing.release()
+                us.plock("codex").acquire()
+                assert us.update(run=fake_run(0, ""), delay=0)["outcome"] == "busy" and not runs_ and not us.refreshing.locked()
+                us.plock("codex").release()
+                # no rotator-sync next to the dashboard
+                os.remove(os.path.join(ut_, "rotator-sync.py"))
+                assert us.update(run=fake_run(0, ""), delay=0)["outcome"] == "error" and not runs_
+                # run from a git checkout: neither the button nor the automatic update touches it
+                open(os.path.join(ut_, "rotator-sync.py"), "w").write("")
+                os.makedirs(os.path.join(ut_, "gitcopy"))
+                open(os.path.join(ut_, ".git"), "w").write("gitdir: x")
+                assert us.update(run=fake_run(0, "replaced usage-history.py"), delay=0) == {"outcome": "error", "text": UPDATE_CHECKOUT, "restart": False} and not runs_ and not us.refreshing.locked()
+                open(os.path.join(sd_, ".rotator-drift.json"), "w").write(json.dumps({"differing": ["usage-history.py"]}))
+                assert us.auto_update(1, os.path.join(ut_, "rotator.local.json")) == "checkout"
+                os.remove(os.path.join(ut_, ".git"))
+                os.remove(os.path.join(ut_, "rotator-sync.py"))
+                # POST /api/update
+                ups_ = Store.__new__(Store)
+                ups_.lock, ups_.refreshing, ups_.blob = threading.RLock(), threading.Lock(), {}
+                answers_ = [{"outcome": "ok", "text": "Updated 1 file.", "restart": True}, {"outcome": "busy", "text": "x", "restart": False}, {"outcome": "error", "text": "y", "restart": False}, None]
+                got_ = []
+
+                def fake_upd(auto=False, delay=0.0):
+                    got_.append(delay)
+                    a_ = answers_.pop(0)
+                    if a_ is None:
+                        raise RuntimeError("boom")
+                    return a_
+                ups_.update = fake_upd
+                usrv = __import__("http.server").server.ThreadingHTTPServer(("127.0.0.1", 0), __import__("http.server").server.BaseHTTPRequestHandler)
+                uport = usrv.server_address[1]
+                usrv.RequestHandlerClass = make_handler(ups_, uport)
+                threading.Thread(target=usrv.serve_forever, daemon=True).start()
+                try:
+                    def upost_(app="1", host=None, body=b""):
+                        cn = hc_.HTTPConnection("127.0.0.1", uport, timeout=10)
+                        cn.request("POST", "/api/update", body, dict({"Host": host or "127.0.0.1:%d" % uport}, **({"X-Quota-App": app} if app else {})))
+                        r = cn.getresponse()
+                        out = (r.status, json.loads(r.read() or b"null") if r.status != 403 else None)
+                        cn.close()
+                        return out
+                    assert upost_(app=None)[0] == 403 and upost_(host="evil.example")[0] == 403 and not got_
+                    assert upost_(body=b"{}") == (200, {"outcome": "ok", "text": "Updated 1 file.", "restart": True, "waitS": 145}) and got_ == [1.0] and restart_wait_s() == RESTART_READY_WAIT + RESTART_PORT_WAIT + 15 == 145       # the restart waits a second: the answer is out first
+                    assert upost_()[0] == 409 and upost_()[0] == 500 and upost_()[0] == 500
+                    cn_u = hc_.HTTPConnection("127.0.0.1", uport, timeout=10)
+                    cn_u.request("GET", "/api/data", headers={"Host": "127.0.0.1:%d" % uport})
+                    r_u = cn_u.getresponse()
+                    r_u.read()
+                    assert r_u.getheader("X-Server-Pid") == str(os.getpid())                              # which process answered: the installer compares it with .server-pid-<port>
+                    cn_u.close()
+                finally:
+                    usrv.shutdown()
+                    usrv.server_close()
+            finally:
+                globals().update(keep_u_)
+                UPDATE.update(state="idle", text="")
         open(cfg, "w").write(json.dumps({"codexRedeemScript": scr}))
         assert redeem_script(cfg) == scr
         open(cfg, "w").write(json.dumps({"codexRedeemScript": os.path.join(td, "missing.py")}))
@@ -4206,10 +6644,11 @@ def selftest():
             assert cst.codex_reset_clear("A", new2)["outcome"] == "ok" and load_pcache()["codex_pending"] == {}
             r_ = cst.codex_reset("A", "/x", lambda argv, **kw: Proc(b"?", 1) if "--confirm" in argv else Proc(json.dumps(dict(rd, rate_limits_before=dict(rd["rate_limits_before"], banked_reset_credits=1))).encode()))
             assert "unconfirmed" in r_["text"] and "A" in load_pcache()["codex_pending"]                              # the read showed 3 -> 1: still marked
-            stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini")}
+            stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini", "read_gemini_api", "fetch_muse", "fetch_kimi")}
+            NOAPI_ = lambda now_: (None, None)      # Antigravity's own login is never read here (this PC may have one): the language-server fallback is what the stubs below replace
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({"A": {"ts": int(time.time()) + 5, "w": 0.1, "banked": 0}}, {}),
-                                 fetch_grok=lambda now_: (None, None), read_gemini=lambda now_: (None, "x"))
+                                 fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"))
                 sample(time.time(), True)
             finally:
                 globals().update(stub)
@@ -4219,7 +6658,7 @@ def selftest():
                 raise RuntimeError("boom")
             try:
                 keep_gone0_ = codex_homes_gone
-                globals().update(read_claude=lambda: {"X": {"ts": 1, "w": 0.1}}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=boom_, read_gemini=boom_,
+                globals().update(read_claude=lambda: {"X": {"ts": 1, "w": 0.1}}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=boom_, read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=boom_,
                                  codex_homes_gone=lambda *a_: True)
                 rs_ = sample(time.time(), True)
             finally:
@@ -4235,6 +6674,13 @@ def selftest():
             assert codex_homes_gone(hd_)                                                   # an empty one
             os.makedirs(os.path.join(hd_, "homes", "A"))
             assert not codex_homes_gone(hd_)                                               # a home left
+            shutil.rmtree(os.path.join(hd_, "homes", "A"))
+            os.makedirs(os.path.join(hd_, "homes", ".removed"))
+            os.makedirs(os.path.join(hd_, "homes", ".pending"))
+            assert codex_homes_gone(hd_)                                                   # only the Settings panel's .removed / .pending: still no home
+            os.makedirs(os.path.join(hd_, "homes", "B"))
+            assert not codex_homes_gone(hd_)                                               # a real home beside them
+            shutil.rmtree(os.path.join(hd_, "homes", "B"))
             shutil.rmtree(os.path.join(hd_, "homes"))
             open(os.path.join(hd_, "homes"), "w").close()                                  # listing fails (here: not a folder): not proof of removal
             assert not codex_homes_gone(hd_)
@@ -4242,7 +6688,7 @@ def selftest():
             keep_gone_ = codex_homes_gone
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None),
-                                 read_gemini=lambda now_: (None, "x"), codex_homes_gone=lambda *a_: False)
+                                 read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"), codex_homes_gone=lambda *a_: False)
                 assert "codex" not in sample(time.time(), True)
             finally:
                 globals().update(stub, codex_homes_gone=keep_gone_)
@@ -4254,9 +6700,9 @@ def selftest():
             # a failed Gemini read AFTER a good one is recorded too (ok False): the history shows the outage, which carry_good and the rates need
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None),
-                                 read_gemini=lambda now_: ({"ts": int(now_), "plan": "Pro"}, None))
+                                 read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_), "plan": "Pro"}, None))
                 assert sample(time.time(), True)["gemini"]["antigravity"]["ts"] > 0
-                globals().update(read_gemini=lambda now_: (None, "Antigravity isn't running"))
+                globals().update(read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "Antigravity isn't running"))
                 rg_ = sample(time.time(), True)
             finally:
                 globals().update(stub)
@@ -4264,14 +6710,14 @@ def selftest():
             # the address in Antigravity's own answer is cached for the page and never recorded in the history; a good read naming none removes it; a failed read keeps it
             try:
                 globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None),
-                                 read_gemini=lambda now_: ({"ts": int(now_), "email": "ag@x.example"}, None))
+                                 read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_), "email": "ag@x.example"}, None))
                 rg_ = sample(time.time(), True)
                 assert load_pcache()["emails"]["gemini"] == {"antigravity": "ag@x.example"}, load_pcache().get("emails")
                 assert "email" not in rg_["gemini"]["antigravity"] and "ag@x" not in json.dumps(rg_), rg_
-                globals().update(read_gemini=lambda now_: (None, "Antigravity isn't running"))
+                globals().update(read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "Antigravity isn't running"))
                 sample(time.time(), True)
                 assert load_pcache()["emails"]["gemini"] == {"antigravity": "ag@x.example"}                           # not read: the cached address stays
-                globals().update(read_gemini=lambda now_: ({"ts": int(now_)}, None))
+                globals().update(read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: ({"ts": int(now_)}, None))
                 sample(time.time(), True)
                 assert "antigravity" not in load_pcache()["emails"].get("gemini", {}), load_pcache().get("emails")      # read, no address: unknown, not a stale one
             finally:
@@ -4347,7 +6793,7 @@ def selftest():
             try:
                 for ts_, kept_ in ((m_["at"] - 5, True), (m_["at"] + 5, False)):
                     globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({"A": {"ts": ts_, "w": 0.1, "banked": 3}}, {}),
-                                     fetch_grok=lambda now_: (None, None), read_gemini=lambda now_: (None, "x"))
+                                     fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"))
                     sample(time.time(), True)
                     assert ("A" in load_pcache()["codex_pending"]) is kept_, (ts_, load_pcache()["codex_pending"])
                 assert "seat A reading after the reset arrived; Apply back on" in open(APPLOG).read()
@@ -4670,11 +7116,17 @@ def selftest():
         assert sorted(round(v) for t, v in pairs["B"]) == [5000] * 8 and sorted(round(v) for t, v in pairs["C"]) == [1000] * 3, pairs["B"]
         set_weights({"seat": {"codex": {"B": 5.0}}})
         m = measured_ratios(pairs, N)
-        assert m["A"] == (1.0, 8) and m["B"] == (5.0, 8) and m["C"] == (None, 3), m      # 5 pairs needed; A's 40-day-old pairs left out; B over the weight-1 seat A
+        assert m == {"A": (1.0, 8, {}), "B": (5.0, 8, {}), "C": (None, 3, {})}, m      # 5 pairs needed; A's 40-day-old pairs left out; B over the weight-1 seat A
         set_weights(None)
-        m = measured_ratios(pairs, N)           # every seat weight 1: the reference is the median of A and B (3000)
-        assert abs(m["B"][0] - 5000 / 3000) < 1e-9 and abs(m["A"][0] - 1000 / 3000) < 1e-9
-        assert measured_ratios({"A": [(N, 1000.0)] * 4}, N) == {"A": (None, 4)} and measured_ratios({}, N) == {}
+        m = measured_ratios(pairs, N)           # every seat weight 1: the reference is the smallest of them (A, 1000)
+        assert m["B"][0] == 5.0 and m["A"][0] == 1.0, m
+        assert measured_ratios({"A": [(N, 1000.0)] * 4}, N) == {"A": (None, 4, {})} and measured_ratios({}, N) == {}
+        # a seat with fewer than 5 pairs in 21 days falls back to all its pairs and says how old they are; fewer than 5 altogether: still no ratio
+        old = lambda n, v, d: [(N - d * DAY + i, float(v)) for i in range(n)]
+        mw = measured_ratios({"A": old(8, 1000, 1), "B": old(6, 3000, 30) + old(2, 9000, 2), "C": old(4, 3000, 30), "D": old(3, 3000, 2) + old(2, 3000, 30)}, N)
+        assert mw["A"] == (1.0, 8, {}) and mw["B"] == (3.0, 8, {"wide": True, "from": N - 30 * DAY, "to": N - 2 * DAY + 1}), mw      # B: 2 in the window, so all 8 (median 3000); reference = A, the smallest (1000)
+        assert mw["C"] == (None, 4, {}) and mw["D"] == (3.0, 5, {"wide": True, "from": N - 30 * DAY, "to": N - 2 * DAY + 2}), mw
+        assert weight_suggestions({"A": old(8, 1000, 1), "B": old(24, 3000, 30)}, N) == {}      # the suggestion stays strict: only the last 21 days
         # a token counter that goes back (a new session) and a window change start a fresh anchor; a tick with no tokens in it is skipped
         e = lambda t, u, r, k: (t, None, u, r, k)
         assert token_pairs([e(1, 10, 99, 100), e(2, 11, 99, 50), e(3, 12, 99, 250), e(4, 13, 99, 250), e(5, 14, 99 + 5000, 900), e(6, 15, 99 + 5000, 1900)]) == [(3, 200.0), (6, 1000.0)]
@@ -4702,6 +7154,29 @@ def selftest():
                      {"weights": {"seat": {"codex": {"B": 5.0}}}, "codex": {"pairs": pairs}})["providers"][0]["accounts"]
         assert [a["ratio"] for a in blob] == [{"n": 8, "x": 1.0}, {"n": 8, "x": 5.0}, {"n": 3}, {"n": 0}], [a["ratio"] for a in blob]
         assert "ratio" not in build([{"t": N, "s": {"A": {"w": .2, "wr": N + 9999}}}], N, {}, False, {})["providers"][0]["accounts"][0]       # Codex only
+        wb = build([{"t": N, "codex": {s: {"w": .2, "wr": N + 9999, "wp": WEEK, "ts": N} for s in "AB"}}], N, {}, False, {"codex": {"pairs": {"A": old(8, 1000, 1), "B": old(6, 3000, 30)}}})["providers"][0]["accounts"]
+        assert wb[1]["ratio"] == {"n": 6, "x": 3.0, "wide": True, "from": N - 30 * DAY, "to": N - 30 * DAY + 5}, wb[1]["ratio"]      # the fallback reaches the page
+        # J0: one weekly meter per seat, but several Codex logs of that seat running at once: each log sees only its own share of the tokens between two ticks, so the
+        # tokens per 1 % are the COMBINED tokens of all the seat's logs, not each log's share. Every percent here costs 500 tokens in log 1 and 500 in log 2.
+        with tempfile.TemporaryDirectory() as td3:
+            os.makedirs(os.path.join(td3, "homes", "A"))
+            l1, l2 = [], []
+            for i in range(7):
+                l1.append(tk(N - 90_000 + 1000 * i, 10 + max(i - 1, 0), WA, 500 * i, 0, 0))       # log 1 reads the meter before log 2's tokens of this step have ticked it
+                l2.append(tk(N - 90_000 + 1000 * i + 500, 10 + i, WA, 500 * i, 0, 0))
+            roll(os.path.join(td3, "homes", "A", "sessions", "rollout-1.jsonl"), l1, N - 100)
+            roll(os.path.join(td3, "homes", "A", "sessions", "rollout-2.jsonl"), l2, N - 100)
+            pc = codex_measure(td3, N)[1]["A"]
+            assert [round(v) for _, v in pc] == [1000] * 6, pc          # 1000 = 500 + 500; per log alone it would read 500 (or 1000 for the log that happens to tick, with the other's share missing)
+            # an event of a window older than the newest is a lagging log, not a new window; the meter reading is the running maximum
+            lag = merged_events([[(1, None, 10, WA, 0), (3, None, 11, WA, 500)], [(2, None, 12, WA + 30, 0), (4, None, 11, WA, 100), (5, None, 3, WA - 400_000, 50)]])
+            assert [(t, u, k) for t, _, u, _, k in lag] == [(1, 10, 0), (2, 12, 0), (3, 12, 500), (4, 12, 600)], lag      # (5: a window from the past, dropped)
+            # J0b: the seat moved from plan "team" to "pro": only the pro samples count, whatever the team ones were
+            os.makedirs(os.path.join(td3, "homes", "B"))
+            eb = [tk(N - 90_000 + 1000 * i, 10 + i, WB, 100_000 * i, 0, 0, "team") for i in range(7)] + [tk(N - 80_000 + 1000 * i, 20 + i, WB, 700_000 + 1000 * i, 0, 0, "pro") for i in range(7)]
+            roll(os.path.join(td3, "homes", "B", "sessions", "rollout-b.jsonl"), eb, N - 100)
+            plans3, pairs3 = codex_measure(td3, N)
+            assert plans3["B"] == "pro" and [round(v) for _, v in pairs3["B"]] == [1000] * 6, pairs3["B"]      # not 100000 from the team samples
         set_weights(None)
     # I: a suggested weight for a Codex seat, from the same pairs: at least 20 samples, steady older and newer halves, more than 30 % off the weight, rounded
     def at(*vals):
@@ -5063,7 +7538,13 @@ def selftest():
         assert ba_[0]["banked"] == 7 and ba_[0]["bankedAt"] == JN and [(x["title"], x.get("n")) for x in ba_[0]["bankedList"]] == [
             ("Fable reset", 2), ("Full reset", None), ("5-hour reset", None), ("5-hour reset", None), ("Full reset", None), ("Reset", None)], ba_[0]
         assert ba_[0]["bankedList"][0]["expiresAt"] == JN + 3 * DAY and ba_[0]["bankedList"][-1]["expiresAt"] is None                 # no expiry sorts last
-        assert "banked" not in ba_[1] and ba_[1]["bankedAt"] == JN and "bankedAt" not in ba_[2] and ba_[2]["bankedNote"] == "sign-in needed" and "banked" not in ba_[3]
+        assert "banked" not in ba_[1] and ba_[1]["bankedAt"] == JN and "bankedAt" not in ba_[2] and ba_[2]["bankedNote"] == "Sign-in needed" and "banked" not in ba_[3]
+        # notes read as sentences on the page: a plain lowercase first word is capitalised (the stored text is not touched), a file name, code word or capital is left alone
+        assert [cap_note(x) for x in ("no usable reading", "sign-in expired: run grok to sign in again", "rate limited", "Kimi isn't signed in", "muse_usage_for_dashboard.py is missing", "`muse` was not found", "", "5-hour limit")] == [
+            "No usable reading", "Sign-in expired: run grok to sign in again", "Rate limited", "Kimi isn't signed in", "muse_usage_for_dashboard.py is missing", "`muse` was not found", "", "5-hour limit"]
+        nc_ = build([{"t": 5, "s": {"A": {"ok": False, "note": "no usable reading"}}}], 9, {}, False, {})["providers"][0]["accounts"][0]
+        assert nc_["note"] == "No usable reading", nc_
+
         gone = build([{"t": JN, "s": {"A": {"w": 0.1, "wr": JN + 9, "ts": JN}}}], JN + 4 * DAY, {}, False, ex)["providers"][0]["accounts"][0]       # the Fable grant (3 d) has expired by now
         assert gone["banked"] == 5 and gone["bankedList"][0]["title"] == "Full reset"
         assert "banked" not in build([{"t": JN, "s": {"A": {"w": 0.1, "wr": JN + 9, "ts": JN}}}], JN, {}, False, {})["providers"][0]["accounts"][0]
@@ -5393,7 +7874,8 @@ def selftest():
         assert not load_pcache().get("credits_claims")                                           # a seat that cannot send saves no claim
         # B: provider-cache writers never drop what another process saved meanwhile (a pending reset claim): a sample merges only its own
         # changes after its slow provider reads, and a transaction waits for the lock and starts from the file as it then is
-        stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini")}
+        stub = {k: globals()[k] for k in ("read_claude", "read_codex", "fetch_grok", "read_gemini", "read_gemini_api", "fetch_muse", "fetch_kimi")}
+        NOAPI_ = lambda now_: (None, None)      # Antigravity's own login is never read here (this PC may have one): the language-server fallback is what the stubs below replace
 
         def mid_sample(now_):           # the server saves a claim while this sample is still reading providers
             o_ = load_pcache()
@@ -5401,7 +7883,7 @@ def selftest():
             save_pcache(o_)
             return None, "not readable"
         try:
-            globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini=mid_sample)
+            globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini_api=NOAPI_, fetch_muse=NOAPI_, fetch_kimi=NOAPI_, read_gemini=mid_sample)
             save_pcache({"credits": {"A": dict(ke)}})
             sample(KN, True)
             pc = load_pcache()
@@ -5490,6 +7972,7 @@ def selftest():
         with open(PCACHE, "w") as fh_:
             fh_.write("{}")
         assert load_extra()["pcacheError"] is None and "pcacheError" not in build([], 5, {}, False, load_extra())
+        assert load_extra()["update"]["checkout"] is in_checkout()                                           # the banner needs to know: a git checkout is updated with git, not by the page
         # the drift file is read from STATE (where drift_check's --state writes it), not ROOT: QUOTA_STATE_DIR redirects both
         keep_state_ = globals()["STATE"]
         globals()["STATE"] = os.path.join(os.path.dirname(PCACHE), "state-dir")
@@ -5875,7 +8358,7 @@ def main():
         say(backtest_table(backtest(load()))[0])
         return 0
     if "--serve" in sys.argv:
-        return serve(arg("--port", 8787))
+        return serve(arg("--port", 8787), arg("--wait-port", 0), sys.argv[sys.argv.index("--ready-file") + 1] if "--ready-file" in sys.argv else None)
     now = time.time()
     hist = load() if "--render" in sys.argv else one_shot(now)
     render(build(hist, now, load_emails(), extra=load_extra()))
