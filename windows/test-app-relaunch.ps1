@@ -446,11 +446,11 @@ foreach ($a in 1, 0, 2, 4, 5) {
   $ccs = Join-Path $env:APPDATA 'Claude\claude-code-sessions'
   New-Item -ItemType Directory -Path (Join-Path $ccs "$ua\W") -Force | Out-Null
   '{"sessionId":"local_s1","cliSessionId":"c1","title":"open on A"}' | Set-Content (Join-Path $ccs "$ua\W\local_s1.json")
-  Copy-SeatSessions $ua '(unknown)'
+  $null = Copy-SeatSessions $ua '(unknown)'
   Check 'Copy-SeatSessions: a bad uuid copies nothing' (@(Get-ChildItem $ccs -Directory).Count -eq 1)
   $env:LOCALAPPDATA, $env:USERPROFILE = $envSnap['LOCALAPPDATA'], $envSnap['USERPROFILE']     # the py launcher finds Python through them; the folder is passed as --root
   New-Item -ItemType Directory -Path (Join-Path $root '.claude-app-seats') -Force | Out-Null
-  try { Copy-SeatSessions $ua $ub } finally { $env:LOCALAPPDATA, $env:USERPROFILE = (Join-Path $root 'Local'), $root }
+  try { $null = Copy-SeatSessions $ua $ub } finally { $env:LOCALAPPDATA, $env:USERPROFILE = (Join-Path $root 'Local'), $root }
   $got = @(Get-ChildItem (Join-Path $ccs "$ub\W") -Filter 'local_*.json' -ErrorAction SilentlyContinue)
   Check 'Copy-SeatSessions: the open session is copied to the new seat, under a new id' ($got.Count -eq 1 -and $got[0].Name -ne 'local_s1.json' -and (Get-Content $got[0].FullName -Raw) -match '"cliSessionId":"c1"') "$($got.Name)"
 

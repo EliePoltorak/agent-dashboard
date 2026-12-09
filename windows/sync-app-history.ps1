@@ -275,6 +275,7 @@ if ($transcripts.Count -eq 0) { if (-not $Quiet) { "no transcripts for $Cwd ($pr
 # only ours and the lock means no other run is mid-write, so any found now is a leftover
 if (-not $DryRun -and (Test-Path -LiteralPath $ccs)) {
   Get-ChildItem -LiteralPath $ccs -Recurse -File -Filter '*.sync-tmp' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  Get-ChildItem -LiteralPath $ccs -Recurse -File -Filter '*.mirror-tmp' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue   # app-seat-mirror.py's, same story
 }
 $cachePath  = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-classify-cache.json'
 $DateTitleRx = '^Session \d{4}-\d{2}-\d{2}'
