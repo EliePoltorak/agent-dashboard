@@ -1,10 +1,10 @@
 <#
-test-sidebar-sync-journey.ps1 -- the OWNER-run pre-merge journey for the sidebar pins sync (agent-dashboard issue #10, PR 1).
+journey-sidebar-sync.ps1 -- the OWNER-run pre-merge journey for the sidebar pins sync (agent-dashboard issue #10, PR 1).
 
   RUN BY THE OWNER, in a plain PowerShell window, not from inside a Claude session. IT CLOSES AND REOPENS THE CLAUDE APP (through
   claude-app-rotator.ps1 --switch <seat> --relaunch) and asks you to click in the app. Nothing here is run by the build agent.
 
-  pwsh -NoProfile -File windows\test-sidebar-sync-journey.ps1 [-From C] [-To D]
+  pwsh -NoProfile -File windows\journey-sidebar-sync.ps1 [-From C] [-To D]
 
 It prompts at each step; you click in the app and answer what you SEE. After every relaunch it waits (at most 5 min) for the sync's own
 check (.sidebar-sync-work\<gen>\verify.txt for the right seat and gen), then reads the three pin stores for the chosen session and

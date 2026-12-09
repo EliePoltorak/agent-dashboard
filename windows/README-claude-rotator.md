@@ -605,7 +605,7 @@ written once, after the install) and `sidebar-departure.json` (ONE marker per se
 pin made on a seat reaches the others one switch at a time. Nothing scans every seat up front.
 **First-visit prerequisite.** A seat's edits are read at its departure against the baseline written when it was entered, and a seat that has never been
 entered through a switch has no baseline, so its first departure reads nothing. On a fresh setup, switch to another seat and back once before relying on
-(or testing) a pin made on the first one; `windows\test-sidebar-sync-journey.ps1` does this itself (its step 0) and checks the baseline before it asks you
+(or testing) a pin made on the first one; `windows\journey-sidebar-sync.ps1` does this itself (its step 0) and checks the baseline before it asks you
 to pin anything.
 
 **The stash pair comes first.** The stage's very first step writes the stash pair's own baseline, its config outcome (`config-stash.json`) and
@@ -693,7 +693,7 @@ left in place, every old departure is merged again.
 
 Tests: `py -3 -I windows\test-sidebar-sync.py` (engine), `windows\test-app-relaunch.ps1` (the rotator's part, with a stub for python),
 `windows\test-sidebar-sync-sandbox.py` (on synthetic seats built with the engine's own writer, nothing real is read, in a fresh directory under `C:\Dev\Temp\sidebar-sync-sandbox`), and the owner-run
-`windows\test-sidebar-sync-journey.ps1` (closes and reopens the app; run it from a plain terminal).
+`windows\journey-sidebar-sync.ps1` (closes and reopens the app; run it from a plain terminal).
 
 ## Desktop app session history (`claude-sync-history`)
 

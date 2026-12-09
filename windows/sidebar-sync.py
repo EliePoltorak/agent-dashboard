@@ -886,7 +886,7 @@ def run_reset(a):
     return 0
 
 
-# ---- journey helpers (test-sidebar-sync-journey.ps1; read-only) --------------------------------------------------------------------
+# ---- journey helpers (journey-sidebar-sync.ps1; read-only) --------------------------------------------------------------------
 
 def run_journey(a):
     """--journey pick --leaving C --target D: JSON {pick, nocopy}: a session with a copy on both seats, unpinned on both (pick), and one pinned on
@@ -940,7 +940,7 @@ def main(argv=None):
     g.add_argument('--dry-run', action='store_true')
     g.add_argument('--forget', metavar='SEAT')
     g.add_argument('--reset', action='store_true', help="drop every seat's baseline and marker, then the global state")
-    g.add_argument('--journey', choices=('pick', 'stores'), help='read-only helpers for test-sidebar-sync-journey.ps1')
+    g.add_argument('--journey', choices=('pick', 'stores'), help='read-only helpers for journey-sidebar-sync.ps1')
     p.add_argument('--leaving', default='')
     p.add_argument('--target', default='')
     p.add_argument('--gen', default='')
