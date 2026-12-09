@@ -407,9 +407,12 @@ class TestRemoveRestore(Base):
         self.assertEqual(flags(), {"A": False, "B": True})                                          # no live login: the pointer decides
         live = os.path.join(self.home, ".codex", "auth.json")
         put(live, json.dumps({"tokens": {"id_token": jwt("A@X.example")}}))                       # the live sign-in is A's account (case aside): the drawer must not offer Remove/Switch on it
-        self.assertEqual(flags(), {"A": True, "B": False})
+        self.assertEqual(flags(), {"A": True, "B": True})                                            # both are in use as the guards see it (pointer B, live login A): neither may be removed or switched to
         put(live, "not json")
         self.assertEqual(flags(), {"A": False, "B": True})                                          # unreadable: back to the pointer
+        self.codex_seat("A1", "a1@x.example")                                                       # a home Settings does not list (not a letters-only name) can hold the live login
+        put(live, json.dumps({"tokens": {"id_token": jwt("a1@x.example")}}))
+        self.assertEqual(flags(), {"A": False, "B": True})                                          # the pointer's listed seat is still flagged
 
     def test_the_claude_app_pointer_is_only_a_fallback(self):
         self.claude_seat("A", "a@x.example", app=True)

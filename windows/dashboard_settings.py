@@ -314,11 +314,11 @@ class Settings:
                 "how": "CLI seats use a long-lived token; app seats are the desktop app's own login. Both are listed under one label."}
 
     def codex_state(self):
-        act, seats, live = self.active_of("codex"), [], self.codex_live_homes()      # the seat the live sign-in belongs to is the one in use, as in_use() has it; else the pointer's
+        seats, in_use = [], self.in_use("codex")      # a seat is in use exactly when the guards (remove, switch) say so: the reading, the pointer and the live sign-in's home all count
         for l in self.codex_labels():
             a = self.bacct("codex", l)
             seats.append({"label": l, "email": a.get("email") or jwt_email(((read_json(os.path.join(self.homes, l, "auth.json")) or {}).get("tokens") or {}).get("id_token") or ""),
-                          "plan": a.get("plan") or "", "weight": self.weight_of("codex", l, a), "active": {"app": l in live if live else act.get("app") == l},
+                          "plan": a.get("plan") or "", "weight": self.weight_of("codex", l, a), "active": {"app": l.lower() in in_use},
                           "headroom": self.headroom(a.get("windows")), "capped": self.capped(a.get("windows")), "health": {"ok": a.get("ok", True), "note": a.get("note", "")}})
         can = ["add", "weight", "remove", "best"] + (["switch"] if os.path.isfile(os.path.join(self.here, "codex-app-rotator.ps1")) else [])
         return {"id": "codex", "name": "Codex", "kind": "codex", "seats": seats, "removed": self.removed([self.homes]), "can": can,
