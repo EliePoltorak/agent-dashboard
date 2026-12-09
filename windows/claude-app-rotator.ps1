@@ -34,11 +34,13 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
                                               # same Anthropic accounts; delegates to the CLI rotator)
   aliases: --toggle/--swap/--next = --rotate ; --use/--to = --switch ; --save/--add = --capture
 
-  After a successful --switch/--rotate this also copies every session the seat you left was
+  After a successful --switch/--rotate this also copies the sessions the seat you left was
   showing onto the new seat (app-seat-mirror.py), then runs sync-app-history.ps1, so the
   account you land on shows your app sessions from the other seats. Not carried: sessions run
-  only in the terminal, and sessions the new seat has archived (they stay archived). The carry
-  is skipped while a scheduled history sync holds its lock (the sync that follows still runs).
+  only in the terminal, sessions the new seat has archived (they stay archived), sessions with
+  no session id, and sessions whose copy fails (failures are printed). The carry waits up to
+  3 min for a running scheduled history sync, then is skipped; the sync that follows is then
+  skipped too if that lock is still held.
   Then reopen the app.
 
 TYPICAL SETUP
@@ -672,11 +674,12 @@ function Copy-SeatSessions([string]$from, [string]$to) {
   if (-not (Test-Path $mirror)) { Write-Host "  (carrying the previous seat's sessions skipped: $mirror is missing)" -ForegroundColor DarkYellow; return $false }
   [string[]]$py = if (Get-Command py -ErrorAction SilentlyContinue) { 'py', '-3' } else { 'python' }
   # the history sync's own run lock, so a sync already running (the scheduled one) can't clone a session this also copies
-  $lock = $null; $until = (Get-Date).AddMinutes(3)
+  $lock = $null; $until = (Get-Date).AddMinutes(3); $said = $false
   while (-not $lock) {
     try { $lock = [IO.File]::Open((Join-Path $SeatRoot '.sync-history.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
     catch [IO.IOException] {   # only a sharing violation means a sync holds it
       if (($_.Exception.HResult -band 0xFFFF) -notin 32, 33) { Write-Host "  (carrying the previous seat's sessions skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
+      if (-not $said) { Write-Host "  waiting for a running history sync to finish before carrying sessions (up to 3 min)..." -ForegroundColor DarkGray; $said = $true }
       if ((Get-Date) -ge $until) { Write-Host "  (carrying the previous seat's sessions skipped: a history sync is still running)" -ForegroundColor DarkYellow; return $true }
       Start-Sleep 2
     }
@@ -736,9 +739,12 @@ function Invoke-Switch([string]$label) {
     try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop }
     catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }
   }
-  # 3) show every session the seat left was showing (the sync below carries only recent, substantive ones of one folder)
+  # 3) carry the sessions the seat left was showing, bar the exclusions in the usage header (the sync below carries only recent, substantive ones of one folder)
   $toUuid = Get-SeatOwnerUuid $label
   if (-not $toUuid) { $toUuid = Get-AppAccountUuid }      # a seat captured before owner-uuid.txt existed has none; the swap above already put its config.json live, which names the account
+  if ($toUuid -and $toUuid -eq $liveUuid -and (-not $prev -or -not (Test-SameSeat $prev $label))) {   # Copy-SeatSessions stays silent for from = to, a real same-seat switch
+    Write-Host "  (carrying the previous seat's sessions skipped: the new seat's account id is the same as the old one's)" -ForegroundColor DarkYellow
+  }
   $syncBusy = [bool](Copy-SeatSessions $liveUuid $toUuid)   # true: a scheduled history sync held its lock for 3 min already
   # 3b) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)

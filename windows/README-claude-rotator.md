@@ -566,8 +566,10 @@ Settings → Log out; if you do log in manually, quit and `--capture <label>` it
 After a successful `--switch`/`--rotate` it first runs `app-seat-mirror.py`, which copies the sessions the seat
 you left was showing (and the new seat lacks) into the new seat, so the app shows nearly the same list after the switch.
 It does not carry: sessions run only in the terminal (the history sync keeps those out of the app), sessions the new seat has
-archived (they stay archived), or anything at all while a scheduled history sync holds its lock (the switch then skips the carry,
-and runs the sync below without waiting for that lock a second time);
+archived (they stay archived), sessions with no session id, or sessions whose copy fails (failures are printed). The carry waits
+up to 3 min for a running scheduled history sync, then is skipped; the sync that follows is then skipped too if that lock is
+still held. A session you deleted on the new seat is copied back at the next switch into it from a seat that still has it
+(known limitation; tracked: #90);
 then it runs `sync-app-history.ps1` (below), so the account you land on shows your app sessions (sessions run only in the terminal are never added). It also **re-captures the login you're
 leaving** first, so returning to a seat later doesn't force a re-sign-in — snapshots stay fresh.
 (The very first switch into each seat after this still signs in once, to replace the old stale

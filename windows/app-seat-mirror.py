@@ -1,7 +1,7 @@
 """app-seat-mirror.py <from-uuid> <to-uuid> [--root DIR] [--dry-run] | --selftest
 
-On a seat switch, make the seat switched TO show every Claude Code session the seat switched FROM was showing in the
-desktop app. Each account (seat) has its own bucket of session records under
+On a seat switch, make the seat switched TO show the Claude Code sessions the seat switched FROM was showing in the
+desktop app, minus the exclusions below. Each account (seat) has its own bucket of session records under
 %APPDATA%\\Claude\\claude-code-sessions\\<account-uuid>\\<workspace-guid>\\local_<id>.json, and the app lists only its own
 bucket's. sync-app-history.ps1 carries recent, substantive sessions of one folder; this carries the rest of what was on
 screen (sessions with no folder or another folder, older open ones).
@@ -12,8 +12,10 @@ that cwd (its most-used one, cwd in <to>'s spelling) else the same folder name a
 children (by their spawnedFrom / startChain links), so a side session points at the parent's record on <to>. A record with no
 cliSessionId (or a non-string one) has no conversation to open and is skipped.
 NOT carried: terminal-only sessions (records in sync-app-history.ps1's Write-Record shape; the history sync keeps those out
-of the app); sessions <to> has but archived (they stay archived, counted); every session while a scheduled history sync holds
-its lock (the rotator skips this whole step then). It does not carry "every session".
+of the app); sessions <to> has but archived (they stay archived, counted); a session whose copy fails or is skipped (printed;
+its wanted children wait for it, so the family retries at the next switch); every session while a scheduled history sync
+holds its lock (the rotator skips this whole step then). Known limitation: a session deleted on <to> has no record there, so
+it is copied back at the next switch into <to> from a seat that still has it (tracked: #90).
 Run only while the app is closed (the app keeps its records in memory and rewrites them), and holding the history sync's run
 lock. Deletes only its own stale *.mirror-tmp files; never edits another file.
 shortcut: a session <to> has but archived is not changed here (counted); the history sync that follows un-archives it on every
@@ -75,19 +77,34 @@ def fabricated(r):
 BIG = ("remoteMcpServersConfig", "promptAppendSnapshot")    # ~137 KB records x thousands: the big values are not kept in memory
 
 
-def load(root, acct, unreadable=None):
+def load(root, acct, unreadable=None, blind=None):
     """key(cliSessionId) -> [(path, record)] for one account bucket; a record here is slim (BIG values over 256 chars -> None),
     the copy re-reads the full file. An unreadable file is reported and skipped; when it names a cliSessionId it is added to
-    `unreadable`, so a session whose record there is damaged is not copied in again."""
+    `unreadable`, so a session whose record there is damaged is not copied in again. A folder that cannot be listed is reported
+    and skipped, and added to `blind` (what it holds is then unknown)."""
     out = {}
     base = os.path.join(root, acct)
     if not os.path.isdir(base):
         return out
-    for ws in sorted(os.listdir(base)):
+    try:
+        wss = sorted(os.listdir(base))
+    except OSError as e:
+        print("  (skipped %s: could not be listed: %s)" % (base, type(e).__name__))
+        if blind is not None:
+            blind.append(base)
+        return out
+    for ws in wss:
         d = os.path.join(base, ws)
         if not os.path.isdir(d):
             continue
-        for n in sorted(os.listdir(d)):
+        try:
+            names = sorted(os.listdir(d))
+        except OSError as e:
+            print("  (skipped %s: could not be listed: %s)" % (d, type(e).__name__))
+            if blind is not None:
+                blind.append(d)
+            continue
+        for n in names:
             if not (n.startswith("local_") and n.endswith(".json")):
                 continue
             p = os.path.join(d, n)
@@ -122,8 +139,16 @@ def cli_of(root, sid, cache):
     if sid not in cache:
         cache[sid] = None
         if isinstance(sid, str) and sid.startswith("local_") and os.sep not in sid and "/" not in sid:
-            for acct in sorted(os.listdir(root)):
-                for ws in (sorted(os.listdir(os.path.join(root, acct))) if os.path.isdir(os.path.join(root, acct)) else ()):
+            try:
+                accts = sorted(os.listdir(root))
+            except OSError:
+                accts = []
+            for acct in accts:
+                try:
+                    wss = sorted(os.listdir(os.path.join(root, acct))) if os.path.isdir(os.path.join(root, acct)) else ()
+                except OSError:
+                    wss = ()      # a folder that cannot be listed names no match
+                for ws in wss:
                     p = os.path.join(root, acct, ws, sid + ".json")
                     try:
                         with open(p, encoding="utf-8-sig") as fh:
@@ -178,8 +203,11 @@ def mirror(root, src, dst, dry=False):
                         os.remove(os.path.join(dp, n))
                     except OSError:
                         pass
-    bad = set()
-    S, D = load(root, src), load(root, dst, bad)
+    bad, blind = set(), []
+    S, D = load(root, src), load(root, dst, bad, blind)
+    if blind:      # what <to> already shows is unknown there: copying could duplicate sessions it has
+        print("  (carrying skipped: %s on the new seat could not be listed)" % blind[0])
+        return 0, 0
     sid2cli = {r.get("sessionId"): c for c, l in S.items() if c for _, r in l if isinstance(r.get("sessionId"), str)}      # a record with no cliSessionId adds nothing
     sid2cli.update({r.get("sessionId"): c for c, l in D.items() if c for _, r in l if isinstance(r.get("sessionId"), str)})
     dsid = {}
@@ -221,10 +249,14 @@ def mirror(root, src, dst, dry=False):
                 stack.pop()
                 order.append(c)
     dws = dst_workspaces(D)
-    copied = 0
+    copied, failed = 0, set()      # failed: sessions not copied this run; their wanted children wait, so the family retries together
     for c in order:
         path, slim = pick[c]
         tmp = None
+        if any(p in failed for p in parents[c]):
+            print("  (%s waits for its parent session, which was not copied)" % str(slim.get("title") or c)[:60])
+            failed.add(c)
+            continue
         try:
             try:       # the copy is made from the full file: the loaded record dropped its big values
                 with open(path, encoding="utf-8-sig") as fh:
@@ -233,6 +265,7 @@ def mirror(root, src, dst, dry=False):
                 r = None
             if not isinstance(r, dict) or r.get("cliSessionId") != slim.get("cliSessionId"):
                 print("  (skipped %s: its record changed or could not be read again)" % str(slim.get("title") or c)[:60])
+                failed.add(c)
                 continue
             r["sessionId"] = "local_" + str(uuid.uuid4())
             r["isArchived"] = False
@@ -263,6 +296,7 @@ def mirror(root, src, dst, dry=False):
             copied += 1
         except Exception as e:      # one session's failure is reported and skipped, never the rest of the carry
             print("  (could not copy %s: %s)" % (str(slim.get("title") or c)[:60], type(e).__name__))
+            failed.add(c)
             if tmp:
                 try:
                     os.remove(tmp)
@@ -327,7 +361,70 @@ def selftest():
         shutil.rmtree(t, ignore_errors=True)
     selftest_more()
     selftest_links()
+    selftest_failures()
     print("app-seat-mirror selftest: ok")
+
+
+def selftest_failures():
+    """A failed copy holds back its wanted children (the family retries together); an unlistable folder is skipped, not fatal."""
+    import tempfile, shutil
+    t = tempfile.mkdtemp()
+    locked = []
+    try:
+        def put(acct, ws, rec):
+            os.makedirs(os.path.join(t, acct, ws), exist_ok=True)
+            with open(os.path.join(t, acct, ws, rec["sessionId"] + ".json"), "w", encoding="utf-8") as fh:
+                json.dump(rec, fh)
+        # P: parent -> child -> grandchild; the parent's copy fails, so neither descendant is copied; an unrelated session is
+        put("K", "W1", {"sessionId": "local_fp", "cliSessionId": "fp", "createdAt": "2026-12-01", "title": "parent"})
+        put("K", "W1", {"sessionId": "local_fc", "cliSessionId": "fc", "createdAt": "2026-12-02", "title": "child", "spawnedFrom": {"sessionId": "local_fp"}})
+        put("K", "W1", {"sessionId": "local_fg", "cliSessionId": "fg", "createdAt": "2026-12-03", "title": "grandchild", "startChain": {"firstSessionId": "local_fc"}})
+        put("K", "W1", {"sessionId": "local_fu", "cliSessionId": "fu", "createdAt": "2026-12-04"})
+        real = uuid.uuid4
+        calls = []
+        def boom():
+            calls.append(1)
+            if len(calls) == 1:
+                raise RuntimeError("x")      # the first copy made is the parent's
+            return real()
+        uuid.uuid4 = boom
+        try:
+            assert mirror(t, "K", "M") == (1, 0)
+        finally:
+            uuid.uuid4 = real
+        M = load(t, "M")
+        assert set(M) == {"fu"}, set(M)
+        assert mirror(t, "K", "M") == (3, 0)                                    # the next switch carries the family together
+        M = load(t, "M")
+        assert M["fc"][0][1]["spawnedFrom"]["sessionId"] == M["fp"][0][1]["sessionId"] and M["fg"][0][1]["startChain"]["firstSessionId"] == M["fc"][0][1]["sessionId"]
+        # Q: a folder that cannot be listed (not on Windows, nor as root, where chmod does not stop it)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            put("K", "W2", {"sessionId": "local_q1", "cliSessionId": "q1"})
+            put("K", "WQ", {"sessionId": "local_q2", "cliSessionId": "q2"})
+            put("Z", "WQ", {"sessionId": "local_qfar", "cliSessionId": "qfar"})
+            for d in (os.path.join(t, "K", "WQ"), os.path.join(t, "Z")):      # a folder, and a whole other seat's bucket
+                os.chmod(d, 0)
+                locked.append(d)
+            try:
+                os.listdir(locked[0])
+                skip = False
+            except OSError:
+                skip = True
+            if skip:
+                assert mirror(t, "K", "M") == (1, 0) and "q1" in load(t, "M") and "q2" not in load(t, "M")     # the source's folder is skipped, the rest carried
+                cache = {}
+                assert cli_of(t, "local_qfar", cache) is None                                                  # no crash; no match in the folder it cannot list
+                os.chmod(locked[1], 0o700)
+                os.chmod(locked[0], 0o700)
+                locked.clear()
+                put("M", "WQ", {"sessionId": "local_qm", "cliSessionId": "qm"})
+                os.chmod(os.path.join(t, "M", "WQ"), 0)
+                locked.append(os.path.join(t, "M", "WQ"))
+                assert mirror(t, "K", "M") == (0, 0) and "q2" not in load(t, "M")                              # <to>'s unlistable folder: nothing copied that it might have
+    finally:
+        for d in locked:
+            os.chmod(d, 0o700)
+        shutil.rmtree(t, ignore_errors=True)
 
 
 def selftest_links():

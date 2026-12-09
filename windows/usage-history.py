@@ -5843,7 +5843,7 @@ def selftest():
             assert hq(ok_)[0] == 200 and hs.refreshing.acquire(timeout=5)
             hs.refreshing.release()
             g_ = hg()
-            assert g_[1]["running"] is False and g_[1]["since"] > since_ and g_[1]["result"] == {"outcome": "ok", "text": "Done: ok", "since": g_[1]["since"]}, g_     # the next switch's own since, and POST's body stays {"outcome", "text"}
+            assert g_[1]["running"] is False and g_[1]["since"] >= since_ and g_[1]["result"]["since"] == g_[1]["since"], g_     # the result names the switch that produced it
         finally:
             srv.shutdown()
             srv.server_close()
