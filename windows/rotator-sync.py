@@ -96,15 +96,15 @@ def short_error(text):
     if len(home.rstrip("/\\")) > 1:
         t = re.sub("|".join(re.escape(h) for h in {home, home.replace("\\", "/"), home.replace("/", "\\")}), "~", t, flags=re.I)
     t = re.sub(r"://[^/\s]*@", "://", t)           # greedy: a password may hold an "@"; the host starts after the last one
-    t = re.sub(r"(?i)\b((?:access_)?token|password)=[^&\s'\"]+", r"\1=[redacted]", t)
+    t = re.sub(r"(?i)([A-Za-z0-9_]*(?:token|password|secret|api_?key))=[^&\s'\"]+", r"\1=[redacted]", t)      # private_token=, client_secret=, api_key=, access_token=, password=
     t = re.sub(r"[A-Za-z0-9_\-.+/=]{40,}", "[redacted]", t)
     return t[:200]
 
 
 def maybe_fetch(repo, ref, state, force=False):
-    """Fetch the clone when `ref` is a remote ref and the last fetch is older than FETCH_EVERY, or `force`, or the last forced fetch failed (fetchFailed: the next check tries again
-    instead of waiting out the interval). A failed fetch leaves the clone as it is; when it was forced (--fetch: the dashboard's Check now; --pull always forces) the state says so
-    (fetchFailed, fetchError, fetchFailedAt), so the page does not call the result "up to date with GitHub". A successful fetch clears all three."""
+    """Fetch the clone when `ref` is a remote ref and the last fetch is older than FETCH_EVERY, or `force`, or the last fetch failed (fetchFailed: the next check tries again
+    instead of waiting out the interval). A failed fetch leaves the clone as it is, forced (--fetch: the dashboard's Check now; --pull always forces) or not (the dashboard's own 6-hourly check): the state says so
+    (fetchFailed, fetchError, and fetchFailedAt, which is the latest failed attempt), so the page does not call the result "up to date with GitHub". A successful fetch clears all three."""
     if not is_remote_ref(repo, ref):
         return
     st = load_json(state)
@@ -114,8 +114,7 @@ def maybe_fetch(repo, ref, state, force=False):
     if p.returncode:  # offline etc.: compare against what the clone already has
         err = p.stderr.decode("utf-8", "replace").strip()
         sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % err)
-        if force:
-            update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err), "fetchFailedAt": int(time.time())}))
+        update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err), "fetchFailedAt": int(time.time())}))
         return
 
     def ok(st):
@@ -954,11 +953,14 @@ def selftest():
             st_x = os.path.join(root, "fetch-fail-state.json")
             write_state(st_x, {"fetched": 777})
             with contextlib.redirect_stderr(io.StringIO()):
-                cmd_check(repo, live, "HEAD", st_x, True)                    # an unforced check, due (fetched is old): it fetches, the fetch fails, nothing is recorded
+                cmd_check(repo, live, "HEAD", st_x, True)                    # an unforced check, due (fetched is old): it fetches, the fetch fails, and that is recorded too
                 st0_ = load_json(st_x)
+                time.sleep(1.1)                                              # fetchFailedAt is whole seconds
                 cmd_check(repo, live, "HEAD", st_x, True, fetch=True)
             st1_ = load_json(st_x)
-            check("an unforced --check records no fetch failure", "fetchFailed" not in st0_)
+            check("an unforced --check whose fetch fails records it too (the ordinary offline case: the sampler's own check)",
+                  st0_.get("fetchFailed") is True and "Could not resolve host" in st0_.get("fetchError", "") and st0_["fetched"] == 777 and abs(st0_.get("fetchFailedAt", 0) - time.time()) < 60)
+            check("a later failed attempt moves fetchFailedAt (it is the latest attempt, not the first failure)", st1_["fetchFailedAt"] > st0_["fetchFailedAt"])
             check("a failed forced fetch records fetchFailed and a short scrubbed error, and keeps `fetched`",
                   st1_.get("fetchFailed") is True and "Could not resolve host" in st1_.get("fetchError", "") and "secrettoken" not in st1_["fetchError"] and len(st1_["fetchError"]) <= 200
                   and st1_["fetched"] == 777 and st1_["checked"] > 0 and abs(st1_.get("fetchFailedAt", 0) - time.time()) < 60)
@@ -987,6 +989,10 @@ def selftest():
         check("short_error: a password holding @ leaves no part of the credentials", "ss@" not in se_ and "user" not in se_ and "pa@" not in se_ and "https://github.com/x/y.git/" in se_)
         se_ = short_error("fatal: unable to access 'https://github.com/x/y.git/?access_token=abc123&x=1&password=hunter2': The requested URL returned error: 403")
         check("short_error: token and password values in a query string go, the rest stays", "abc123" not in se_ and "hunter2" not in se_ and "access_token=[redacted]" in se_ and "x=1" in se_ and "403" in se_)
+        se_ = short_error("fatal: unable to access 'https://gitlab.example/x/y.git/?private_token=abc123&a=1&api_key=SECRET1&client_secret=s3cr3t&API_KEY=UP&apikey=ak9&token=t0': 403")
+        check("short_error: private_token=, api_key=, apikey=, client_secret= (any case) are redacted too, other parameters stay",
+              not any(v in se_ for v in ("abc123", "SECRET1", "s3cr3t", "=UP", "ak9", "t0'")) and "private_token=[redacted]" in se_ and "api_key=[redacted]" in se_ and "client_secret=[redacted]" in se_
+              and "API_KEY=[redacted]" in se_ and "apikey=[redacted]" in se_ and "token=[redacted]" in se_ and "a=1" in se_)
         home_ = os.path.expanduser("~")
         probe_ = "fatal: detected dubious ownership in repository at '%s/clone'" % home_.replace("\\", "/")
         se_ = short_error(probe_ + "\n\tgit config --global --add safe.directory %s" % home_.replace("/", "\\") + "\\clone")
