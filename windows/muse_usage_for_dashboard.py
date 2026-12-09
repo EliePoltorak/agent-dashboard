@@ -86,6 +86,9 @@ def _first_percent(line):
         if re.search(r"\bnot\s+(?:yet\s+)?used\b", line, re.I):
             return None
         used, left = re.search(r"\bused\b", line, re.I), re.search(r"\b(?:left|remain(?:s|ing)?)\b", line, re.I)
+        if left and not used and ((re.search(r"\busage\b", line, re.I) and not (left.start() < m.start() and re.search(r"\busage\s+$", line[:left.start()], re.I))) or (left.start() > m.end() and not re.fullmatch(
+                r"\s*of\s+(?:the\s+|your\s+)?(?:limit|allowance|quota)\s*", line[m.end():left.start()], re.I))):
+            return None  # an unbound word on a "usage" line, or after the figure, may be about anything ("34% · a day left", "Opus remaining: low"): only a label word ("Weekly remaining: 66%") sets the direction
         if left:
             rest = re.split(r"\bresets?\b", line[:m.start()] + " " + line[m.end():], maxsplit=1, flags=re.I)[0]
             rest = re.sub(r"(?<![\w.,])(?:5\s*-?\s*h(?:ours?|rs?)?|7\s*-?\s*d(?:ays?)?)(?![a-z0-9])", " ", rest, flags=re.I)  # the window's own name ("5-hour", "7 days", "5h")
@@ -403,6 +406,13 @@ def self_test():
         ("Weekly usage: 34% · remaining: Mon 2 PM\n", None, None, None),
         ("Weekly: requests left 120 · usage 34%\n", None, None, None),
         ("Weekly (7d left): 34%\n", None, None, None),
+        ("Weekly usage: 34% — a day left\n", None, None, None),  # an unbound word on a usage line or after the figure: unknown
+        ("Weekly usage: 34% · remaining: next week\n", None, None, None),
+        ("Weekly usage: 34% (remaining in 7d)\n", None, None, None),
+        ("5h left, usage 12%\n", None, None, None),
+        ("Weekly: 66% · one day left\n", None, None, None),
+        ("Weekly: 66% of limit remaining\n", None, 34.0, None),
+        ("5-hour usage remaining: 88%\n", 12.0, None, None),  # "usage remaining" in the label is the allowance
         ("5-hour remaining: 88% (resets in 4h 12m)\n", 12.0, None, None),  # text after a reset word does not count
         ("5-hour usage: 12% (remaining: 5h)\n", None, None, None),  # "5h" after the word is time, not the label
         ("Weekly usage: 34% (remaining: 7d)\n", None, None, None),
