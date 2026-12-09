@@ -194,6 +194,11 @@ class Settings:
         the letters-only names Settings creates."""
         return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if not os.path.basename(d).startswith(".") and os.path.isfile(os.path.join(d, "auth.json")))
 
+    def codex_live_homes(self):
+        """The saved Codex homes whose login is the account the live Codex sign-in (~/.codex/auth.json) belongs to; none when that login is unreadable or missing."""
+        live = (self.codex_email(self.codex) or "").lower()
+        return [o for o in self.codex_homes() if (self.codex_email(os.path.join(self.homes, o)) or "").lower() == live] if live else []
+
     def active_of(self, pid):
         """{role: label} of the seats in use: from the dashboard's own reading when it has one, else the rotators' pointer files."""
         a = dict(self.bprov(pid).get("inUse") or {})
@@ -217,9 +222,7 @@ class Settings:
                 a.append(read_text(os.path.join(self.app_seats, ".active")))
         elif pid == "codex":
             a.append(read_text(os.path.join(self.codex, ".active-account")))
-            live = (self.codex_email(self.codex) or "").lower()                      # an unreadable or missing live login adds nothing
-            if live:
-                a += [o for o in self.codex_homes() if (self.codex_email(os.path.join(self.homes, o)) or "").lower() == live]
+            a += self.codex_live_homes()                                              # an unreadable or missing live login adds nothing
         return {v.strip().lower() for v in a if v and v.strip()}
 
     def local_cfg_data(self, strict=False):
@@ -310,11 +313,11 @@ class Settings:
                 "how": "CLI seats use a long-lived token; app seats are the desktop app's own login. Both are listed under one label."}
 
     def codex_state(self):
-        act, seats = self.active_of("codex"), []
+        act, seats, live = self.active_of("codex"), [], self.codex_live_homes()      # the seat the live sign-in belongs to is the one in use, as in_use() has it; else the pointer's
         for l in self.codex_labels():
             a = self.bacct("codex", l)
             seats.append({"label": l, "email": a.get("email") or jwt_email(((read_json(os.path.join(self.homes, l, "auth.json")) or {}).get("tokens") or {}).get("id_token") or ""),
-                          "plan": a.get("plan") or "", "weight": self.weight_of("codex", l, a), "active": {"app": act.get("app") == l},
+                          "plan": a.get("plan") or "", "weight": self.weight_of("codex", l, a), "active": {"app": l in live if live else act.get("app") == l},
                           "headroom": self.headroom(a.get("windows")), "capped": self.capped(a.get("windows")), "health": {"ok": a.get("ok", True), "note": a.get("note", "")}})
         can = ["add", "weight", "remove", "best"] + (["switch"] if os.path.isfile(os.path.join(self.here, "codex-app-rotator.ps1")) else [])
         return {"id": "codex", "name": "Codex", "kind": "codex", "seats": seats, "removed": self.removed([self.homes]), "can": can,

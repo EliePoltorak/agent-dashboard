@@ -399,6 +399,18 @@ class TestRemoveRestore(Base):
         self.assertEqual((code, calls), (400, ["codex", "codex"]), r)
         self.assertTrue(os.path.isdir(os.path.join(self.s.homes, "B")))      # nothing was moved
 
+    def test_codex_seat_list_marks_the_seat_of_the_live_login_as_in_use(self):
+        self.codex_seat("A", "a@x.example")
+        self.codex_seat("B", "b@x.example")
+        flags = lambda: {s["label"]: s["active"]["app"] for s in self.provider("codex")["seats"]}
+        put(os.path.join(self.home, ".codex", ".active-account"), "B")
+        self.assertEqual(flags(), {"A": False, "B": True})                                          # no live login: the pointer decides
+        live = os.path.join(self.home, ".codex", "auth.json")
+        put(live, json.dumps({"tokens": {"id_token": jwt("A@X.example")}}))                       # the live sign-in is A's account (case aside): the drawer must not offer Remove/Switch on it
+        self.assertEqual(flags(), {"A": True, "B": False})
+        put(live, "not json")
+        self.assertEqual(flags(), {"A": False, "B": True})                                          # unreadable: back to the pointer
+
     def test_the_claude_app_pointer_is_only_a_fallback(self):
         self.claude_seat("A", "a@x.example", app=True)
         put(os.path.join(self.apps, ".active"), "A")                                              # the app pointer drifts: it says A
