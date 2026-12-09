@@ -246,8 +246,9 @@ def _find_reset(lines, keys):
         if re.match(r"\s*resets?\b", nxt, re.I) and not re.search(SKIP_LINE, nxt, re.I) and not _has_key(nxt, ALL_KEYS) and not re.search(PAST_RESET, nxt, re.I):
             after = _clean_reset(lines[i + 3]) if i + 3 < len(lines) and re.match(r"\s*resets?\b", lines[i + 3], re.I) else None
             if i + 2 < len(lines) and (_has_key(lines[i + 2], others) or (re.search(r"\d\s*%", lines[i + 2]) and not re.search(SKIP_LINE, lines[i + 2], re.I))) and not (after and (_reset_seconds(after) is not None or re.match(
-                    r"in\s+\d|(?:(?:at|on)\s+)?(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\b|(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|tomorrow|tonight|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d)", after, re.I))
-                    and not (i + 4 < len(lines) and (_has_key(lines[i + 4], ALL_KEYS) or (re.search(r"\d\s*%", lines[i + 4]) and not re.search(SKIP_LINE, lines[i + 4], re.I))))):
+                    r"(?:(?:in|at|on|next|this)\s+)?(?:[~\d]|(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*\b|today|tomorrow|tonight|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)", after, re.I))
+                    and not (i + 4 < len(lines) and (_has_key(lines[i + 4], ALL_KEYS) or (re.search(r"\d\s*%", lines[i + 4]) and not re.search(SKIP_LINE, lines[i + 4], re.I)))
+                             and not (i + 5 < len(lines) and re.match(r"\s*resets?\b", lines[i + 5], re.I)))):  # a third window with its own reset under it is the resets-below layout
                 found.append(None)  # "Weekly: ..\nResets in 4h\n5-hour: .." with no reset under it: the reset may be printed above its window
                 continue
             got = _clean_reset(nxt)
@@ -561,6 +562,11 @@ def self_test():
         r = parse_usage_text(t)
         good = r["weekly_resets_at"] is None
         print(("PASS" if good else "FAIL"), "a reset above another figure line (an unknown label, or a footer after it) is not weekly's ->", r["weekly_resets_at"])
+        ok = ok and good
+    for t, five in (("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets in 5 hours\nMonthly: 3% used\nResets in 20d\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets Fri 5:00 PM\n", "in 46m"), ("5-hour: 12% used\nResets in 46m\nWeekly: 20% used\nResets today at 9pm\n", "in 46m")):
+        r = parse_usage_text(t)
+        good = r["five_hour_resets_at"] == five
+        print(("PASS" if good else "FAIL"), "resets printed under their windows keep the 5-hour reset ->", repr(t), r["five_hour_resets_at"])
         ok = ok and good
     for t in ("Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets every Monday at 00:00 UTC\n", "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets in 2d\nMonthly: 3% used\n",
               "Weekly: 34% used\nReset was Dec 5\nResets in 4h\n", "Weekly: 34% used, reset 2h ago\n", "Resets in 3d 4h\nWeekly: 34% used\nResets in 4h 12m\n5-hour: 12% used\nResets shown in 24h time\n"):
