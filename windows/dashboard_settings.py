@@ -37,7 +37,7 @@ EMAIL_ANY = re.compile(r"[^\s@()<>\"',;]+@[^\s@()<>\"',;]+\.[A-Za-z]{2,}")
 TOKEN_OK = re.compile(r"[A-Za-z0-9._~+/=-]{20,1000}")
 STAMP_RE = re.compile(r"(?P<label>[A-Za-z0-9][A-Za-z0-9_-]{0,31})-(?P<ts>\d{8}T\d{6}Z)")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-CHILD_FLAGS = 0x08000000 | 0x40 if os.name == "nt" else 0       # no console window, Idle CPU priority (as usage-history.py's children)
+CHILD_FLAGS = 0x08000000 | 0x40 if os.name == "nt" else 0       # no console window, Idle CPU priority: only for a Settings used without the server (the server passes its own current flags: Below Normal under --serve, as Idle children crawl)
 NEW_CONSOLE = 0x10 if os.name == "nt" else 0                      # CREATE_NEW_CONSOLE: the visible window a login needs
 PROXY_HEALTH = "http://127.0.0.1:18484/__proxy/health"
 CLAUDE_APP_PATH = re.compile(r"\\AnthropicClaude\\|\\WindowsApps\\Claude_", re.I)        # the desktop app's two install flavours (README: MSIX vs Squirrel)
@@ -116,11 +116,11 @@ def real_popen(argv, **kw):
     return subprocess.Popen(argv, **kw)
 
 
-def real_procs():
-    """[(image name lower-case, executable path)] of every process, from one fixed CIM query."""
+def real_procs(flags=None):
+    """[(image name lower-case, executable path)] of every process, from one fixed CIM query. `flags`: the creation flags for the query (the server's current ones)."""
     ps = ("Get-CimInstance Win32_Process | ForEach-Object { $_.Name + '|' + $_.ExecutablePath }")
     try:
-        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=45, creationflags=CHILD_FLAGS).stdout
+        out = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps], capture_output=True, timeout=45, creationflags=CHILD_FLAGS if flags is None else flags).stdout
     except (OSError, subprocess.SubprocessError):
         raise Bad("Could not list the running programs, so nothing was changed.", 500)
     rows = []
@@ -132,7 +132,7 @@ def real_procs():
 
 
 class Settings:
-    def __init__(self, home=None, here=None, popen=real_popen, procs=real_procs, now=time.time, store=None, which=shutil.which, log=None):
+    def __init__(self, home=None, here=None, popen=real_popen, procs=real_procs, now=time.time, store=None, which=shutil.which, log=None, flags=None):
         self.home = home or os.path.expanduser("~")
         self.root = os.path.join(self.home, ".claude-cli-accounts")             # Claude CLI seats
         self.app_seats = os.path.join(self.home, ".claude-app-seats")           # Claude desktop-app seats
@@ -141,6 +141,9 @@ class Settings:
         self.here = here or HERE
         self.local_cfg = os.path.join(self.here, "rotator.local.json")
         self.popen, self.procs, self.now, self.store, self.which = popen, procs, now, store, which
+        self.flags = flags or (lambda: CHILD_FLAGS)                             # the creation flags every child gets, read when it starts (the server's: they change once it raises its priority)
+        if procs is real_procs:
+            self.procs = lambda: real_procs(self.flags())
         self.log = log or (lambda msg: None)                                    # the dashboard's app log (usage-history.applog); a job writes one line at its start and one at its end, as Store.switch does
         self.busy = threading.Lock()
         self.jobs = {}
@@ -344,7 +347,7 @@ class Settings:
     def quick(self, argv, timeout=30):
         """One short system command (schtasks, ...) -> (exit code, scrubbed text). A fixed argv; killed if it hangs."""
         try:
-            p = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=CHILD_FLAGS)
+            p = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=self.flags())
             out, _ = p.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill()
@@ -433,7 +436,7 @@ class Settings:
         def run():
             rc, out = None, ""
             try:
-                p = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=CHILD_FLAGS, env=env)
+                p = self.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=self.flags(), env=env)
                 try:
                     self.log("settings: %s -> started (pid %s)" % (title, p.pid))
                 except Exception:
@@ -914,8 +917,9 @@ def owns(path):
     return path == "/settings.js" or path.startswith("/api/settings/")
 
 
-def serve(h, method, store=None, log=None):
-    """Answer one request on the dashboard's handler `h` (its Host check already passed). Needs h.send(code, body, ctype) and h.js(code, obj). `log`: the app-log function."""
+def serve(h, method, store=None, log=None, flags=None):
+    """Answer one request on the dashboard's handler `h` (its Host check already passed). Needs h.send(code, body, ctype) and h.js(code, obj). `log`: the app-log function.
+    `flags`: a function giving the server's current child creation flags."""
     path, _, qs = h.path.partition("?")
     if method == "GET" and path == "/settings.js":
         try:
@@ -940,7 +944,7 @@ def serve(h, method, store=None, log=None):
             body = None
     s = _default.get("s")
     if s is None or (store is not None and s.store is not store):
-        s = _default["s"] = Settings(store=store, log=log)
+        s = _default["s"] = Settings(store=store, log=log, flags=flags)
     q = dict(kv.split("=", 1) for kv in qs.split("&") if "=" in kv)
     code, obj = s.handle(method, path, q, body)
     return h.js(code, obj)

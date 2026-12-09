@@ -783,6 +783,33 @@ class TestHeadroom(Base):
         self.store.blob = {"providers": [{"id": "codex", "accounts": [acc("A", 0.8), acc("D", 1.0)]}]}
         self.assertEqual(self.do(action="codex.best")[0], 400)                                 # no other seat is usable
 
+    def test_every_child_gets_the_flags_the_server_gives_at_the_moment_it_starts(self):
+        flags = [0x08004000]
+        s = ds.Settings(home=self.home, here=self.here, popen=self.pop, now=lambda: self.clock[0], store=self.store, which=lambda n: None, log=self.logs.append, flags=lambda: flags[0])
+        self.codex_seat("A", "a@x.example")
+        self.codex_seat("B", "b@x.example")
+        put(os.path.join(self.home, ".codex", ".active-account"), "A")
+        self.store.blob = {"providers": [{"id": "codex", "accounts": [{"label": "A", "windows": [{"used": 0.9}]}, {"label": "B", "windows": [{"used": 0.1}]}]}]}
+        for want in (0x08004000, 0x08000040):                     # Below Normal, then Idle: read per call, not captured at construction
+            flags[0] = want
+            self.pop.calls.clear()
+            code, r = s.handle("POST", "/api/settings/action", {}, {"action": "codex.best"})
+            self.assertEqual(code, 202, r)
+            end = time.time() + 5
+            while s.get_job(r["job"])["state"] == "running" and time.time() < end:
+                time.sleep(0.01)
+            s.enter()()
+            self.assertEqual([c[1]["creationflags"] for c in self.pop.calls], [want])                  # a job
+            self.assertEqual(s.quick(["schtasks", "/Query"])[0], 0)
+            self.assertEqual(self.pop.calls[-1][1]["creationflags"], want)                             # a quick query
+        seen, real = [], ds.subprocess.run
+        ds.subprocess.run = lambda *a, **k: (seen.append(k["creationflags"]), types.SimpleNamespace(stdout=b""))[1]
+        try:
+            ds.Settings(home=self.home, here=self.here, flags=lambda: 0x1234).procs()            # the process list (the default procs) too
+        finally:
+            ds.subprocess.run = real
+        self.assertEqual(seen, [0x1234])
+
     def test_best_with_several_seats_flagged_in_use_compares_the_live_login_and_never_offers_a_flagged_seat(self):
         for l in "ABC":
             self.codex_seat(l, l.lower() + "@x.example")
