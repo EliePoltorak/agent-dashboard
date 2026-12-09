@@ -1184,38 +1184,76 @@ def test_logic(tmp):
         else:
             check('verify: the replace fails: the REAL result is written directly (differences=0, not a could-not-check), report.txt agrees, no temp file',
                   'differences=0' in verify_text(w) and 'could not check' not in verify_text(w) and 'last check: 0 differences' in rpt and gone, verify_text(w) + rpt)
-    # a LATER generation in the work dir turns "recreated" / "live state unreadable" into a silent superseded; with none, it stays a failed check
-    for later, want in ((True, 'superseded: a later switch into this seat'), (False, 'could not check (the live databases were recreated after this install)')):
+    # a LATER ACTIVATION of this seat (a newer generation whose install.json names this seat, or a departure marker whose dep names a newer generation) turns
+    # "recreated" / "live state unreadable" into a silent superseded; an aborted or refused later switch (no install.json), or one into another seat, does not
+    def gen_world(later=None):
         w, ns = vworld(['local_d1'])
         wd = os.path.join(w.seats, SS.WORK)
         shutil.rmtree(os.path.join(wd, 'v2'))
-        os.makedirs(os.path.join(wd, '20261101-100000-aaaa1111'))
         ns.gen = '20261101-100000-aaaa1111'
+        os.makedirs(os.path.join(wd, ns.gen))
         json.dump({'gen': ns.gen, 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wd, ns.gen, SS.INSTALL), 'w'))
         if later:
             time.sleep(0.02)
             os.makedirs(os.path.join(wd, '20261101-100500-bbbb2222'))
+            if later == 'install-D':
+                json.dump({'gen': '20261101-100500-bbbb2222', 'target': 'D', 'pair': 'stash', 'pins': [], 'created': {'ls': 1, 'idb': 2}}, open(os.path.join(wd, '20261101-100500-bbbb2222', SS.INSTALL), 'w'))
+            elif later == 'install-C':
+                json.dump({'gen': '20261101-100500-bbbb2222', 'target': 'C', 'pair': 'stash', 'pins': [], 'created': {'ls': 1, 'idb': 2}}, open(os.path.join(wd, '20261101-100500-bbbb2222', SS.INSTALL), 'w'))
+            elif later == 'departure':
+                json.dump({'dep': '20261101-100500-bbbb2222'}, open(os.path.join(w.seats, 'D', SS.DEPARTURE), 'w'))
+        return w, ns, wd
+
+    def run_gen(w, ns, wd, **kw):
+        SS.run_verify(ns, pids=lambda: [1], sleep=kw.get('sleep', lambda s_: None))
+        return open(os.path.join(wd, ns.gen, 'verify.txt')).read()
+    RECR = 'could not check (the live databases were recreated after this install)'
+    for later, silent in ((None, False), ('install-D', True), ('departure', True), ('aborted', False), ('install-C', False)):
+        w, ns, wd = gen_world(later)
         LIVE['ls'] = 999
-        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        vt = run_gen(w, ns, wd)
         LIVE['ls'] = 111
-        vt = open(os.path.join(wd, ns.gen, 'verify.txt')).read()
-        check('verify: recreated databases, %s later generation: %s' % ('WITH a' if later else 'with NO', 'silent superseded' if later else 'a failed check'), want in vt and ('superseded' in vt) == later, vt)
-    w, ns = vworld(['local_d1'])
+        check('verify: recreated databases, later generation = %s: %s' % (later, 'silent superseded naming it' if silent else 'still a failed check'),
+              ((silent and 'superseded: a later switch took this seat over (20261101-100500-bbbb2222)' in vt) or (not silent and RECR in vt and 'superseded' not in vt)), vt)
+    # the same rule for an unreadable login and an unreadable baseline
+    w, ns, wd = gen_world('install-D')
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    check('verify: an unreadable login (3 tries) with a later activation of this seat: silent superseded', 'superseded: a later switch took this seat over' in run_gen(w, ns, wd))
+    w, ns, wd = gen_world('aborted')
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    vt = run_gen(w, ns, wd)
+    check('verify: an unreadable login with only an ABORTED later generation (no install.json): still a failed check', 'could not check (the app\'s login could not be read' in vt and 'superseded' not in vt, vt)
+    w, ns, wd = gen_world('install-D')
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    check('verify: an unreadable baseline with a later activation of this seat: silent superseded', 'superseded: a later switch took this seat over' in run_gen(w, ns, wd))
+    w, ns, wd = gen_world('aborted')
     os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
     sleeps = []
-    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
-    check('verify: an unreadable baseline is read 3 times (1 s apart) before the check fails', sleeps.count(1) == 2 and 'baseline or live state unreadable' in verify_text(w), verify_text(w) + str(sleeps))
-    w, ns = vworld(['local_d1'])
-    wd = os.path.join(w.seats, SS.WORK)
-    shutil.rmtree(os.path.join(wd, 'v2'))
-    os.makedirs(os.path.join(wd, '20261101-100000-aaaa1111'))
-    ns.gen = '20261101-100000-aaaa1111'
-    json.dump({'gen': ns.gen, 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wd, ns.gen, SS.INSTALL), 'w'))
-    time.sleep(0.02)
-    os.makedirs(os.path.join(wd, '20261101-100500-bbbb2222'))
+    vt = run_gen(w, ns, wd, sleep=sleeps.append)
+    check('verify: an unreadable baseline is read 3 times (1 s apart); with only an aborted later generation it is a failed check', sleeps.count(1) == 2 and 'baseline or live state unreadable' in vt and 'superseded' not in vt, vt + str(sleeps))
+    # a baseline unreadable on the FIRST read and readable on the second: the check goes on normally
+    w, ns, wd = gen_world()
+    bpath = os.path.join(w.seats, 'D', SS.BASELINE)
+    good = open(bpath, 'rb').read()
+    open(bpath, 'wb').write(b'{"gen":')
+    first = []
+
+    def heal(sec):
+        if sec == 1:             # the retry pause of the baseline read (the settle pause is 0)
+            first.append(sec)
+            open(bpath, 'wb').write(good)
+    vt = run_gen(w, ns, wd, sleep=heal)
+    check('verify: a baseline unreadable on the first read and readable on the second: the check goes on (differences=0)', 'differences=0' in vt and first.count(1) >= 1, vt + str(first))
+    # _still_installed (used under the seat lock) never sleeps
+    w, ns, wd = gen_world()
     os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
-    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
-    check('verify: an unreadable baseline with a later generation present: silent superseded (a later switch into this seat)', 'superseded: a later switch into this seat' in open(os.path.join(wd, ns.gen, 'verify.txt')).read())
+    real_sleep, naps = SS.time.sleep, []
+    SS.time.sleep = naps.append
+    try:
+        SS._still_installed(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}})
+    finally:
+        SS.time.sleep = real_sleep
+    check('_still_installed (called under the seat lock) never sleeps for its retries', naps == [], str(naps))
     # nothing escapes: an unexpected error still leaves a verify.txt (no file would read as "pending" for ever)
     w, ns = vworld(['local_d1'])
     json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': [['not', 'hashable']], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))

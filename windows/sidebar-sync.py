@@ -771,26 +771,61 @@ def _gen_key(path):
 
 
 def _later_gen(a):
-    '''True when a generation directory NEWER than this check's exists under the work dir: ordered the way the rotator's Get-GenDirs orders them (creation
-    time, then name). Only stamp-named directories count. A switch that ran after this one is the likely cause of whatever changed.'''
+    '''The name of a LATER activation of this seat, else None. A generation counts when it is newer than this check's (creation time, then name, the order of the
+    rotator's Get-GenDirs) AND (1) its install.json names this check's target seat (a later switch into this seat that went through), or (2) this seat's
+    sidebar-departure.json has a `dep` naming a generation newer than this check's (a switch away from this seat started). An aborted or refused switch, or a
+    switch to another seat, leaves neither and does not count. An entry that cannot be read or stat'ed is skipped.'''
+    wd = os.path.join(a.seats, WORK)
     try:
-        mine = _gen_key(os.path.join(a.seats, WORK, a.gen))
-        return any(GEN_NAME.match(n) and _gen_key(os.path.join(a.seats, WORK, n)) > mine for n in os.listdir(os.path.join(a.seats, WORK)) if n != a.gen)
+        mine = _gen_key(os.path.join(wd, a.gen))
+        names = os.listdir(wd)
     except OSError:
-        return False
+        return None
+    dep = None
+    try:
+        dep = jread(os.path.join(a.seats, a.target, DEPARTURE)).get('dep')
+    except (OSError, ValueError, AttributeError):
+        pass
+    for n in sorted(names):
+        if n == a.gen or not GEN_NAME.match(n):
+            continue
+        try:
+            if _gen_key(os.path.join(wd, n)) <= mine:
+                continue
+            if n == dep:
+                return n
+            j = jread(os.path.join(wd, n, INSTALL))
+            if isinstance(j, dict) and j.get('target') == a.target:
+                return n
+        except (OSError, ValueError, AttributeError):
+            continue
+    if isinstance(dep, str) and GEN_NAME.match(dep):          # a departure whose generation directory is gone or not newer by time: its name decides
+        try:
+            if _gen_key(os.path.join(wd, dep)) > mine:
+                return dep
+        except OSError:
+            if dep > a.gen:
+                return dep
+    return None
+
+
+def _overtaken_or(a, failure):
+    '''('superseded', ...) when a later switch took this seat over, else the failure.'''
+    g = _later_gen(a)
+    return ('superseded', 'superseded: a later switch took this seat over (%s)' % g) if g else ('failed', failure)
 
 
 def _supersession(a, seats, inst, sleep=time.sleep):
     '''None while this install is still the live one, else (kind, text) for verify.txt:
       ('superseded', ...)  silent at the next switch: (1) the app is no longer on the target's login, (2) the baseline on disk is no longer this install's (a later
-                           switch rewrote it), or (3) a creation-time difference or an unreadable live state while a NEWER generation exists in the work dir (a later
-                           switch into this seat that wrote no baseline, or one caught half-way);
+                           switch rewrote it), or (3) a creation-time difference, an unreadable baseline/live state or an unreadable live login while a LATER ACTIVATION of this seat exists (a
+                           newer generation whose install.json names this seat, or a sidebar-departure.json `dep` naming a newer generation: a switch into or away from
+                           this seat; an aborted switch or one to another seat does not count);
       ('failed', ...)      a check that could not be made, shown as "last check failed", only when no later generation exists: the login and the baseline are this
                            install's but the live databases' creation times differ from the install's (the APP recreated a store after this install: the very
                            failure the check exists for); the baseline or the live state could not be read (3 tries, 1 s apart); the live login could not be read
-                           (3 tries, 1 s apart).'''
+                           (3 tries, 1 s apart); only when no later activation exists. The login clause: the login read of config.json that names another account (or none).'''
     login = 'superseded: the app is no longer on this seat\'s login from this switch'
-    later = 'superseded: a later switch into this seat'
     b, err = None, ''
     for attempt in range(3):          # a baseline that is being replaced must not read as "unreadable"
         if attempt:
@@ -801,7 +836,7 @@ def _supersession(a, seats, inst, sleep=time.sleep):
         except (OSError, ValueError) as e:
             err = e
     else:
-        return ('superseded', later) if _later_gen(a) else ('failed', 'could not check (baseline or live state unreadable: %s)' % err)
+        return _overtaken_or(a, 'could not check (baseline or live state unreadable: %s)' % err)
     acct, err = None, ''
     for attempt in range(3):          # an unreadable config.json must not read as "another login"
         if attempt:
@@ -812,7 +847,7 @@ def _supersession(a, seats, inst, sleep=time.sleep):
         except (OSError, ValueError, AttributeError) as e:
             err = '%s: %s' % (type(e).__name__, e)
     if acct is None:
-        return 'failed', 'could not check (the app\'s login could not be read: %s)' % err
+        return _overtaken_or(a, 'could not check (the app\'s login could not be read: %s)' % err)
     mine = seats.get(a.target)
     if not isinstance(b, dict) or b.get('created') != inst.get('created'):
         return 'superseded', (login if acct != mine else 'superseded: a later switch rewrote this seat\'s baseline')
@@ -821,15 +856,15 @@ def _supersession(a, seats, inst, sleep=time.sleep):
     try:
         lc = live_created(a.app)
     except OSError as e:
-        return ('superseded', later) if _later_gen(a) else ('failed', 'could not check (baseline or live state unreadable: %s)' % e)
+        return _overtaken_or(a, 'could not check (baseline or live state unreadable: %s)' % e)
     if lc != inst.get('created'):
-        return ('superseded', later) if _later_gen(a) else ('failed', 'could not check (the live databases were recreated after this install)')
+        return _overtaken_or(a, 'could not check (the live databases were recreated after this install)')
     return None
 
 
 def _still_installed(a, seats, inst):
     '''True while this install is still the live one (see _supersession).'''
-    return _supersession(a, seats, inst) is None
+    return _supersession(a, seats, inst, lambda s_: None) is None          # called under the seat lock: never sleeps there
 
 
 NARROW_WAIT = 30
