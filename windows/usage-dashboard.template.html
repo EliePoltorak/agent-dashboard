@@ -156,7 +156,7 @@ const loc = (t, o) => new Date(t * 1000).toLocaleString([], o).replace(/(\p{Nd})
 const fmtDT = t => loc(t, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const fmtWT = t => loc(t, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 const fmtD = t => loc(t, { month: 'short', day: 'numeric' });
-const ago = t => { const s = D.now - t; return s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : s < 172800 ? +(s / 3600).toFixed(1) + ' h ago' : Math.round(s / 86400) + ' d ago'; };
+const ago = t => { const s = D.now - t; return s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + '\u00a0min\u00a0ago' : s < 172800 ? +(s / 3600).toFixed(1) + '\u00a0h\u00a0ago' : Math.round(s / 86400) + '\u00a0d\u00a0ago'; };   // no-break: a wrapped td small ('Read 23 min ago') keeps the age in one piece
 const nm = a => quotaSeat(a, ui.emails, esc);
 const fr = v => v >= 10 ? Math.round(v) : v >= 1 ? +v.toFixed(1) : +v.toFixed(2);     // a rate in % of the whole pool per hour: finer when small, as it is divided by the seats
 const seatsOf = lim => (lim.seats || []).length || Math.round((lim.cap || 100) / 100);      // seats counted in the pool; the cap is in weighted seats

@@ -454,6 +454,15 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.strictEqual(fmt('\u0661\u0660:\u0660\u0665 \u0635'), '\u0661\u0660:\u0660\u0665\u00a0\u0635');
   assert.strictEqual(fmt('Wed 15:05'), 'Wed 15:05');                 // 24-hour: unchanged
   assert.strictEqual(fmt('Dec 9'), 'Dec 9');
-  assert.strictEqual(fmt('Wed, Dec 9, 3:05 PM').indexOf('Wed, Dec 9, '), 0);   // only the words after the last digit
+  assert.strictEqual(fmt('Wed, Dec 9, 3:05 PM'), 'Wed, Dec 9, 3:05\u00a0PM');   // only the words after the last digit
+  assert.strictEqual(fmt('9 dic'), '9\u00a0dic');                   // a day-month date's month, too
+  // and `ago` keeps an age in one piece on a wrapped `td small` ("Read 23 min ago")
+  const agoLine = tpl.split(/\r?\n/).find(l => l.startsWith('const ago = '));
+  assert.ok(agoLine, 'the page no longer defines ago');
+  const ago = new Function('D', agoLine + '\nreturn ago;')({ now: 100000 });
+  assert.strictEqual(ago(100000 - 23 * 60), '23\u00a0min\u00a0ago');
+  assert.strictEqual(ago(100000 - 9000), '2.5\u00a0h\u00a0ago');
+  assert.strictEqual(ago(100000 - 3 * 86400), '3\u00a0d\u00a0ago');
+  assert.strictEqual(ago(100000 - 10), 'just now');
 }
 console.log('usage-sim tests passed');
