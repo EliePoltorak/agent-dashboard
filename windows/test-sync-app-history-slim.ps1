@@ -192,7 +192,7 @@ if ($a -ge 0 -and $b -gt $a) {
   }
   $up = Join-Path $ud 'padded.json'; [IO.File]::WriteAllText($up, '{"a":1,"remoteMcpServersConfig":[' + (' ' * 400) + ']}')
   $pj = $slimType::Read($up) | ConvertFrom-Json
-  check 'the helper keeps an empty list padded past 256 bytes' ($pj.remoteMcpServersConfig -is [array] -and $pj.remoteMcpServersConfig.Count -eq 0)
+  check 'the helper keeps an empty list padded past 256 characters' ($pj.remoteMcpServersConfig -is [array] -and $pj.remoteMcpServersConfig.Count -eq 0)
   # a write re-reads the file; one that is no longer a JSON object (emptied, "null", [] since pass 1) throws, so nothing is written over it
   $fm = [regex]::Match($src, '(?ms)^function Read-FullRecord\(\$r\) \{.*?^\}')
   check 'the script under test has Read-FullRecord' $fm.Success

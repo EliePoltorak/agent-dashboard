@@ -741,7 +741,7 @@ restarted (or the workspace reopened), not in an already-open window.
 
 ```
 claude-sync-history                      # sync the configured workspace (copy recent 7d + substantive; archive older)
-claude-sync-history -DryRun              # preview what would be added/archived, change nothing
+claude-sync-history -DryRun              # preview what would be added/archived, change nothing (only the timing log gets a line)
 claude-sync-history -MaxAgeDays 14       # widen/narrow the window (0 = copy all ages, no auto-archive); also the archive age:
                                          # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
 claude-sync-history -KeepResumable       # also keep interrupted / died-pre-merge runs

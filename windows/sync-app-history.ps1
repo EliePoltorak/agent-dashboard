@@ -99,7 +99,7 @@
 
   USAGE
     pwsh -File sync-app-history.ps1                 # sync the workspace in ~/.claude/history-sync-workspace.txt
-    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive)
+    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive); only its timing line is written
     pwsh -File sync-app-history.ps1 -MaxAgeDays 14  # widen/narrow the window (0 = copy all ages, never auto-archive); it is also the archive age:
                                                     # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
     pwsh -File sync-app-history.ps1 -KeepResumable  # also keep interrupted / died-pre-merge runs
@@ -1138,6 +1138,9 @@ foreach ($acct in $accts) {
 
   # cli -> the session id this seat holds for it (first seen), plus what this pass adds: a carried child's links name these.
   $seatSid = @{}
+  # sessions whose clone was skipped this run (source unreadable or changed): their descendants wait too, so a child is never
+  # cloned linked to a parent id this seat does not hold (its record is never refreshed, so the link would stay broken)
+  $deferred = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   # a record Write-Record just fabricated: its id (the file name it wrote) and presence, so a child cloned later links to it
   function Add-Made([string]$c) { $mr = $madeRecs[$madeRecs.Count - 1]; $seatSid[$c] = [IO.Path]::GetFileNameWithoutExtension($mr.path); [void]$present.Add($c) }
   foreach ($r in $recs) { $sc = [string]$r.j.cliSessionId; if ($sc -and $r.j.sessionId -and -not $seatSid.ContainsKey($sc)) { $seatSid[$sc] = [string]$r.j.sessionId } }
@@ -1146,6 +1149,11 @@ foreach ($acct in $accts) {
   # the app's own AI titles; a blank one as a last resort for repo sessions), else fabricate (never a worktree-only session).
   foreach ($m in $cloneOrder) {
     if (-not ($keep.Contains($m.BaseName) -or ($allT.Contains($m.BaseName) -and $pinnedCli.Contains($m.BaseName))) -or $present.Contains($m.BaseName)) { continue }
+    if ($deferred.Count) {   # an ancestor's clone was skipped above: wait for it (clones run parents first)
+      $x = $m.BaseName; $seenA = @{}; $wait = $false
+      while ($cliParent.ContainsKey($x) -and -not $seenA.ContainsKey($x) -and $seenA.Count -lt 50) { $seenA[$x] = $true; $x = $cliParent[$x]; if ($deferred.Contains($x)) { $wait = $true; break } }
+      if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
+    }
     # A session no seat has an app record of ran only in the terminal: it stays out of the app (no clone, no fabricated record)
     # (a session pinned as this run resolved it counts as the app's: only the app starts a pin; with flags not synced it waits)
     if (-not ($hasRec.Contains($m.BaseName) -or ($pinnedCli.Contains($m.BaseName) -and $pinResolved.ContainsKey($m.BaseName)))) { [void]$cliOnly.Add($m.BaseName); continue }
@@ -1158,13 +1166,13 @@ foreach ($acct in $accts) {
       else {
         # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
         try { $cj = $(if ($null -ne $src.raw) { $src.raw } else { Get-Content -LiteralPath $src.path -Raw }) | ConvertFrom-Json -DateKind String }   # pass 1 keeps the path, pass 1.5 the text it re-read
-        catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; continue }
-        if ($cj -isnot [System.Management.Automation.PSCustomObject]) { Write-Warning "the record to clone for $($m.BaseName) is no longer a JSON object; retried next run"; continue }   # emptied or truncated since pass 1: never a stub
+        catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; [void]$deferred.Add($m.BaseName); continue }
+        if ($cj -isnot [System.Management.Automation.PSCustomObject]) { Write-Warning "the record to clone for $($m.BaseName) is no longer a JSON object; retried next run"; [void]$deferred.Add($m.BaseName); continue }   # emptied or truncated since pass 1: never a stub
         if ($null -eq $src.raw) {   # read again since pass 1 chose it (the app may have rewritten it): copy it only if it still is what pass 1 chose it for
           $cTitle = [string]$cj.title; $cGood = [bool]($cTitle.Trim() -and -not ($cTitle -match $DateTitleRx))
           $cRank2 = if ($cGood) { 2 } elseif (-not ($cTitle -match $DateTitleRx)) { 1 } else { 0 }
           if (-not (Test-CloneSrc $cj) -or [string]$cj.cliSessionId -ne $m.BaseName -or $cRank2 -lt $src.rank -or ($src.sf -and -not $cj.spawnedFrom.sessionId) -or (-not $src.fab -and (Test-Fabricated $cj))) {
-            Write-Warning "the record to clone for $($m.BaseName) changed since it was chosen; retried next run"; continue }
+            Write-Warning "the record to clone for $($m.BaseName) changed since it was chosen; retried next run"; [void]$deferred.Add($m.BaseName); continue }
         }
         try {
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
