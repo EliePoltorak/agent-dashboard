@@ -2483,7 +2483,7 @@ class Store:
     """The in-memory history and the last built blob, shared by the sampler thread and the request threads."""
     switching = None       # what a rotator call is switching while it runs, for GET /api/switch
     switch_since = None    # when it started (epoch s)
-    last_switch = None     # the last switch's {"outcome", "text"}
+    last_switch = None     # the last switch's {"outcome", "text", "since"}: since = switch_since of the switch it belongs to (a page tells its own switch from another tab's by it)
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -2803,7 +2803,7 @@ class Store:
             self.refreshing.release()
 
     def switch_done(self, what, res):
-        self.last_switch = res
+        self.last_switch = dict(res, since=self.switch_since)     # a copy: what POST returns is unchanged
         try:
             applog("switch: %s -> %s" % (what, res["text"]))
             with self.lock:
@@ -5824,7 +5824,8 @@ def selftest():
             assert st_ == 202 and json.loads(body_) == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
             assert hq(ok_)[0] == 409 and hq(ok_)[0] == 409 and not hs.refreshing.acquire(blocking=False) and not rb
             g_ = hg()
-            assert g_[0] == 200 and abs(g_[1].pop("since") - time.time()) < 300 and g_[1] == {"running": True, "what": "claude app B", "result": None}, g_     # the page's poll: still running, and since when
+            since_ = g_[1].pop("since")
+            assert g_[0] == 200 and abs(since_ - time.time()) < 300 and g_[1] == {"running": True, "what": "claude app B", "result": None}, g_     # the page's poll: still running, and since when
             assert "switch: claude app B -> still running after 240 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
             p_.go.set()
             for _ in range(500):
@@ -5837,10 +5838,12 @@ def selftest():
             assert p_.calls == [("communicate", ROTATOR_TIMEOUT), ("communicate", None)] and len(rb) == 1, p_.calls        # waited with no bound; no kill, no terminate
             assert "switch: claude app B -> Done: Relaunched the Claude app on seat B." in open(APPLOG, encoding="utf-8").read()
             g_ = hg()
-            assert g_[0] == 200 and g_[1]["running"] is False and g_[1]["what"] is None and g_[1]["result"] == {"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, g_
+            assert g_[0] == 200 and g_[1]["running"] is False and g_[1]["what"] is None and g_[1]["result"] == {"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B.", "since": since_} and g_[1]["since"] == since_, g_     # the result names the switch it belongs to
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(P_(0, b"ok")), here)
             assert hq(ok_)[0] == 200 and hs.refreshing.acquire(timeout=5)
             hs.refreshing.release()
+            g_ = hg()
+            assert g_[1]["running"] is False and g_[1]["since"] > since_ and g_[1]["result"] == {"outcome": "ok", "text": "Done: ok", "since": g_[1]["since"]}, g_     # the next switch's own since, and POST's body stays {"outcome", "text"}
         finally:
             srv.shutdown()
             srv.server_close()
