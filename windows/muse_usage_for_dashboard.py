@@ -72,7 +72,7 @@ def _first_percent(line):
     With no word right after the %, a "used" or "left/remain(s|ing)" decides only as a label word before the figure ("5-hour remaining: 88%") or after
     "of limit/allowance/quota/plan" ("66% of limit remaining"), and only on a line with no other number before a reset word and not beside a time, a count or a negation; else None.
     On a "usage" line the only word that decides is "usage left/remaining" in the label ("5-hour usage remaining: 88%"); any other left/remaining there is unknown.
-    A word followed by ":" or a number labels the next column ("34%  Remaining: 66%"), not this figure; bound figures that disagree are unknown; "free"/"available"/"unused" elsewhere are adjectives
+    A word followed by ":" or another % figure labels the next column, and one followed by a duration is about time ("34%  Remaining: 66%"), not this figure; bound figures that disagree are unknown; "free"/"available"/"unused" elsewhere are adjectives
     ("34% of the free tier") and are ignored, and "not (yet) used" anywhere is ambiguous: None. A bare % with no direction word counts as used only on a "usage" line, else None."""
     m = re.search(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I)
     if not m:
@@ -82,7 +82,7 @@ def _first_percent(line):
     if re.search(r"\((?:limit|total|max(?:imum)?|cap)\s*:?\s*$", line[:m.start()], re.I):
         return None  # "12 of 50 messages (limit 100%)": a limit, not the figure
     def bound(x):  # a word right after the % that is not the next column's label ("34%  Remaining: 66%")
-        return x.group(2) and not re.match(r"\s*[:=]|\s*\d", line[x.end():])
+        return x.group(2) and not re.match(r"\s*[:=]|\s*\d+(?:[.,]\d+)?\s*(?:%|(?:d|h|m|s|days?|hours?|hrs?|mins?|minutes?|weeks?)(?![a-z]))", line[x.end():], re.I)
     words = [x for x in re.finditer(PCT + r"(?:\s*(" + ADJ_WORDS + r")\b)?", line, re.I) if bound(x)]
     if len(words) > 1 and len({round(float(x.group(1).replace(",", ".")) if re.match(r"used", x.group(2), re.I) else 100 - float(x.group(1).replace(",", ".")), 1) for x in words}) > 1:
         return None  # "Opus 5% used, all models 34% used": bound figures that disagree: unknown
@@ -111,7 +111,7 @@ def _first_percent(line):
             before = None  # "5h left: 88%", "7d remaining: 66%": the window label at the start of the line, not a time
         if left and (before or re.match(r"\W{0,3}" + dur, line[left.end():], re.I)
                      or re.search(r"(?<!-)\b(?:time|days|hours|minutes|day|hour|minute|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\s*$", line[:left.start()], re.I)
-                     or re.search(r"\b(?:nothing|none|not|no)\s*$", line[:left.start()], re.I)):
+                     or re.search(r"\b(?:nothing|none|not|no)\b(?:\s+\w+)?\s*$", line[:left.start()], re.I)):
             return None  # "(remaining: 4h 12m)", "(2 days left)", "days left: 2": the word may be about time (or a window named "last 7 days"): unknown, never flipped or guessed
         if used and left:
             return None
@@ -232,6 +232,8 @@ def _find_reset(lines, keys):
 def _clean_reset(line):
     # "Resets Nov 24 at 2:00 PM" -> "Nov 24 at 2:00 PM"
     # "Weekly limit resets ..." -> keep the tail after 'reset(s)'.
+    if len(re.findall(r"\bresets?\b", line, re.I)) > 1:
+        return None  # "2d until reset, resets Monday": two reset words, no single text
     m = re.search(r"\bresets?\b\s*(?:at\s*)?(.+)$", line, re.IGNORECASE)
     if m:
         tail = m.group(1).strip(" .:-")
@@ -432,6 +434,9 @@ def self_test():
         ("Weekly: nothing left: 34%\n", None, None, None),  # a negated word: unknown
         ("Weekly  Used: 34%  Remaining: 66%  Resets Monday\n", None, None, None),  # a word that labels the next column is not bound
         ("5-hour   Remaining 88%   Used 12%\n", None, None, None),
+        ("Weekly: 34% used 12 of 35 messages\n", None, 34.0, None),  # a count after the word does not unbind it
+        ("Weekly: no usage left: 34%\n", None, None, None),
+        ("Weekly usage 34% remaining 4h\n", None, None, None),  # a word followed by a duration is about time
         ("Weekly: 34%\tRemaining\t66%\n", None, None, None),
         ("Weekly usage: 34%  free: 66%\n", None, None, None),
         ("Weekly: Opus 5% used, all models 34% used\n", None, None, None),  # bound figures that disagree: unknown
@@ -475,6 +480,10 @@ def self_test():
     r = parse_usage_text("Weekly usage: 34%\nAccount resets tomorrow\nWeekly limit resets Monday\n")
     good = r["weekly_resets_at"] == "Monday"
     print(("PASS" if good else "FAIL"), "labeled weekly reset beats an adjacent unlabeled one ->", r["weekly_resets_at"])
+    ok = ok and good
+    r = parse_usage_text("Weekly: 34% used, 2d until reset, resets Monday\n")
+    good = r["weekly_resets_at"] is None
+    print(("PASS" if good else "FAIL"), "two reset words on a line give no reset text ->", r["weekly_resets_at"])
     ok = ok and good
     r = parse_usage_text("Weekly: 34% used, Monday 2 PM until reset\n")
     good = r["weekly_resets_at"] is None and r["weekly_used_percent"] == 34.0
