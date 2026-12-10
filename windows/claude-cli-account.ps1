@@ -55,10 +55,10 @@ function Get-Candidates { @(Get-ChildItem $Root -Directory -ErrorAction Silently
 function Resolve-Label { param([string]$l); if (-not $l) { return $null }
   $hit = Get-ChildItem $Root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq $l } | Select-Object -First 1
   if ($hit) { $hit.Name } else { $l } }
-function Profile-Email { param([string]$l); $f = Join-Path (Join-Path $Root $l) 'email.txt'; if (Test-Path $f) { (Get-Content $f -Raw).Trim() } else { '(no email)' } }
+function Profile-Email { param([string]$l); $f = Join-Path (Join-Path $Root $l) 'email.txt'; if (Test-Path $f) { "$(Get-Content $f -Raw)".Trim() } else { '(no email)' } }
 function Profile-TokenFile { param([string]$l); Join-Path (Join-Path $Root $l) 'token.txt' }
-function Profile-TokenHash { param([string]$l); $f = Profile-TokenFile $l; if (Test-Path $f) { ShortHash (Get-Content $f -Raw).Trim() } else { '(none)' } }
-function Get-ActiveLabel { if (Test-Path $Active) { (Get-Content $Active -Raw).Trim() } else { $null } }
+function Profile-TokenHash { param([string]$l); $f = Profile-TokenFile $l; if (Test-Path $f) { ShortHash ("$(Get-Content $f -Raw)".Trim()) } else { '(none)' } }
+function Get-ActiveLabel { if (Test-Path $Active) { "$(Get-Content $Active -Raw)".Trim() } else { $null } }
 
 # A subscription-disabled 403 is an explicit access refusal. It is not a quota 429 and not a
 # network failure. The phrases are the API's own (oauth_org_not_allowed / the Claude Code text).
@@ -240,7 +240,7 @@ function Apply-Active {
   param([string]$Label)
   $tf = Profile-TokenFile $Label
   if (-not (Test-Path $tf)) { Write-Host "No token for profile '$Label'. Run --capture $Label (or --import $Label <file>) first." -ForegroundColor Red; return 1 }
-  $tok = (Get-Content $tf -Raw).Trim()
+  $tok = "$(Get-Content $tf -Raw)".Trim()
   if (-not $tok) { Write-Host "Profile '$Label' token.txt is empty." -ForegroundColor Red; return 1 }
   $Label | Set-Content -LiteralPath $Active -Encoding UTF8
   Set-UserEnvFast $EnvName $tok                                   # VS Code + new terminals
@@ -332,7 +332,7 @@ function Probe-Usage {
   }
   $tf = Profile-TokenFile $Label
   if (-not (Test-Path $tf)) { return (New-ProbeUnknownResult $Label 'no token') }
-  $tok = (Get-Content $tf -Raw).Trim()
+  $tok = "$(Get-Content $tf -Raw)".Trim()
   if (-not $tok) { return (New-ProbeUnknownResult $Label 'empty token') }
   # The fable gate rejects UAs older than its minimum, so track the installed CLI; the fallback is only for when `claude` is not runnable.
   $cliVer = Get-CliVersion
@@ -786,7 +786,7 @@ function Sync-AppSeatFromLaptop {
   if (Test-Path $conf) { try { $j = Get-Content $conf -Raw | ConvertFrom-Json; foreach ($k in @($c.Keys)) { if ($null -ne $j.$k) { $c[$k] = $j.$k } } } catch {} }
   $save = { try { $c | ConvertTo-Json | Set-Content -LiteralPath $conf -Encoding UTF8 } catch {} }
   if ([string]$c.repo -ne $hbRepo) { $c.repo = $hbRepo; $c.issue = 0; $c.unconfLogged = $false; $c.staleLogged = $false; $c.lastSeen = ''; $c.lastUpdated = ''; & $save }   # the configured heartbeat repo always wins over the cache: another repo's issue number and logged-once flags mean nothing here
-  $known = if (Test-Path $act) { (Get-Content $act -Raw).Trim() } else { '' }
+  $known = if (Test-Path $act) { "$(Get-Content $act -Raw)".Trim() } else { '' }
   $gh = { param([string]$path, [string]$jq) $o = & timeout 15 gh api $path --jq $jq 2>$null; if ($LASTEXITCODE -ne 0) { return $null }; $o }
   if (-not [int]$c.issue) {
     $n = & $gh "repos/$($c.repo)/issues?state=open&per_page=100" (".[] | select(.title == `"$AppSeatSyncTitle`") | .number")
@@ -828,13 +828,13 @@ function Get-AppSeatLabel {
   if ($uuid) {
     foreach ($p in (Get-ChildItem $appRoot -Directory -EA SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' })) {
       $f = Join-Path $p.FullName 'owner-uuid.txt'
-      if ((Test-Path $f) -and ((Get-Content $f -Raw).Trim() -eq $uuid)) { return $p.Name }
+      if ((Test-Path $f) -and ("$(Get-Content $f -Raw)".Trim() -eq $uuid)) { return $p.Name }
       $m = Join-Path $p.FullName 'meta.txt'      # seats captured before owner-uuid.txt existed
       if ((Test-Path $m) -and ((Get-Content $m -Raw) -match [regex]::Escape("uuid=$uuid"))) { return $p.Name }
     }
   }
   $act = Join-Path $appRoot '.active'
-  if (Test-Path $act) { return (Get-Content $act -Raw).Trim() }
+  if (Test-Path $act) { return "$(Get-Content $act -Raw)".Trim() }
   return ''
 }
 
@@ -1522,13 +1522,13 @@ function Ping-ActiveSessions {
 function Save-ProfileToken {
   param([string]$Label, [string]$Tok, [bool]$Replace = $false)
   foreach ($l in Get-Candidates) {
-    if ($l -ne $Label -and ((Get-Content (Profile-TokenFile $l) -Raw).Trim()) -eq $Tok) {
+    if ($l -ne $Label -and ("$(Get-Content (Profile-TokenFile $l) -Raw)".Trim()) -eq $Tok) {
       Write-Host "Refusing: that token is already stored as '$l'. Two labels for one account would make rotating between them a no-op." -ForegroundColor Red; exit 1
     }
   }
   $dst = Join-Path $Root $Label; $tf = Join-Path $dst 'token.txt'
-  $changed = -not (Test-Path $tf) -or ((Get-Content $tf -Raw).Trim()) -ne $Tok
-  if ((Test-Path $tf) -and ((Get-Content $tf -Raw).Trim()) -ne $Tok) {
+  $changed = -not (Test-Path $tf) -or ("$(Get-Content $tf -Raw)".Trim()) -ne $Tok
+  if ((Test-Path $tf) -and ("$(Get-Content $tf -Raw)".Trim()) -ne $Tok) {
     if (-not $Replace) { Write-Host "Refusing: '$Label' already holds a different token (fingerprint $(Profile-TokenHash $Label)). Pass --replace to overwrite it (the old one is backed up)." -ForegroundColor Red; exit 1 }
     Copy-Item $tf (Join-Path $dst ("token.txt.bak-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss'))) -Force
   }
@@ -1643,10 +1643,15 @@ switch ($mode) {
     # Is the auto-rotate watcher actually alive? A monitor nobody can see the heartbeat of is a
     # monitor you find out has been dead for a week at exactly the wrong moment.
     if (Test-Path $RotateLastCheck) {
-      $ago = [int]((Get-Date) - [datetime]::Parse((Get-Content $RotateLastCheck -Raw).Trim())).TotalMinutes
-      $last = if (Test-Path $RotateLog) { (Get-Content $RotateLog -Tail 1 -EA SilentlyContinue) } else { $null }
-      Write-Host ("Auto-rotate watcher: last checked {0} min ago (session bar {1}%; weekly/fable rotate on CAP only)" -f $ago, $SessionAt) -ForegroundColor $(if ($ago -le 15) { 'DarkGray' } else { 'DarkYellow' })
-      if ($last) { Write-Host "  last event: $last" -ForegroundColor DarkGray }
+      $lcDt = [datetime]::MinValue
+      if ([datetime]::TryParse("$(Get-Content $RotateLastCheck -Raw)".Trim(), [ref]$lcDt)) {
+        $ago = [int]((Get-Date) - $lcDt).TotalMinutes
+        $last = if (Test-Path $RotateLog) { (Get-Content $RotateLog -Tail 1 -EA SilentlyContinue) } else { $null }
+        Write-Host ("Auto-rotate watcher: last checked {0} min ago (session bar {1}%; weekly/fable rotate on CAP only)" -f $ago, $SessionAt) -ForegroundColor $(if ($ago -le 15) { 'DarkGray' } else { 'DarkYellow' })
+        if ($last) { Write-Host "  last event: $last" -ForegroundColor DarkGray }
+      } else {
+        Write-Host "Auto-rotate watcher: last-check file unreadable" -ForegroundColor DarkYellow
+      }
     } else {
       Write-Host "Auto-rotate watcher: never run (see --check-rotate / the 'Claude usage auto-rotate' task)" -ForegroundColor DarkYellow
     }
@@ -1711,7 +1716,7 @@ switch ($mode) {
   'import' {
     if (-not $label -or -not $extra) { Write-Host "Usage: --import <label> <file>" -ForegroundColor Red; exit 1 }
     if (-not (Test-Path -LiteralPath $extra)) { Write-Host "File not found: $extra" -ForegroundColor Red; exit 1 }
-    $tok = (Get-Content -LiteralPath $extra -Raw).Trim()
+    $tok = "$(Get-Content -LiteralPath $extra -Raw)".Trim()
     if (-not $tok) { Write-Host "File is empty: $extra" -ForegroundColor Red; exit 1 }
     if ($tok -notmatch '^sk-ant-[A-Za-z0-9_\-]{20,}$') { Write-Host "File doesn't contain a setup-token (expected sk-ant-...)." -ForegroundColor Red; exit 1 }
     Save-ProfileToken $label $tok $Replace

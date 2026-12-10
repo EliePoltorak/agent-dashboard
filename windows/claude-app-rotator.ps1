@@ -10,9 +10,13 @@ WHY THIS EXISTS
   CLAUDE_CONFIG_DIR (the CLI rotator) CANNOT switch the app account — only this can.
 
 SAFETY CONTRACT
-  - Copy-only. The ONLY "removal" on switch is a MOVE-ASIDE of the current login
-    dirs into a timestamped backup (fully reversible) before the new ones are copied
-    in. Nothing is ever deleted. Caches / vm_bundles are never touched.
+  - Login folders are only RENAMED whole into a timestamped backup (reversible) before
+    the new ones are copied in; caches / vm_bundles are never touched. Re-capturing the
+    departing seat MIRRORS the live login over its stash (robocopy /MIR), removing
+    stash files that are no longer live; the other deletions and overwrites are
+    described in README-claude-rotator.md under "What it deletes". It also rewrites
+    the pin list in claude_desktop_config.json, keeping the old file under
+    .sidebar-sync-backups.
   - REQUIRES the desktop app fully quit (capture + switch/rotate). Quitting the app
     also ends any CLI session bridged through it, so RUN THIS FROM A PLAIN TERMINAL,
     NOT from inside a Claude session.
@@ -27,9 +31,11 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
                                              # is still running 150 s after it was asked to quit, or at once if a window
                                              # refuses or does not answer, if the quit helper fails, or if the app started this run;
                                              # each app window first gets up to 5 s to answer), switch, reopen the app;
-                                             # exit 3 if the switch stood but the app could not be reopened
+                                             # exit 3 if the switch stood but the app could not be reopened;
+                                             # exit 1 after a late error (a step AFTER the install failed): the switch stands, the app is still reopened on the target
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
   claude-app-rotator.ps1 --capture <label>   # save the CURRENT login as profile <label>
+  claude-app-rotator.ps1 --clear-install-failed --yes  # forget a failed-install record after restoring the profile by hand (without --yes it only prints the facts and does not clear)
   claude-app-rotator.ps1 --usage [--refresh]  # per-account usage incl. Fable (app seats = the
                                               # same Anthropic accounts; delegates to the CLI rotator)
   aliases: --toggle/--swap/--next = --rotate ; --use/--to = --switch ; --save/--add = --capture
@@ -37,6 +43,8 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
   After a successful --switch/--rotate this also runs sync-app-history.ps1, so the
   account you land on shows your app sessions from the other seats (sessions run only in the
   terminal are never added). Then reopen the app.
+  It also syncs the sidebar PINS: those you changed on the seat you leave are pinned/unpinned on the seat you enter
+  (sidebar-sync.py; README-claude-rotator.md, "Sidebar pins follow you across seats"). The last line says what happened.
 
 TYPICAL SETUP
   1) Log into account A in the app. Quit app. Run: --capture A
@@ -90,15 +98,19 @@ function Get-SeatOwnerUuid([string]$name) {
   # owner-uuid.txt = which account this seat IS, written at --capture and never touched
   # by re-capture. The permanent anchor every integrity check compares against.
   $f = Join-Path (Join-Path $SeatRoot $name) 'owner-uuid.txt'
-  if (Test-Path $f) { (Get-Content $f -Raw).Trim() } else { '' }
+  if (Test-Path $f) { "$(Get-Content $f -Raw)".Trim() } else { '' }          # an empty file reads as no owner, never as an error
 }
 function Find-SeatByUuid([string]$uuid) {
   # Which captured seat is this account? The uuid in the live config.json is the ONLY
   # ground truth for what's logged in; .active and ~/.claude.json both drift when the
   # user logs in/out manually inside the app.
   if (-not $uuid -or $uuid -eq '(unknown)') { return '' }
-  foreach ($p in Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' }) {
-    if ((Get-SeatOwnerUuid $p.Name) -eq $uuid) { return $p.Name }
+  # An owned seat is identified by its owner uuid alone. meta.txt (rewritten at every re-capture) is only the fallback for a seat captured before owner
+  # files existed, so a seat whose owner is another account is never taken for this one because its meta.txt names this uuid.
+  $seats = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' })
+  foreach ($p in $seats) { if ((Get-SeatOwnerUuid $p.Name) -eq $uuid) { return $p.Name } }
+  foreach ($p in $seats) {
+    if (Get-SeatOwnerUuid $p.Name) { continue }
     $m = Join-Path $p.FullName 'meta.txt'   # fallback for seats captured before owner files
     if ((Test-Path $m) -and ((Get-Content $m -Raw) -match [regex]::Escape("uuid=$uuid"))) { return $p.Name }
   }
@@ -107,9 +119,9 @@ function Find-SeatByUuid([string]$uuid) {
 function Get-ProfileEmail([string]$name) {
   # Prefer the correct email from the CLI account of the same label; fall back to meta.
   $cli = Join-Path (Join-Path (Join-Path $env:USERPROFILE '.claude-cli-accounts') $name) 'email.txt'
-  if (Test-Path $cli) { return (Get-Content $cli -Raw).Trim() }
+  if (Test-Path $cli) { return "$(Get-Content $cli -Raw)".Trim() }
   $meta = Join-Path (Join-Path $SeatRoot $name) 'meta.txt'
-  if (Test-Path $meta) { return ((Get-Content $meta -Raw) -replace '.*account=([^ ]+).*', '$1').Trim() }
+  if (Test-Path $meta) { return ("$(Get-Content $meta -Raw)" -replace '.*account=([^ ]+).*', '$1').Trim() }
   return '(no email)'
 }
 function Test-SameSeat([string]$a, [string]$b) { [string]::Equals($a, $b, [StringComparison]::OrdinalIgnoreCase) }     # ordinal, as Resolve-Label matches
@@ -574,7 +586,15 @@ function Start-ClaudeApp {
         if ($v) { Set-Item -LiteralPath "Env:\$n" -Value $v } else { Remove-Item -LiteralPath "Env:\$n" -ErrorAction SilentlyContinue }
       }
       if ("$was" -eq 'Idle' -or "$was" -eq 'BelowNormal') { try { $me.PriorityClass = 'Normal' } catch {} }
-      if ($l.args.Count) { Start-Process -FilePath $l.file -ArgumentList $l.args } else { Start-Process -FilePath $l.file }
+      # the app lives for hours and is a user-facing program: it starts in its OWN launcher's folder, not in the caller's folder (that folder could never be
+      # moved or deleted meanwhile). Only when that folder is missing does it fall back to the neutral folder (Get-NeutralDir); the python / cmd children (Start-IdleProcess) always use the neutral one.
+      $sp = @{ FilePath = $l.file }
+      if ($l.args.Count) { $sp['ArgumentList'] = $l.args }
+      $wd = $null
+      try { $ld = Split-Path -Parent $l.file; if ($ld -and (Test-Path -LiteralPath $ld -PathType Container)) { $wd = $ld } } catch {}
+      if (-not $wd) { $wd = Get-NeutralDir }
+      if ($wd) { $sp['WorkingDirectory'] = $wd }
+      Start-Process @sp
     } finally {
       try { $me.PriorityClass = $was } catch {}
       foreach ($k in $stash.Keys) {
@@ -584,47 +604,690 @@ function Start-ClaudeApp {
     return $true
   } catch { Write-Host "Could not reopen the Claude app: $($_.Exception.Message)" -ForegroundColor DarkYellow; return $false }
 }
-function Invoke-SwitchRelaunch([string]$label) {
-  # --switch <label> --relaunch. Closing first, then the ordinary switch with every one of its gates; the app is reopened
-  # afterwards, on the new login, or on the old one when the switch refused (Invoke-Switch exits, so this runs in finally).
-  # Exit 3: switched, but the app could not be reopened.
-  # the switch's own refusals that need no closed app come first: a mistyped or poisoned seat must never close the app
-  if (-not (Test-SwitchTarget $label)) { exit 1 }
-  $wasRunning = @(Get-AppProcs).Count -gt 0
-  if (-not (Close-AppGracefully)) {
-    # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait
-    if ($script:CloseAppGone) {
-      $script:CloseWhy = $script:CloseGoneWhy
-      $script:CloseSteps = if (Start-ClaudeApp) { $script:CloseGoneSteps } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
+# ---- sidebar PINS follow you across seats (agent-dashboard issue #10; engine: sidebar-sync.py, design: README "Sidebar pins follow you across seats") ----
+# The rotator holds the seat lock with the app closed and owns every durable step. At a switch Python only READS the seats and builds a staging copy of the
+# two sidebar databases (Local Storage, IndexedDB) under .sidebar-sync-work\<gen>\ (and commits the global state file); this script installs it, and commits
+# the shared config. Python's only other writes to a seat are under that same .seat-write.lock: --verify (detached, after the switch) narrows
+# <seat>\sidebar-baseline.json, and --forget / --reset delete a seat's baseline and departure marker.
+$SidebarDirs    = @('Local Storage', 'IndexedDB')
+$SidebarWork    = Join-Path $SeatRoot '.sidebar-sync-work'
+$SidebarBackups = Join-Path $SeatRoot '.sidebar-sync-backups'
+$SidebarKeep    = 10
+$script:StageTimeoutSec = 60
+$script:StartWaitSec    = 30
+$script:HistoryLockWaitSec = 30     # --relaunch: how long to wait for a running history sync before deferring the reopening
+$script:SeatLockHeld    = $null
+$script:LockOwnedByRelaunch = $false   # --relaunch holds ONE lock from before the app is closed to after it is up again; Invoke-Switch then neither takes nor releases it
+$GenPattern = '^\d{8}-\d{6}(-[0-9a-f]{4,12})?$'
+$script:ProfileIntact   = $true      # after a refusal: is the old login verified back in place? (the relaunch reopens the app only if so)
+$script:RestoreNote     = ''         # after a FAILED install: how to repair it (the retry, the original backup's name without its full path) and a short reason; --relaunch repeats it on its last line (the dashboard shows only its first 200 characters)
+$script:LostDepartures  = @()         # seats whose departure was not recorded, so their edits are not synced: the marker could not be written (nothing of theirs was mirrored), or the seat has no owner-uuid.txt (re-captured, no marker)
+$script:SwitchFailedLate = $false      # an error after the install had completed: the tail still runs, then the switch exits 1 (Invoke-SwitchRelaunch exits after reopening and starting the heartbeat)
+$script:SwitchError     = ''          # the message of the error that ended Invoke-Switch's try early (caught there), whitespace collapsed, cut to ~60 characters
+$script:LastWarn         = ''          # a warning the LAST line must carry whatever else it says (the sentinel could not be removed after a complete install)
+$script:ClearRecordWarn  = 'Could not remove .install-failed.json: run --clear-install-failed --yes.'       # the last line's warning when the record stays after a complete install (also read by the tests)
+$script:SidebarCreated   = New-Object System.Collections.Generic.List[string]       # the sidebar folders Install-SidebarPair created in this switch (Remove-SidebarDirs removes only these)
+$script:SentinelPrev     = $null       # the failed-install sentinel's text as it was before this switch wrote ahead ($null: none)
+$script:MarkerUndo       = $null       # @{ seat; raw } the departure marker as it was before this switch replaced it ($raw $null: none), until the seat's re-capture begins
+$script:LostWhy          = @()         # report lines for departures that were not recorded, with the reason (a seat with no owner-uuid.txt)
+$script:TwoVisits        = @()         # seats whose unmerged marker was replaced: two visits are folded into one delta
+$script:SidebarNote     = ''         # 'Sidebar: ...' on the last line, which the dashboard shows (200 characters): no report path in it (a reason may quote an OS error text)
+$script:SidebarWarn     = $false     # a note that needs attention goes FIRST on that line, so a cut keeps it
+$script:RobocopyRc      = 0
+
+function Enter-HistoryLock([int]$sec) {
+  # The existing .sync-history.lock, opened exactly the way sync-app-history.ps1 opens it (OpenOrCreate, ReadWrite, FileShare.None). Held while the app
+  # is launched, so a history sync cannot be mid-write of archive/pin flags as the app loads them. -> the stream, $null when a sync still holds it after
+  # $sec seconds, or $true when the lock file cannot be opened for any other reason (nothing is running that holds it).
+  $p = Join-Path $SeatRoot '.sync-history.lock'
+  $end = (Get-Date).AddSeconds($sec)
+  while ($true) {
+    try { return [IO.File]::Open($p, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch [IO.IOException] {
+      if (($_.Exception.HResult -band 0xFFFF) -notin 32, 33) { return $true }
+      if ((Get-Date) -ge $end) { return $null }
+      Start-Sleep -Milliseconds 500
     }
-    # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
-    $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
-    Write-Host (Format-AbortLine $script:CloseWhy $script:CloseSteps $pids) -ForegroundColor Red
-    exit 1
-  }
-  $script:SwitchDone = $false
-  try { Invoke-Switch $label }
-  finally {
-    if ($script:SwitchDone) {
-      if (Start-ClaudeApp) { Write-Host "Relaunched the Claude app on seat $(Resolve-Label $label)." -ForegroundColor Green }
-      else {      # the switch stands; only the reopening failed. Exit 3 so a caller (the dashboard) does not report a plain success
-        Write-Host "Switched to seat $(Resolve-Label $label), but the Claude app could not be reopened; open it from the Start menu." -ForegroundColor Red
-        exit 3
-      }
-    } elseif ($wasRunning) {
-      if (Start-ClaudeApp) { Write-Host "Switch failed; relaunched the Claude app on its old login." -ForegroundColor Red }
-      else { Write-Host "Switch failed (the reason is above), and the Claude app could not be reopened; open it from the Start menu." -ForegroundColor Red }    # last line: a caller shows it, so it must say the switch failed
-    }
+    catch { return $true }
   }
 }
-function Copy-Dir($src,$dst){ robocopy $src $dst /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
-function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null }
+function Start-AppSeatHeartbeat {
+  # --relaunch only, after the lock is released: the box heartbeat is started OFF the critical path. The existing scheduled task when it is registered;
+  # else the publisher detached through cmd (ShellExecute, no handle inheritance) with its output in a file. Either way this script's last line stays
+  # the relaunch + sidebar result; a missed start waits for the task's own 5-minute run.
+  try {
+    if (Get-ScheduledTask -TaskName 'Claude app-seat heartbeat' -ErrorAction SilentlyContinue) { Start-ScheduledTask -TaskName 'Claude app-seat heartbeat' -ErrorAction Stop; return }
+  } catch {}
+  try {
+    $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'
+    if (-not (Test-Path -LiteralPath $pub)) { return }
+    $line = '/d /c "{0} > "{1}" 2>&1"' -f (Join-Args @('pwsh', '-NoProfile', '-File', $pub)), (Join-Path $SeatRoot '.app-seat-publish.out')
+    $sp = @{ FilePath = 'cmd.exe'; ArgumentList = $line; WindowStyle = 'Hidden' }
+    $nd = Get-NeutralDir; if ($nd) { $sp['WorkingDirectory'] = $nd }      # not the caller's folder, not the seat root
+    Start-Process @sp | Out-Null
+  } catch {}
+}
+function Release-SwitchLock { if (-not $script:LockOwnedByRelaunch) { Release-SeatLock } }
+function New-SwitchGen {
+  # One generation per switch, allocated UNDER the seat lock: the second-resolution stamp plus a pid/random suffix, and New-Item (no -Force) fails
+  # if the directory exists, so two switches can never share a staging directory. The same name labels the swap backup and the config backup.
+  $null = New-Item -ItemType Directory -Path $SidebarWork -Force
+  for ($i = 0; $i -lt 20; $i++) {
+    $g = '{0}-{1:x4}{2:x4}' -f $stamp, ($PID -band 0xFFFF), (Get-Random -Maximum 65536)
+    try { $null = New-Item -ItemType Directory -Path (Join-Path $SidebarWork $g) -ErrorAction Stop; return $g } catch {}
+  }
+  throw 'could not allocate a unique sidebar generation'
+}
+function Release-SeatLock { if ($script:SeatLockHeld) { try { $script:SeatLockHeld.Dispose() } catch {}; $script:SeatLockHeld = $null } }
+function Try-EnterSeatLock {
+  # Enter-SeatLock without the exit: the relaunch decides under the lock but must never abort a finished switch.
+  $null = New-Item -ItemType Directory -Path $SeatRoot -Force -ErrorAction SilentlyContinue
+  $p = Join-Path $SeatRoot '.seat-write.lock'
+  for ($i = 0; $i -lt 90; $i++) {
+    try { return [IO.FileStream]::new($p, 'CreateNew', 'Write', 'None', 1, [IO.FileOptions]::DeleteOnClose) } catch { Start-Sleep 1 }
+  }
+  return $null
+}
+function Write-JsonAtomic([string]$path, $obj) {
+  # temp sibling, then replace: a failure leaves the old file in place
+  $tmp = "$path.tmp"
+  [IO.File]::WriteAllText($tmp, ($obj | ConvertTo-Json -Depth 8 -Compress), [Text.UTF8Encoding]::new($false))
+  [IO.File]::Move($tmp, $path, $true)
+}
+function Read-JsonFile([string]$path) {
+  try { Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable } catch { $null }
+}
+function Get-LiveCreation {
+  # CreationTime (Windows file time) of each live sidebar leveldb dir: copy-in creates fresh dirs, so this changes at every activation and also
+  # catches a database the app recreated (sidebar-sync.py reads the same numbers).
+  $o = @{}
+  foreach ($k in @(@('ls', "$AppDir\Local Storage\leveldb"), @('idb', "$AppDir\IndexedDB\https_claude.ai_0.indexeddb.leveldb"))) {
+    $o[$k[0]] = if (Test-Path -LiteralPath $k[1]) { (Get-Item -LiteralPath $k[1]).CreationTimeUtc.ToFileTimeUtc() } else { $null }
+  }
+  $o
+}
+function Get-InstallFailedPath { Join-Path $SeatRoot '.install-failed.json' }
+function Test-InstallFailed { Test-Path -LiteralPath (Get-InstallFailedPath) }       # the FILE is what counts: an unparsable one is present too (fail closed)
+function Read-InstallFailed {
+  # The sentinel's fields as STRINGS, never throwing, whatever the file holds. ok = $false when it could not be parsed (the fields are then empty and state is 'unreadable').
+  # The sentinel is the failed-install record of the live profile:
+  #   state    'in-progress' (written BEFORE the first folder is moved aside: a kill or crash after that leaves it) or 'failed' (a detected failure)
+  #   seat     the target of the latest attempt      gen   the latest attempt's generation
+  #   leaving  the seat that was live at the FIRST attempt, recorded only when its re-capture succeeded     recaptureFailed  that seat when its re-capture FAILED (its stash may be stale)
+  #   uncaptured  $true when, at the FIRST attempt, the live login matched no captured seat
+  #   backup   the backup of the FIRST attempt     attempts  @(@{ gen; seat; backup; ... }) every attempt, oldest first
+  #   backupUnknown / unreadableKept  an earlier record could not be read (and the exact name of the copy it was kept as, .install-failed.json.unreadable-<gen>; empty when it was not kept)
+  # Login folders are RENAMED (Move-DirAtomic), so each one that was live is either still live or whole in one of the attempts' backups: nothing here describes a split folder.
+  $o = @{ ok = $false; state = 'unreadable'; seat = ''; leaving = ''; gen = ''; backup = ''; backupUnknown = $false; unreadableKept = ''; recaptureFailed = ''; attempts = @(); uncaptured = $false }
+  $j = Read-JsonFile (Get-InstallFailedPath)
+  if ($j -isnot [System.Collections.IDictionary]) { Start-Sleep -Milliseconds 300; $j = Read-JsonFile (Get-InstallFailedPath) }          # once more: a writer may be replacing it right now
+  if ($j -isnot [System.Collections.IDictionary]) { return $o }
+  $o.ok = $true; $o.state = 'failed'
+  foreach ($k in @('state', 'seat', 'leaving', 'gen', 'backup', 'recaptureFailed')) { try { if ($null -ne $j[$k]) { $o[$k] = [string]$j[$k] } } catch {} }
+  try { if ($j['attempts']) { $o.attempts = @($j['attempts']) } } catch {}
+  try { $o.uncaptured = [bool]$j['uncaptured'] } catch {}
+  try { $o.backupUnknown = [bool]$j['backupUnknown'] } catch {}
+  try { if ($j['unreadableKept'] -is [string]) { $o.unreadableKept = [string]$j['unreadableKept'] } elseif ($j['unreadableKept']) { $o.unreadableKept = (Get-InstallFailedPath) + '.unreadable' } } catch {}          # a record written before the per-gen names has a boolean: its copy had the fixed name
+  $o
+}
+function Test-LeavingNeedsRedo($fj) {
+  # Do the leaving seat's pin changes need to be REDONE? The stage that handled the leaving seat ran in the FIRST failed attempt, so every gen named in the sentinel's `attempts` (and the
+  # latest gen) is read. Each gen's result.json is read, or its decision.json when the stage was cut short before result.json (same not_synced / dismissed lists). $true when any of those lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (the stage's own list of FULL markers with `baseline: null`, a first departure without a
+  # baseline: nothing to compare), or when NONE of them could be read (unknown: say redo). $false only when at least one was read and none lists the seat.
+  $gens = @()
+  foreach ($a in @($fj.attempts)) { try { if ($a -is [System.Collections.IDictionary] -and $a['gen']) { $gens += [string]$a['gen'] } } catch {} }
+  if ($fj.gen) { $gens += [string]$fj.gen }
+  $gens = @($gens | Select-Object -Unique)
+  $read = 0
+  foreach ($g in $gens) {
+    $rj = Read-JsonFile (Join-Path (Join-Path $SidebarWork $g) 'result.json')
+    if ($rj -isnot [System.Collections.IDictionary]) { $rj = Read-JsonFile (Join-Path (Join-Path $SidebarWork $g) 'decision.json') }          # a stage cut short before result.json left only this
+    if ($rj -isnot [System.Collections.IDictionary]) { continue }
+    $read++
+    foreach ($k in @('not_synced', 'dismissed')) {
+      $l = @(try { $rj[$k] } catch { @() })
+      if ($l -contains $fj.leaving) { return $true }
+    }
+  }
+  $read -eq 0
+}
+function Add-NotePrefix([string]$text, [string]$prefix) {
+  # 'Sidebar: ' + $prefix + the rest of the note, by string concatenation (never -replace: a seat name with '$0' or '$&' in it would be read as a substitution)
+  if ($text.StartsWith('Sidebar: ')) { 'Sidebar: ' + $prefix + $text.Substring(9) } else { $text }
+}
+function Get-ShortSeatName([string]$n, [int]$max = 16) {
+  # a seat name as the dashboard's note may carry it: at most $max characters (the end replaced by ...), so the note's length does not depend on how long a seat is called
+  if ($n.Length -le $max) { $n } else { $n.Substring(0, [Math]::Max(1, $max - 3)) + '...' }
+}
+function Get-CombinedPinNote([string]$label, [string]$leaving, [bool]$redo) {
+  # the repair path's note when the entered seat's pending departure was dismissed AND the pin note applies: both seats stay named, each cut to 10 characters (Get-ShortSeatName: a longer name keeps its start and ends in ...) so the line is at most 80
+  $a = Get-ShortSeatName $label 10
+  if ($leaving) { $b = Get-ShortSeatName $leaving 10; "Sidebar: edits on $a not synced; $(if ($redo) { 'redo pins on' } else { 'pins from' }) $b; see report.txt" }
+  else { "Sidebar: edits on $a not synced; see report.txt" }
+}
+function Get-FailedInstallPinNote([string]$leaving, [bool]$redo) {
+  $leaving = Get-ShortSeatName $leaving 16
+  # The sidebar note a retry shows when seat <leaving> was left by a failed switch. It is what the dashboard shows (80 characters, a longer one is cut at its END, which would drop
+  # the part that matters), so it states no promise and fits with a 16-character seat name (the long wording is in report.txt). $redo = the changes must be made again.
+  if ($redo) { "Sidebar: skipped (install failed; redo pins made on $leaving)" } else { "Sidebar: skipped (install failed; pins from ${leaving}: see report.txt)" }
+}
+function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [string]$gen, [string]$bk, [string]$recapFailed = '') {
+  # Writes the sentinel (atomically) in `state`. An existing readable one keeps its ORIGINAL `leaving`, `backup` and `uncaptured` (a second attempt backs up the already broken
+  # profile) and gets this attempt added to `attempts` (the same gen is updated, not repeated). `leaving` is only ever a seat whose re-capture SUCCEEDED; a seat whose
+  # re-capture failed is `recaptureFailed` instead (its stash is then not the good copy). An existing UNPARSABLE sentinel is first copied to
+  # .install-failed.json.unreadable-<gen> (a name that is never reused), and the new one records the original backup as UNKNOWN (`backupUnknown`): this attempt's backup holds the already broken profile, so it is
+  # never named as the old login. -> $true when written, $false (said) when not.
+  try {
+    $old = $null; $unreadable = $false; $kept = ''
+    if (Test-InstallFailed) {
+      $old = Read-InstallFailed
+      if (-not $old.ok) {
+        $unreadable = $true; $old = $null
+        # the unreadable original is KEPT before anything overwrites it; if it cannot be kept nothing is written (the write-ahead then refuses: "Nothing was switched")
+        # each unreadable record is kept under its OWN name (.unreadable-<gen>, a counter after it when that name exists): an earlier copy is never overwritten
+        $kn = (Get-InstallFailedPath) + ".unreadable-$gen"; $kc = 1
+        while (Test-Path -LiteralPath $kn) { $kc++; $kn = (Get-InstallFailedPath) + ".unreadable-$gen-$kc" }
+        try { Copy-Item -LiteralPath (Get-InstallFailedPath) -Destination $kn -ErrorAction Stop; $kept = $kn }
+        catch { Write-Host "  (could not keep the unreadable $(Get-InstallFailedPath) as $kn : $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
+      }
+    }
+    $att = @(); $lv = $leaving; $ob = $bk; $rf = $recapFailed; $unk = $unreadable; $ukept = $kept; $unc = [bool]$script:Uncaptured
+    if ($old) {
+      $att = @($old.attempts | Where-Object { $_ -is [System.Collections.IDictionary] -and [string]$_['gen'] -ne $gen })
+      $unc = [bool]$old.uncaptured          # like `leaving`: what the FIRST attempt saw stays
+      if ($old.leaving) { $lv = $old.leaving }
+      if ($old.recaptureFailed -and -not $lv) { $rf = $old.recaptureFailed }
+      if ($old.backupUnknown) { $unk = $true; $ukept = $old.unreadableKept }
+      elseif ($old.backup) { $ob = $old.backup }
+    }
+    if ($unk) { $ob = '' }
+    $now = [DateTime]::UtcNow.ToFileTimeUtc()
+    $att = @($att) + @(@{ gen = $gen; seat = $seat; backup = $bk; state = $state; at = $now })
+    Write-JsonAtomic (Get-InstallFailedPath) @{ state = $state; seat = $seat; leaving = $lv; recaptureFailed = $rf; gen = $gen; backup = $ob; backupUnknown = $unk; unreadableKept = $ukept; at = $now; attempts = $att; uncaptured = $unc }
+    $true
+  } catch { Write-Host "  (could not write $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow; $false }
+}
+function Remove-EmptySwapBackup([string]$bk, [string]$gen = '') {
+  # A switch REFUSED before it changed anything must not leave its backup folder behind: every leftover counts against $SwapKeep (10) in the pruning, so ten refusals would push every
+  # real backup out. Login folders are renamed whole, so a backup that holds no SUB-folder holds only login-file copies (their originals are still live): it is removed. Kept, so the repair
+  # advice never points at a deleted folder: a backup that holds a sub-folder, when the failed-install sentinel that was there before could not be read (its record stays as it is), and
+  # when a sentinel that names THIS generation is still on disk. A removal that fails is reported, never fatal.
+  try {
+    if (-not $bk -or -not (Test-Path -LiteralPath $bk)) { return }
+    if ($script:SentinelPrev -is [bool]) { return }
+    if (Test-InstallFailed) {
+      $raw = try { [IO.File]::ReadAllText((Get-InstallFailedPath)) } catch { $null }
+      if ($null -eq $raw -or ($gen -and $raw.Contains($gen))) { return }
+    }
+    if (@(Get-ChildItem -LiteralPath $bk -Directory -Force -ErrorAction Stop).Count) { return }
+    Remove-Item -LiteralPath $bk -Recurse -Force -ErrorAction Stop
+  } catch { Write-Host "  (could not remove the unused swap backup folder $bk : $($_.Exception.Message))" -ForegroundColor DarkYellow }
+}
+function Restore-InstallSentinel {
+  # the refusal after which the profile is whole again (everything put back): the sentinel is what it was before this switch wrote ahead (none = removed)
+  if ($script:SentinelPrev -is [bool]) { return }          # the record that was there could not be read: it is not "restored" as empty, the current one stays
+  if ($null -eq $script:SentinelPrev) { Clear-InstallFailed }
+  else { try { [IO.File]::WriteAllText((Get-InstallFailedPath), [string]$script:SentinelPrev) } catch { Write-Host "  (could not restore $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow } }
+}
+function Clear-InstallFailed {
+  # removes the sentinel, once more after a short pause when it is still there (a scanner or the dashboard may hold it for a moment); said when it stays
+  for ($i = 0; $i -lt 2; $i++) {
+    try { Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction Stop } catch { if (Test-Path -LiteralPath (Get-InstallFailedPath)) { if ($i -eq 0) { Start-Sleep -Milliseconds 300; continue } Write-Host "  (could not remove $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow } }
+    break
+  }
+}
+function Get-AttemptBackups($f) {
+  # every backup folder the failed install attempts named, oldest attempt first (then the original backup when no attempt names it)
+  $l = @()
+  foreach ($a in @($f.attempts)) { try { if ($a -is [System.Collections.IDictionary] -and $a['backup']) { $l += [string]$a['backup'] } } catch {} }
+  if ($f.backup) { $l += [string]$f.backup }
+  @($l | Select-Object -Unique)
+}
+function Get-RecordedBackups([string]$json) {
+  # every backup folder a failed-install record (its JSON text) names: the attempts' backups and the first backup, oldest first, each once. A text that cannot be parsed names none.
+  $l = @()
+  try {
+    $j = $json | ConvertFrom-Json -AsHashtable
+    if ($j -is [System.Collections.IDictionary]) {
+      foreach ($a in @($j['attempts'])) { try { if ($a -is [System.Collections.IDictionary] -and $a['backup']) { $l += [string]$a['backup'] } } catch {} }
+      if ($j['backup']) { $l += [string]$j['backup'] }
+    }
+  } catch {}
+  @($l | Select-Object -Unique)
+}
+function Get-RepairNote([string]$why, $f = $null, [int]$max = 167) {
+  # the last line's repair advice after a failed install: a SHORT constant sentence and the seat name (at most $max = 167 characters: the caller's 33-character "Switch failed, app NOT reopened. "
+  # prefix and this fit the dashboard's 200 with a 16-character seat name). Everything else is in --status. $why is kept for the callers; the dashboard line does not repeat it.
+  if (-not $f) { $f = Read-InstallFailed }
+  $n = if ($f.leaving) { "Run --switch $($f.leaving) to repair; details: --status." } else { 'Run a seat switch to repair; details: --status.' }
+  if ($n.Length -le $max) { $n } else { 'Run a seat switch to repair; details: --status.' }
+}
+function Get-BackupLine([string]$bk) {
+  # "Backup of what was live in this switch: <this switch's backup>", plus the backups of the failed-install record this switch cleared, read from $script:SentinelPrev (the record's text as it was BEFORE
+  # this switch's own write-ahead): "(the failed install this switch repaired recorded these backups: <backups>)". Neutral facts only. The pruning of the same run keeps those backups (see $keepNamed).
+  $t = "Backup of what was live in this switch: $bk"
+  $rb = @(); if ($script:SentinelPrev -is [string]) { $rb = @(Get-RecordedBackups $script:SentinelPrev) }
+  $other = @($rb | Where-Object { $_ -and $_ -ne $bk })
+  if ($other.Count) { $t += " (the failed install this switch repaired recorded these backups: $($other -join ', '))" }
+  $t
+}
+function Get-FailedFacts($f) {
+  # FACTS only: fixed wording plus recorded values. The backups of the failed attempts (oldest first), and exactly one line about the re-capture / the live login / an unreadable earlier record.
+  # The "either still live or whole in one of them" claim is made only for a record that was read; with an unreadable earlier record the backups it named are unknown, and a record that cannot be
+  # read at all says only that.
+  if (-not $f.ok) { return 'The record could not be read; its backups are not known.' }
+  $bks = @(Get-AttemptBackups $f)
+  $tail = if ($f.backupUnknown) { ' or in a backup the unreadable record named' } else { '' }
+  $o = "Failed attempts' backups, oldest first: $(if ($bks.Count) { $bks -join ', ' } else { '(none recorded)' }). Each login folder that was live is either still live or whole in one of them$tail."
+  if ($f.backupUnknown) { $o += " An earlier record was unreadable ($(if ($f.unreadableKept) { "kept as $($f.unreadableKept)" } else { 'not kept' })); its backups are not listed." }
+  elseif ($f.recaptureFailed) { $o += " The re-capture of seat $($f.recaptureFailed) failed; its stash may be stale." }
+  elseif ($f.leaving) { $o += " Seat $($f.leaving) was re-captured before the first attempt." }
+  elseif ($f.uncaptured) { $o += ' The live login matched no captured seat.' }
+  $o
+}
+function Get-RepairAdvice($f = $null, [switch]$Status) {
+  # the console form of the advice: the facts (Get-FailedFacts), the repair, and how to clear the record for someone who restored by hand. `--status` itself leaves out "details: --status".
+  if (-not $f) { $f = Read-InstallFailed }
+  $det = if ($Status) { '' } else { ' details: --status.' }
+  $run = if ($f.leaving) { "Run --switch $($f.leaving) to repair;$det" } else { "Run --switch <seat> to repair;$det" }
+  if ($Status) { $run = $run.TrimEnd(';') + '.' }
+  "$(Get-FailedFacts $f) $run If you restored the login by hand instead, run --clear-install-failed --yes."
+}
+function Invoke-ClearInstallFailed([switch]$Yes) {
+  # --clear-install-failed [--yes]: for someone who restored the live profile by hand. WITHOUT --yes nothing is cleared (exit 1): it prints the facts and why (once the record is gone the next switch
+  # saves the live profile over the seat it is logged in as (the next switch to a different seat, if that login matches a captured seat), so a broken profile would overwrite that seat's stash). WITH --yes the record is removed. No record: nothing to clear (with or without --yes).
+  if (-not (Test-InstallFailed)) { Write-Host "No failed-install record ($(Get-InstallFailedPath)): nothing to clear." -ForegroundColor DarkGray; return }
+  $lk = Try-EnterSeatLock
+  if (-not $lk) { Write-Host "BLOCKED: $(Join-Path $SeatRoot '.seat-write.lock') is held (another switch or the seat keep-alive). Re-run in a minute." -ForegroundColor Red; exit 1 }
+  try {
+    $f = Read-InstallFailed
+    if (-not $Yes) {
+      Write-Host "Failed-install record $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
+      Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
+      Write-Host "Not cleared. Clear this only after restoring the live profile by hand: once it is gone, the next switch to a different seat saves the live profile over the seat it is logged in as (if that login matches a captured seat). If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists. To clear: --clear-install-failed --yes" -ForegroundColor Red
+      exit 1
+    }
+    Write-Host "Removing $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
+    Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
+    Clear-InstallFailed
+    if (Test-InstallFailed) { exit 1 }
+    Write-Host "Cleared. The next switch to a different seat saves the live profile over the seat it is logged in as (if that login matches a captured seat)." -ForegroundColor Green
+  } finally { $lk.Dispose() }
+}
+function Undo-DepartureMarker {
+  # a switch that REFUSED before it re-captured the seat (its login file could not be saved) puts back the departure marker it replaced: what was on disk before it, or none
+  $u = $script:MarkerUndo; $script:MarkerUndo = $null
+  if (-not $u) { return }
+  $mp = Join-Path (Join-Path $SeatRoot $u.seat) 'sidebar-departure.json'
+  try {
+    if ($null -eq $u.raw) { Remove-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue }
+    else { [IO.File]::WriteAllText($mp, [string]$u.raw) }
+  } catch { Write-Host "  (sidebar: could not put back the departure marker of '$($u.seat)': $($_.Exception.Message))" -ForegroundColor DarkYellow }
+}
+function Write-DepartureMarker([string]$seat, $marker) {
+  # <seat>\sidebar-departure.json: ONE object per seat, REPLACED at every departure, never appended. Three forms: STARTED {dep}: the departure is under way (the
+  # mirror below has not finished) or was never completed, and the stage REPORTS it; DISMISSED {dep, dismissed:true}: dropped on purpose (nothing to sync, or already reported) and SILENT; full form {dep, at, baseline, created}: the baseline file of that seat verbatim (or null) and the creation times of the
+  # live sidebar databases at the departure. The stage merges a marker once, by its `dep`, and records that in the state file.
+  Write-JsonAtomic (Join-Path (Join-Path $SeatRoot $seat) 'sidebar-departure.json') $marker
+}
+function Get-SidebarSyncCommand {
+  # @{ file; args } for sidebar-sync.py (the real python.exe, not the py launcher, so stopping the PID stops the work), or $null.
+  $script = Join-Path $PSScriptRoot 'sidebar-sync.py'
+  if (-not (Test-Path -LiteralPath $script)) { return $null }
+  $py = $null
+  try { $py = @(& py -3 -c 'import sys; print(sys.executable)' 2>$null)[0] } catch {}
+  if (-not $py -or -not (Test-Path -LiteralPath $py)) { return $null }
+  @{ file = $py; args = @('-I', $script) }
+}
+function Get-NeutralDir {
+  # the working directory of a long-lived detached child: not the caller's folder (it would be held open) and not the seat root (it must stay movable): the system folder, else the temp folder, else none
+  foreach ($d in @($env:SystemRoot, $env:TEMP)) { if ($d -and (Test-Path -LiteralPath $d)) { return $d } }
+  $null
+}
+function Start-IdleProcess([hashtable]$Splat) {
+  # Owner rule 10e: the stage and verify children run at IDLE whatever launched this script (a manual `claude-account --switch` from an ordinary terminal
+  # included). A child starts at its parent's class, so this shell goes to Idle for the launch and back after (the app launch is the reverse, in
+  # Start-ClaudeApp, and stays as it is).
+  $me = Get-Process -Id $PID; $was = $me.PriorityClass
+  try {
+    try { $me.PriorityClass = 'Idle' } catch {}
+    # the detached child must not hold the caller's folder (it would block deleting or moving it) nor the seat root: it starts in a neutral folder
+    $nd = Get-NeutralDir
+    if (-not $Splat.ContainsKey('WorkingDirectory') -and $nd) { $Splat['WorkingDirectory'] = $nd }
+    Start-Process @Splat
+  } finally { try { $me.PriorityClass = $was } catch {} }
+}
+function Join-Args([string[]]$a) { ($a | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' ' }
+function Invoke-SidebarStage([string]$prev, [string]$label, [string]$gen) {
+  # --stage in a child, 60 s in all, else that PID is stopped. -> @{ ran; reason; gdir }. ran = exit 0 in time (its files are then trustworthy).
+  $gdir = Join-Path $SidebarWork $gen
+  New-Item -ItemType Directory -Path $gdir -Force | Out-Null
+  $cmd = Get-SidebarSyncCommand
+  if (-not $cmd) { return @{ ran = $false; reason = 'python or sidebar-sync.py was not found'; gdir = $gdir } }
+  $argv = @($cmd.args) + @('--stage', '--leaving', $prev, '--target', $label, '--gen', $gen, '--seats', $SeatRoot, '--app', $AppDir)
+  try {
+    $p = Start-IdleProcess @{ FilePath = $cmd.file; ArgumentList = (Join-Args $argv); PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $gdir 'stage.out'); RedirectStandardError = (Join-Path $gdir 'stage.err') }
+    if (-not $p.WaitForExit($script:StageTimeoutSec * 1000)) {
+      try { Stop-Process -Id $p.Id -Force } catch {}
+      return @{ ran = $false; reason = "the stage did not finish in $($script:StageTimeoutSec) s"; gdir = $gdir }
+    }
+    if ($p.ExitCode -ne 0) { return @{ ran = $false; reason = "the stage failed (exit $($p.ExitCode))"; gdir = $gdir } }
+  } catch { return @{ ran = $false; reason = "the stage could not run: $($_.Exception.Message)"; gdir = $gdir } }
+  @{ ran = $true; reason = ''; gdir = $gdir }
+}
+function Read-StageFile([string]$gdir, [string]$name, [string]$label, [string]$gen) {
+  # a stage file counts only when it names THIS switch's target and generation
+  $j = Read-JsonFile (Join-Path $gdir $name)
+  if ($j -and $j['target'] -eq $label -and $j['gen'] -eq $gen) { $j } else { $null }
+}
+function Register-NotSyncedSeats([string]$note, $res) {
+  # SIDE EFFECT: adds the seats the stage lists in result.json `not_synced` to $script:LostDepartures (a unique set), which Set-SidebarNote turns into the ONE "edits on ... not synced" prefix of the
+  # line the dashboard shows (a departure that could not be read is part of that line, first, not only of report.txt). Returns $note unchanged.
+  $ns = if ($res -and $res['not_synced']) { @($res['not_synced']) } else { @() }
+  # ONE list: the stage's seats join the rotator's own (LostDepartures) as a unique set, and Set-SidebarNote adds the single "edits on ... not synced" prefix
+  foreach ($x in $ns) { if ($script:LostDepartures -notcontains [string]$x) { $script:LostDepartures += [string]$x } }
+  $note
+}
+function Read-StageDecision([string]$gdir, [string]$target, [string]$gen) {
+  # <gen>\decision.json: what the stage decided, written just BEFORE it commits the state ({target, gen, not_synced, dismissed}). Kept only when it names THIS switch's target and generation;
+  # missing, malformed or another switch's -> $null (nothing is assumed). Lets a stage that was killed or crashed after the decision (its state commit may or may not have happened) still carry its "not synced" seats.
+  $j = Read-JsonFile (Join-Path $gdir 'decision.json')
+  if ($j -is [System.Collections.IDictionary] -and $j['target'] -eq $target -and $j['gen'] -eq $gen) { $j } else { $null }
+}
+function Commit-SidebarConfig([string]$cf, [string]$pair, [string]$gen) {
+  # The shared claude_desktop_config.json carries a third copy of the pin list. Called only after the target's baseline was SAVED, and only when
+  # the stage prepared a config (<gen>\config.json exists; no file = the config already matched). Replaced only when it was prepared for the pair
+  # actually installed, the app is still closed and the live file is the very one Python read (SHA-256): saved first, then replaced (temp sibling,
+  # then Move with overwrite, so a failure leaves the live file in place).
+  # -> @{ state = 'committed' | 'failed' | 'otherpair'; why }. 'failed' = it was needed for the installed pair and could not be updated.
+  try {
+    $c = Get-Content -LiteralPath $cf -Raw | ConvertFrom-Json
+    if ($c.pair -ne $pair) { return @{ state = 'otherpair'; why = "config not changed: it was prepared for the $($c.pair) pair, the $pair pair is installed" } }
+    if (@(Get-AppProcs).Count -gt 0) { return @{ state = 'failed'; why = 'config not changed: the app is running' } }
+    $live = Join-Path $AppDir 'claude_desktop_config.json'
+    if ((Get-FileHash -LiteralPath $live -Algorithm SHA256).Hash -ine $c.sha256) { return @{ state = 'failed'; why = 'config not changed: it differs from the one that was read' } }
+    $bkd = Join-Path $SidebarBackups $gen
+    New-Item -ItemType Directory -Path $bkd -Force | Out-Null
+    Copy-Item -LiteralPath $live -Destination (Join-Path $bkd 'claude_desktop_config.json') -Force -ErrorAction Stop     # a failed backup must reach the catch: the live config is never replaced without its preimage
+    $tmp = "$live.sidebar-sync.tmp"
+    [IO.File]::WriteAllBytes($tmp, [Convert]::FromBase64String($c.b64))
+    [IO.File]::Move($tmp, $live, $true)
+    return @{ state = 'committed'; why = '' }
+  } catch { return @{ state = 'failed'; why = "config not changed: $($_.Exception.Message)" } }
+}
+function Start-SidebarVerify([string]$label, [string]$gen) {
+  # --verify detached: it outlives this script (up to 30 min of waiting for the app). It goes through cmd.exe via ShellExecute (no handle
+  # inheritance) with both streams redirected to files: a child started with Start-Process -Redirect* still inherits the dashboard's stdout pipe,
+  # and the dashboard's wait for this script's output then lasts as long as the child does (measured 2026-11-25).
+  try {
+    $cmd = Get-SidebarSyncCommand
+    if (-not $cmd) { return }
+    $gdir = Join-Path $SidebarWork $gen
+    New-Item -ItemType Directory -Path $gdir -Force | Out-Null      # the redirects below need it
+    $argv = @($cmd.args) + @('--verify', '--gen', $gen, '--target', $label, '--seats', $SeatRoot, '--app', $AppDir)
+    $line = '/d /c "{0} {1} > "{2}" 2> "{3}""' -f (Join-Args @($cmd.file)), (Join-Args $argv), (Join-Path $gdir 'verify.out'), (Join-Path $gdir 'verify.err')
+    Start-IdleProcess @{ FilePath = 'cmd.exe'; ArgumentList = $line; WindowStyle = 'Hidden' } | Out-Null
+  } catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+}
+function Get-GenDirs([string]$dir) {
+  # generation directories, newest first by CREATION time (the names come from the local clock and break at the DST fall-back), the name as the tie-break
+  @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $GenPattern } | Sort-Object @{ Expression = { $_.CreationTimeUtc }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true })
+}
+function Get-LastVerifyNote([string]$exceptGen) {
+  # The check of the newest earlier switch that STARTED one (its generation has install.json), and only that one: older generations are never consulted.
+  # No verify.txt there yet, or one with no `differences=` line, = the check is still pending: nothing is said. A clean check, a superseded one, one whose app did not start and one already
+  # reported (a `reported` file in its generation, written by Set-VerifyNoteReported when Format-LastLine prints the note) say nothing either.
+  # ' last check: N differences' when it found any; ' last check failed' when it could not check or did not read every pin store (the detail stays in
+  # verify.txt and report.txt). The report path of a reported note goes on an indented line of its own. Sets $script:VerifyNoteGen to the generation it speaks of.
+  $script:VerifyNoteGen = $null
+  foreach ($g in @(Get-GenDirs $SidebarWork | Where-Object { $_.Name -ne $exceptGen })) {
+    if (-not (Test-Path -LiteralPath (Join-Path $g.FullName 'install.json'))) { continue }
+    $v = Join-Path $g.FullName 'verify.txt'
+    if (-not (Test-Path -LiteralPath $v)) { return '' }
+    if (Test-Path -LiteralPath (Join-Path $g.FullName 'reported')) { return '' }
+    $lines = @(Get-Content -LiteralPath $v -ErrorAction SilentlyContinue)
+    $i = 0; while ($i -lt $lines.Count -and $lines[$i] -notmatch '^differences=') { $i++ }
+    if ($i -ge $lines.Count) { return '' }       # no `differences=` line (not written yet, or a partial file): the check is still pending
+    $m = [regex]::Match($lines[$i], '^differences=(\d+)$')
+    if ($m.Success -and [int]$m.Groups[1].Value -eq 0) { return '' }
+    if ($m.Success) { $script:VerifyNoteGen = $g.FullName; Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray; return " last check: $($m.Groups[1].Value) differences" }
+    $why = if ($i + 1 -lt $lines.Count) { ([string]$lines[$i + 1]).Trim() } else { '' }
+    if ($why -match '^(superseded|the app did not start)') { return '' }
+    $script:VerifyNoteGen = $g.FullName
+    Write-Host "  last check report: $(Join-Path $g.FullName 'report.txt')" -ForegroundColor DarkGray
+    return ' last check failed'
+  }
+  return ''
+}
+function Add-VerifyNote([string]$gen) {
+  # the last check's note joins the sidebar note INSIDE its 80-character cap (the dashboard shows 200 characters of the last line): the note is cut, the tail stays.
+  # A note that was shown is marked (`reported` in its generation, by Set-VerifyNoteReported from Format-LastLine), so a later switch does not repeat it.
+  $vn = Get-LastVerifyNote $gen
+  if (-not $vn) { return }
+  $n = $script:SidebarNote
+  if (($n + $vn).Length -gt 80) { $n = $n.Substring(0, [Math]::Max(0, 80 - $vn.Length - 3)) + '...' }
+  $script:SidebarNote = $n + $vn
+  $script:VerifyFragment = $vn          # what Format-LastLine must still find in the final note before it counts as shown
+}
+function Set-VerifyNoteReported {
+  # called where the last line is built (Format-LastLine), and only when the final note still carries the verify fragment: only a note that is about to be PRINTED counts as shown
+  if ($script:VerifyNoteGen) { try { Set-Content -LiteralPath (Join-Path $script:VerifyNoteGen 'reported') -Value 'reported' -Encoding UTF8 } catch {}; $script:VerifyNoteGen = $null }
+}
+function Remove-OldGens([string]$dir) {
+  foreach ($old in @(Get-GenDirs $dir | Select-Object -Skip $SidebarKeep)) {
+    try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Host "Could not prune $($old.FullName): $($_.Exception.Message)" -ForegroundColor DarkYellow }
+  }
+}
+function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
+  $pre = @()
+  if ($script:LostDepartures.Count) { $pre += "edits on $(@($script:LostDepartures | Select-Object -Unique) -join ', ') not synced" }
+  if ($script:TwoVisits.Count) { $pre += "edits on $($script:TwoVisits -join ', ') from two visits merged; check its pins" }
+  if ($pre.Count) { $text = Add-NotePrefix $text (($pre -join '; ') + '; ') }
+  # one line the dashboard shows, without paths; a reason that has no Python report gets a one-line report of its own, and a note that needs attention
+  # has its report path on an indented line of its own BEFORE the last line
+  $rlines = @(); if ($reportLine) { $rlines += $reportLine }; foreach ($w in @($script:LostWhy)) { $rlines += $w }
+  if ($rlines.Count -and $gdir) {
+    try {
+      New-Item -ItemType Directory -Path $gdir -Force | Out-Null
+      $r = Join-Path $gdir 'report.txt'
+      # report.txt may already hold other lines (the config outcome is appended before this runs): a line is added unless it is there already
+      foreach ($rl in $rlines) {
+        if (-not (Test-Path -LiteralPath $r)) { Set-Content -LiteralPath $r -Value $rl -Encoding UTF8 }
+        elseif (-not ((Get-Content -LiteralPath $r -Raw) -match [regex]::Escape($rl))) { Add-Content -LiteralPath $r -Value $rl -Encoding UTF8 }
+      }
+    } catch {}
+  }
+  $script:SidebarWarn = ($text -notmatch '^Sidebar: (synced \d+ pins\.|nothing to sync\.)$')
+  if ($text.Length -gt 80) { $text = $text.Substring(0, 77) + '...' }          # the full reason is in report.txt; the last line must leave room for what to do next
+  $script:SidebarNote = $text
+  if ($script:SidebarWarn -and $gdir) { Write-Host "  sidebar report: $(Join-Path $gdir 'report.txt')" -ForegroundColor DarkGray }
+}
+function Format-LastLine([string]$msg) {
+  # the line a caller shows: a note that needs attention comes FIRST (a cut at 200 characters must keep it), a plain result follows the message
+  # the dashboard shows 200 characters: the ACTION text (the message, and LastWarn when set) is never cut; the sidebar note is the one that is shortened (or dropped) to fit
+  if ($script:LastWarn) { $msg = "$($script:LastWarn) $msg" }
+  if (-not $script:SidebarNote) { return $msg }
+  $note = $script:SidebarNote
+  if ($msg.Length + 1 + $note.Length -gt 200) {
+    $room = 200 - $msg.Length - 1
+    $note = if ($room -ge 24) { $note.Substring(0, $room - 3) + '...' } else { '' }
+  }
+  if ($note -and $script:VerifyFragment -and $note.Contains($script:VerifyFragment)) { Set-VerifyNoteReported }          # a note that was rewritten, cut or dropped did not show the check
+  if (-not $note) { return $msg }
+  if ($script:SidebarWarn) { return "$note $msg" }
+  "$msg $note"
+}
+
+function Open-ClaudeAppLocked {
+  # The ONE way the app is reopened after --relaunch, whether the switch stood or was refused: the history sync's own lock (waited for up to
+  # $script:HistoryLockWaitSec) is held while the app is launched and until it is detected, so a history sync is never mid-write of archive/pin flags as the
+  # app loads them. -> 'up' | 'deferred' (a sync still holds its lock) | 'failed' (no launcher, or the app did not appear within the bounded wait).
+  $hl = Enter-HistoryLock $script:HistoryLockWaitSec
+  try {
+    if ($null -eq $hl) { return 'deferred' }
+    if (-not (Start-ClaudeApp)) { return 'failed' }
+    $deadline = (Get-Date).AddSeconds($script:StartWaitSec)
+    while ((Get-Date) -lt $deadline) {
+      if (@(Get-AppProcs).Count -gt 0) { return 'up' }
+      Start-Sleep -Milliseconds 500
+    }
+    return 'failed'
+  } finally { if ($hl -is [IO.FileStream]) { $hl.Dispose() } }
+}
+
+function Invoke-SwitchRelaunch([string]$label) {
+  # --switch <label> --relaunch. ONE seat lock is held from before the app is closed, through the switch, to the end of the bounded startup wait
+  # (Invoke-Switch uses it and does not release it), so no other switch can run, or read a profile a reopened app is writing, in between.
+  # Closing first, then the ordinary switch with every one of its gates; the app is reopened afterwards, on the new login, or on the old one when
+  # the switch refused (Invoke-Switch exits, so this runs in finally). The live account is recorded before closing and checked again before anything
+  # is reopened (S68, S75, S76): a switched seat reopens only on the target's own login (a legacy capture without owner-uuid.txt, or an empty seat
+  # chosen to reach the sign-in prompt, keeps today's behaviour); a refused one only when the old profile is verified back in place, still the
+  # live login, and no failed-install sentinel (.install-failed.json) exists. The wait for the app is bounded; the lock is released in finally. Exit 3: switched, but the app did not come up.
+  # Exit 1 after a late error (the install was complete, a later step failed): the switch stands, the app IS reopened on the target and the heartbeat started, and the script exits 1 at the very end.
+  # the switch's own refusals that need no closed app come first: a mistyped or poisoned seat must never close the app
+  if (-not (Test-SwitchTarget $label)) { exit 1 }
+  $lk = Try-EnterSeatLock
+  if (-not $lk) { Write-Host "BLOCKED: $(Join-Path $SeatRoot '.seat-write.lock') is held (another switch or the seat keep-alive). Re-run in a minute." -ForegroundColor Red; exit 1 }
+  $script:SeatLockHeld = $lk; $script:LockOwnedByRelaunch = $true
+  $publishAfter = $false
+  try {
+    $wasRunning = @(Get-AppProcs).Count -gt 0
+    $recorded = Get-AppAccountUuid
+    if (-not (Close-AppGracefully)) {
+      # nothing was switched, so the app goes back on its old login when only a windowless helper of it outlived the wait (through the same
+      # history-locked path as every other reopening)
+      if ($script:CloseAppGone -and (Test-InstallFailed)) {
+        # nothing was switched, but an earlier install failed: the live profile is incomplete and is NOT reopened (the abort line says why)
+        $script:CloseWhy = $script:CloseGoneWhy
+        $room = 200 - (Format-AbortLine $script:CloseWhy 'Not reopened: ' '').Length
+        $script:CloseSteps = 'Not reopened: ' + (Get-RepairNote 'an earlier install failed' $null ([Math]::Max($room, 60)))
+      }
+      elseif ($script:CloseAppGone) {
+        $script:CloseWhy = $script:CloseGoneWhy
+        $script:CloseSteps = if ((Open-ClaudeAppLocked) -eq 'up') { $script:CloseGoneSteps } else { 'Could not reopen it; it is on the old login: open it from the Start menu.' }
+      }
+      # the dashboard shows only this line's first 200 characters: the reason and the retry steps fit in them, the PID list (it can be long) goes last
+      $pids = if ($script:CloseLeft.Count) { " PIDs left: $($script:CloseLeft -join ', ')." } else { '' }
+      Write-Host (Format-AbortLine $script:CloseWhy $script:CloseSteps $pids) -ForegroundColor Red
+      exit 1
+    }
+    $script:SwitchDone = $false
+    try { Invoke-Switch $label }
+    finally {
+      if ($script:SwitchDone) {
+        $owner = Get-SeatOwnerUuid (Resolve-Label $label)
+        $ok = (-not $owner) -or ((Get-AppAccountUuid) -eq $owner)
+        $r = if ($ok) { Open-ClaudeAppLocked } else { 'failed' }
+        if ($r -eq 'deferred') {
+          Write-Host (Format-LastLine "Switched to seat $(Resolve-Label $label); reopening deferred: history sync busy, open the app yourself.") -ForegroundColor Red
+          exit 3
+        }
+        if ($r -eq 'up') { $publishAfter = $true; Write-Host (Format-LastLine "Relaunched the Claude app on seat $(Resolve-Label $label).") -ForegroundColor Green }
+        else {      # the switch stands; only the reopening failed. Exit 3 so a caller (the dashboard) does not report a plain success
+          Write-Host (Format-LastLine "Switched to seat $(Resolve-Label $label), but the Claude app could not be reopened; open it from the Start menu.") -ForegroundColor Red
+          exit 3
+        }
+      } elseif ($wasRunning) {
+        # a refused switch reopens the old login through the SAME history-locked path as a successful one
+        # after a failed install the live profile is not the old login any more: never reopened until an install has completed (the sentinel is removed by it)
+        $ok = $script:ProfileIntact -and ((Get-AppAccountUuid) -eq $recorded) -and -not (Test-InstallFailed)
+        $r = if ($ok) { Open-ClaudeAppLocked } else { 'blocked' }
+        if ($r -eq 'up') { Write-Host "Switch failed; relaunched the Claude app on its old login." -ForegroundColor Red }
+        elseif ($r -eq 'blocked') {
+          # the dashboard shows only this line: after a failed INSTALL it carries the reason and where the old login is to be restored from (the backup is kept)
+          if (-not $script:RestoreNote -and (Test-InstallFailed)) { $script:RestoreNote = Get-RepairNote 'an earlier install failed' }
+          if ($script:RestoreNote) { Write-Host "Switch failed, app NOT reopened. $($script:RestoreNote)" -ForegroundColor Red }
+          else { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because the old login could not be confirmed in place; open it from the Start menu once you have checked." -ForegroundColor Red }
+        }
+        elseif ($r -eq 'deferred') { Write-Host "Switch failed (the reason is above); the Claude app was NOT reopened because a history sync is still running; open it from the Start menu once it has finished." -ForegroundColor Red }
+        else { Write-Host "Switch failed (the reason is above), and the Claude app could not be reopened; open it from the Start menu." -ForegroundColor Red }    # last line: a caller shows it, so it must say the switch failed
+      }
+    }
+  } finally { $script:LockOwnedByRelaunch = $false; Release-SeatLock }
+  if ($publishAfter) { Start-AppSeatHeartbeat }       # the app is up and the lock is free: started off the critical path, never run inside it
+  if ($script:SwitchFailedLate) { exit 1 }            # a late error in the switch (after the install completed): the app was reopened on the target and the heartbeat started, the exit code still says it failed
+}
+function Copy-Dir($src,$dst){ robocopy $src $dst /E /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null; $script:RobocopyRc = $LASTEXITCODE }
+function Mirror-Dir($src,$dst){ robocopy $src $dst /MIR /R:0 /W:0 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null; $script:RobocopyRc = $LASTEXITCODE }
+function Get-FileSet([string]$dir) {
+  # relative path + length of every file under $dir, sorted: the identity of a copy
+  $root = (Get-Item -LiteralPath $dir).FullName.TrimEnd('\')
+  @(Get-ChildItem -LiteralPath $dir -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object { '{0}|{1}' -f $_.FullName.Substring($root.Length + 1), $_.Length } | Sort-Object)
+}
+function Remove-DirStrict([string]$path) {
+  # removes a directory this switch created; $false when it is still there afterwards (a removal error is never swallowed into "fine")
+  if (Test-Path -LiteralPath $path) { try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } catch {} }
+  -not (Test-Path -LiteralPath $path)
+}
+function Move-DirAtomic([string]$src, [string]$dst) {
+  # A plain directory RENAME: the whole folder moves or nothing does (a locked file inside, an existing $dst, or a $dst on another volume makes it throw: a rename does not copy across volumes).
+  # Never Move-Item: PowerShell 7 falls back to copy-and-delete file by file when a folder rename fails, and stops at the first locked file.
+  # Every move of a login folder (move-aside, put-back) and every final rename of a sidebar database goes through here.
+  [System.IO.Directory]::Move($src, $dst)
+}
+function Install-SidebarPair([string]$from) {
+  # The two sidebar dirs of $from (a seat stash or a staging gen) are installed WHOLE or not at all: each is mirrored (not /E) into an EMPTY sibling
+  # "<dir>.new", its file set is checked against the source exactly, and only then is it renamed into place (the live path is empty: the old login was
+  # moved aside). Nothing is ever copied into a path that may hold leftovers, so a staged file cannot survive a fallback to the stash.
+  # -> $true, or $false: the cleanup of what a failed attempt left is attempted (and said, in DarkYellow, when a folder cannot be removed); anything left in place makes the next Install-SidebarPair
+  # refuse (its final path must not exist), so the stash fallback fails visibly instead of mixing two copies.
+  $made = New-Object System.Collections.Generic.List[string]
+  $ok = $true
+  foreach ($d in $SidebarDirs) {
+    if (-not (Test-Path -LiteralPath "$from\$d")) { continue }
+    $tmp = "$AppDir\$d.new"
+    if (-not (Remove-DirStrict $tmp)) { $ok = $false; break }
+    Mirror-Dir "$from\$d" $tmp
+    $made.Add($tmp); $script:SidebarCreated.Add($tmp)
+    if ($script:RobocopyRc -ge 8) { $ok = $false; break }
+    if ((@(Get-FileSet "$from\$d") -join "`n") -ne (@(Get-FileSet $tmp) -join "`n")) { $ok = $false; break }
+  }
+  if ($ok) {
+    $placed = New-Object System.Collections.Generic.List[string]
+    foreach ($tmp in $made) {
+      $final = $tmp.Substring(0, $tmp.Length - 4)
+      if (Test-Path -LiteralPath $final) { $ok = $false; break }
+      try { Move-DirAtomic $tmp $final; $placed.Add($final); $script:SidebarCreated.Add($final) }
+      catch { $ok = $false; break }          # a rename that throws moved nothing and left nothing at $final: there is no partial copy to remove, and whatever is at $final now is not this switch's to delete
+    }
+    if (-not $ok) { foreach ($f in $placed) { if (Remove-DirStrict $f) { [void]$script:SidebarCreated.Remove($f) } else { Write-Host "  (could not remove $f)" -ForegroundColor DarkYellow } } }
+  }
+  foreach ($tmp in $made) { if (Remove-DirStrict $tmp) { [void]$script:SidebarCreated.Remove($tmp) } else { Write-Host "  (could not remove $tmp)" -ForegroundColor DarkYellow } }
+  $ok
+}
+function Remove-StagedSidebarCopies([string]$gdir) {
+  # The staged sidebar copies of a switch ($gdir\Local Storage and $gdir\IndexedDB, built by the stage; IndexedDB can be huge) are dead weight once the switch is over, whatever way it ended:
+  # ONLY those two folders go, and only when $gdir is a generation folder directly under $SidebarWork (never an empty or foreign path). result.json, decision.json, report.txt, the baseline,
+  # config and install files stay (the repair path and the verifier read them). A copy that cannot be removed is only said, never fatal.
+  if (-not $gdir -or ((Split-Path -Path $gdir -Parent) -ne $SidebarWork)) { return }
+  foreach ($d in $SidebarDirs) { if (-not (Remove-DirStrict (Join-Path $gdir $d))) { Write-Host "  (sidebar: could not remove the staged $d copy in $gdir)" -ForegroundColor DarkYellow } }
+}
+function Remove-SidebarDirs {
+  # last resort after both sidebar installs failed: removes ONLY the folders Install-SidebarPair itself created in this switch (its .new copies and any final folder it placed; tracked in
+  # $script:SidebarCreated). A folder at a final path that this switch did not create (something else put it there after the move-aside) is left alone: it is not ours to delete.
+  foreach ($p in @($script:SidebarCreated | Select-Object -Unique)) { if (Remove-DirStrict $p) { [void]$script:SidebarCreated.Remove($p) } }
+}
+function Invoke-AppHistorySync([switch]$Quiet) {
+  # -Quiet is used while --relaunch holds the seat lock: the sync then skips AT ONCE if another run holds its own lock (an interactive run would
+  # wait up to 3 min), and the scheduled history task covers it.
+  $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
+  if (Test-Path $sync) {
+    Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
+    try { if ($Quiet) { & $sync -Quiet } else { & $sync } } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  }
+}
+function Invoke-AppSeatPublish {
+  $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'
+  if (Test-Path $pub) {
+    try { & $pub | Out-Null } catch { Write-Host "  (app-seat publish skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  }
+}
 
 function Test-SeatName([string]$l) {
-  # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
+  # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own) and no leading '-' (a flag such as --yes must never become a seat: `--capture --yes` and `--switch --yes` are refused), no path separator,
   # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
   # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, 'nul .txt', COM1, COM¹, CONIN$...). Checked before --capture writes, before a switch, and for --rotate's candidates.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|$)')
+  [bool]($l -and $l -notmatch '^[.-]' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|$)')
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
@@ -635,11 +1298,21 @@ function Test-SeatRoot {
   Write-Host "The folder $bad contains [ ] * ? or a backtick, which this script cannot copy to or from. Nothing changed." -ForegroundColor Red
   $false
 }
+function Get-RotationSeats {
+  # the seats --rotate cycles through, sorted; each skipped one is said in one line
+  $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-SeatName $_.Name) -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
+  # a seat whose owner-uuid.txt EXISTS but is empty cannot be switched to (Test-SwitchTarget refuses it): left in the cycle, --rotate would stop on it every time
+  $names = @($names | Where-Object { $of = Join-Path (Join-Path $SeatRoot $_) 'owner-uuid.txt'; if ((Test-Path -LiteralPath $of) -and -not (Get-SeatOwnerUuid $_)) { Write-Host "Skipping seat '$_': its owner-uuid.txt is empty (re-capture it: --capture $_ )." -ForegroundColor DarkYellow; $false } else { $true } })
+  $names
+}
 function Test-SwitchTarget([string]$label) {
   # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
-  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
+  if (-not (Test-SeatName $label)) {
+    $rn = if ($label -and @(Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { [string]::Equals($_.Name, $label, [StringComparison]::Ordinal) }).Count) { " A folder with that name exists in the seat root: rename the folder." } else { '' }
+    Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot or '-', path separator or wildcard.$rn" -ForegroundColor Red; return $false
+  }
   if (-not (Test-SeatRoot)) { return $false }
   if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: use the seat's own name (--list)." -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
@@ -650,6 +1323,12 @@ function Test-SwitchTarget([string]$label) {
   # seat was captured as. Catches any poisoned snapshot LOUDLY instead of logging you
   # into the wrong account.
   $owner = Get-SeatOwnerUuid $label
+  if (-not $owner -and (Test-Path -LiteralPath (Join-Path $src 'owner-uuid.txt'))) {
+    # the file EXISTS but holds nothing (an interrupted write): that is not a legacy seat without an owner, and no login can be checked against it
+    Write-Host "REFUSED: seat '$label' has an owner-uuid.txt that is empty, so its account cannot be checked." -ForegroundColor Red
+    Write-Host "owner-uuid.txt is empty: log into the right account in the app, quit, then re-run --capture $label." -ForegroundColor Yellow
+    return $false
+  }
   if ($owner) {
     $snapUuid = try { (Get-Content (Join-Path $src 'config.json') -Raw | ConvertFrom-Json -AsHashtable)['lastKnownAccountUuid'] } catch { '' }
     if ($snapUuid -and $snapUuid -ne $owner) {
@@ -660,69 +1339,537 @@ function Test-SwitchTarget([string]$label) {
   }
   $true
 }
-function Invoke-Switch([string]$label) {
+function Get-TargetSnapshot([string]$label, [string]$src) {
+  # Test-SwitchTarget again (its integrity gate refuses a poisoned snapshot LOUDLY: exit 1), then what the install checks need. -> @{ owner; snapUuid }
   if (-not (Test-SwitchTarget $label)) { exit 1 }
+  $owner = Get-SeatOwnerUuid $label
+  $snapUuid = ''
+  if ($owner) { $snapUuid = try { (Get-Content (Join-Path $src 'config.json') -Raw | ConvertFrom-Json -AsHashtable)['lastKnownAccountUuid'] } catch { '' } }
+  @{ owner = $owner; snapUuid = $snapUuid }
+}
+function Invoke-Switch([string]$label) {
+  if (-not (Test-SwitchTarget $label)) { exit 1 }          # a cheap refusal before waiting for the lock
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
   Assert-Closed
-  $seatLock = Enter-SeatLock
-  # Re-capture the login we're LEAVING into its own profile FIRST, so returning to it later
-  # doesn't force a re-sign-in. The seat to re-capture into is identified by the LIVE
-  # login's account uuid, never by .active: a manual in-app log-in/out desyncs .active,
-  # and a blind re-capture then writes the wrong account into a seat (that's exactly how
-  # seat A once ended up holding the Noshim login).
-  $liveUuid = Get-AppAccountUuid
-  $prev = Find-SeatByUuid $liveUuid
-  if ($prev -and -not (Test-SameSeat $prev $label)) {
-    $pdst = Join-Path $SeatRoot $prev
-    foreach ($f in $LoginFiles) { if (Test-Path "$AppDir\$f") { Copy-Item "$AppDir\$f" "$pdst\$f" -Force } }
-    foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Mirror-Dir "$AppDir\$d" "$pdst\$d" } }
-    "captured=$stamp account=$(Get-ProfileEmail $prev) uuid=$liveUuid label=$prev" | Set-Content "$pdst\meta.txt" -Encoding UTF8
-    Write-Host "Re-captured '$prev' (kept its login fresh -- no re-sign-in when you switch back)." -ForegroundColor DarkGray
-  } elseif (-not $prev) {
-    Write-Host "Live login (uuid $liveUuid) doesn't match any captured seat -- NOT re-capturing." -ForegroundColor DarkYellow
-    Write-Host "If you logged in manually and want this login saved, quit and run --capture <label> first." -ForegroundColor DarkYellow
+  # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
+  if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
+  $script:Uncaptured = $false; $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
+  $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''; $gdir = $null
+  try {
+    # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
+    # reopened by the switch ahead of it, or the target's snapshot changed.
+    Assert-Closed
+    $tsnap = Get-TargetSnapshot $label $src
+    $owner = $tsnap.owner; $snapUuid = $tsnap.snapUuid
+    # Re-capture the login we're LEAVING into its own profile FIRST, so returning to it later
+    # doesn't force a re-sign-in. The seat to re-capture into is identified by the LIVE
+    # login's account uuid, never by .active: a manual in-app log-in/out desyncs .active,
+    # and a blind re-capture then writes the wrong account into a seat (that's exactly how
+    # seat A once ended up holding the Noshim login).
+    $liveUuid = Get-AppAccountUuid
+    $prev = Find-SeatByUuid $liveUuid
+    # an install that FAILED earlier left the live profile incomplete or foreign (the sentinel): it is saved over NO seat (every stash is the good copy), and "already
+    # the live login" does not apply: this switch installs the target's seat copy in full (what a retry did before the short-circuit existed)
+    $brokenLive = Test-InstallFailed
+    $fj = $null
+    if ($brokenLive) {
+      $fj = Read-InstallFailed
+      # the record is written BEFORE any folder moves, so its presence is a possibility, not proof: "in-progress" can only mean the switch was cut short
+      if ($fj.ok) { Write-Host "An earlier install (gen $($fj.gen) into seat '$($fj.seat)', $($fj.state)) $(if ($fj.state -eq 'in-progress') { 'was cut short' } else { 'FAILED or was cut short' }) and may have left the live profile incomplete: it is not saved over any seat, and this switch installs the seat copy in full." -ForegroundColor DarkYellow }
+      else { Write-Host "$(Get-InstallFailedPath) exists but cannot be read: treated as a failed install. The live profile is not saved over any seat, and this switch installs the seat copy in full." -ForegroundColor DarkYellow }
+      $prev = ''
+    }
+    $script:Uncaptured = [bool](-not $prev -and -not $brokenLive)          # the live login matched no captured seat: no stash holds it (recorded in the sentinel at the first attempt)
+    $same = [bool]($prev -and (Test-SameSeat $prev $label))
+    # a known-owner target that will be INSTALLED must show a readable config.json with the owner's account uuid, before anything is moved: the check after the
+    # install can only report, with the live profile already moved aside. (A seat with no owner-uuid.txt is the legacy case and is not held to this.)
+    if (-not $same -and $owner -and $snapUuid -ne $owner) {
+      Write-Host "REFUSED: seat '$label' has no readable config.json with the account uuid of its owner ($owner); installing it could not be verified. Nothing was switched." -ForegroundColor Red
+      exit 1
+    }
+    $gen = $null; $gdir = $null
+    $stage = $null; $pair = $null
+    if ($same) {
+      # Reloading the older stash over the live profile (what this used to do) loses everything done since it was captured. Nothing is swapped;
+      # the history sync, the publish and .active below run as normal, so --rotate still advances.
+      Write-Host "Seat '$label' is already the live login: nothing to swap." -ForegroundColor DarkGray
+      $script:SidebarNote = 'Sidebar: nothing to sync.'
+      $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
+    } else {
+      $gen = New-SwitchGen
+      $gdir = Join-Path $SidebarWork $gen
+      Write-Host "  sidebar gen: $gen" -ForegroundColor DarkGray
+      if ($prev) {
+        $created = Get-LiveCreation      # before the re-capture
+        $pdst = Join-Path $SeatRoot $prev
+        # 1) the departure marker in its STARTED form {dep} before anything is mirrored: a crash during the mirror leaves "no merge" (reported by the next stage as started but not completed), never a half-valid marker.
+        # If it cannot be written, NOTHING of the seat is mirrored: its stash and its old marker stay as they are (the old marker still describes that stash),
+        # and the edits made since are reported as not synced.
+        $oldM = Read-JsonFile (Join-Path $pdst 'sidebar-departure.json')
+        # the marker is REPLACED below; a refusal before the re-capture begins (the login file save) puts back what was on disk (the finally of this function)
+        # A marker that exists but cannot be read is left alone (no undo at all); none before = the undo removes it.
+        $mpath = Join-Path $pdst 'sidebar-departure.json'
+        if (-not (Test-Path -LiteralPath $mpath)) { $script:MarkerUndo = @{ seat = $prev; raw = $null } }
+        else { $mraw = try { [IO.File]::ReadAllText($mpath) } catch { $null }; $script:MarkerUndo = if ($null -ne $mraw) { @{ seat = $prev; raw = $mraw } } else { $null } }
+        $leavingBad = $prev          # until its re-capture has succeeded
+        $markerOk = $true
+        # a seat with no owner-uuid.txt is not read by the sync (list_seats): no marker is written for it, and its edits are reported as not synced
+        $legacyPrev = -not (Get-SeatOwnerUuid $prev)
+        $ownerWhat = if (Test-Path -LiteralPath (Join-Path $pdst 'owner-uuid.txt')) { 'an empty owner-uuid.txt' } else { 'no owner-uuid.txt' }
+        if ($legacyPrev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: the seat has $ownerWhat"; Write-Host "  (sidebar: seat '$prev' has ${ownerWhat}: no departure recorded, its pin edits are not synced)" -ForegroundColor DarkYellow }
+        try { if (-not $legacyPrev) { Write-DepartureMarker $prev @{ dep = $gen } } }
+        catch { $markerOk = $false; $script:LostDepartures += $prev; Write-Host "  (sidebar: departure of '$prev' not recorded, its stash is left as it was: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+        $twoVisitCand = $false; $fullWritten = $false
+        if ($markerOk) {
+          # a FULL marker the state has not merged yet is replaced: the two visits become one delta (per-visit records were ruled out). Said ("from two visits merged") only once the
+          # re-capture succeeded AND the new FULL marker was written; when the old marker was replaced and the new one was not, those edits are reported as lost instead (below)
+          if ($oldM -and $oldM['baseline']) {
+            $stt = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+            $mergedDep = try { $stt['seats'][$prev]['dep'] } catch { $null }
+            if ($mergedDep -ne $oldM['dep']) { $twoVisitCand = $true }
+          }
+          # the login file is copied FIRST and must succeed: a failed copy here followed by the /MIR below would overwrite the stash of $prev with another login
+          foreach ($f in $LoginFiles) {
+            if (Test-Path "$AppDir\$f") {
+              try { Copy-Item "$AppDir\$f" "$pdst\$f" -Force -ErrorAction Stop }
+              catch { Write-Host "REFUSED: could not save the current login's $f into seat '$prev' ($($_.Exception.Message)). Nothing was switched." -ForegroundColor Red; exit 1 }
+            }
+          }
+          # from here on the stash of $prev is overwritten and the stage will commit the state against the NEW marker: the old marker is never put back after this point
+          $script:MarkerUndo = $null
+          $recapOk = $true
+          foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Mirror-Dir "$AppDir\$d" "$pdst\$d"; if ($script:RobocopyRc -ge 8) { $recapOk = $false } } }
+          "captured=$stamp account=$(Get-ProfileEmail $prev) uuid=$liveUuid label=$prev" | Set-Content "$pdst\meta.txt" -Encoding UTF8
+          if ($recapOk) { $leavingGood = $prev; $leavingBad = '' }
+          if ($recapOk) { Write-Host "Re-captured '$prev' (kept its login fresh -- no re-sign-in when you switch back)." -ForegroundColor DarkGray }
+          else { Write-Host "Re-capture of '$prev' INCOMPLETE (a login folder could not be copied in full, e.g. a file in use): its stash is not a whole copy of the live login." -ForegroundColor DarkYellow }
+          if ($recapOk -and $created.ls -and $created.idb -and -not $legacyPrev) {
+            # the FULL marker, only after a good mirror: the baseline file of $prev verbatim (it is checked against `created` at the next stage)
+            try { Write-DepartureMarker $prev @{ dep = $gen; at = [DateTime]::UtcNow.ToFileTimeUtc(); baseline = (Read-JsonFile (Join-Path $pdst 'sidebar-baseline.json')); created = $created }; $fullWritten = $true }
+            catch {
+              Write-Host "  (sidebar: departure of '$prev' not recorded: $($_.Exception.Message))" -ForegroundColor DarkYellow
+              $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed"
+            }
+          }
+          elseif (-not $legacyPrev) {
+            if (-not $recapOk) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure record could not be completed (the re-capture of its login folders failed)" }
+            else {
+              # no creation times (no live sidebar databases at the departure). A seat WITHOUT a baseline has nothing to sync: that is DISMISSED on purpose ({dep, dismissed:true}), and the
+              # next stage stays silent. A seat that HAS a baseline (its file, or a record in the state) did have pins to compare: the marker stays STARTED ({dep}, written above) and the seat
+              # is reported in THIS switch's note and report.txt; the next switch's stage then reads the STARTED marker once and lists the seat in its own not_synced (one more report, after
+              # which the state records the dep). A state file that exists but cannot be read counts as "has a record" (fail toward reporting). Note that a past dismissal also creates a
+              # state record ({dep}) for the seat, so a LATER departure of that seat with no live databases is reported, not dismissed: said on purpose, never a silent loss.
+              $stPath = Join-Path $SeatRoot '.sidebar-sync-state.json'
+              $stS = Read-JsonFile $stPath
+              $inState = if ($stS -is [System.Collections.IDictionary]) { try { [bool]$stS['seats'][$prev] } catch { $false } } else { Test-Path -LiteralPath $stPath }
+              if ((Test-Path -LiteralPath (Join-Path $pdst 'sidebar-baseline.json')) -or $inState) {
+                $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its departure was started but not completed (no live sidebar databases to compare)"
+              }
+              else {
+                try { Write-DepartureMarker $prev @{ dep = $gen; dismissed = $true } }
+                catch {
+                  # the dismissed form could not be written: the STARTED marker is removed instead (no baseline = nothing to merge, so no marker is the same as dismissed)
+                  try { Remove-Item -LiteralPath (Join-Path $pdst 'sidebar-departure.json') -Force -ErrorAction Stop }
+                  catch { Write-Host "  (sidebar: could not record or remove the departure marker of '$prev': $($_.Exception.Message))" -ForegroundColor DarkYellow }
+                }
+              }
+            }
+          }
+          if ($twoVisitCand) {
+            if ($fullWritten) { $script:TwoVisits += $prev }
+            elseif ($script:LostDepartures -notcontains $prev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its earlier departure was replaced by a record that was not completed" }
+          }
+        }
+      } else {
+        if (-not $brokenLive) {
+          Write-Host "Live login (uuid $liveUuid) doesn't match any captured seat -- NOT re-capturing." -ForegroundColor DarkYellow
+          Write-Host "If you logged in manually and want this login saved, quit and run --capture <label> first." -ForegroundColor DarkYellow
+        }
+      }
+      if (-not $prev -and $brokenLive) {
+        # A's departure was merged by the failed switch's stage (the state is committed BEFORE the install), or A's marker is still pending and the next stage merges it: those
+        # pin changes are applied to THIS seat at its next switch in. "Redo" is said when ANY failed attempt's result.json (or its decision.json, when the stage was cut short before writing result.json) lists the leaving seat as not synced or dismissed, or when none
+        # could be read (Test-LeavingNeedsRedo); otherwise the note promises nothing (the later sync can still report them). Nothing at all when the
+        # seat entered IS the one that was left (its stash holds them).
+        if ($fj -and $fj.leaving -and $fj.leaving -ne $label) {
+          if (Test-LeavingNeedsRedo $fj) {
+            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them"
+            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $true) $gdir $rl
+            $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $true
+          } else {
+            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) were handed to the sync by the failed switch; $label gets them at its next switch in unless that sync reports them as not synced"
+            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $false) $gdir $rl
+            $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $false
+          }
+        } else {
+          Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline"
+        }
+      }
+      elseif (-not $prev) { Set-SidebarNote "Sidebar: skipped (the live login is no captured seat)" $gdir "skipped: the live login is no captured seat; edits made on seat $label during this visit will not sync (no baseline is written for it)" }
+      # only a target WITHOUT an owner-uuid.txt reaches this point: an empty owner file is refused by Test-SwitchTarget, and an owned seat whose stash login is missing or another account's is refused before anything is moved
+      # (Test-SwitchTarget, and the check that follows the $same test above), so there is no "stash login does not match" case left here
+      elseif (-not $owner) { Set-SidebarNote "Sidebar: skipped (seat $label has no owner-uuid.txt; re-capture it)" $gdir "skipped: seat $label has no owner-uuid.txt (captured before owner files; re-capture it to sync its pins)" }
+      else {
+        $stage = Invoke-SidebarStage $prev $label $gen
+        # The stash pair's own baseline + config outcome are written FIRST by the stage (stash-result.json): usable for a stash-pair install even when the
+        # stage was skipped, timed out or killed afterwards.
+        $stage.stashRes = Read-StageFile $gdir 'stash-result.json' $label $gen
+        $stage.result = $null
+        if ($stage.ran) {
+          # the result must name THIS switch's target and generation; anything else is not ours: its staged pair is not installed.
+          # It is validated ONCE here and kept in memory: nothing below re-reads it.
+          $res0 = Read-StageFile $gdir 'result.json' $label $gen
+          if (-not $res0) { $stage.ran = $false; $stage.reason = 'the stage result does not belong to this switch' }
+          else { $stage.result = $res0; $stage.pair = $res0['pair'] }          # the stage already COMMITTED the state itself: nothing to publish, nothing to delete
+        }
+      }
+      # 1) back up current login (files copied, dirs MOVED aside = reversible, nothing deleted). Every dir that existed must end up gone from the
+      # live path and present in the backup; otherwise what was moved goes back, and the switch stops (S62, S75).
+      Assert-Closed          # before the backup folder exists: a refusal here leaves nothing behind
+      $bk = Join-Path $SeatRoot ".swap-backups\$gen"
+      New-Item -ItemType Directory -Path $bk -Force | Out-Null
+      foreach ($f in $LoginFiles) {
+        if (Test-Path "$AppDir\$f") {
+          try { Copy-Item "$AppDir\$f" "$bk\$f" -Force -ErrorAction Stop }
+          catch { Write-Host "REFUSED: could not back up the current login's $f ($($_.Exception.Message)). Nothing was switched." -ForegroundColor Red; Remove-EmptySwapBackup $bk $gen; exit 1 }
+        }
+      }
+      # WRITE AHEAD, after the login-file backups and before the first folder is moved: from here on a kill or a crash leaves the live profile incomplete, and the sentinel
+      # must already say so. If it cannot be written nothing has been moved yet.
+      $script:SentinelPrev = if (Test-InstallFailed) { try { [IO.File]::ReadAllText((Get-InstallFailedPath)) } catch { $false } } else { $null }      # $false: it exists but cannot be read (never "restored" as empty)
+      if (-not (Set-InstallSentinel 'in-progress' $label $leavingGood $gen $bk $leavingBad)) {
+        Write-Host "REFUSED: could not record this switch as in progress ($(Get-InstallFailedPath)). Nothing was switched." -ForegroundColor Red
+        Remove-EmptySwapBackup $bk $gen
+        exit 1
+      }
+      $moved = New-Object System.Collections.Generic.List[string]; $failed = $null
+      foreach ($d in @($LoginDirs | Where-Object { Test-Path -LiteralPath "$AppDir\$_" })) {
+        try { Move-DirAtomic "$AppDir\$d" "$bk\$d" } catch { $failed = $d; break }
+        if ((Test-Path -LiteralPath "$AppDir\$d") -or -not (Test-Path -LiteralPath "$bk\$d")) {
+          # the rename went through but the live path is occupied again (recreated at once) or the folder is not in the backup: it is counted as MOVED when it is in the backup, so the put-back below
+          # finds the live path taken, counts it as NOT put back, and the FAILED / record path runs (never "everything was put back")
+          if (Test-Path -LiteralPath "$bk\$d") { $moved.Add($d) }
+          $failed = $d; break
+        }
+        $moved.Add($d)
+      }
+      if ($failed) {
+        # Login folders are RENAMED (Move-DirAtomic): the one that failed is still whole in the live profile (a rename that throws moves nothing). Each folder already moved is renamed back, only into a path
+        # that is still FREE (something may have recreated it meanwhile: it is not touched and counts as NOT put back). A folder is restored only when it is live again and gone from the backup.
+        $notBack = New-Object System.Collections.Generic.List[string]
+        foreach ($d in $moved) {
+          if (Test-Path -LiteralPath "$AppDir\$d") { $notBack.Add($d); continue }
+          try { Move-DirAtomic "$bk\$d" "$AppDir\$d" } catch {}
+        }
+        $bad = @($LoginDirs | Where-Object {
+          ($moved -contains $_ -or $_ -eq $failed) -and (
+            -not (Test-Path -LiteralPath "$AppDir\$_") -or
+            ($moved -contains $_ -and (($notBack -contains $_) -or (Test-Path -LiteralPath "$bk\$_")))) })
+        if ($bad.Count -eq 0) {
+          $script:ProfileIntact = $true
+          Restore-InstallSentinel          # everything is back: the profile is whole again, the sentinel is what it was before this switch
+          Write-Host "REFUSED: could not move the current login ('$failed') aside; everything moved so far was put back. Nothing was switched." -ForegroundColor Red
+          Remove-EmptySwapBackup $bk $gen          # nothing is left in it but copies of login files
+        } else {
+          $script:ProfileIntact = $false
+          $wrote = Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad
+          $script:RestoreNote = Get-RepairNote 'login folders not put back'
+          $rec = if ($wrote) { '' } else { " (the failed-install record could not be updated; the folders not put back are whole in $bk)" }
+          Write-Host "FAILED: could not move the current login aside and could not put back: $($bad -join ', '). $(Get-RepairAdvice)$rec The app was not reopened." -ForegroundColor Red
+        }
+        exit 1
+      }
+      $script:MarkerUndo = $null           # null already once the mirror began; still SET only when the marker write itself failed (nothing was replaced then). From the move-aside on, the switch stands and the finally never undoes a marker, so it is cleared here at the latest
+      # 2) apply the chosen profile. The two sidebar dirs come from the staging gen when it built them, else from the stash; if either staged copy
+      # fails both are removed (this copy created them in now-empty paths) and the stash pair goes in (S51, S63); if that fails too, stop (no relaunch).
+      foreach ($f in $LoginFiles) {
+        if (Test-Path "$src\$f") {
+          try { Copy-Item "$src\$f" "$AppDir\$f" -Force -ErrorAction Stop }
+          catch {
+            $script:ProfileIntact = $false
+            [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
+            $script:RestoreNote = Get-RepairNote "$f not copied in"
+            Write-Host "FAILED: could not copy the login file $f of seat '$label' in ($($_.Exception.Message)). $(Get-RepairAdvice) The app was not reopened." -ForegroundColor Red
+            exit 1
+          }
+        }
+      }
+      foreach ($d in @($LoginDirs | Where-Object { $SidebarDirs -notcontains $_ })) { if (Test-Path "$src\$d") { Copy-Dir "$src\$d" "$AppDir\$d" } }
+      $stagedAvail = [bool]($stage -and $stage.ran -and $stage.pair -eq 'staged' -and (Test-Path -LiteralPath "$gdir\Local Storage") -and (Test-Path -LiteralPath "$gdir\IndexedDB") -and (Test-Path -LiteralPath "$gdir\baseline.json"))
+      $installVerified = $false
+      if ($stagedAvail -and (Install-SidebarPair $gdir)) { $pair = 'staged'; $installVerified = $true }
+      else {
+        # a failed staged install leaves nothing at the final paths (a rename that fails moves nothing; its .new copies and any folder it placed are removed, and it says so when one cannot be; the stash install refuses when a final path is occupied); the stash pair goes into the same empty paths by the same method
+        if (Install-SidebarPair $src) { $pair = 'stash'; $installVerified = $true }
+        else {
+          Remove-SidebarDirs
+          $script:ProfileIntact = $false
+          [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
+          $script:RestoreNote = Get-RepairNote 'sidebar databases not copied in'
+          Write-Host "FAILED: could not copy the sidebar databases of seat '$label' in. $(Get-RepairAdvice) The app was not reopened." -ForegroundColor Red
+          exit 1
+        }
+      }
+      # a seat that has an owner must now be THAT account's login; anything else is a failed install, like a failed sidebar install
+      if ($owner -and (Get-AppAccountUuid) -ne $owner) {
+        $script:ProfileIntact = $false
+        [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
+        $script:RestoreNote = Get-RepairNote "login is not seat $label's account"
+        Write-Host "FAILED: after the install the app's login is not the account of seat '$label' (expected $owner, found $(Get-AppAccountUuid)). $(Get-RepairAdvice) The app was not reopened." -ForegroundColor Red
+        exit 1
+      }
+      # the backups of the failed-install record this install repairs are named by Get-BackupLine (from $script:SentinelPrev, read before this switch wrote ahead)
+      Clear-InstallFailed          # a complete install: the live profile is whole again
+      $installed = $true; $step = 'recording the active seat'
+      if (Test-InstallFailed) { $script:LastWarn = $script:ClearRecordWarn; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed --yes before the next switch. Until it is gone, the next switch does not save the live profile over its seat, --capture is refused, and a refused --relaunch does not reopen the app." -ForegroundColor Red }
+      # .active moves RIGHT after the install is complete: whatever fails below, the record of which seat the app is on is already true
+      $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
+      Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
+      $step = 'the repair-path dismissal'
+      if ($brokenLive) {
+        # The seat ENTERED on this repair path gets no baseline. Its pending FULL departure marker, if the state has not merged it, would be replaced at its next departure and
+        # then reported as "merged": it is DISMISSED instead ({dep, dismissed:true}; only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
+        $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
+        if ($tm0 -and $tm0['baseline']) {
+          $stt0 = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+          $md0 = try { $stt0['seats'][$label]['dep'] } catch { $null }
+          if ($md0 -ne $tm0['dep']) {
+            $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
+            try {
+              Write-DepartureMarker $label @{ dep = $gen; dismissed = $true }
+              $script:LostDepartures += $label; $script:LostWhy += $dl
+              # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
+              try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
+              $nn = Add-NotePrefix $script:SidebarNote "edits on $label not synced; "
+              if ($nn.Length -gt 80) { $nn = Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
+              $script:SidebarNote = $nn; $script:SidebarWarn = $true
+            }
+            catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
+          }
+        }
+      }
+      # The installed pair is live now, so the full staged copies are dead weight (ten generations are kept): they go (here, and in the finally of every other exit: Remove-StagedSidebarCopies); the small files (baseline.json, config
+      # files, install.json, report.txt, verify.txt) stay. Nothing after this reads them: the baseline, the config and the verifier use only those small files and
+      # the live app. A copy that cannot be removed is only said, never fatal.
+      $step = 'removing the staged sidebar copies'
+      Remove-StagedSidebarCopies $gdir
+      # 3) the target's baseline and the shared config. The config outcome for the INSTALLED pair (an explicit one from the stage's own validated files, never a
+      # default) is settled first (match, prepared -> commit, or refused); the baseline is then written ONCE, atomically, only when that outcome is match or
+      # committed. A refused or failed config leaves the stores disagreeing: the old baseline stays, its `created` no longer matches the new databases, so
+      # whatever the app reconciles at launch is never read as a user edit at the next departure, and the note says partial. The stash pair has its own
+      # files and outcome (stash-result.json, baseline-stash.json, config-stash.json).
+      $step = 'the sidebar baseline and config'
+      if ($pair -eq 'staged') { $sres = $stage.result; $bsrc = "$gdir\baseline.json"; $cfgFile = "$gdir\config.json" }
+      else { $sres = $stage.stashRes; $bsrc = "$gdir\baseline-stash.json"; $cfgFile = "$gdir\config-stash.json" }
+      $candidate = $null; $installPins = $null
+      try {
+        $created2 = Get-LiveCreation
+        $b0 = $null
+        # the pins the INSTALLED pair holds, whatever lineage the baseline continues: the verifier's expectation
+        if ($sres -and (Test-Path -LiteralPath $bsrc)) { $bi = Read-JsonFile $bsrc; if ($bi -and $bi.ContainsKey('pins')) { $installPins = @($bi['pins']) } }
+        if ($sres) {
+          if ($pair -eq 'staged') { if (Test-Path -LiteralPath $bsrc) { $b0 = Read-JsonFile $bsrc } }
+          else {
+            # the stash pair: when the target's pending marker belongs to the baseline now on disk AND the stage accepted that marker against the installed
+            # stash (stash-result.json marker_ok: its manifests are not newer than the stash's, its databases were not recreated), the lineage continues
+            # (every field of that baseline is kept except `dropped` / `dropped_created`, which follow the state file, see below; the next delta then covers both activations); otherwise the stage's own
+            # baseline-stash.json; otherwise no baseline is written at all
+            $tm = Read-JsonFile (Join-Path $src 'sidebar-departure.json'); $cur = Read-JsonFile (Join-Path $src 'sidebar-baseline.json')
+            $tmb = if ($tm) { $tm['baseline'] } else { $null }
+            if ($sres['marker_ok'] -eq $true -and $tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
+              $b0 = @{}; foreach ($k in $cur.Keys) { $b0[$k] = $cur[$k] }
+              # `dropped` (pins the app dropped at an earlier launch) applies until a MERGED departure has consumed it. The state file is the truth, whatever
+              # happened to the stage afterwards: was the departure marker that carries this baseline (same dep and baseline gen) merged into it? Merged: the
+              # drop is consumed (the merged `observed` already lacks the pin), so both fields go. Not merged, or unknown (state missing, unreadable, stage
+              # skipped or killed before it wrote it): the drop stays, now tied to THIS activation's creation times, so its departure still subtracts it.
+              $sst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+              $ms = try { $sst['seats'][$label] } catch { $null }
+              $merged = [bool]($ms -and $tm['dep'] -and $ms['dep'] -eq $tm['dep'] -and $ms['base'] -eq $tmb['gen'])
+              if ($merged) { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
+              else {
+                # drops a verify recorded in <gen>\dropped-pending.json (the seat lock was busy, or in any case before it waited): the same target, the same baseline gen and the creation
+                # times of the activation the marker belongs to. They are carried exactly like `dropped`: into the list, out of `pins`, tied below to THIS activation.
+                # (-eq on target / baseline_gen is case-insensitive here and created is matched on ls and idb: the same as the Python keys for every file the verify writes, whose values are exact.)
+                foreach ($pf in @(Get-ChildItem -LiteralPath $SidebarWork -Directory -ErrorAction SilentlyContinue)) {
+                  $pj = Read-JsonFile (Join-Path $pf.FullName 'dropped-pending.json')
+                  if ($pj -is [System.Collections.IDictionary] -and $pj['target'] -eq $label -and $pj['baseline_gen'] -eq $cur['gen'] -and $pj['created'] -and $pj['created']['ls'] -eq $tm['created']['ls'] -and $pj['created']['idb'] -eq $tm['created']['idb']) {
+                    $pids = @($pj['dropped'] | ForEach-Object { [string]$_ } | Where-Object { $_ })
+                    $b0['dropped'] = @(@($b0['dropped']) + $pids | Where-Object { $_ } | Select-Object -Unique)
+                    $b0['pins'] = @($b0['pins'] | Where-Object { $pids -cnotcontains $_ })
+                  }
+                }
+              }
+              if (-not $merged -and $b0.ContainsKey('dropped')) {
+                # a pin the installed stash already holds is no longer "dropped" (the user re-pinned it, and that departure was never merged): a later real unpin of it must propagate
+                # (narrow_baseline took them out of `pins` as well, and compute() compares against `pins` when no merged `observed` exists: they go back in, as a set)
+                if ($null -ne $installPins) {
+                  $back = @($b0['dropped'] | Where-Object { $installPins -ccontains $_ })
+                  $b0['dropped'] = @($b0['dropped'] | Where-Object { $installPins -cnotcontains $_ })
+                  foreach ($id in $back) { if (@($b0['pins']) -cnotcontains $id) { $b0['pins'] = @($b0['pins']) + $id } }
+                }
+                if (@($b0['dropped']).Count -gt 0) { $b0['dropped_created'] = $created2 } else { $b0.Remove('dropped'); $b0.Remove('dropped_created') }
+              }
+            }
+            elseif (Test-Path -LiteralPath $bsrc) { $b0 = Read-JsonFile $bsrc }
+          }
+        }
+        if ($b0 -and $b0.ContainsKey('pins') -and $created2.ls -and $created2.idb) { $b0.Remove('valid'); $b0['created'] = $created2; $candidate = $b0 }
+      } catch { Write-Host "  (sidebar: baseline not prepared: $($_.Exception.Message))" -ForegroundColor DarkYellow; $candidate = $null }
+      $cfg = @{ state = 'none'; why = '' }; $partial = $null
+      if ($sres -and $candidate) {
+        $co = [string]$sres['config']; $cpair = [string]$sres['config_pair']
+        if (-not $co -or -not $cpair) { $cfg = @{ state = 'failed'; why = 'config not changed: the stage reported no config outcome' } }
+        elseif ($cpair -ne $pair) { $cfg = @{ state = 'failed'; why = "config not changed: its outcome is for the $cpair pair, the $pair pair is installed" } }
+        elseif ($co -eq 'match') { $cfg = @{ state = 'match'; why = '' } }
+        elseif ($co -eq 'prepared') { $cfg = Commit-SidebarConfig $cfgFile $pair $gen; if ($cfg.state -ne 'committed') { $cfg.state = 'failed' } }
+        else { $cfg = @{ state = 'failed'; why = $(if ($co) { "config not changed ($co)" } else { 'config not changed: the stage reported no config outcome' }) } }
+      } elseif ($sres -and $sres['config'] -eq 'prepared') {
+        $cfg = @{ state = 'failed'; why = 'config not changed: there was no baseline to write' }
+      }
+      if ($cfg.why) { try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $cfg.why } catch {} }
+      if ($cfg.state -eq 'failed') { $partial = $cfg.why }
+      $baselineFailed = $false
+      if ($candidate -and $cfg.state -in @('match', 'committed')) {
+        try { Write-JsonAtomic (Join-Path $src 'sidebar-baseline.json') $candidate; $baselineOk = $true }
+        catch {
+          $baselineFailed = $true
+          Write-Host "  (sidebar: baseline not written: $($_.Exception.Message))" -ForegroundColor DarkYellow
+          try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value "the baseline could not be saved: $($_.Exception.Message)" } catch {}
+        }
+      }
+      # either pair: a baseline that was prepared and could not be written is partial (the next departure of this seat has nothing to compare); a staged pair
+      # that has no baseline for any other reason is too
+      if (-not $partial -and ($baselineFailed -or ($stage -and $stage.ran -and $pair -eq 'staged' -and -not $baselineOk))) { $partial = 'the baseline could not be saved' }
+      # the line the dashboard shows
+      $step = 'the sidebar note'
+      if (-not $script:SidebarNote) {
+        $res = if ($stage -and $stage.ran) { $stage.result } else { $null }
+        $rp = Join-Path $gdir 'report.txt'
+        if (-not $stage.ran) {
+          $nb = if ($baselineFailed) { '; the baseline could not be saved' } else { '' }
+          # the stage did not finish (its state commit may not have happened): its decision.json still names the seats whose departure could not be read
+          $dec = Read-StageDecision $gdir $label $gen
+          $decNs = @(try { $dec['not_synced'] } catch { @() })
+          $decLine = if ($decNs.Count) { "; edits on $($decNs -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" } else { '' }
+          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($stage.reason)$nb)" $dec) $gdir "skipped: $($stage.reason)$nb$decLine"
+        }
+        elseif ($partial) { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: partial ($partial)" $res) $gdir '' }
+        elseif ($res['status'] -eq 'skipped') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($res['reason']))" $res) $gdir '' }
+        elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
+        elseif ($res['status'] -eq 'synced') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $($res['n']) pins." $res) $gdir '' }
+        else { Set-SidebarNote (Register-NotSyncedSeats 'Sidebar: nothing to sync.' $res) $gdir '' }
+        Add-VerifyNote $gen
+      }
+    }
+    Release-SwitchLock
+    if ($bk) { Write-Host (Get-BackupLine $bk) -ForegroundColor DarkGray }
+    $completed = $true            # the LAST statement of the try: anything that ended the try early (a terminating error falls through to here) did not complete
+  } catch {
+    # EVERY error that ends the try (a statement-terminating one, or a throw) is caught here, so the code after the finally always runs and exits 1, with or without
+    # --relaunch (an uncaught one unwinds through Invoke-SwitchRelaunch's own try/finally and the script ended with exit code 0)
+    $script:SwitchError = (([string]$_.Exception.Message) -replace '\s+', ' ').Trim()
+    if ($script:SwitchError.Length -gt 60) { $script:SwitchError = $script:SwitchError.Substring(0, 57) + '...' }
+  } finally {
+    Undo-DepartureMarker
+    Release-SwitchLock
+    # every exit (a refusal, a FAILED install, an error, the success path again): the staged sidebar copies are of no use any more (the stash fallback and the install are over); never runs before $gdir is set
+    try { Remove-StagedSidebarCopies $gdir } catch { Write-Host "  (sidebar: could not remove the staged copies: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
-  $bk = Join-Path $SeatRoot ".swap-backups\$stamp"
-  New-Item -ItemType Directory -Path $bk -Force | Out-Null
-  # 1) back up current login (files copied, dirs MOVED aside = reversible, nothing deleted)
-  foreach ($f in $LoginFiles) { if (Test-Path "$AppDir\$f") { Copy-Item "$AppDir\$f" "$bk\$f" -Force } }
-  foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Move-Item "$AppDir\$d" "$bk\$d" -Force } }
-  # 2) apply the chosen profile
-  foreach ($f in $LoginFiles) { if (Test-Path "$src\$f") { Copy-Item "$src\$f" "$AppDir\$f" -Force } }
-  foreach ($d in $LoginDirs)  { if (Test-Path "$src\$d") { Copy-Dir "$src\$d" "$AppDir\$d" } }
-  $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
-  Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
-  $seatLock.Dispose()
-  Write-Host "Previous login backed up at: $bk" -ForegroundColor DarkGray
+  if (-not $completed) {
+    $why = if ($script:SwitchError) { $script:SwitchError } else { '?' }
+    if ($installed) {
+      # the install was complete (the login and the sidebar databases are in, the sentinel is gone): only a later step failed. The switch STANDS: the post-install tail below
+      # (verify, retention, history sync, publish) still runs, each step on its own, the app may be reopened on the target, and the exit code is 1 at the very end
+      Write-Host "Switched to seat $label; $step failed: $why." -ForegroundColor Red
+      if ($bk) { Write-Host (Get-BackupLine $bk) -ForegroundColor DarkGray }          # the normal path prints it at the end of the try, which this error cut short
+      $script:SidebarNote = "Sidebar: $step failed: $why"; if ($script:SidebarNote.Length -gt 80) { $script:SidebarNote = $script:SidebarNote.Substring(0, 77) + '...' }
+      $script:SidebarWarn = $true
+      $script:SwitchFailedLate = $true
+    } else {
+    # Before the install completed. If the move-aside had started, the in-progress sentinel written ahead is still in place (nothing here removes it), so a retry repairs
+    # and the app is not reopened; before that the live profile was not touched (a --relaunch then reopens the old login).
+    $sf = Test-InstallFailed
+    if ($sf) { $script:RestoreNote = Get-RepairNote "stopped on an error" }
+    Write-Host "FAILED: the switch stopped on an unexpected error ($why) before it completed. $(if ($sf) { (Get-RepairAdvice) + ' The app is not reopened.' } else { 'The live profile was not changed.' })" -ForegroundColor Red
+    exit 1
+    }
+  }
+  if ($baselineOk -and $null -ne $installPins) {
+    # the verifier gets this install's own record (gen, expected pins, creation times), separate from the baseline used for departure deltas
+    try { Write-JsonAtomic (Join-Path $gdir 'install.json') @{ gen = $gen; target = $label; pair = $pair; pins = $installPins; created = $candidate['created'] }; Start-SidebarVerify $label $gen }
+    catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  }
   # Retention (owner-approved 2026-10-20): keep the newest 10 swap backups. With no limit this folder
-  # reached 181 copies / 63 GB and filled C:. Only stamp-named dirs are touched, newest first, so the
-  # backup just written above is always kept; a failed delete is reported, never fatal to the switch.
+  # reached 181 copies / 63 GB and filled C:. Only stamp-named dirs are touched, newest first by CREATION time (the names come from the
+  # local clock and break at the DST fall-back; Get-GenDirs), so the backup just written above is always kept; a failed delete is
+  # reported, never fatal to the switch. (Each step of this tail is on its own: one failing never stops the next, and the tail also runs after a late error.)
   $SwapKeep = 10
-  $swaps = Get-ChildItem -LiteralPath (Join-Path $SeatRoot '.swap-backups') -Directory -ErrorAction SilentlyContinue |
-           Where-Object { $_.Name -match '^\d{8}-\d{6}$' } | Sort-Object Name -Descending
-  foreach ($old in ($swaps | Select-Object -Skip $SwapKeep)) {
-    try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop }
-    catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }
-  }
+  try {
+    $swaps = Get-GenDirs (Join-Path $SeatRoot '.swap-backups')
+    # the backups the record cleared by THIS switch named (every failed attempt's) are never pruned in this run: the line above told the user where they are
+    $keepNamed = @(); if ($script:SentinelPrev -is [string]) { $keepNamed = @(Get-RecordedBackups $script:SentinelPrev) }
+    foreach ($old in ($swaps | Select-Object -Skip $SwapKeep)) {
+      if ($keepNamed -contains $old.FullName) { continue }
+      try { Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction Stop }
+      catch { Write-Host "Could not prune old swap backup $($old.Name): $($_.Exception.Message)" -ForegroundColor DarkYellow }
+    }
+  } catch { Write-Host "  (swap-backup pruning failed: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  try { Remove-OldGens $SidebarWork } catch { Write-Host "  (pruning $SidebarWork failed: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  try { Remove-OldGens $SidebarBackups } catch { Write-Host "  (pruning $SidebarBackups failed: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   # 3) make this account's app history show the app sessions recorded on the other seats (never terminal-only ones)
-  $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
-  if (Test-Path $sync) {
-    Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
-    try { & $sync } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
-  }
-  # 4) tell the box which seat the app is on now (heartbeat issue); never fatal to the switch
-  $pub = Join-Path $PSScriptRoot 'app-seat-publish.ps1'
-  if (Test-Path $pub) {
-    try { & $pub | Out-Null } catch { Write-Host "  (app-seat publish skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
-  }
+  try { Invoke-AppHistorySync -Quiet:$script:LockOwnedByRelaunch } catch { Write-Host "  (app history sync failed: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+  # 4) tell the box which seat the app is on now (heartbeat issue); never fatal to the switch. Under --relaunch the lock is still held and the app
+  # is not up yet: the publish (synchronous GitHub calls) runs after the app has started and the lock is released, in Invoke-SwitchRelaunch.
+  if (-not $script:LockOwnedByRelaunch) { try { Invoke-AppSeatPublish } catch { Write-Host "  (app-seat publish failed: $($_.Exception.Message))" -ForegroundColor DarkYellow } }
   Write-Host "To undo: --switch <previous-label>, or restore that backup folder into $AppDir." -ForegroundColor DarkGray
   $script:SwitchDone = $true
-  if (-not $Relaunch) { Write-Host "Now reopen the Claude desktop app." -ForegroundColor Cyan }
+  if (-not $Relaunch) { Write-Host (Format-LastLine $(if ($script:SwitchFailedLate) { "Switched to seat $label, but $step failed. Now reopen the Claude desktop app." } else { 'Now reopen the Claude desktop app.' })) -ForegroundColor Cyan }
+  if ($script:SwitchFailedLate -and -not $script:LockOwnedByRelaunch) { exit 1 }          # under --relaunch Invoke-SwitchRelaunch exits after the reopening and the heartbeat start
+}
+
+function Invoke-Capture([string]$label) {
+  # --capture <label>: the app-closed check, the live account read and the duplicate-owner gate all run INSIDE the seat lock. A capture queued behind
+  # a --relaunch would otherwise pass them while the app was closed and the old seat still installed, then copy the newly started seat's profile over
+  # another seat and write its uuid as that seat's owner.
+  if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
+  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot or '-', path separator or wildcard." -ForegroundColor Red; exit 1 }
+  if (-not (Test-SeatRoot)) { exit 1 }
+  if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: capture under the seat's own name (--list)." -ForegroundColor Red; exit 1 }
+  $seatLock = Enter-SeatLock
+  try {
+    Assert-Closed
+    # a failed install left the live profile incomplete or foreign: a capture would save it as this seat's login
+    if (Test-InstallFailed) {
+      $f = Read-InstallFailed
+      $what = if (-not $f.ok) { 'an earlier install may have failed' } elseif ($f.state -eq 'in-progress') { 'an earlier switch was cut short' } else { 'an earlier install failed' }
+      Write-Host "REFUSED: $what; capturing the live login could save a broken one. $(Get-RepairNote 'capture' $f)" -ForegroundColor Red
+      exit 1
+    }
+    # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
+    # that seat under a new name — then "switching" to the new label silently lands on the
+    # old account (how seat E got captured as a copy of c, 2026-07-07). The uuid must be
+    # unique across seats; log into the target account first.
+    $curUuid = Get-AppAccountUuid
+    $dupe = Find-SeatByUuid $curUuid
+    if ($dupe -and -not (Test-SameSeat $dupe (Resolve-Label $label))) {
+      Write-Host "REFUSED: the app's current login (uuid $curUuid) is already captured as seat '$dupe' ($(Get-ProfileEmail $dupe))." -ForegroundColor Red
+      Write-Host "Capturing it as '$label' would make '$label' a duplicate of '$dupe' -- switching to it would land on the same account." -ForegroundColor Yellow
+      Write-Host "Open the app, log in as the '$label' account (Settings > Log out > log in), quit fully, then re-run --capture $label." -ForegroundColor Yellow
+      exit 1
+    }
+    $dst = Join-Path $SeatRoot $label
+    New-Item -ItemType Directory -Path $dst -Force | Out-Null
+    foreach ($f in $LoginFiles) { if (Test-Path "$AppDir\$f") { Copy-Item "$AppDir\$f" "$dst\$f" -Force } }
+    foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Copy-Dir "$AppDir\$d" "$dst\$d" } }
+    "captured=$stamp account=$(Get-ProfileEmail $label) uuid=$(Get-AppAccountUuid) label=$label" | Set-Content "$dst\meta.txt" -Encoding UTF8
+    (Get-AppAccountUuid) | Set-Content "$dst\owner-uuid.txt" -Encoding UTF8   # pins this seat to this account
+    Write-Host "Captured current login as profile '$label' (uuid $(Get-AppAccountUuid)) -> $dst" -ForegroundColor Green
+  } finally { $seatLock.Dispose() }
 }
 
 # ---- flag parse ----
-$mode = $null; $label = $null; $Relaunch = $false
+$mode = $null; $label = $null; $Relaunch = $false; $ConfirmYes = $false
 $a = @($Args | Where-Object { $_ })
 for ($i=0; $i -lt $a.Count; $i++) {
   switch -regex ($a[$i]) {
@@ -730,6 +1877,8 @@ for ($i=0; $i -lt $a.Count; $i++) {
     '^--?(usage|u)$'          { $mode='usage' }
     '^--?refresh$'            { $usageRefresh = $true }
     '^--?relaunch$'           { $Relaunch = $true }
+    '^--?clear-install-failed$' { $mode='clear-install-failed' }
+    '^--?yes$'                { $ConfirmYes = $true }
     '^--?(list|ls)$'          { $mode='list' }
     '^--?(help|h|\?)$'        { $mode='help' }
     '^--?(capture|save|add)$' { $mode='capture'; if ($i+1 -lt $a.Count){ $label=$a[$i+1]; $i++ } }
@@ -737,7 +1886,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
     '^--?(rotate|toggle|swap|next)$' { $mode='rotate'; if (($i+1 -lt $a.Count) -and ($a[$i+1] -notmatch '^-')){ $label=$a[$i+1]; $i++ } }
     default {
       Write-Host "Unknown command: $($a[$i])" -ForegroundColor Red
-      Write-Host "Valid: --status | --list | --switch <label> | --rotate [label] | --capture <label> | --help" -ForegroundColor Yellow
+      Write-Host "Valid: --status | --list | --switch <label> | --rotate [label] | --capture <label> | --clear-install-failed [--yes] | --help" -ForegroundColor Yellow
       exit 2
     }
   }
@@ -750,7 +1899,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 New-Item -ItemType Directory -Path $SeatRoot -Force | Out-Null
 
 switch ($mode) {
-  'help' { Get-Content $PSCommandPath -TotalCount 46 | Select-Object -Skip 1; break }
+  'help' { $hl = @(Get-Content $PSCommandPath); $he = [array]::IndexOf($hl, '#>'); if ($he -lt 1) { $he = 50 }; $hl[1..($he - 1)]; break }
 
   'status' {
     $procs = @(Get-AppProcs)
@@ -761,16 +1910,17 @@ switch ($mode) {
     Write-Host "App account UUID (config.json)     : $liveUuid"
     if ($liveSeat) { Write-Host "Live login = seat                  : $liveSeat ($(Get-ProfileEmail $liveSeat))" }
     else { Write-Host "Live login = seat                  : (matches no captured seat)" -ForegroundColor DarkYellow }
-    $active = if (Test-Path "$SeatRoot\.active") { Resolve-Label ((Get-Content "$SeatRoot\.active" -Raw).Trim()) } else { '(never switched via this tool)' }
+    $active = if (Test-Path "$SeatRoot\.active") { Resolve-Label "$(Get-Content "$SeatRoot\.active" -Raw)".Trim() } else { '(never switched via this tool)' }
     Write-Host "Last switched-to profile: $active"
     if ($liveSeat -and $active -and $liveSeat -ne $active) {
       Write-Host "NOTE: live login ($liveSeat) != last switch ($active) -- someone logged in/out manually in the app." -ForegroundColor Yellow
     }
+    if (Test-InstallFailed) { $f = Read-InstallFailed; Write-Host "FAILED INSTALL on record      : state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)' ($(Get-InstallFailedPath)); $(Get-RepairAdvice $f -Status)" -ForegroundColor Red }
     Write-Host "Captured profiles:"
     $profs = Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' }
     if ($profs) {
       $profs | ForEach-Object {
-        $ts = if (Test-Path "$($_.FullName)\meta.txt") { ((Get-Content "$($_.FullName)\meta.txt" -Raw) -replace '.*captured=([0-9\-]+).*', '$1').Trim() } else { '?' }
+        $ts = if (Test-Path "$($_.FullName)\meta.txt") { ("$(Get-Content "$($_.FullName)\meta.txt" -Raw)" -replace '.*captured=([0-9\-]+).*', '$1').Trim() } else { '?' }
         Write-Host "  - $($_.Name)  [$(Get-ProfileEmail $_.Name)]  captured $ts"
       }
     } else { Write-Host "  (none yet - use --capture <label>)" }
@@ -797,35 +1947,9 @@ switch ($mode) {
     break
   }
 
-  'capture' {
-    if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
-    if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; exit 1 }
-    if (-not (Test-SeatRoot)) { exit 1 }
-    if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: capture under the seat's own name (--list)." -ForegroundColor Red; exit 1 }
-    Assert-Closed
-    # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
-    # that seat under a new name — then "switching" to the new label silently lands on the
-    # old account (how seat E got captured as a copy of c, 2026-07-07). The uuid must be
-    # unique across seats; log into the target account first.
-    $curUuid = Get-AppAccountUuid
-    $dupe = Find-SeatByUuid $curUuid
-    if ($dupe -and -not (Test-SameSeat $dupe (Resolve-Label $label))) {
-      Write-Host "REFUSED: the app's current login (uuid $curUuid) is already captured as seat '$dupe' ($(Get-ProfileEmail $dupe))." -ForegroundColor Red
-      Write-Host "Capturing it as '$label' would make '$label' a duplicate of '$dupe' -- switching to it would land on the same account." -ForegroundColor Yellow
-      Write-Host "Open the app, log in as the '$label' account (Settings > Log out > log in), quit fully, then re-run --capture $label." -ForegroundColor Yellow
-      exit 1
-    }
-    $seatLock = Enter-SeatLock
-    $dst = Join-Path $SeatRoot $label
-    New-Item -ItemType Directory -Path $dst -Force | Out-Null
-    foreach ($f in $LoginFiles) { if (Test-Path "$AppDir\$f") { Copy-Item "$AppDir\$f" "$dst\$f" -Force } }
-    foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Copy-Dir "$AppDir\$d" "$dst\$d" } }
-    "captured=$stamp account=$(Get-ProfileEmail $label) uuid=$(Get-AppAccountUuid) label=$label" | Set-Content "$dst\meta.txt" -Encoding UTF8
-    (Get-AppAccountUuid) | Set-Content "$dst\owner-uuid.txt" -Encoding UTF8   # pins this seat to this account
-    Write-Host "Captured current login as profile '$label' (uuid $(Get-AppAccountUuid)) -> $dst" -ForegroundColor Green
-    $seatLock.Dispose()
-    break
-  }
+  'capture' { Invoke-Capture $label; break }
+
+  'clear-install-failed' { Invoke-ClearInstallFailed -Yes:$ConfirmYes; break }
 
   'switch' { if ($Relaunch) { Invoke-SwitchRelaunch $label } else { Invoke-Switch $label }; break }
 
@@ -838,9 +1962,9 @@ switch ($mode) {
     # current login aside, copies nothing in, and you are logged out mid-session with no warning.
     # --switch <label> still targets an empty seat deliberately, which is how you get the login prompt.
     # (a folder whose name is not a seat name, e.g. one from before the name rule, is skipped: every switch would refuse it)
-    $names = @(Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { (Test-SeatName $_.Name) -and (Test-Path (Join-Path $_.FullName 'config.json')) } | Select-Object -ExpandProperty Name | Sort-Object)
+    $names = @(Get-RotationSeats)
     if ($names.Count -lt 2) { Write-Host "Need at least 2 CAPTURED profiles to rotate (have $($names.Count)). Seats with no config.json are staged but not captured -- use --switch <label> to log into one." -ForegroundColor Red; exit 1 }
-    $cur = if (Test-Path "$SeatRoot\.active") { Resolve-Label ((Get-Content "$SeatRoot\.active" -Raw).Trim()) } else { '' }
+    $cur = if (Test-Path "$SeatRoot\.active") { Resolve-Label "$(Get-Content "$SeatRoot\.active" -Raw)".Trim() } else { '' }
     $idx = [array]::IndexOf($names, $cur)
     $next = if ($idx -lt 0) { $names[0] } else { $names[($idx + 1) % $names.Count] }
     Write-Host "Rotating app login: $cur -> $next" -ForegroundColor Cyan

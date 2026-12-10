@@ -510,12 +510,16 @@ async function doSwitch() {
   if (d.open) { for (const b of d.querySelectorAll('button')) b.disabled = true; go.textContent = 'Switching…'; }
   render();
   let text = 'Switch failed: could not reach the app.', outcome = 'error';
+  const t0 = Date.now();
   try {
     const r = await fetch('/api/switch', { method: 'POST', headers: { 'X-Quota-App': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify(sw.seat ? { provider: sw.pid, role: sw.role, seat: sw.seat } : { provider: sw.pid, role: sw.role }) });
     const j = await r.json().catch(() => ({}));
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
-  } catch (e) {}
+  } catch (e) {
+    // a switch can run for minutes (the server waits up to 510 s) and a browser may drop a long-held request before that: after a long wait the switch may still be running, so this is not "could not reach the app"
+    if (Date.now() - t0 > 30000) text = 'Switch may still be running \u2014 check again in a minute.';
+  }
   sw = null;
   if (d.open) d.close();
   toast(text, outcome); loadData();

@@ -2382,7 +2382,7 @@ def run_reset(seat, script, popen=subprocess.Popen):
 
 
 SWITCH_TIMEOUT = 120                                     # s: the Codex usage command, and every rotator call but a Claude app --relaunch
-ROTATOR_TIMEOUT = 240                                    # s: a Claude app --relaunch closes the app (waiting about 60 + 150 s, plus 5 s per window asked, for its own quit), switches and reopens it
+ROTATOR_TIMEOUT = 510                                    # s: a Claude app --relaunch closes the app (about 60 + 150 s, plus 5 s per window asked, for its own quit: ~210 s), waits up to 90 s for the seat lock, runs the sidebar stage (up to 60 s), switches and reopens it (up to 60 s of open retries): 420 s, plus ~90 s of headroom for the copies, the history sync and Python start-up
 SWITCH_ROLES = {"claude": ("cli", "app", "best"), "codex": ("both", "best")}     # what /api/switch accepts; Codex's CLI and app share one login
 SEAT_RE = re.compile(r"[A-Za-z]+")
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
@@ -2461,7 +2461,7 @@ def switch_result(p, outs):
 
 
 def switch_timeout(argv):
-    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait about 60 + 150 s, plus 5 s per window asked, for the app to quit), else
+    """How long the page waits for this rotator call: ROTATOR_TIMEOUT for a Claude app --relaunch (it can wait about 60 + 150 s, plus 5 s per window asked, for the app to quit, and up to 90 s for the seat lock, 60 s for the stage and 60 s of open retries), else
     SWITCH_TIMEOUT, so a stalled Codex or CLI switch hands over to the background waiter as soon as before."""
     return ROTATOR_TIMEOUT if "--relaunch" in argv else SWITCH_TIMEOUT
 
@@ -5725,7 +5725,7 @@ def selftest():
         a_ = switch_argv("claude", "app", "B", here)
         p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n")
         assert run_switch(a_, pop(p_)) == ({"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B."}, None) and p_.calls == [("communicate", ROTATOR_TIMEOUT)]
-        assert seen[0][0] == a_ and ROTATOR_TIMEOUT == 240 and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
+        assert seen[0][0] == a_ and ROTATOR_TIMEOUT == 510 and SWITCH_TIMEOUT == 120 and seen[0][1]["stdin"] == subprocess.DEVNULL and seen[0][1]["stdout"] == seen[0][1]["stderr"] == subprocess.PIPE
         assert seen[0][1]["creationflags"] == (0x08000040 if os.name == "nt" else 0) and "shell" not in seen[0][1] and "timeout" not in seen[0][1]
         assert run_switch(a_, pop(P_(1, b"  \r\n", b"pwsh: boom\r\n"))) == ({"outcome": "error", "text": "Failed (exit 1): pwsh: boom"}, None)
         for o_ in (switch_argv("codex", "both", "B", here), switch_argv("codex", "best", None, here), switch_argv("claude", "cli", "B", here)):
@@ -5737,6 +5737,38 @@ def selftest():
         assert run_switch(a_, gone) == ({"outcome": "error", "text": "The rotator could not run: FileNotFoundError."}, None)
         p_ = P_(0, b"", slow=True)
         assert run_switch(a_, pop(p_)) == ({"outcome": "running", "text": SWITCH_RUNNING}, p_) and p_.calls == [("communicate", ROTATOR_TIMEOUT)]       # no kill, no terminate
+        # a rotator that leaves a detached child holding NO pipes (the sidebar sync's --verify, which waits for the app for up to 30 min) must not hold
+        # run_switch: it returns with the rotator, while that child is still running (a child holding the stdout pipe would make communicate wait for it)
+        done_ = os.path.join(ld, "detached-done.txt")
+        kid_ = "import time; time.sleep(25); open(%r, 'w').close()" % done_
+        rot_ = ("import subprocess, sys; subprocess.Popen([sys.executable, '-c', %r], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+                "close_fds=True); print('Relaunched the Claude app on seat B. Sidebar: nothing to sync.')" % kid_)
+        r_, p_ = run_switch([sys.executable, "-c", rot_])
+        assert r_ == {"outcome": "ok", "text": "Done: Relaunched the Claude app on seat B. Sidebar: nothing to sync."} and p_ is None and not os.path.exists(done_), (r_, p_)
+        for _ in range(100):                                   # the child did keep running: it finishes on its own (nothing is killed)
+            if os.path.exists(done_):
+                break
+            time.sleep(0.5)
+        assert os.path.exists(done_), "the detached child never finished"
+        # the sidebar sync's result rides on the last unindented line, which the dashboard shows (200 characters)
+        sb_ = "Relaunched the Claude app on seat D. Sidebar: skipped (the stage did not finish in 60 s) - see C:\\Users\\User\\.claude-app-seats\\.sidebar-sync-work\\20261125-101010\\report.txt"
+        assert switch_outcome(0, "Switched.\r\n" + sb_ + "\r\n")["text"] == "Done: " + sb_ and len("Done: " + sb_) < 200
+        assert switch_outcome(0, sb_ + "\r\n  indented detail\r\n")["text"] == "Done: " + sb_
+        # a compound line as the rotator now writes it: the notice that needs attention FIRST, no report path in it (the path is on an indented line before it)
+        rp_ = "  sidebar report: C:\\Users\\User\\.claude-app-seats\\.sidebar-sync-work\\20261126-101010-1a2b3c4d\\report.txt"
+        cl_ = "Sidebar: edits on C not synced; skipped (the staged copy could not be installed; seat D's own pins were used). Relaunched the Claude app on seat D."
+        o_ = switch_outcome(0, "Switched the Claude app login to profile 'D'.\r\n" + rp_ + "\r\n" + cl_ + "\r\n")
+        assert o_ == {"outcome": "ok", "text": "Done: " + cl_} and len(o_["text"]) < 200 and "edits on C not synced" in o_["text"], o_
+        # the worst case: a long partial reason that the cap cuts. The notice is at the START, so it survives; nothing actionable sits behind a path
+        long_ = ("Sidebar: edits on C, E not synced; partial (config not changed (refused: config not changed ([Errno 2] No such file or directory: "
+                 "'C:\\Users\\User\\AppData\\Roaming\\Claude\\claude_desktop_config.json'))) last check: 3 differences Relaunched the Claude app on seat D.")
+        o_ = switch_outcome(0, rp_ + "\r\n" + long_ + "\r\n")
+        assert len(long_) > 200 and o_["text"].startswith("Done: Sidebar: edits on C, E not synced; partial") and len(o_["text"]) <= 206, o_
+        # exit 3 (the switch stood, the app was not reopened): the capped note (80 characters, Format-LastLine) plus the instruction still fit the 200 cap, so "open the app yourself" survives
+        note80_ = "Sidebar: edits on C, E not synced; partial (conf... last check: 3 differences"      # the rotator's Add-VerifyNote: the cut note plus the last check, 80 characters in all
+        e3_ = note80_ + " Switched to seat D; reopening deferred: history sync busy, open the app yourself."
+        o_ = switch_outcome(3, rp_ + "\r\n" + e3_ + "\r\n")
+        assert len(note80_) <= 80 and o_["text"] == "Failed (exit 3): " + e3_ and len(o_["text"]) < 200 and o_["text"].endswith("open the app yourself."), o_
         # Store.switch: runs the argv for the action, logs without tokens, rebuilds (which re-reads in_use)
         globals()["APPLOG"] = os.path.join(ld, "log.txt")
         fs = Store.__new__(Store)
@@ -5793,14 +5825,14 @@ def selftest():
             hs.switch = lambda p, r, s: 1 / 0
             assert hq(ok_)[0] == 500 and hs.refreshing.acquire(timeout=5)                                   # a crash still releases the lock (just after the reply)
             hs.refreshing.release()
-            # a rotator that outlives the 240 s wait: 202 + "still switching", never killed, the lock held (409) until it exits, then logged, rebuilt, released
+            # a rotator that outlives the 510 s wait: 202 + "still switching", never killed, the lock held (409) until it exits, then logged, rebuilt, released
             hs.rebuild, rb = (lambda now: rb.append(now)), []
             p_ = P_(0, b"Relaunched the Claude app on seat B.\r\n", slow=True)
             hs.switch = lambda p, r, s: Store.switch(hs, p, r, s, pop(p_), here)
             st_, body_ = hq(ok_)
             assert st_ == 202 and json.loads(body_) == {"outcome": "running", "text": SWITCH_RUNNING}, (st_, body_)
             assert hq(ok_)[0] == 409 and hq(ok_)[0] == 409 and not hs.refreshing.acquire(blocking=False) and not rb
-            assert "switch: claude app B -> still running after 240 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
+            assert "switch: claude app B -> still running after 510 s (pid 4242); waiting for it" in open(APPLOG, encoding="utf-8").read()
             p_.go.set()
             for _ in range(500):
                 if hs.refreshing.acquire(blocking=False):

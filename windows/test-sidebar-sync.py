@@ -1,0 +1,2098 @@
+"""Unit tests for sidebar_ldb.py and sidebar-sync.py (synthetic data only, stdlib). Nothing real is read or written.
+
+  py -3 -I windows/test-sidebar-sync.py
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import struct
+import sys
+import tempfile
+import time
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import sidebar_ldb as L  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location('sidebar_sync', os.path.join(HERE, 'sidebar-sync.py'))
+SS = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(SS)
+REAL_LIVE_CREATED = SS.live_created          # some tests stub it; main() puts it back
+
+FAILS = []
+PASSES = [0]
+
+
+def check(name, ok, detail=''):
+    if ok:
+        PASSES[0] += 1
+        print('  PASS  ' + name)
+    else:
+        FAILS.append(name)
+        print('  FAIL  %s  %s' % (name, detail))
+
+
+def raises(fn, exc=Exception):
+    try:
+        fn()
+    except exc:
+        return True
+    return False
+
+
+# ---- a tiny leveldb builder ----------------------------------------------------------------------------------------------------
+
+def frame(data_records):
+    """Log-file bytes for the given logical records (32 KB block framing)."""
+    out, pos = bytearray(), 0
+    for data in data_records:
+        first = True
+        while True:
+            left = L.BLOCK - pos % L.BLOCK
+            if left < 7:
+                out += b'\x00' * left
+                pos += left
+                continue
+            n = min(len(data), left - 7)
+            last = n == len(data)
+            typ = (1 if last else 2) if first else (4 if last else 3)
+            frag = data[:n]
+            out += struct.pack('<IHB', L.mask_crc(L.crc32c(bytes([typ]) + frag)), n, typ) + frag
+            pos += 7 + n
+            data = data[n:]
+            first = False
+            if last:
+                break
+    return bytes(out)
+
+
+def batch(seq, puts, dels=()):
+    b = struct.pack('<QI', seq, len(puts) + len(dels))
+    for k, v in puts:
+        b += b'\x01' + L.uvarint(len(k)) + k + L.uvarint(len(v)) + v
+    for k in dels:
+        b += b'\x00' + L.uvarint(len(k)) + k
+    return b
+
+
+def version_edit(log_number=None, prev=None, next_file=None, last_seq=None, new=(), deleted=()):
+    b = L.uvarint(1) + L.uvarint(len(b'leveldb.BytewiseComparator')) + b'leveldb.BytewiseComparator'
+    if log_number is not None:
+        b += L.uvarint(2) + L.uvarint(log_number)
+    if next_file is not None:
+        b += L.uvarint(3) + L.uvarint(next_file)
+    if last_seq is not None:
+        b += L.uvarint(4) + L.uvarint(last_seq)
+    if prev is not None:
+        b += L.uvarint(9) + L.uvarint(prev)
+    for lvl, n in deleted:
+        b += L.uvarint(6) + L.uvarint(lvl) + L.uvarint(n)
+    for lvl, n in new:
+        b += L.uvarint(7) + L.uvarint(lvl) + L.uvarint(n) + L.uvarint(100) + L.uvarint(1) + b'a' + L.uvarint(1) + b'z'
+    return b
+
+
+def block(entries):
+    out, restarts = bytearray(), []
+    for k, v in entries:
+        restarts.append(len(out))
+        out += L.uvarint(0) + L.uvarint(len(k)) + L.uvarint(len(v)) + k + v
+    for r in restarts or [0]:
+        out += struct.pack('<I', r)
+    out += struct.pack('<I', len(restarts) or 1)
+    return bytes(out)
+
+
+def trailer(data, ctype=0):
+    """leveldb's 5-byte block trailer: the type byte and the masked crc32c of the block bytes + that byte."""
+    return bytes([ctype]) + struct.pack('<I', L.mask_crc(L.crc32c(data + bytes([ctype]))))
+
+
+def table_bytes(entries):
+    """entries [(user_key, seq, value)] -> a one-data-block .ldb with valid block trailers."""
+    ents = sorted(entries, key=lambda e: (e[0], -e[1]))
+    ik = [(k + struct.pack('<Q', (seq << 8) | 1), v) for k, seq, v in ents]
+    data = block(ik)
+    out = bytearray(data + trailer(data))
+    meta = block([])
+    moff = len(out)
+    out += meta + trailer(meta)
+    idx = block([(ik[-1][0], L.uvarint(0) + L.uvarint(len(data)))])
+    ioff = len(out)
+    out += idx + trailer(idx)
+    foot = L.uvarint(moff) + L.uvarint(len(meta)) + L.uvarint(ioff) + L.uvarint(len(idx))
+    out += foot + b'\x00' * (40 - len(foot)) + L.TABLE_MAGIC
+    return bytes(out)
+
+
+def make_db(d, tables=(), logs=None, log_number=3, prev=0, last_seq=0, manifest=1, extra_files=()):
+    """tables [(number, [(key, seq, value)])] (listed live in the manifest); logs {number: [batch bytes]}; extra_files: tables on disk NOT in the manifest."""
+    os.makedirs(d, exist_ok=True)
+    live = []
+    for n, ents in tables:
+        open(os.path.join(d, '%06d.ldb' % n), 'wb').write(table_bytes(ents))
+        live.append((0, n))
+    for n, ents in extra_files:
+        open(os.path.join(d, '%06d.ldb' % n), 'wb').write(table_bytes(ents))
+    for n, recs in (logs or {3: []}).items():
+        open(os.path.join(d, '%06d.log' % n), 'wb').write(frame(recs))
+    open(os.path.join(d, 'MANIFEST-%06d' % manifest), 'wb').write(frame([version_edit(log_number, prev, 10, last_seq, new=live)]))
+    open(os.path.join(d, 'CURRENT'), 'wb').write(b'MANIFEST-%06d\n' % manifest)
+    open(os.path.join(d, 'LOCK'), 'wb').close()
+
+
+# ---- reader / writer --------------------------------------------------------------------------------------------------------------
+
+def test_ldb(tmp):
+    d = os.path.join(tmp, 'db1')
+    make_db(d, tables=[(5, [(b'a', 1, b'A1'), (b'b', 2, b'B2')])], logs={7: [batch(10, [(b'a', b'A10')]), batch(11, [(b'c', b'C11')], dels=[b'b'])]},
+            log_number=7, last_seq=9, extra_files=[(6, [(b'zz', 99, b'ghost')])])
+    snap = L.read_snapshot(d)
+    got = {k: v for k, (s, v) in snap.entries.items()}
+    check('manifest parse: log number, last sequence, live tables', snap.manifest.log_number == 7 and snap.manifest.last_sequence == 9 and snap.manifest.files == {5: 0}, str(vars(snap.manifest)))
+    check('reader: newest value wins, deletion applied', got == {b'a': b'A10', b'c': b'C11'}, str(got))
+    check('reader: a leftover table not in the manifest is ignored', b'zz' not in got)
+    check('reader: max sequence over tables and logs', snap.max_seq == 12, str(snap.max_seq))
+
+    d = os.path.join(tmp, 'db2')            # an obsolete log (number below the manifest's) is ignored
+    make_db(d, tables=[(5, [(b'a', 1, b'A1')])], logs={4: [batch(20, [(b'old', b'x')])], 8: [batch(30, [(b'new', b'y')])]}, log_number=8, last_seq=1)
+    got = L.read_db(d)
+    check('reader: obsolete log ignored, current log read', b'old' not in got and got.get(b'new') == b'y')
+
+    d = os.path.join(tmp, 'db3')            # the prev-log-number log is replayed too
+    make_db(d, logs={4: [batch(1, [(b'p', b'prev')])], 8: [batch(2, [(b'c', b'cur')])]}, log_number=8, prev=4)
+    got = L.read_db(d)
+    check('reader: prev-log-number log is replayed', got == {b'p': b'prev', b'c': b'cur'}, str(got))
+    check('writer refuses with two recovery logs', raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError))
+
+    d = os.path.join(tmp, 'db4')            # sequence above the manifest's, and above the highest live entry
+    make_db(d, logs={3: [batch(5, [(b'a', b'1')])]}, log_number=3, last_seq=40)
+    seq = L.append_batch(d, [(b'b', b'2'), (b'c', b'3')])
+    check('writer: sequence is above the manifest last sequence', seq == 41, str(seq))
+    check('writer: both keys read back', L.read_db(d) == {b'a': b'1', b'b': b'2', b'c': b'3'})
+    seq = L.append_batch(d, [(b'a', b'new')])
+    check('writer: the next batch continues above the previous one', seq == 43 and L.read_db(d)[b'a'] == b'new', str(seq))
+
+    d = os.path.join(tmp, 'db5')            # 32 KB block round trip: a value that spans three blocks, appended after a partial block
+    make_db(d, logs={3: [batch(1, [(b'a', b'x' * 100)])]}, log_number=3, last_seq=1)
+    big = os.urandom(70000)
+    L.append_batch(d, [(b'big', big)])
+    check('writer: a 70 KB value spanning log blocks round-trips', L.read_db(d)[b'big'] == big)
+    L.append_batch(d, [(b'after', b'ok')])
+    check('writer: a batch after a fragmented one still reads', L.read_db(d)[b'after'] == b'ok')
+
+    d = os.path.join(tmp, 'db6')            # refusals
+    make_db(d, logs={3: [batch(1, [(b'a', b'1')])]}, log_number=3)
+    lp = os.path.join(d, '000003.log')
+    open(lp, 'ab').write(b'\x01\x02\x03')    # torn tail
+    check('writer refuses a torn tail and writes nothing', raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError) and open(lp, 'rb').read().endswith(b'\x01\x02\x03'))
+    d = os.path.join(tmp, 'db7')            # Chromium's reuse_logs: the one replayed log may be NEWER than the manifest's log number (even 0)
+    make_db(d, logs={5: [batch(1, [(b'a', b'1')])]}, log_number=0, last_seq=1)
+    L.append_batch(d, [(b'k', b'v')])
+    check('writer accepts the single recovery log when it is newer than the manifest log number (reuse_logs)', L.read_db(d) == {b'a': b'1', b'k': b'v'})
+    d = os.path.join(tmp, 'db7b')           # an obsolete older log beside the one recovery log is not a second recovery log
+    make_db(d, logs={2: [batch(1, [(b'old', b'x')])], 5: [batch(2, [(b'a', b'1')])]}, log_number=5, last_seq=2)
+    L.append_batch(d, [(b'k', b'v')])
+    check('writer: an obsolete older log is neither read nor appended to', L.read_db(d) == {b'a': b'1', b'k': b'v'} and open(os.path.join(d, '000002.log'), 'rb').read() == frame([batch(1, [(b'old', b'x')])]))
+    d = os.path.join(tmp, 'db8')
+    make_db(d, logs={3: []}, log_number=9)                                # no recovery log at all
+    check('writer refuses with no recovery log', raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError))
+    d = os.path.join(tmp, 'db9')
+    make_db(d, logs={3: [batch(1, [(b'a', b'1')])]}, log_number=3)
+    raw = bytearray(open(os.path.join(d, '000003.log'), 'rb').read())
+    raw[10] ^= 0xFF
+    open(os.path.join(d, '000003.log'), 'wb').write(bytes(raw))
+    check('a CRC error is a torn tail: reader says not clean, writer refuses', not L.read_snapshot(d).clean and raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError))
+    check('missing live table is an error', raises(lambda: L.read_snapshot(_missing_table(tmp)), L.LdbError))
+
+    # table block checksums (a flipped bit in a data block or in the trailer is an error, not a silently wrong value)
+    d = os.path.join(tmp, 'dbt')
+    make_db(d, tables=[(5, [(b'a', 1, b'A1'), (b'b', 2, b'B2')])], logs={3: []}, log_number=3)
+    check('table blocks with valid checksums read', L.read_db(d) == {b'a': b'A1', b'b': b'B2'})
+    tp = os.path.join(d, '000005.ldb')
+    good = open(tp, 'rb').read()
+    ds = len(block([(b'a' + struct.pack('<Q', (1 << 8) | 1), b'A1'), (b'b' + struct.pack('<Q', (2 << 8) | 1), b'B2')]))     # the data block's length: its trailer follows
+    for what, at in (('a data byte', 3), ('the stored checksum of the data block', ds + 2)):
+        bad = bytearray(good)
+        bad[at] ^= 0x01
+        open(tp, 'wb').write(bytes(bad))
+        check('table: %s flipped -> LdbError (block checksum mismatch)' % what, raises(lambda: L.read_snapshot(d), L.LdbError))
+    open(tp, 'wb').write(good)
+
+    # append_batch and a log whose end is not where a reader stops
+    d = os.path.join(tmp, 'dbz')            # a zero-filled tail that is NOT block-trailer padding would hide the new batch: refused, file untouched
+    make_db(d, logs={3: [batch(1, [(b'a', b'1')])]}, log_number=3, last_seq=1)
+    lp = os.path.join(d, '000003.log')
+    open(lp, 'ab').write(b'\x00' * 100)
+    before = open(lp, 'rb').read()
+    check('writer: a log ending in a zero-filled header is read as clean (as leveldb does)', L.read_snapshot(d).clean)
+    check('writer refuses a zero-filled tail BEFORE writing (the batch would be hidden behind it), file untouched',
+          raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError) and open(lp, 'rb').read() == before)
+    open(lp, 'wb').write(frame([batch(1, [(b'a', b'1')])]))
+    L.append_batch(d, [(b'k', b'v')])
+    check('writer: the same log without the padding takes the batch (ordinary EOF)', L.read_db(d) == {b'a': b'1', b'k': b'v'})
+    pv = 32740                               # a first record of exactly BLOCK-10 bytes: the block has 3 bytes left, which are trailer padding
+    for pad, label in ((b'', 'unwritten'), (b'\x00\x00\x00', 'written')):
+        d = os.path.join(tmp, 'dbp' + str(len(pad)))
+        make_db(d, logs={3: [batch(1, [(b'a', b'x' * pv)])]}, log_number=3, last_seq=1)
+        lp = os.path.join(d, '000003.log')
+        sz = os.path.getsize(lp)
+        open(lp, 'ab').write(pad)
+        L.append_batch(d, [(b'k', b'v')])
+        check('writer: valid block-trailer padding (%s) is accepted and the batch lands in the next block' % label,
+              sz == L.BLOCK - 3 and L.read_db(d) == {b'a': b'x' * pv, b'k': b'v'} and L.read_snapshot(d).clean, str(sz))
+
+    d = os.path.join(tmp, 'dbc')            # create_db: synthetic fixtures built with the module's own writer
+    L.create_db(d, [(b'a', b'1'), (b'b', b'2')])
+    L.append_batch(d, [(b'c', b'3')])
+    check('create_db: a new synthetic database reads back, takes an appended batch, and a non-empty directory is refused',
+          L.read_db(d) == {b'a': b'1', b'b': b'2', b'c': b'3'} and raises(lambda: L.create_db(d, [(b'x', b'y')]), L.LdbError))
+    # V8 one-byte string replace
+    old = b'\xc8K\xff\x15\xfe' + b'\x00' * 12 + b'\xff\x10"' + L.uvarint(3) + b'abc'
+    new = L.idb_replace(old, '{"x":' + '1' * 200 + '}')
+    check('V8 replace: prefix and envelope kept, new length varint', new.startswith(old[:-4]) and L.idb_json(new) == '{"x":' + '1' * 200 + '}', repr(new[:30]))
+    check('V8 replace: non-ASCII is refused', raises(lambda: L.idb_replace(old, '{"x":"א"}'), L.LdbError))
+    check('V8 replace: a value that is not a one-byte V8 string is refused', raises(lambda: L.idb_replace(b'\xc8K\xff\x15\xfe\x00', '{}'), L.LdbError))
+    check('local storage codec: Latin-1 and UTF-16LE', L.ls_decode(L.ls_encode('abc')) == 'abc' and L.ls_encode('abc')[0] == 1 and L.ls_encode('א')[0] == 0 and L.ls_decode(L.ls_encode('א')) == 'א')
+
+
+def _missing_table(tmp):
+    d = os.path.join(tmp, 'dbm')
+    make_db(d, tables=[(5, [(b'a', 1, b'A')])], logs={3: []}, log_number=3)
+    os.unlink(os.path.join(d, '000005.ldb'))
+    return d
+
+
+# ---- a world of seats ---------------------------------------------------------------------------------------------------------------
+
+ORG = 'org1'
+
+
+class World:
+    def __init__(self, tmp):
+        self.seats = os.path.join(tmp, 'seats')
+        self.app = os.path.join(tmp, 'app')
+        os.makedirs(self.seats)
+        os.makedirs(self.app)
+        self.n = 0
+
+    def seat(self, name, acct, pins, ls_extra=None, idb_key=True, manifest=(1, 1)):
+        d = os.path.join(self.seats, name)
+        os.makedirs(d, exist_ok=True)
+        open(os.path.join(d, 'owner-uuid.txt'), 'w').write(acct + '\n')
+        json.dump({'lastKnownAccountUuid': acct}, open(os.path.join(d, 'config.json'), 'w'))      # the stash's login: the rotator stages nothing for a seat without a login that matches its owner file
+        self.set_pins(name, pins, manifest)
+        return d
+
+    def set_pins(self, name, pins, manifest=(1, 1), idb_key=True, idb_extra=None):
+        d = os.path.join(self.seats, name)
+        ls = os.path.join(d, 'Local Storage', 'leveldb')
+        idb = os.path.join(d, 'IndexedDB', 'https_claude.ai_0.indexeddb.leveldb')
+        for x in (ls, idb):
+            shutil.rmtree(x, ignore_errors=True)
+        lsval = SS.jdump({'value': pins, 'tabId': 't1', 'timestamp': 1})
+        make_db(ls, logs={3: [batch(5, [(L.ls_key(SS.LS_PIN_NAME), L.ls_encode(lsval)), (L.ls_key('other'), L.ls_encode('{"keep":1}'))])]}, log_number=3, last_seq=5, manifest=manifest[0])
+        idbval = SS.jdump({'state': dict({'starredIds': pins}, **(idb_extra or {})), 'version': 0, 'updatedAt': 1}).encode('latin-1')      # a one-byte V8 string is Latin-1
+        v = b'\xc8K\xff\x15\xfe' + b'\x00' * 12 + b'\xff\x10"' + L.uvarint(len(idbval)) + idbval
+        puts = [(IDB_KEY, v)] if idb_key else []
+        make_db(idb, logs={3: [batch(5, puts + [(b'\x00\x05\x01\x01\x01\x04abcd', b'x')])]}, log_number=3, last_seq=5, manifest=manifest[1])
+
+    def rec(self, acct, sid, cli, archived=False, last=1, title=None, org=ORG):
+        d = os.path.join(self.app, 'claude-code-sessions', acct, org)
+        os.makedirs(d, exist_ok=True)
+        json.dump({'sessionId': sid, 'cliSessionId': cli, 'isArchived': archived, 'lastActivityAt': last, 'title': title or ('t-' + sid)}, open(os.path.join(d, sid + '.json'), 'w'))
+
+    def drop_rec(self, acct, sid, org=ORG):
+        os.unlink(os.path.join(self.app, 'claude-code-sessions', acct, org, sid + '.json'))
+
+    def baseline(self, name, pins, manifest=(1, 1), gen='b1', created=(111, 222), write=True):
+        """A seat's baseline: what was installed (gen, pins, manifest) and the creation times of the live databases right after that install."""
+        b = {'gen': gen, 'pins': pins, 'manifest': {'ls': manifest[0], 'idb': manifest[1]}}
+        if created:
+            b['created'] = {'ls': created[0], 'idb': created[1]}
+        if write:
+            json.dump(b, open(os.path.join(self.seats, name, SS.BASELINE), 'w'))
+        return b
+
+    def marker(self, name, baseline, dep='d1', at=1, created=(111, 222)):
+        """A seat's ONE departure marker (what the rotator writes after a good re-capture): the baseline verbatim, the creation times seen at departure."""
+        m = {'dep': dep, 'at': at, 'baseline': baseline, 'created': {'ls': created[0], 'idb': created[1]}}
+        json.dump(m, open(os.path.join(self.seats, name, SS.DEPARTURE), 'w'))
+        return m
+
+    def state(self, pins, seats=None):
+        json.dump({'version': 2, 'gen': 'g0', 'pins': pins, 'seats': seats or {}}, open(os.path.join(self.seats, SS.STATE), 'w'))
+
+    def committed(self):
+        """The state file Python committed (None when there is none)."""
+        p = os.path.join(self.seats, SS.STATE)
+        return json.load(open(p)) if os.path.exists(p) else None
+
+    def stage(self, leaving, target, gen='g1'):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = SS.main(['--stage', '--seats', self.seats, '--app', self.app, '--leaving', leaving, '--target', target, '--gen', gen])
+        g = os.path.join(self.seats, SS.WORK, gen)
+        return Gen(g, rc, out.getvalue())
+
+    def install(self, gen, target):
+        """What the rotator does after a good stage: the staged pair (if any) replaces the seat's dirs and the baseline is written ONCE, with the creation
+        times of the new live databases (the state was already committed by the stage)."""
+        g = gen.dir
+        d = os.path.join(self.seats, target)
+        if os.path.isdir(os.path.join(g, 'Local Storage')):
+            for rel in ('Local Storage', 'IndexedDB'):
+                shutil.rmtree(os.path.join(d, rel))
+                shutil.copytree(os.path.join(g, rel), os.path.join(d, rel))
+            b = json.load(open(os.path.join(g, 'baseline.json')))
+        else:
+            b = json.load(open(os.path.join(g, 'baseline-stash.json')))
+        b['created'] = {'ls': 111, 'idb': 222}
+        json.dump(b, open(os.path.join(d, SS.BASELINE), 'w'))
+        json.dump({'gen': os.path.basename(g), 'target': target, 'pair': 'staged' if os.path.isdir(os.path.join(g, 'Local Storage')) else 'stash',
+                   'pins': b['pins'], 'created': b['created']}, open(os.path.join(g, SS.INSTALL), 'w'))
+
+
+IDB_KEY = b'\x00\x05\x01\x01\x01\x23' + 'store:pin-state:dframe-starred-code'.encode('utf-16-be')
+
+
+class Gen:
+    def __init__(self, d, rc, out):
+        self.dir, self.rc, self.out = d, rc, out
+
+    def f(self, name):
+        p = os.path.join(self.dir, name)
+        return json.load(open(p)) if os.path.exists(p) and name.endswith('.json') else (open(p).read() if os.path.exists(p) else None)
+
+    @property
+    def staged(self):
+        return os.path.isdir(os.path.join(self.dir, 'Local Storage'))
+
+    def pins(self):
+        p = SS.read_pins(os.path.join(self.dir, *SS.LS_DIR), os.path.join(self.dir, *SS.IDB_DIR))
+        return p.pins if p.ok else None
+
+    @property
+    def result(self):
+        return self.f('result.json')
+
+
+def seat_pins(w, name):
+    p = SS.read_pins(*SS.seat_dirs(os.path.join(w.seats, name)))
+    return p.pins if p.ok else None
+
+
+def two(tmp_root):
+    """C (acct ac) and D (acct ad), one session cli1 on both, state known."""
+    w = World(tmp_root)
+    w.seat('C', 'ac', [])
+    w.seat('D', 'ad', [])
+    w.rec('ac', 'local_c1', 'cli1')
+    w.rec('ad', 'local_d1', 'cli1')
+    return w
+
+
+def test_v8_versions():
+    js = '{"state":{"starredIds":["local_x"]},"version":0,"updatedAt":1786903504263}'
+    hdr_a = bytes.fromhex('05ff15fe' + '00' * 12 + 'ff0f22')                      # seat A's real header: version 0x0f
+    val_a = hdr_a + L.uvarint(len(js)) + js.encode()
+    check('V8 version 0x0f (seat A) is read', L.idb_json(val_a) == js)
+    new_a = L.idb_replace(val_a, js.replace('local_x', 'local_yy'))
+    check('V8 version 0x0f replace keeps the original header bytes, only the string changes', new_a.startswith(hdr_a) and L.idb_json(new_a).count('local_yy') == 1 and new_a[:len(hdr_a)] == hdr_a)
+    val_b = bytes.fromhex('c84bff15fe' + '00' * 12 + 'ff1022') + L.uvarint(len(js)) + js.encode()
+    check('V8 version 0x10 (seats B-F) is still read and replaced', L.idb_json(val_b) == js and L.idb_replace(val_b, '{}').startswith(bytes.fromhex('c84bff15fe' + '00' * 12 + 'ff1022')))
+    val_x = bytes.fromhex('05ff15fe' + '00' * 12 + 'ff1122') + L.uvarint(len(js)) + js.encode()
+    try:
+        L.idb_json(val_x)
+        why = ''
+    except L.LdbError as e:
+        why = str(e)
+    check('any other V8 version is refused and named in the reason (idb_json and idb_replace)', '0x11' in why and raises(lambda: L.idb_replace(val_x, '{}'), L.LdbError), why)
+
+
+def test_logic(tmp):
+    n = [0]
+
+    def fresh():
+        n[0] += 1
+        return os.path.join(tmp, 'w%d' % n[0])
+
+    def clean(st):
+        return {k: v for k, v in st.items() if k != 'gen'}
+
+    # ---- a departure pin reaches the target, in both stores; the state is COMMITTED by the stage itself
+    w = two(fresh())
+    w.state({'cli1': False})
+    b = w.baseline('C', [])
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', b)
+    g = w.stage('C', 'D')
+    st = w.committed()
+    check('departure pin reaches the target (staged, both stores agree)', g.rc == 0 and g.staged and g.pins() == ['local_d1'] and g.result['status'] == 'synced' and g.result['n'] == 1 and 'Sidebar: synced 1 pins.' in g.out, g.out + str(g.result))
+    check('the state is committed by the stage: the pin, and the departure merged (dep, base, observed)', st['version'] == 2 and st['pins'] == {'cli1': True} and st['seats']['C'] == {'dep': 'd1', 'base': 'b1', 'observed': ['local_c1']}, str(st))
+    check('stage: baseline carries the gen and the new list (the rotator adds created); no valid flag; the stash is untouched', g.f('baseline.json')['pins'] == ['local_d1'] and g.f('baseline.json')['gen'] == 'g1'
+          and 'valid' not in g.f('baseline.json') and seat_pins(w, 'D') == [])
+    check('stage: there is no consumed.txt and no candidate state file in the gen dir', g.f('consumed.txt') is None and g.f('state.json') is None)
+    w.install(g, 'D')
+    w.set_pins('C', ['local_c1'])
+    g2 = w.stage('C', 'D', 'g2')
+    check('a second stage over the same marker stages no databases and leaves the committed state unchanged (apart from its gen)', g2.rc == 0 and not g2.staged and g2.result['status'] == 'nothing' and clean(w.committed()) == clean(st), g2.out)
+
+    # ---- spec test 1, REPLAY: a marker read twice (or again after a later stage) is never applied twice
+    w = World(fresh())
+    w.seat('B', 'ab', [])
+    w.seat('C', 'ac', [])
+    w.seat('D', 'ad', [])
+    for ac, nm in (('ab', 'b'), ('ac', 'c'), ('ad', 'd')):
+        w.rec(ac, 'local_%s1' % nm, 'cliX')
+    w.state({'cliX': False})
+    bc = w.baseline('C', [])
+    w.set_pins('C', ['local_c1'])                                            # C pins X
+    w.marker('C', bc, dep='dC', at=10)
+    w.stage('C', 'D', 'rp1')
+    check('replay setup: X is pinned after the first merge', w.committed()['pins'] == {'cliX': True})
+    bb = w.baseline('B', ['local_b1'])
+    w.set_pins('B', [])                                                      # B unpins X later
+    w.marker('B', bb, dep='dB', at=20)
+    w.stage('B', 'D', 'rp2')
+    check('replay setup: the later unpin on B wins', w.committed()['pins'] == {'cliX': False})
+    w.stage('B', 'D', 'rp3')                                                 # C's marker is still on disk, unchanged
+    check('REPLAY: C\'s old marker is never applied again: X stays unpinned, and the target gets no pin added back', w.committed()['pins'] == {'cliX': False} and seat_pins(w, 'D') == [], str(w.committed()))
+
+    # ---- spec test 2, WRONG ACTIVATION: a valid pending marker, then an invalid departure: nothing is merged, the seat is reported
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', w.baseline('C', [], created=(111, 222)), dep='dBad', created=(999, 999))      # the databases were recreated between install and departure
+    g = w.stage('C', 'D')
+    check('an invalid departure (the databases were recreated): nothing merged, no pin invented, the seat is reported not synced',
+          w.committed()['pins'] == {'cli1': False} and g.result['not_synced'] == ['C'] and 'recreated' in g.f('report.txt') and w.committed()['seats']['C'] == {'dep': 'dBad'}, g.f('report.txt'))
+    for name, bk, mk in (('no baseline at all, seat known to the state', None, {}), ('baseline without created', dict(created=None), {}), ('manifest lower than at install', dict(manifest=(5, 5)), {})):
+        w = two(fresh())
+        w.state({'cli1': False}, seats={'C': {'dep': 'old'}})
+        w.set_pins('C', ['local_c1'])
+        base = None if bk is None else w.baseline('C', [], write=False, **bk)
+        w.marker('C', base, dep='dX', **mk)
+        g = w.stage('C', 'D')
+        check('%s: the seat contributes nothing and is reported' % name, w.committed()['pins'] == {'cli1': False} and g.result['not_synced'] == ['C'], g.f('report.txt'))
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', None, dep='dFirst')
+    g = w.stage('C', 'D')
+    check('the FIRST departure of a seat the state has never seen, with no baseline yet: nothing to compare, not a warning', g.result['not_synced'] == [] and 'first departure of C' in g.f('report.txt') and w.committed()['pins'] == {'cli1': False}, g.f('report.txt'))
+    # R11-2: the first departure dismissed for want of a baseline is not an error, but the stage records it in result.json `dismissed` so the rotator can say "redo"
+    check('R11-2: a first departure dismissed for want of a baseline is listed in result.json `dismissed` (and not in not_synced)', g.result.get('dismissed') == ['C'], str(g.result))
+    check('R11-2: a stage with no dismissal writes an empty `dismissed` list', two(fresh()).stage('C', 'D').result.get('dismissed') == [])
+    # R12-2: a STARTED marker {dep} (no `baseline` key: the departure began and never completed) is NOT a harmless first departure, whatever state holds; a full marker with
+    # baseline null keeps the first-departure path; a marker the rotator dismissed ON PURPOSE (`dismissed: true`) stays silent
+    for label_, st_seats in (('state has never seen the seat', None), ('state knows the seat', {'C': {'dep': 'old'}})):
+        w = two(fresh())
+        w.state({'cli1': False}, seats=st_seats)
+        w.set_pins('C', ['local_c1'])
+        json.dump({'dep': 'dHalf'}, open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w'))
+        g = w.stage('C', 'D')
+        check('R12-2: a STARTED {dep} marker is reported not synced as started-but-not-completed (%s)' % label_, g.result['not_synced'] == ['C'] and g.result['dismissed'] == [] and 'started but not completed' in g.f('report.txt'), g.f('report.txt') + str(g.result))
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', None, dep='dFirst2')
+    g = w.stage('C', 'D')
+    check('R12-2: a FULL marker with baseline null keeps the first-departure path (dismissed, not an error)', g.result['not_synced'] == [] and g.result['dismissed'] == ['C'], str(g.result))
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    json.dump({'dep': 'dOnPurpose', 'dismissed': True}, open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w'))
+    g = w.stage('C', 'D')
+    check('R12-2: a DISMISSED marker {dep, dismissed: true} (on purpose) is silent, recorded once as merged', g.result['not_synced'] == [] and g.result['dismissed'] == [] and w.committed()['seats']['C'] == {'dep': 'dOnPurpose'} and w.committed()['pins'] == {'cli1': False}, str(g.result))
+    # R40-2: owner-uuid.txt is read the way PowerShell's Get-Content reads it: a UTF-16 (LE or BE) or UTF-32 BOM selects that encoding, a UTF-8 BOM is dropped, no BOM is UTF-8
+    for label_, raw in (('UTF-16 LE with BOM', 'ad'.encode('utf-16')), ('UTF-16 BE with BOM', b'\xfe\xff' + 'ad'.encode('utf-16-be')), ('UTF-8 with BOM', b'\xef\xbb\xbfad\r\n'),
+                        ('UTF-32 LE with BOM', 'ad'.encode('utf-32')), ('plain UTF-8', b'ad\n')):
+        w = two(fresh())
+        open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write(raw)
+        check('R40-2: owner-uuid.txt as %s: the seat is listed with its uuid' % label_, SS.list_seats(w.seats).get('D') == 'ad' and SS.owner_file_state(w.seats, 'D') == 'ok', str(SS.list_seats(w.seats)))
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', w.baseline('C', ['local_c1'], gen='bc', write=False), dep='dc', at=5)
+    open(os.path.join(w.seats, 'C', 'owner-uuid.txt'), 'wb').write(b'\xc3(')                 # the LEAVING seat's owner file cannot be decoded
+    g = w.stage('C', 'D', 'gl1')
+    check('R40-2: a leaving seat whose owner-uuid.txt cannot be read is listed in not_synced with that reason (its marker is not silently ignored)',
+          g.result['not_synced'] == ['C'] and 'its owner-uuid.txt cannot be read' in g.f('report.txt'), str(g.result) + g.f('report.txt'))
+    w = two(fresh())
+    open(os.path.join(w.seats, 'C', 'owner-uuid.txt'), 'w').write('\n')
+    g = w.stage('C', 'D', 'gl2')
+    check('R40-2: ... an EMPTY owner file says "is empty"; a seat that is fine is not listed', g.result['not_synced'] == ['C'] and 'its owner-uuid.txt is empty' in g.f('report.txt'), g.f('report.txt'))
+    w = two(fresh())
+    w.state({'cli1': False})
+    check('R40-2 (control): a readable leaving seat is not listed as not synced just for being the leaving seat', w.stage('C', 'D', 'gl3').result['not_synced'] == [])
+    # R11-5: one seat's unreadable owner file (UTF-16, a lone invalid byte) must not stop the stage: that seat is skipped, the others work
+    for label_, raw in (('invalid UTF-8', b'\xc3('), ('a UTF-16 BOM followed by an odd number of bytes', b'\xff\xfe\x00\xc3(')):
+        w = two(fresh())
+        w.state({'cli1': True})
+        os.makedirs(os.path.join(w.seats, 'X'))
+        open(os.path.join(w.seats, 'X', 'owner-uuid.txt'), 'wb').write(raw)
+        seats_ = SS.list_seats(w.seats)
+        g = w.stage('C', 'D')
+        check('R11-5: an unreadable owner-uuid.txt (%s) in an unrelated seat: that seat is skipped, the stage still works' % label_,
+              'X' not in seats_ and set(seats_) == {'C', 'D'} and g.result['status'] in ('nothing', 'synced'), str(seats_) + g.out)
+    w = two(fresh())
+    w.state({'cli1': False})
+    open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w').write('{"dep"')
+    g = w.stage('C', 'D')
+    m_ = w.committed()['seats']['C']['dep']
+    check('an unreadable marker is dismissed once (keyed by its content) and reported; it is not reported again', g.result['not_synced'] == ['C'] and m_.startswith('unreadable:') and w.stage('C', 'D', 'g2').result['not_synced'] == [])
+
+    # ---- spec test 3: a pending marker, the stash re-installed, a second departure: the edits of BOTH activations merge once
+    w = World(fresh())
+    w.seat('A', 'aa', [])
+    w.seat('B', 'ab', [])
+    for nm, ac in (('a', 'aa'), ('b', 'ab')):
+        w.rec(ac, 'local_%s1' % nm, 'cli1')
+        w.rec(ac, 'local_%s2' % nm, 'cli2')
+    w.state({'cli1': False, 'cli2': False})
+    w.set_pins('A', ['local_a1', 'local_a2'])                                # cli1 pinned in activation 1, cli2 in activation 2
+    lineage = w.baseline('A', [], gen='b1', created=(333, 444), write=False)  # the stash re-install kept the old gen/pins/manifest, refreshed `created`
+    w.marker('A', lineage, dep='d2', created=(333, 444))
+    g = w.stage('A', 'B')
+    check('pending marker + stash re-install + second departure: both activations\' edits merged, once', w.committed()['pins'] == {'cli1': True, 'cli2': True} and g.result['not_synced'] == [], str(w.committed()))
+
+    # ---- spec test 4: a refused switch after the commit, more edits on the departed seat: only the NEW edits apply
+    w = two(fresh())
+    w.state({'cli1': False, 'cli2': False})
+    w.rec('ac', 'local_c2', 'cli2')
+    w.rec('ad', 'local_d2', 'cli2')
+    bc = w.baseline('C', [])
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', bc, dep='d1', at=1)
+    w.stage('C', 'D', 'rf1')                                                 # committed; then the switch is REFUSED and C stays live
+    check('refused-switch setup: cli1 merged as pinned', w.committed()['pins'] == {'cli1': True, 'cli2': False})
+    w.set_pins('C', ['local_c2'])                                            # more edits on C: cli1 unpinned, cli2 pinned
+    w.marker('C', bc, dep='d2', at=2)                                        # C departs again; its baseline file is still the same install
+    w.stage('C', 'D', 'rf2')
+    check('only the new edits apply: the unpin of cli1 (seen against the last merged observation, not the install baseline) and the pin of cli2', w.committed()['pins'] == {'cli1': False, 'cli2': True}, str(w.committed()))
+
+    # ---- spec test 6: a stage killed after the commit: the next stage does not replay
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', w.baseline('C', []), dep='dK')
+    real_sd = SS.stage_databases
+
+    def killed(*a, **k):
+        raise KeyboardInterrupt('killed at the deadline')
+    SS.stage_databases = killed
+    try:
+        try:
+            w.stage('C', 'D', 'k1')
+        except KeyboardInterrupt:
+            pass
+    finally:
+        SS.stage_databases = real_sd
+    dj1 = os.path.join(w.seats, SS.WORK, 'k1', SS.DECISION)
+    d1 = json.load(open(dj1)) if os.path.exists(dj1) else None
+    check('R17-P2-1: decision.json is written BEFORE the state commit, so it exists even when stage_databases dies (a non-Skip exception): target, gen, not_synced, dismissed; no .tmp left',
+          d1 == {'target': 'D', 'gen': 'k1', 'not_synced': [], 'dismissed': []} and not os.path.exists(dj1 + '.tmp') and not os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'result.json')), str(d1))
+    # the same with a departure that cannot be read: the warning survives the kill
+    wk = two(fresh())
+    wk.state({'cli1': False})
+    wk.set_pins('C', ['local_c1'])
+    open(os.path.join(wk.seats, 'C', SS.DEPARTURE), 'w').write('{"dep"')
+    SS.stage_databases = killed
+    try:
+        try:
+            wk.stage('C', 'D', 'k2')
+        except KeyboardInterrupt:
+            pass
+    finally:
+        SS.stage_databases = real_sd
+    dj2 = os.path.join(wk.seats, SS.WORK, 'k2', SS.DECISION)
+    d2 = json.load(open(dj2)) if os.path.exists(dj2) else None
+    check('R17-P2-1: a killed stage still leaves the not-synced seat in decision.json', d2 and d2['not_synced'] == ['C'] and d2['gen'] == 'k2', str(d2))
+    # R18 P3-2: decision.json is written BEFORE the state commit, and a failed write is said on stderr (the stage still goes on)
+    wf = two(fresh())
+    wf.state({'cli1': False})
+    wf.set_pins('C', ['local_c1'])
+    open(os.path.join(wf.seats, 'C', SS.DEPARTURE), 'w').write('{"dep"')
+    real_wt = SS.write_text
+    order = []
+
+    def wt_spy(path, text):
+        if path.endswith(SS.DECISION + '.tmp'):
+            order.append('decision-written-while-state-is-%s' % ('committed' if os.path.exists(os.path.join(wf.seats, SS.STATE)) and json.load(open(os.path.join(wf.seats, SS.STATE)))['seats'].get('C') else 'not-yet'))
+            raise OSError('disk full')
+        return real_wt(path, text)
+    SS.write_text = wt_spy
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc_f = SS.main(['--stage', '--seats', wf.seats, '--app', wf.app, '--leaving', 'C', '--target', 'D', '--gen', 'f1'])
+    finally:
+        SS.write_text = real_wt
+    check('R18 P3-2: decision.json is attempted BEFORE the state commit; a failed write prints a line on stderr and the stage still finishes',
+          order == ['decision-written-while-state-is-not-yet'] and 'could not write decision.json' in err.getvalue() and rc_f == 0 and wf.committed()['seats'].get('C'), str((order, err.getvalue(), rc_f)))
+    st1 = w.committed()
+    check('killed after the commit: the departure is already merged; no result.json exists for that gen (the rotator installs the stash pair)', st1['pins'] == {'cli1': True} and st1['seats']['C']['dep'] == 'dK'
+          and not os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'result.json')) and os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'baseline-stash.json')))
+    w.set_pins('C', [])                                                      # the departed seat edits again... and then the next stage runs for another seat
+    g = w.stage('C', 'D', 'k2')
+    check('the next stage does not replay the merged marker', clean(w.committed()) == clean(st1) and g.result['status'] in ('nothing', 'synced'), str(w.committed()))
+
+    # ---- spec test 7: two pending markers apply in `at` order, not seat-name order
+    w = World(fresh())
+    for nm in 'ABC':
+        w.seat(nm, 'a' + nm.lower(), [])
+        w.rec('a' + nm.lower(), 'local_%s1' % nm.lower(), 'cli1')
+    w.state({'cli1': False})
+    ba = w.baseline('A', ['local_a1'])
+    w.set_pins('A', [])                                                      # A unpins (the NEWER departure, at=20)
+    w.marker('A', ba, dep='dA', at=20)
+    bb = w.baseline('B', [])
+    w.set_pins('B', ['local_b1'])                                            # B pins (the OLDER departure, at=10)
+    w.marker('B', bb, dep='dB', at=10)
+    g = w.stage('A', 'C')
+    check('pending markers apply oldest `at` first: the newer unpin on A wins over the older pin on B (name order would give the opposite)', w.committed()['pins'] == {'cli1': False}, str(w.committed()))
+
+    # ---- a failed commit is a Skip: no staged copy is built
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', w.baseline('C', []), dep='dF')
+    real_replace = os.replace
+
+    def failing_replace(src, dst, *a, **k):
+        if os.path.basename(str(dst)) == SS.STATE:
+            raise OSError('disk full')
+        return real_replace(src, dst, *a, **k)
+    os.replace = failing_replace
+    try:
+        g = w.stage('C', 'D', 'fc1')
+    finally:
+        os.replace = real_replace
+    check('the state could not be committed: the stage is skipped with that reason, nothing is staged, the old state stays, the stash pair\'s files are there', g.result['status'] == 'skipped' and 'could not be written' in g.result['reason']
+          and not g.staged and w.committed()['seats'] == {} and g.f('baseline-stash.json') is not None and g.f('stash-result.json') is not None, str(g.result))
+
+    # ---- unpin reaches the target; the last remaining pin can be unpinned
+    w = two(fresh())
+    w.set_pins('D', ['local_d1', 'local_foreign'])
+    w.state({'cli1': True})
+    b = w.baseline('C', ['local_c1'])
+    w.set_pins('C', [])
+    w.marker('C', b)
+    g = w.stage('C', 'D')
+    check('departure unpin (the last remaining pin) reaches the target; an unmapped foreign pin is kept in both stores', g.staged and g.pins() == ['local_foreign'] and w.committed()['pins'] == {'cli1': False}, str(g.pins()) + g.out)
+
+    # ---- no marker at all: nothing observed
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    g = w.stage('C', 'D')
+    check('no marker: nothing observed, nothing staged', g.result['status'] == 'nothing' and w.committed()['pins'] == {'cli1': False})
+
+    # ---- a vanished record and a replacement copy are no removal
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    w.state({'cli1': True})
+    b = w.baseline('C', ['local_c1'])
+    w.set_pins('C', [])
+    w.drop_rec('ac', 'local_c1')            # the pinned copy vanished
+    w.rec('ac', 'local_c2', 'cli1')         # a replacement copy, not in the baseline
+    w.marker('C', b)
+    g = w.stage('C', 'D')
+    check('vanished record + unpinned replacement copy: no removal', g.result['status'] == 'nothing' and w.committed()['pins'] == {'cli1': True}, g.out)
+
+    # ---- S77: a cli with one copy unpinned and another pinned stays pinned
+    w = two(fresh())
+    w.rec('ac', 'local_c2', 'cli1', org='org2')
+    w.set_pins('D', [])
+    w.state({'cli1': True})
+    b = w.baseline('C', ['local_c1'])
+    w.set_pins('C', ['local_c2'])           # copy 1 unpinned, copy 2 (other org folder) pinned
+    w.marker('C', b)
+    g = w.stage('C', 'D')
+    check('S77: one copy unpinned and another pinned stays pinned, per cli across two org folders', w.committed()['pins'] == {'cli1': True} and g.pins() == ['local_d1'], g.out)
+
+    # ---- per cli on the TARGET
+    w = two(fresh())
+    w.rec('ad', 'local_d2', 'cli1', archived=True, last=99)
+    w.rec('ad', 'local_d3', 'cli1', last=5)
+    w.rec('ad', 'local_d4', 'cli1', last=7)
+    w.state({'cli1': True})
+    g = w.stage('C', 'D')
+    check('target pin goes to the preferred copy (unarchived, then newest)', g.pins() == ['local_d4'], str(g.pins()))
+    w36 = two(fresh())                                        # R36-5: a seat whose copies are ALL archived: the pin goes on the newest archived one (the sort is archived, -last, sid)
+    w36.rec('ad', 'local_d1', 'cli1', archived=True, last=3)
+    w36.rec('ad', 'local_d2', 'cli1', archived=True, last=9)
+    w36.rec('ad', 'local_d5', 'cli1', archived=True, last=6)
+    w36.state({'cli1': True})
+    g36 = w36.stage('C', 'D')
+    check('R36-5: with only archived copies the pin goes on the newest archived one', g36.pins() == ['local_d2'], str(g36.pins()))
+    w.set_pins('D', ['local_d3'])
+    g = w.stage('C', 'D', 'g2')
+    check('a copy already pinned on the target is kept (no second pin)', g.result['status'] == 'nothing')
+    w.state({'cli1': False})
+    w.set_pins('D', ['local_d2', 'local_d3', 'local_foreign'])
+    g = w.stage('C', 'D', 'g3')
+    check('desired unpinned removes every copy, keeps the unmapped entry', g.pins() == ['local_foreign'], str(g.pins()))
+
+    # ---- no copy on the target is counted and named, not added
+    w = two(fresh())
+    w.rec('ac', 'local_c9', 'cli9', title='Only on C')
+    w.state({'cli1': False, 'cli9': True})
+    g = w.stage('C', 'D')
+    check('a pinned session the target has no record for is counted and named, nothing added', g.result['status'] == 'nothing' and 'no copy: Only on C (cli9)' in g.f('report.txt') and ': 1' in g.f('report.txt').split('no copy on D')[1].splitlines()[0], g.f('report.txt'))
+
+    # ---- an id in no record, or a record without cliSessionId, is never added or removed
+    w = two(fresh())
+    w.set_pins('D', ['local_orphan'])
+    w.rec('ad', 'local_nocli', 'x')
+    p = os.path.join(w.app, 'claude-code-sessions', 'ad', ORG, 'local_nocli.json')
+    j = json.load(open(p))
+    del j['cliSessionId']
+    json.dump(j, open(p, 'w'))
+    w.state({'cli1': True})
+    g = w.stage('C', 'D')
+    check('unmapped entries kept; the record without a cliSessionId is ignored', g.pins() == ['local_orphan', 'local_d1'], str(g.pins()))
+
+    # ---- no state yet: the target's own pins are adopted as it is entered (there is no first-switch scan of the other seats)
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    g = w.stage('C', 'D')
+    check('no state file yet: nothing is read from the other seats; the target keeps its pin and it is recorded as observed intent', g.result['status'] == 'nothing' and w.committed()['pins'] == {'cli1': True} and w.committed()['seats'] == {}, str(w.committed()))
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    w.state({})
+    g = w.stage('C', 'D')
+    check('unknown cli: the target keeps its pin and it is recorded as observed intent', g.result['status'] == 'nothing' and w.committed()['pins'] == {'cli1': True})
+
+    # ---- F1a: the stash pair's baseline + config outcome are produced first and kept when the stage is Skipped
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    open(os.path.join(w.seats, SS.STATE), 'w').write('{broken')
+    cfgp = os.path.join(w.app, 'claude_desktop_config.json')
+    open(cfgp, 'wb').write(json.dumps({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['stale']}}}, indent=2, ensure_ascii=False).encode('utf-8'))
+    g = w.stage('C', 'D', 'gs1')
+    sr = g.f('stash-result.json')
+    check('a Skipped stage (unreadable state) still leaves the stash pair\'s baseline (the target\'s own pins), its config outcome and stash-result.json', g.result['status'] == 'skipped' and g.f('baseline-stash.json')['pins'] == ['local_d1']
+          and 'valid' not in g.f('baseline-stash.json') and sr['target'] == 'D' and sr['gen'] == 'gs1' and sr['config'] == 'prepared' and g.f('config-stash.json')['pair'] == 'stash'
+          and g.result['config'] == 'prepared' and g.result['config_pair'] == 'stash', str(g.result) + str(sr))
+    check('unreadable state file: no staging, reported on the Sidebar line, the file itself untouched', g.rc == 0 and not g.staged and 'Sidebar: skipped (' in g.out and open(os.path.join(w.seats, SS.STATE)).read() == '{broken', g.out)
+    w = two(fresh())
+    json.dump({'version': 1, 'gen': 'x', 'pins': {}}, open(os.path.join(w.seats, SS.STATE), 'w'))
+    check('a state of another version is not read: skipped, not migrated', w.stage('C', 'D').result['status'] == 'skipped')
+
+    # ---- the target's own marker: stash-result.json says whether the stage accepted it against the stash that a stash install puts in
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'], manifest=(2, 2))
+    check('no marker on the target: marker_ok is false', w.stage('C', 'D', 'gm0').f('stash-result.json')['marker_ok'] is False)
+    w.marker('D', w.baseline('D', ['local_d1'], manifest=(2, 2), gen='bm'), dep='dm', at=5)
+    check('a marker whose baseline manifests are not newer than the stash\'s: marker_ok is true', w.stage('C', 'D', 'gm1').f('stash-result.json')['marker_ok'] is True)
+    w.marker('D', w.baseline('D', ['local_d1'], manifest=(5, 5), gen='bm'), dep='dm', at=5)
+    check('a marker whose baseline manifest (5) is newer than the stash\'s (2): the databases were recreated, marker_ok is false', w.stage('C', 'D', 'gm2').f('stash-result.json')['marker_ok'] is False)
+    w.marker('D', w.baseline('D', ['local_d1'], manifest=(2, 2), gen='bm'), dep='dm', at=5, created=(999, 999))
+    check('a marker whose creation times differ from its baseline\'s: marker_ok is false', w.stage('C', 'D', 'gm3').f('stash-result.json')['marker_ok'] is False)
+
+    # ---- R39-2: a pin that is UNCHANGED since the seat's baseline is still recorded when the state has no entry for it yet (the stage that would have recorded it was skipped after writing
+    # baseline-stash.json): the departure of D carries X (pinned in the baseline and now), the state knows nothing about cli1 -> the state records X as pinned and the next seat entered gets it
+    w = two(fresh())
+    w.state({})                                             # no entry for cli1: nothing ever recorded D's pin
+    w.set_pins('D', ['local_d1'])
+    w.marker('D', w.baseline('D', ['local_d1'], gen='bu'), dep='du', at=5)      # D left with X pinned, as it was in its baseline
+    g = w.stage('D', 'C', 'gu1')
+    check('R39-2: a departure with a pin UNCHANGED since the baseline, for a cli the state has no entry for: the state records it as pinned (the `cli not in state_pins` clause)',
+          w.committed() is not None and w.committed()['pins'] == {'cli1': True}, str(w.committed()) + g.out)
+    check('R39-2: ... and the next seat entered (C) gets the pin', g.staged and g.pins() == ['local_c1'], str(g.pins()) + g.out)
+    w = two(fresh())                                        # control: with an entry in the state, an unchanged pin is no evidence (it must not undo another seat's change)
+    w.state({'cli1': False})
+    w.set_pins('D', ['local_d1'])
+    w.marker('D', w.baseline('D', ['local_d1'], gen='bu'), dep='du', at=5)
+    w.stage('D', 'C', 'gu2')
+    check('R39-2 (control): with the state already holding cli1 (unpinned), the unchanged pin is no evidence: the state stays unpinned', w.committed()['pins'] == {'cli1': False}, str(w.committed()))
+
+    # ---- R40-1: a log damaged MID-FILE (a torn record, then a newer write in a later 32 KB block): read_snapshot stops at the damage and returns the OLD value; the pin readers must not use it
+    def damage_ls_log(w_, seat, newer_pins):
+        d_ = os.path.join(w_.seats, seat, *SS.LS_DIR)
+        j_, snap_ = SS.read_ls_pins(d_)
+        n_, log_ = snap_.logs[-1]
+        data_ = bytearray(open(log_, 'rb').read())
+        data_ += struct.pack('<IHB', 0xdeadbeef, 20, 1) + b'x' * 5                    # a torn record: 5 of its 20 bytes
+        seq_ = max(snap_.max_seq, snap_.manifest.last_sequence) + 1
+
+        def batch_(sq, k, v):
+            return struct.pack('<QI', sq, 1) + b'\x01' + L_.uvarint(len(k)) + k + L_.uvarint(len(v)) + v
+        pad_ = L_.BLOCK - len(data_) % L_.BLOCK                                       # filler up to the next block boundary, then the NEWER write in the next block (leveldb skips to it)
+        data_ += L_.frame_record(batch_(seq_, b'pad', b'p' * (pad_ - 7 - 12 - 1 - 1 - 3 - 3)), len(data_))
+        j_['value'] = list(newer_pins)
+        data_ += L_.frame_record(batch_(seq_ + 1, L_.ls_key(SS.LS_PIN_NAME), L_.ls_encode(SS.jdump(j_))), len(data_))
+        open(log_, 'wb').write(bytes(data_))
+    import sidebar_ldb as L_
+    w = two(fresh())
+    w.set_pins('C', ['local_c1'])
+    damage_ls_log(w, 'C', [])                                  # the newer value (nothing pinned) sits after the damage
+    stale_ = L_.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR))
+    check('R40-1 (setup): read_snapshot of such a log is NOT clean and returns the OLD value (the stale read the readers must not trust)',
+          not stale_.clean and json.loads(L_.ls_decode(stale_.entries[L_.ls_key(SS.LS_PIN_NAME)][1]))['value'] == ['local_c1'])
+    check('R40-1b: the mid-file damage is flagged: damaged_mid True (a CRC-valid record sits in a later block)', stale_.damaged_mid is True)
+    pc_ = SS.read_pins(*SS.seat_dirs(os.path.join(w.seats, 'C')))
+    check('R40-1: read_pins reports the damaged store as unreadable with the specific reason (not a stale pin list)', not pc_.ok and SS.UNCLEAN_WHY in pc_.why and 'Local Storage' in pc_.why, pc_.why)
+    w.state({'cli1': False})
+    w.marker('C', w.baseline('C', ['local_c1'], gen='bc', write=False), dep='dc', at=5)      # C's departure marker: its stash is what the departure is read from
+    g = w.stage('C', 'D', 'gd1')
+    check('R40-1: a stage whose LEAVING seat has such a log lists it under not synced, and nothing is merged from the stale value (the state is unchanged, D gets no pin)',
+          g.result['not_synced'] == ['C'] and w.committed()['pins'] == {'cli1': False} and not g.staged, str(g.result) + g.out)
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    damage_ls_log(w, 'D', [])
+    g = w.stage('C', 'D', 'gd2')
+    check('R40-1: a damaged TARGET stash is skipped with that reason (never merged from stale data)', g.result['status'] == 'skipped' and SS.UNCLEAN_WHY in g.result['reason'] and not g.staged, str(g.result))
+
+    # ---- R40-1b: a torn or garbage TAIL (nothing valid after the damage) is not mid-file damage: the records equal leveldb's view, the read is as before, and `clean` stays False for writers
+    import random
+    for label_, tail_ in (('a torn record (header + 5 of 20 bytes)', struct.pack('<IHB', 0xdeadbeef, 20, 1) + b'x' * 5),
+                          ('random garbage that spans two later blocks', random.Random(7).randbytes(70000)),
+                          ('a record header with a wrong CRC and a full payload', struct.pack('<IHB', 0x12345678, 10, 1) + b'y' * 10)):
+        w = two(fresh())
+        w.set_pins('C', ['local_c1'])
+        d_ = os.path.join(w.seats, 'C', *SS.LS_DIR)
+        log_ = SS.L.read_snapshot(d_).logs[-1][1]
+        open(log_, 'ab').write(tail_)
+        sn_ = SS.L.read_snapshot(d_)
+        pc_ = SS.read_pins(*SS.seat_dirs(os.path.join(w.seats, 'C')))
+        check('R40-1b: %s after the last record: clean False, damaged_mid False, and read_pins returns the pins as before' % label_,
+              not sn_.clean and sn_.damaged_mid is False and pc_.ok and pc_.pins == ['local_c1'], pc_.why)
+    w = two(fresh())
+    w.set_pins('C', ['local_c1'])
+    check('R40-1b (control): an undamaged log is clean and not damaged_mid', SS.L.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR)).clean and not SS.L.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR)).damaged_mid)
+
+    # ---- a copy that fails part-way leaves no half-made directory behind (each destination is registered before it is copied)
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    gd = os.path.join(w.seats, SS.WORK, 'gpart')
+    os.makedirs(gd)
+    real_copytree, calls = shutil.copytree, []
+
+    def half_copytree(src, dst, *a, **k):
+        calls.append(dst)
+        if len(calls) == 1:                      # the top-level copy starts (copytree recurses through this name for sub-directories) ...
+            os.makedirs(dst)
+            open(os.path.join(dst, 'partial.bin'), 'w').write('x')
+            raise OSError('disk full')           # ... and fails after creating its destination
+        return real_copytree(src, dst, *a, **k)
+    shutil.copytree = half_copytree
+    try:
+        refused = raises(lambda: SS.stage_databases(w.seats, 'D', gd, ['local_d1', 'x'], ['local_d1']), SS.Skip)
+    finally:
+        shutil.copytree = real_copytree
+    check('stage_databases: a copytree that fails part-way is refused and the partially created directory is removed with the rest',
+          refused and not os.path.exists(os.path.join(gd, 'Local Storage')) and not os.path.exists(os.path.join(gd, 'IndexedDB')), str(os.listdir(gd)))
+
+    # ---- IndexedDB text is ASCII-escaped: a non-ASCII value in the pin state stages instead of being refused
+    w = two(fresh())
+    w.state({'cli1': True})
+    w.set_pins('D', [], idb_extra={'label': 'caf\xe9'})
+    g = w.stage('C', 'D', 'gascii')
+    ij = SS.read_idb_pins(os.path.join(g.dir, *SS.IDB_DIR))[0] if g.staged else None
+    check('a non-ASCII value (caf\u00e9) in the IndexedDB pin state is staged (escaped as \\u00e9), read back intact, and the pin is added',
+          g.result['status'] == 'synced' and g.staged and ij and ij['state']['label'] == 'caf\xe9' and ij['state']['starredIds'] == ['local_d1'] and g.pins() == ['local_d1'], str(g.result))
+
+    # ---- dry run: when the live snapshot of the leaving seat fails, that seat's OLD marker is not previewed as this departure
+    def dry_world():
+        w = two(fresh())
+        w.set_pins('C', ['local_c1'])                       # C's stash holds a pin made on a previous visit ...
+        w.rec('ac', 'local_c1', 'cli1')
+        w.marker('C', w.baseline('C', [], gen='bC'), dep='dold', at=5)      # ... which its old marker reads as a pin against an empty baseline
+        json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))      # the app is logged in as C: C is the live (leaving) seat
+        return w
+
+    def dry(w, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--seats', w.seats, '--app', w.app] + list(extra))
+        return out.getvalue()
+    w = dry_world()
+    txt = dry(w, '--leaving-stash')
+    check('dry run, --leaving-stash (control): the leaving seat\'s own marker and stash ARE previewed', 'pin t-local_d1' in txt, txt)
+    w = dry_world()                                          # the app dir has no live databases: the snapshot fails
+    txt = dry(w)
+    check('dry run: the live snapshot of the leaving seat fails -> its old marker is NOT previewed (no pin from a previous visit), and the line says the departure is not read',
+          'pin t-local_d1' not in txt and 'departure is not read' in txt, txt)
+
+    # R34-1: --gen is one plain folder name: a path in it (../C, a\\b, .., C:x, an empty-ish or leading-dash name) is refused by the argument check, with nothing touched, for --stage and --verify
+    def tree_(root):
+        out_ = []
+        for d_, ds_, fs_ in os.walk(root):
+            for n_ in sorted(ds_ + fs_):
+                pth_ = os.path.join(d_, n_)
+                out_.append((pth_, os.path.getsize(pth_) if os.path.isfile(pth_) else -1, os.path.getmtime(pth_)))
+        return sorted(out_)
+    w = dry_world()
+    before_ = (tree_(w.seats), tree_(w.app))
+    bad_ok = True
+    for g_ in ('../C', '..\\C', '..', '.', 'a/b', 'a\\b', 'C:x', '-x', '', 'abc\n', '20261125-120000\n'):
+        for mode_ in ('--stage', '--verify'):
+            argv_ = [mode_, '--seats', w.seats, '--app', w.app, '--target', 'D', '--gen', g_] + (['--leaving', 'C'] if mode_ == '--stage' else [])
+            err_ = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err_), contextlib.redirect_stdout(io.StringIO()):
+                    rc_ = SS.main(argv_)
+            except SystemExit as e_:
+                rc_ = e_.code
+            if not rc_:
+                bad_ok = False
+    check('R34-1/R35-1: --stage and --verify with a path in --gen (../C, a\\b, .., ., C:x, -x, empty) or a TRAILING NEWLINE (abc\\n) exit non-zero', bad_ok)
+    check('R34-1: ... and the seats and the app folder are exactly as they were (nothing created, written or touched)', (tree_(w.seats), tree_(w.app)) == before_)
+    check('R34-1: a rotator generation name (<stamp>-<hex>) passes the check', bool(SS.SAFE_GEN.match('20261125-120000-aaaaaaaa')) and bool(SS.GEN_NAME.match('20261125-120000-aaaaaaaa')))
+
+    # R32-1 / R33: --dry-run reports what the rotator would do, in its order: target, the live seat, the target's stash login (a REFUSAL), the failed-install record, an unknown live login
+    def dry_rc(w, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = SS.main(['--dry-run', '--seats', w.seats, '--app', w.app] + list(argv))
+        return rc, out.getvalue()
+    w = dry_world()
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C')
+    check('R32-1: dry run with a failed-install record (and a good stash login): exit 0, the line says the next switch re-captures no seat and stages no sidebar changes, and nothing else is read or previewed',
+          rc == 0 and 'a failed-install record exists; the next switch re-captures no seat and stages no sidebar changes (see claude-app-rotator --status)' in txt and 'pin ' not in txt and 'departure is not read' not in txt, txt)
+    rc, txt = dry_rc(w, '--target', 'Z', '--leaving', 'C')
+    check('R33: a failed-install record with a bogus target: the target error wins (exit 1, "is not a seat")', rc == 1 and 'Z is not a seat with an owner-uuid.txt' in txt and 'failed-install' not in txt, txt)
+    for label_, mutate in (('no config.json', lambda p_: os.remove(p_)),
+                           ('a config.json of another account', lambda p_: json.dump({'lastKnownAccountUuid': 'someone-else'}, open(p_, 'w'))),
+                           ('an unreadable config.json', lambda p_: open(p_, 'wb').write(b'\xff\xfe not json'))):
+        w = dry_world()
+        mutate(os.path.join(w.seats, 'D', 'config.json'))
+        rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C')
+        check('R33: dry run, the target\'s stash has %s: the real switch is REFUSED, so exit 1 and "a switch to D is refused: its stash holds no login that matches its owner-uuid.txt (re-capture it)"' % label_,
+              rc == 1 and 'a switch to D is refused: its stash holds no login that matches its owner-uuid.txt (re-capture it)' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.seats, 'D', 'config.json'))
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C')
+    check('R33: a failed-install record does not hide a refusal: the stash check comes first (exit 1, refused)', rc == 1 and 'a switch to D is refused' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))            # the app is logged in as D: D is the live seat
+    os.remove(os.path.join(w.seats, 'D', 'config.json'))                                                   # ... its stash is stale, which the rotator's $same path never reads
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R33: the target is the live seat with a stale stash: "D is the seat the app is on: a switch to it stages nothing" wins (exit 0)', rc == 0 and 'D is the seat the app is on' in txt and 'refused' not in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'AD'}, open(os.path.join(w.app, 'config.json'), 'w'))            # the same account in another case: still the live seat (PowerShell -eq)
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R33: the live login is matched to the seat case-insensitively', rc == 0 and 'D is the seat the app is on' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'AD'}, open(os.path.join(w.seats, 'D', 'config.json'), 'w'))   # the stash holds the owner's uuid in another case: not refused
+    txt = dry(w, '--leaving-stash')
+    check('R33: a stash uuid that differs from the owner file only by case is accepted (the preview runs)', 'pin t-local_d1' in txt and 'refused' not in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'a-stranger'}, open(os.path.join(w.app, 'config.json'), 'w'))   # signed in as an account no seat has captured
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R33/R34: no --leaving and the live login matches no seat with an owner: exit 0, "the live login matches no seat with an owner-uuid.txt; the switch will stage nothing for it", before any snapshot',
+          rc == 0 and 'the live login matches no seat with an owner-uuid.txt; the switch will stage nothing for it' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.app, 'config.json'))
+    rc, txt = dry_rc(w, '--target', 'D')                                                                  # no live config at all (signed out)
+    check('R33: signed out (no live config.json): exit 0, "the live profile has no login (signed out); the switch will stage nothing"', rc == 0 and 'has no login (signed out); the switch will stage nothing' in txt and 'pin ' not in txt, txt)
+
+    # R34-3: the preview's corner cases
+    w = dry_world()
+    rc, txt = dry_rc(w, '--target', 'd', '--leaving', 'C', '--leaving-stash')
+    check('R34-3a: --target is resolved case-insensitively against the seat folders (d -> D) and the resolved name is used', rc == 0 and 'pin t-local_d1' in txt and ' d ' not in txt.split('\n')[0], txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    json.dump({'lastKnownAccountUuid': 'someone-else'}, open(os.path.join(w.seats, 'D', 'config.json'), 'w'))
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3b: the target is the live seat but its stash holds ANOTHER account: refused (exit 1), not "stages nothing" (Test-SwitchTarget runs before the rotator\'s $same path)', rc == 1 and 'a switch to D is refused' in txt and 'stages nothing' not in txt, txt)
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3e: ... and still refused when a failed-install record exists', rc == 1 and 'a switch to D is refused' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    os.remove(os.path.join(w.seats, 'D', 'config.json'))
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3e: the live seat + a failed-install record + a MISSING stash login: the record cancels the live-seat shortcut, so the stash is checked: refused (exit 1)', rc == 1 and 'a switch to D is refused' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3e: the live seat + a failed-install record + a good stash: the failed-record line (exit 0), not "stages nothing" for the live seat', rc == 0 and 'a failed-install record exists' in txt and 'is the seat the app is on' not in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.seats, 'D', 'owner-uuid.txt'))
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R34-3c: a target folder with NO owner-uuid.txt: "D has no owner-uuid.txt; the dry run covers only seats with an owner" (exit 1)', rc == 1 and 'D has no owner-uuid.txt; the dry run covers only seats with an owner' in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').write('  \n')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R38-1: a target whose owner-uuid.txt EXISTS but is empty: the real switch is refused (Test-SwitchTarget), so "a switch to D is refused: its owner-uuid.txt is empty (re-capture it)" (exit 1), not "has no owner-uuid.txt"',
+          rc == 1 and 'a switch to D is refused: its owner-uuid.txt is empty (re-capture it)' in txt and 'has no owner-uuid.txt' not in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write(b'\xc3(')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R38-1: an unreadable owner-uuid.txt is said to be unreadable (exit 1)', rc == 1 and 'owner-uuid.txt cannot be read' in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write('ad'.encode('utf-16'))
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R40-2: a dry run into a seat whose owner-uuid.txt is UTF-16 with a BOM works (the preview runs)', rc == 0 and 'pin t-local_d1' in txt and 'owner-uuid.txt' not in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').write('\n')
+    rc, txt = dry_rc(w, '--target', 'C', '--leaving', 'D', '--leaving-stash')
+    check('R38-1: --leaving a seat whose owner-uuid.txt is empty: exit 2 with an accurate message ("its owner-uuid.txt is empty")', rc == 2 and '--leaving D: its owner-uuid.txt is empty' in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.seats, 'C', 'owner-uuid.txt'))
+    open(os.path.join(w.seats, 'C', 'meta.txt'), 'w').write('uuid=ac\n')                                  # the live seat is known only through its meta.txt: not mirrored
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3c: a live seat known only through its meta.txt is not mirrored: "the live login matches no seat with an owner-uuid.txt; the switch will stage nothing for it"', rc == 0 and 'matches no seat with an owner-uuid.txt' in txt and 'pin ' not in txt, txt)
+    w = dry_world()
+    rc, txt = dry_rc(w, '--target', 'C', '--leaving', 'D')
+    check('R34-3d: --leaving X (not the live seat) without --leaving-stash: exit 2 and "--leaving D is not the live seat; add --leaving-stash to preview from its stash"', rc == 2 and '--leaving D is not the live seat; add --leaving-stash to preview from its stash' in txt, txt)
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'D', '--leaving-stash')
+    check('R35-2: live C, --target D --leaving D --leaving-stash: exit 2 with its own message, NOT "the seat the app is on"', rc == 2 and '--leaving D is the target' in txt and 'seat the app is on' not in txt, txt)
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'Zzz', '--leaving-stash')
+    check('R35-2: --leaving Zzz (not a seat) --leaving-stash: exit 2, "not a seat with an owner-uuid.txt"', rc == 2 and '--leaving Zzz is not a seat with an owner-uuid.txt' in txt, txt)
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'c', '--leaving-stash')
+    check('R35-2: --leaving c (case-insensitive, a known seat) --leaving-stash still previews', rc == 0 and 'pin t-local_d1' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R35-2: the app IS on D (the target): "D is the seat the app is on" comes from the live seat, even with --leaving C --leaving-stash', rc == 0 and 'D is the seat the app is on' in txt, txt)
+    w = dry_world()
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'c')
+    check('R34-3d: ... --leaving c is the live seat C (case-insensitive): no error', rc != 2 and 'not the live seat' not in txt, txt)
+
+    # ---- F1c: a departure that could not be read is on the line the dashboard shows
+    w = two(fresh())
+    w.state({'cli1': False}, seats={'C': {'dep': 'old'}})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', w.baseline('C', [], created=None), dep='dN')
+    g = w.stage('C', 'D', 'gn1')
+    check('a departure that was not synced is on the Sidebar line, not only in report.txt', g.result['not_synced'] == ['C'] and 'Sidebar: nothing to sync; edits on C not synced - see ' in g.out and g.out.strip().endswith('report.txt'), g.out)
+    check('summary line forms', SS.summary_line({'status': 'synced', 'n': 2, 'not_synced': ['C', 'E']}, 'R') == 'Sidebar: synced 2 pins; edits on C, E not synced - see R'
+          and SS.summary_line({'status': 'synced', 'n': 1}, 'R') == 'Sidebar: synced 1 pins.')
+
+    # ---- F1b: the target's stash is read ONCE per stage (staging reuses it)
+    w = two(fresh())
+    w.state({'cli1': True})
+    reads = []
+    real_rp = SS.read_pins
+
+    def counting_rp(ls, idb):
+        reads.append(ls)
+        return real_rp(ls, idb)
+    SS.read_pins = counting_rp
+    try:
+        g = w.stage('C', 'D', 'gr1')
+    finally:
+        SS.read_pins = real_rp
+    stash_reads = [r for r in reads if SS.WORK not in r and os.sep + 'D' + os.sep in r]
+    check('the target stash is read once in a staging stage (the staged copy is verified separately)', g.staged and len(stash_reads) == 1, str(reads))
+
+    # ---- refusals: the writer cannot stage (two recovery logs) -> skipped, the state still committed, baseline-stash there, no staged dirs
+    w = two(fresh())
+    w.state({'cli1': True})
+    ld = os.path.join(w.seats, 'D', 'Local Storage', 'leveldb')
+    open(os.path.join(ld, '000004.log'), 'wb').write(frame([batch(9, [(b'q', b'q')])]))
+    g = w.stage('C', 'D')
+    check('writer refusal: skipped with the reason, no staged dirs, the stash baseline is there, the state was committed before', g.result['status'] == 'skipped' and not g.staged and 'staging refused' in g.result['reason']
+          and g.f('baseline-stash.json') is not None and w.committed()['pins'] == {'cli1': True} and 'Sidebar: skipped (staging refused' in g.out, g.out)
+
+    # ---- config: written to the gen only when the list differs, with the shared config's other keys untouched
+    w = two(fresh())
+    w.state({'cli1': True})
+    cfg = {'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_x'], 'other': {'k': 1}}}, 'top': True}
+    cp = os.path.join(w.app, 'claude_desktop_config.json')
+    open(cp, 'wb').write(json.dumps(cfg, indent=2, ensure_ascii=False).encode('utf-8'))
+    g = w.stage('C', 'D')
+    c = g.f('config.json')
+    newcfg = json.loads(__import__('base64').b64decode(c['b64']))
+    check('result.json carries the config outcome for the installed pair: prepared', g.result['config'] == 'prepared' and g.result['config_pair'] == 'staged', str(g.result))
+    check('config.json: pair staged, hash of the config read, only the pin list changed',
+          c['pair'] == 'staged' and c['sha256'] == SS.sha256_file(cp) and newcfg['preferences']['epitaxyPrefs']['starred-local-code-sessions'] == ['local_d1']
+          and newcfg['preferences']['epitaxyPrefs']['other'] == {'k': 1} and newcfg['top'] is True)
+    check('the live config is untouched by the stage', json.load(open(cp)) == cfg)
+    w.install(g, 'D')
+    cfg['preferences']['epitaxyPrefs']['starred-local-code-sessions'] = ['local_d1']
+    open(cp, 'wb').write(json.dumps(cfg, indent=2, ensure_ascii=False).encode('utf-8'))
+    g = w.stage('C', 'D', 'g2')
+    check('config already holding the pins: no config.json, and the outcome says match explicitly', g.f('config.json') is None and g.result['config'] == 'match', str(g.result))
+    cfg['preferences']['epitaxyPrefs']['starred-local-code-sessions'] = []
+    open(cp, 'wb').write(json.dumps(cfg, indent=2, ensure_ascii=False).encode('utf-8'))
+    g = w.stage('C', 'D', 'g3')
+    check('no pin change but a stale config: a config-only repair, prepared for the stash pair in config-stash.json', g.f('config-stash.json')['pair'] == 'stash' and g.f('config.json') is None and not g.staged and g.result['config'] == 'prepared' and g.result['config_pair'] == 'stash', str(g.result))
+    open(cp, 'wb').write(b'{"preferences": {"epitaxyPrefs": {"starred-local-code-sessions": []}}}')
+    g = w.stage('C', 'D', 'g4')
+    check('a config that does not round-trip byte for byte is never rewritten, and the outcome is an explicit refusal (not an omission)', g.f('config.json') is None and 'config not changed' in g.f('report.txt') and g.result['config'].startswith('refused: config not changed'), str(g.result))
+    os.unlink(cp)
+    g = w.stage('C', 'D', 'g5')
+    check('an unreadable (missing) config is a refusal too', g.result['config'].startswith('refused:'), str(g.result))
+
+    # ---- --forget removes the baseline and the marker, under the seat lock
+    w = two(fresh())
+    w.marker('C', w.baseline('C', ['x']))
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = SS.main(['--forget', 'C', '--seats', w.seats, '--app', w.app])
+    check('--forget drops the baseline and the departure marker', rc == 0 and not os.path.exists(os.path.join(w.seats, 'C', SS.BASELINE)) and not os.path.exists(os.path.join(w.seats, 'C', SS.DEPARTURE)))
+    w = two(fresh())
+    w.baseline('C', ['x'])
+    lk = os.open(os.path.join(w.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = SS.main(['--forget', 'C', '--seats', w.seats, '--app', w.app])
+        check('--forget refuses while a switch holds the seat lock and changes nothing', rc == 1 and 'refused' in out.getvalue() and os.path.exists(os.path.join(w.seats, 'C', SS.BASELINE)), out.getvalue())
+    finally:
+        os.close(lk)
+        os.unlink(os.path.join(w.seats, '.seat-write.lock'))
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = SS.main(['--forget', 'C', '--seats', w.seats, '--app', w.app])
+    check('--forget works when the lock is free and releases it', rc == 0 and not os.path.exists(os.path.join(w.seats, '.seat-write.lock')))
+
+    # ---- result.json names target, generation and pair; a generation is used once
+    w = two(fresh())
+    w.state({'cli1': True})
+    g = w.stage('C', 'D', 'gen-a')
+    check('result.json names the target, the generation and the pair that exists', g.result['target'] == 'D' and g.result['gen'] == 'gen-a' and g.result['pair'] == 'staged' and g.staged, str(g.result))
+    again = w.stage('C', 'D', 'gen-a')
+    check('a generation that already has a result is refused (exit 1), its files are not touched', again.rc == 1 and g.f('result.json')['gen'] == 'gen-a')
+    w.install(g, 'D')
+    g2 = w.stage('C', 'D', 'gen-b')
+    check('a stage with nothing to stage says pair stash', g2.result['pair'] == 'stash' and g2.result['gen'] == 'gen-b' and not g2.staged)
+
+    # R39-4: --journey stores resolves the live seat with the uuid compared ignoring case (the app's config says AD, the seat owner is ad)
+    wj = two(fresh())
+    wj.set_pins('D', ['local_d1'])
+    shutil.copytree(os.path.join(wj.seats, 'D', 'Local Storage'), os.path.join(wj.app, 'Local Storage'))
+    shutil.copytree(os.path.join(wj.seats, 'D', 'IndexedDB'), os.path.join(wj.app, 'IndexedDB'))
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_d1']}}}, open(os.path.join(wj.app, 'claude_desktop_config.json'), 'w'))
+    res_ = {}
+    for label_, uu_ in (('upper-case live uuid, lower-case owner', 'AD'), ('identical case (control)', 'ad'), ('another account', 'zz')):
+        json.dump({'lastKnownAccountUuid': uu_}, open(os.path.join(wj.app, 'config.json'), 'w'))
+        out_ = io.StringIO()
+        with contextlib.redirect_stdout(out_):
+            rcj_ = SS.main(['--journey', 'stores', '--target', 'D', '--cli', 'cli1', '--seats', wj.seats, '--app', wj.app])
+        try:
+            res_[label_] = (rcj_, json.loads(out_.getvalue()))
+        except ValueError:
+            res_[label_] = (rcj_, out_.getvalue())
+    check('R39-4: --journey stores: the live seat is found when the app\'s uuid differs from the owner only in case (same answer as with identical case)',
+          res_['upper-case live uuid, lower-case owner'][0] == 0 and res_['upper-case live uuid, lower-case owner'][1].get('seat') == 'D' and res_['upper-case live uuid, lower-case owner'] == res_['identical case (control)'], str(res_))
+    check('R39-4 (control): another account resolves no seat', res_['another account'][0] == 0 and res_['another account'][1].get('seat') == '', str(res_))
+
+    # R18 P3-3: --dry-run and --journey copy the live databases under the seat lock too; a busy lock -> a plain message and a non-zero exit (no retry: both are run by hand)
+    for what_, argv_ in (('dry-run', ['--dry-run', '--target', 'D', '--leaving', 'C']), ('journey stores', ['--journey', 'stores', '--target', 'D', '--cli', 'cli1'])):
+        wb = dry_world()
+        SS.RECOPY_WAIT = 0
+        lkb = os.open(os.path.join(wb.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        out_ = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out_):
+                rc_b = SS.main(argv_ + ['--seats', wb.seats, '--app', wb.app])
+        finally:
+            SS.RECOPY_WAIT = 5
+            os.close(lkb)
+            os.unlink(os.path.join(wb.seats, '.seat-write.lock'))
+        check('R18 P3-3: %s with the seat lock held: non-zero exit and "holds the seat lock; try again"' % what_, rc_b != 0 and 'holds the seat lock; try again' in out_.getvalue(), '%s %r' % (rc_b, out_.getvalue()))
+    # ---- dry run: its whole write contract. Pin state, baselines, markers, the state file, the work dir and the app profile are untouched; the only thing it may
+    # leave behind is an empty .sync-history.lock at the top of the seat root (the history lock it opens with OPEN_ALWAYS on Windows). Its snapshot copies live in a
+    # temp directory that is removed.
+    def tree(*roots):
+        out = {}
+        for root in roots:
+            for dp, dn, fn in os.walk(root):
+                for f in fn:
+                    p = os.path.join(dp, f)
+                    out[p] = open(p, 'rb').read()
+                for d in dn:
+                    out.setdefault(os.path.join(dp, d), None)
+        return out
+    w = two(fresh())
+    w.state({'cli1': True})
+    before = tree(w.seats, w.app)
+    tmp_before = set(os.listdir(tempfile.gettempdir()))
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--leaving-stash', '--seats', w.seats, '--app', w.app])
+    import datetime as _dt
+    check('dry run: its marker uses the rotator\'s FILETIME clock, so it sorts among real markers', abs(SS.now_filetime() - int((_dt.datetime.now(_dt.timezone.utc) - _dt.datetime(1601, 1, 1, tzinfo=_dt.timezone.utc)).total_seconds() * 10 ** 7)) < 60 * 10 ** 7)
+    after = tree(w.seats, w.app)
+    added = set(after) - set(before)
+    lock = os.path.join(w.seats, '.sync-history.lock')
+    check('dry run: lists the pin with its title', rc == 0 and 'pin t-local_d1' in out.getvalue(), out.getvalue())
+    check('dry run write contract: every existing file is byte-identical, nothing is removed, and the only new file is an empty .sync-history.lock',
+          all(after.get(k) == v for k, v in before.items()) and added <= {lock} and (lock not in added or after[lock] == b''), str(sorted(added)))
+    check('dry run: no work dir, no state change, no baseline or marker written, no temp snapshot left behind',
+          not os.path.exists(os.path.join(w.seats, SS.WORK)) and after[os.path.join(w.seats, SS.STATE)] == before[os.path.join(w.seats, SS.STATE)]
+          and not [n for n in set(os.listdir(tempfile.gettempdir())) - tmp_before if n.startswith('sidebar-dry-')])
+
+    # ---- verify. The live databases' creation times are stubbed: the verifier only checks a later activation by comparing them with the install's `created`
+    LIVE = {'ls': 111, 'idb': 222}
+    SS.live_created = lambda app_dir: dict(LIVE)          # (the real one is restored by main's finally)
+    w = two(fresh())
+    w.state({'cli1': True})
+    g = w.stage('C', 'D', 'g7')
+    w.install(g, 'D')
+    live = os.path.join(w.app, 'Local Storage')
+    shutil.copytree(os.path.join(w.seats, 'D', 'Local Storage'), live)
+    shutil.copytree(os.path.join(w.seats, 'D', 'IndexedDB'), os.path.join(w.app, 'IndexedDB'))
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_d1']}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+    ns = SS.argparse.Namespace(seats=w.seats, app=w.app, gen='g7', target='D', wait=5, settle=0)
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    v = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('verify: all three stores agree with the baseline', 'differences=0' in v and v.count('OK') == 3 and 'seat D' in v and 'gen g7' in v, v)
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': []}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    v = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('verify: a differing store is named and counted', 'differences=1' in v and 'config: DIFFERS' in v and 'app revert or an edit within 0 s' in v, v)
+    json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    check('verify: another login is live -> superseded, nothing compared', 'superseded' in open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read())
+    json.dump({'lastKnownAccountUuid': 'AD'}, open(os.path.join(w.app, 'config.json'), 'w'))      # R38-5: the same account in another case is still the target's login (PowerShell -ne ignores case)
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    v = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('R38-5: verify: a live login that differs from the seat owner only in case is NOT "another login" (the check compares the stores)', 'superseded' not in v and 'differences=' in v, v)
+    check('R38-5: same_uuid ignores case, and is False for None and non-strings', SS.same_uuid('AD', 'ad') and not SS.same_uuid('ad', None) and not SS.same_uuid(None, None) and not SS.same_uuid('ad', 'ac'))
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    b_ = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b_['created'] = {'ls': 5, 'idb': 6}
+    json.dump(b_, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    vt_ = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('verify: a later install rewrote the baseline (other created) -> superseded, with cause 2\'s own message (the login is still the seat\'s)', "superseded: a later switch rewrote this seat's baseline" in vt_ and 'differences=-' in vt_, vt_)
+    # a stash-lineage switch: the baseline keeps an OLDER gen and pins; verification uses this install's own record and is not superseded
+    b_.update({'gen': 'old-lineage', 'pins': ['stale'], 'created': {'ls': 111, 'idb': 222}})
+    json.dump(b_, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_d1']}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    v = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('verify: a stash-lineage switch (baseline gen and pins older than this install) is verified against the install record, not superseded', 'superseded' not in v and 'differences=0' in v, v)
+    ns.gen = 'other'
+    os.makedirs(os.path.join(w.seats, SS.WORK, 'other'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    check('verify: no install record for the generation -> could not check', 'could not check' in open(os.path.join(w.seats, SS.WORK, 'other', 'verify.txt')).read())
+
+    # ---- design review 3, A: a pin the app drops at launch is taken out of the baseline (pins, dropped) and is never read as the user's unpin
+    def vworld(live_pins, lineage=False):
+        """D installed (pins ['local_d1']); the app is live on D's login with `live_pins` in Local Storage and IndexedDB. -> (world, ns)."""
+        w = two(fresh())
+        w.state({'cli1': True}, seats={'D': {'dep': 'd0', 'base': 'b1', 'observed': ['local_d1']}} if lineage else None)
+        w.baseline('D', ['local_d1'], gen='b1')
+        os.makedirs(os.path.join(w.seats, SS.WORK, 'v2'))
+        json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+        w.set_pins('D', live_pins)
+        shutil.copytree(os.path.join(w.seats, 'D', 'Local Storage'), os.path.join(w.app, 'Local Storage'))
+        shutil.copytree(os.path.join(w.seats, 'D', 'IndexedDB'), os.path.join(w.app, 'IndexedDB'))
+        w.set_pins('D', [])                                                      # the stash D will be left with
+        json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+        json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': live_pins}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+        return w, SS.argparse.Namespace(seats=w.seats, app=w.app, gen='v2', target='D', wait=5, settle=0)
+
+    def verify_text(w):
+        return open(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt')).read()
+
+    def depart_D(w, pins_now):
+        """D departs: its marker carries the baseline file verbatim, its stash holds `pins_now`; the stage merges it against the target C."""
+        w.set_pins('D', pins_now)
+        w.marker('D', json.load(open(os.path.join(w.seats, 'D', SS.BASELINE))), dep='dd', at=5)
+        w.stage('D', 'C', 'dep1')
+        return w.committed()['pins']
+
+    w, ns = vworld([])
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('A: a pin the app dropped at launch leaves the baseline (pins, dropped) and verify.txt names it', b['pins'] == [] and b['dropped'] == ['local_d1'] and 'missing after launch, not treated as unpins: local_d1' in verify_text(w), verify_text(w))
+    check('A: the departure that follows (nothing touched since) is no unpin: the pin stays', depart_D(w, []) == {'cli1': True})
+
+    w, ns = vworld([], lineage=True)
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    check('A: a drop on a CONTINUED lineage (the observed path, gen b1 kept) is no unpin either', depart_D(w, []) == {'cli1': True})
+
+    w, ns = vworld(['local_d1'])
+    before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    check('A: nothing dropped: the baseline is untouched', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'differences=0' in verify_text(w))
+    check('A: an unpin made AFTER a clean check still propagates', depart_D(w, []) == {'cli1': False})
+
+    w, ns = vworld(['local_d1', 'local_other'])
+    before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    check('A: an EXTRA pin (nothing missing) leaves the baseline untouched', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not treated as unpins' not in verify_text(w))
+
+    # the verify now copies the live databases under the seat lock too (RECOPY_WAIT): the tests below hold the lock against the NARROWING only, so that one call passes through
+    real_Lock = SS.Lock
+    SS.Lock = lambda path, wait=20, why='x': contextlib.nullcontext() if wait == SS.RECOPY_WAIT else real_Lock(path, wait, why)
+    w, ns = vworld([])
+    before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
+    SS.NARROW_WAIT = 0
+    lk = os.open(os.path.join(w.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    finally:
+        os.close(lk)
+        os.unlink(os.path.join(w.seats, '.seat-write.lock'))
+    pend = os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    check('A: the seat lock is held: the baseline is not written (the pending record IS), the line says not narrowed', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in verify_text(w) and os.path.exists(pend), verify_text(w))
+    check('P2-1: the narrowing could not take the lock: the dropped set is recorded in the gen directory (dropped-pending.json) and verify.txt says it was recorded and the baseline not narrowed', os.path.exists(pend) and json.load(open(pend))['dropped'] == ['local_d1'] and 'recorded in dropped-pending.json for the next departure' in verify_text(w) and 'baseline not narrowed' in verify_text(w), verify_text(w))
+    check('P2-1: the next departure honours the pending file: the dropped pin is no unpin (it stays)', depart_D(w, []) == {'cli1': True})
+    w2, ns2 = vworld([])
+    SS.NARROW_WAIT = 0
+    lk = os.open(os.path.join(w2.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        SS.run_verify(ns2, pids=lambda: [1], sleep=lambda s: None)
+    finally:
+        os.close(lk)
+        os.unlink(os.path.join(w2.seats, '.seat-write.lock'))
+    os.unlink(os.path.join(w2.seats, SS.WORK, 'v2', SS.PENDING_DROPPED))
+    check('P2-1 (control): without the pending file the same departure reads the pin as an unpin', depart_D(w2, []) == {'cli1': False})
+    line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 9, 'idb': 9}}, {'local_d1'})
+    check('A: an install that is no longer the live one (checked under the lock): the baseline is not written (the pending record is)', open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not narrowed' in line and os.path.exists(pend), line)
+    # item 2 (R16): the install is no longer live AND its departure was already merged: the line must not promise the record helps
+    for merged_ in (True, False):
+        w4, ns4 = vworld([])
+        b4 = json.load(open(os.path.join(w4.seats, 'D', SS.BASELINE)))
+        w4.marker('D', b4, dep='dm', created=(111, 222))
+        b4['created'] = {'ls': 7, 'idb': 7}                                  # a later switch rewrote the seat's baseline: this install is no longer the live one
+        json.dump(b4, open(os.path.join(w4.seats, 'D', SS.BASELINE), 'w'))
+        w4.state({'cli1': True}, seats={'D': {'dep': 'dm'}} if merged_ else None)
+        line4 = SS.narrow_baseline(ns4, SS.list_seats(w4.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+        check('R16-2: no longer live, departure %s: the line %s' % ('already merged' if merged_ else 'not merged', 'says it was merged and does not say recorded' if merged_ else 'says recorded for the next departure'),
+              ('the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)' in line4 and 'recorded in' not in line4) if merged_ else ('recorded in dropped-pending.json for the next departure' in line4 and 'the departure was merged' not in line4), line4)
+    # R17 P3-3 / P3-4: the "already merged" wording on EVERY "baseline not narrowed" return, and never from a marker without a usable `dep`
+    def merged_world(dep='dm', merged=True, mode='live-lock'):
+        wm, nsm = vworld([])
+        b_ = json.load(open(os.path.join(wm.seats, 'D', SS.BASELINE)))
+        mk = wm.marker('D', b_, dep='dm', created=(111, 222))
+        if dep != 'dm':
+            mk.pop('dep'); json.dump(mk, open(os.path.join(wm.seats, 'D', SS.DEPARTURE), 'w'))
+        if mode == 'nopins':
+            json.dump({'gen': 'b1', 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wm.seats, 'D', SS.BASELINE), 'w'))
+        wm.state({'cli1': True}, seats={'D': ({'dep': 'dm'} if dep == 'dm' else {})} if merged else None)
+        return wm, nsm
+    for mode_ in ('lock busy', 'baseline unreadable'):
+        wm, nsm = merged_world(mode='nopins' if mode_ == 'baseline unreadable' else 'live-lock')
+        saved_nw = SS.NARROW_WAIT
+        SS.NARROW_WAIT = 0
+        lkm = os.open(os.path.join(wm.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY) if mode_ == 'lock busy' else None
+        try:
+            linem = SS.narrow_baseline(nsm, SS.list_seats(wm.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+        finally:
+            SS.NARROW_WAIT = saved_nw
+            if lkm is not None:
+                os.close(lkm)
+                os.unlink(os.path.join(wm.seats, '.seat-write.lock'))
+        check('R17 P3-3: %s and the departure already merged: the line says so and never "recorded"' % mode_, 'the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)' in linem and 'recorded in' not in linem and 'baseline not narrowed' in linem, linem)
+    wm, nsm = merged_world(dep=None)                         # a marker with no `dep`, and a state record with no `dep`: None == None must not match
+    SS.NARROW_WAIT = 0
+    lkm = os.open(os.path.join(wm.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    try:
+        linem = SS.narrow_baseline(nsm, SS.list_seats(wm.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+    finally:
+        SS.NARROW_WAIT = 90
+        os.close(lkm)
+        os.unlink(os.path.join(wm.seats, '.seat-write.lock'))
+    check('R17 P3-4: a marker without a usable `dep` is never "already merged" (no None == None match): the line says recorded', 'the departure was merged' not in linem and 'recorded in dropped-pending.json' in linem, linem)
+    # item 1 (R16): the pending record is written atomically (no .tmp left behind) and the loader never reads a stray .tmp
+    check('R16-1: dropped-pending.json is written through a .tmp that is gone afterwards', os.path.exists(pend) and not os.path.exists(pend + '.tmp'))
+    json.dump({'target': 'D', 'baseline_gen': 'bTMP', 'created': {'ls': 1, 'idb': 1}, 'dropped': ['stray']}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED + '.tmp'), 'w'))
+    check('R16-1: the loader ignores a stray dropped-pending.json.tmp', all(p_['baseline_gen'] != 'bTMP' for p_ in SS.load_pending_dropped(w.seats)))
+    os.unlink(os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED + '.tmp'))
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+    check('A: an absent baseline is never created', not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and 'not narrowed' in line, line)
+    os.unlink(pend)
+    line = SS.narrow_baseline(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
+    check('item 2: an absent baseline writes no pending file and the line never says recorded/kept', not os.path.exists(pend) and 'recorded in' not in line and 'kept in' not in line, line)
+    SS.NARROW_WAIT = 90
+    # item 1: the pending record is written BEFORE the lock is waited for: a stage (departure compute) that runs while the verify is still waiting honours it
+    import threading
+    w3, ns3 = vworld([])
+    SS.NARROW_WAIT = 20
+    lk = os.open(os.path.join(w3.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    th = threading.Thread(target=lambda: SS.run_verify(ns3, pids=lambda: [1], sleep=lambda s_: None))
+    th.start()
+    pend3 = os.path.join(w3.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    t0 = time.time()
+    while not os.path.exists(pend3) and time.time() - t0 < 15:
+        time.sleep(0.05)
+    still_waiting = th.is_alive()
+    pins_mid = depart_D(w3, [])
+    os.close(lk)
+    os.unlink(os.path.join(w3.seats, '.seat-write.lock'))
+    th.join(30)
+    check('item 1: the pending record exists while the verify waits for the lock, and a departure that runs meanwhile reads the dropped pin as dropped (it stays)', still_waiting and pins_mid == {'cli1': True}, str((still_waiting, pins_mid)))
+    SS.NARROW_WAIT = 90
+    # item 4: --dry-run applies the pending record to the synthesized marker too
+    pm = SS.pending_dropped_for([{'target': 'C', 'baseline_gen': 'bC', 'created': {'ls': 111, 'idb': 222}, 'dropped': ['local_c1']}], 'C', {'baseline': {'gen': 'bC'}, 'created': {'ls': 111, 'idb': 222}})
+    check('item 4: pending_dropped_for keys on target + baseline gen + created (and is empty for a marker with no baseline)', pm == ['local_c1'] and SS.pending_dropped_for([{'target': 'C', 'baseline_gen': 'bC', 'created': {'ls': 1, 'idb': 2}, 'dropped': ['x']}], 'C', {'baseline': {'gen': 'bC'}, 'created': {'ls': 111, 'idb': 222}}) == [] and SS.pending_dropped_for([], 'C', {'baseline': None}) == [], str(pm))
+    real_lc = SS.live_created
+    SS.live_created = lambda app: {'ls': 111, 'idb': 222}
+    try:
+        outs = []
+        for with_pending in (False, True):
+            wdy = dry_world()
+            wdy.set_pins('C', [])                                         # C unpinned local_c1 since its baseline ...
+            wdy.state({'cli1': True})
+            wdy.marker('C', wdy.baseline('C', ['local_c1'], gen='bC'), dep='dold', at=5)
+            if with_pending:                                              # ... but a verify recorded that the app had dropped it at launch
+                os.makedirs(os.path.join(wdy.seats, SS.WORK, 'v9'))
+                json.dump({'target': 'C', 'baseline_gen': 'bC', 'created': {'ls': 111, 'idb': 222}, 'dropped': ['local_c1']}, open(os.path.join(wdy.seats, SS.WORK, 'v9', SS.PENDING_DROPPED), 'w'))
+            outs.append(dry(wdy, '--leaving-stash'))
+    finally:
+        SS.live_created = real_lc
+    check('item 4: --dry-run applies a pending drop to the synthesized marker (the preview differs from the one without the record)', outs[0] != outs[1], outs[0] + '||' + outs[1])
+    SS.Lock = real_Lock
+    # R17 P3-2 / R18 P2-1: the verify copies the live databases under the seat lock (tests of a busy lock follow gen_world below)
+    # and with the lock free the same world is checked normally; the lock is free again afterwards (no self-deadlock with the narrowing)
+    wl2, nsl2 = vworld([])
+    SS.run_verify(nsl2, pids=lambda: [1], sleep=lambda s_: None)
+    check('R17 P3-2: a free lock: the check runs, narrows, and leaves the lock free', 'superseded' not in open(os.path.join(wl2.seats, SS.WORK, 'v2', 'verify.txt')).read() and not os.path.exists(os.path.join(wl2.seats, '.seat-write.lock')))
+    # P2-1: a sharing error (PermissionError / EACCES / EBUSY / winerror 32) is retried like FileExistsError; any other OSError skips at once
+    real_open, real_sleep = SS.os.open, SS.time.sleep
+    for label_, mk in (('PermissionError', lambda: PermissionError(13, 'denied')), ('EBUSY', lambda: OSError(16, 'busy')), ('winerror 32', lambda: (lambda e: (setattr(e, 'winerror', 32), e)[1])(OSError(5, 'sharing')))):
+        calls = {'n': 0}
+
+        def flaky(path, flags, *r, _mk=mk, _c=calls):
+            if str(path).endswith('flaky.lock') and _c['n'] < 2:
+                _c['n'] += 1
+                raise _mk()
+            return real_open(path, flags, *r)
+        SS.os.open, SS.time.sleep = flaky, lambda s_: None
+        try:
+            lp = os.path.join(w.seats, 'flaky.lock')
+            with SS.Lock(lp, wait=5):
+                got = True
+        except SS.Skip:
+            got = False
+        finally:
+            SS.os.open, SS.time.sleep = real_open, real_sleep
+        check('P2-1: a %s on the lock file is retried and the lock is then taken (%d failures)' % (label_, calls['n']), got and calls['n'] == 2)
+    SS.os.open = lambda path, flags, *r: (_ for _ in ()).throw(OSError(2, 'no such directory'))
+    try:
+        with SS.Lock(os.path.join(w.seats, 'nodir.lock'), wait=5):
+            skipped = False
+    except SS.Skip:
+        skipped = True
+    finally:
+        SS.os.open = real_open
+    check('P2-1: a non-sharing OSError skips at once', skipped)
+
+    def tear(w, *stores):
+        for st in stores:
+            with open(os.path.join(w.app, st, 'leveldb' if st == 'Local Storage' else 'https_claude.ai_0.indexeddb.leveldb', '000003.log'), 'ab') as f:
+                f.write(b'\x01\x02\x03')                  # a torn tail: the app was mid-write when the copy was taken
+    TORN = 'could not read (snapshot torn while the app wrote)'
+
+    def heal(w):
+        for st in ('Local Storage', 'IndexedDB'):
+            lp = os.path.join(w.app, st, 'leveldb' if st == 'Local Storage' else 'https_claude.ai_0.indexeddb.leveldb', '000003.log')
+            raw = open(lp, 'rb').read()
+            if raw.endswith(b'\x01\x02\x03'):
+                open(lp, 'wb').write(raw[:-3])
+    w, ns = vworld([])
+    tear(w, 'Local Storage', 'IndexedDB')
+    before = open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read()
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('A: both stores still torn after two re-copies: neither is evidence of a drop, the baseline is untouched, each says it could not read, and the check is NOT clean (differences=-, incomplete)',
+          open(os.path.join(w.seats, 'D', SS.BASELINE), 'rb').read() == before and 'not treated as unpins' not in verify_text(w)
+          and 'Local Storage: ' + TORN in verify_text(w) and 'IndexedDB: ' + TORN in verify_text(w) and 'differences=-' in verify_text(w) and 'differences=0' not in verify_text(w)
+          and 'incomplete: 2 of the 3 stores' in verify_text(w) and sleeps.count(2) == 4, verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('A: both stores torn and the config OK (every pin the same): still NOT clean, never differences=0', 'config: OK' in verify_text(w) and 'differences=-' in verify_text(w) and 'differences=0' not in verify_text(w), verify_text(w))
+    w, ns = vworld([])
+    tear(w, 'Local Storage')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('A: only Local Storage is torn: the clean IndexedDB still counts as evidence of the drop', b['pins'] == [] and b['dropped'] == ['local_d1'] and 'Local Storage: ' + TORN in verify_text(w), verify_text(w))
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: heal(w))
+    check('A: a tear that is gone on the re-copy is read normally (differences=0)', 'differences=0' in verify_text(w) and TORN not in verify_text(w), verify_text(w))
+
+    # the config read: retried twice after a pause; still unreadable -> `config: could not read`, the check incomplete (not a difference)
+    w, ns = vworld(['local_d1'])
+    cfgp = os.path.join(w.app, 'claude_desktop_config.json')
+    good_cfg = open(cfgp, 'rb').read()
+    open(cfgp, 'wb').write(b'{"preferences": {')                                      # half-written
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: a config that stays unreadable after two retries: `config: could not read (<why>)`, not DIFFERS, the check is incomplete (differences=-)',
+          'config: could not read (JSONDecodeError' in verify_text(w) and 'config: DIFFERS' not in verify_text(w) and 'differences=-' in verify_text(w) and 'incomplete: 1 of the 3 stores' in verify_text(w)
+          and sleeps.count(1) == 2 and 'Local Storage: OK' in verify_text(w), verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    open(cfgp, 'wb').write(b'{"preferences": {')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: open(os.path.join(w.app, 'claude_desktop_config.json'), 'wb').write(
+        json.dumps({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_d1']}}}).encode()))
+    check('verify: a config that is complete again on the retry reads normally (differences=0)', 'differences=0' in verify_text(w) and 'could not read' not in verify_text(w), verify_text(w))
+    # verify.txt is written atomically (a temp file, then os.replace), so a reader never meets half of it
+    w, ns = vworld(['local_d1'])
+    real_replace, repl = os.replace, []
+    os.replace = lambda src, dst, *a_, **k_: (repl.append((os.path.basename(src), os.path.basename(dst))), real_replace(src, dst, *a_, **k_))[1]
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        os.replace = real_replace
+    check('verify: verify.txt goes through verify.txt.tmp and os.replace, and no temp file is left', ('verify.txt.tmp', 'verify.txt') in repl and not os.path.exists(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt.tmp')), str(repl))
+    # a switch (the live login changes) while a store is being re-copied: superseded, as at the first check
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+    json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: another login is live (cause 1): its own superseded message', 'superseded: the app is no longer on this seat\'s login from this switch' in verify_text(w), verify_text(w))
+    w, ns = vworld(['local_d1'])
+    tear(w, 'Local Storage', 'IndexedDB')
+
+    def switch_away(s_):
+        json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=switch_away)
+    check('verify: the app switches to another login while a torn store is being re-copied: superseded (not "could not read")', 'superseded: the app is no longer on this seat\'s login' in verify_text(w) and 'could not read' not in verify_text(w), verify_text(w))
+    LIVE['idb'] = 999
+    w, ns = vworld(['local_d1'])
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    LIVE['idb'] = 222
+    check('verify: the live databases were recreated AFTER this install while the login and the baseline are still this install\'s: a FAILED check (differences=-, could not check), not superseded',
+          'could not check (the live databases were recreated after this install)' in verify_text(w) and 'differences=-' in verify_text(w) and 'superseded' not in verify_text(w), verify_text(w))
+    # unstubbed: real directories, an install record written from the REAL live_created, and the verifier compares them with the same function
+    SS.live_created = REAL_LIVE_CREATED
+    try:
+        w, ns = vworld(['local_d1'])
+        real_cr = SS.live_created(w.app)
+        b_ = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        b_['created'] = real_cr
+        json.dump(b_, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+        json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': real_cr}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        check('verify, UNSTUBBED live_created: real directories, the install record written from SS.live_created: all three stores OK, differences=0',
+              'differences=0' in verify_text(w) and 'superseded' not in verify_text(w), verify_text(w))
+        shutil.rmtree(os.path.join(w.app, 'IndexedDB'))
+        shutil.copytree(os.path.join(w.seats, 'D', 'IndexedDB'), os.path.join(w.app, 'IndexedDB'))     # the app recreated a database: a new directory, a new creation time
+        time.sleep(0.05)
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        # (NTFS "tunneling" can give a deleted-and-recreated name its old creation time within seconds, so equal times are tolerated here)
+        check('verify, UNSTUBBED: a recreated database directory is noticed', 'could not check (the live databases were recreated after this install)' in verify_text(w) or SS.live_created(w.app) == real_cr, verify_text(w))
+    finally:
+        SS.live_created = lambda app_dir: dict(LIVE)
+
+    # a store that does not read (a missing table: LdbError) or a copy that fails is treated like a tear: copied again, then the store is unread and the check incomplete
+    w, ns = vworld(['local_d1'])
+    idbd = os.path.join(w.app, 'IndexedDB', 'https_claude.ai_0.indexeddb.leveldb')
+    cur_ = open(os.path.join(idbd, 'CURRENT'), 'rb').read()
+    open(os.path.join(idbd, 'CURRENT'), 'wb').write(b'MANIFEST-999999\n')               # the manifest it names is gone: LdbError on every read
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: an IndexedDB that does not read (LdbError) is copied again twice, then unread: incomplete (differences=-), the readable stores still reported',
+          'IndexedDB: could not read (not readable:' in verify_text(w) and 'Local Storage: OK' in verify_text(w) and 'differences=-' in verify_text(w) and sleeps.count(2) == 2, verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    real_snap, calls_ = SS.snapshot_live, []
+
+    def flaky(app_dir, dest):
+        calls_.append(dest)
+        if len(calls_) == 1:
+            raise OSError('sharing violation')
+        return real_snap(app_dir, dest)
+    SS.snapshot_live = flaky
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        SS.snapshot_live = real_snap
+    check('verify: the FIRST copy fails once (an OSError): per store it is copied again and the check completes cleanly', 'differences=0' in verify_text(w) and len(calls_) >= 2, verify_text(w))
+    w, ns = vworld(['local_d1'])
+    SS.snapshot_live = lambda app_dir, dest: (_ for _ in ()).throw(OSError('sharing violation'))
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        SS.snapshot_live = real_snap
+    check('verify: every copy fails: both stores unread, config still compared, the check is incomplete and says why (not silent, not "differences=0")',
+          'Local Storage: could not read (copy failed: sharing violation)' in verify_text(w) and 'differences=-' in verify_text(w) and 'config: OK' in verify_text(w), verify_text(w))
+    # _still_installed also compares the live databases' creation times: a late verifier never checks a LATER activation of the same seat
+    w, ns = vworld(['local_d1'])
+    LIVE['ls'] = 999
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    LIVE['ls'] = 111
+    check('verify: the live databases differ from the install\'s: nothing is compared (no OK line) and it is a failure, not superseded', 'could not check (the live databases were recreated after this install)' in verify_text(w) and 'OK' not in verify_text(w), verify_text(w))
+    # (the same recreated databases are SUPERSEDED, silently, when the login is no longer the seat's, the baseline is no longer this install's, or a later
+    # activation of this seat exists: see gen_world below)
+    w, ns = vworld(['local_d1'])
+    LIVE['ls'] = 999
+    json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    LIVE['ls'] = 111
+    check('verify: recreated databases AND another login: superseded (cause 1 wins, silent)', 'superseded: the app is no longer on this seat' in verify_text(w), verify_text(w))
+    # the baseline or the live state cannot be read, and no later activation of this seat exists: a failure with its own text, never "superseded" and never blamed on the login
+    w, ns = vworld(['local_d1'])
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: the seat\'s baseline is missing: could not check (baseline or live state unreadable), differences=-, not superseded', 'could not check (baseline or live state unreadable:' in verify_text(w) and 'superseded' not in verify_text(w) and 'differences=-' in verify_text(w), verify_text(w))
+    # an unreadable config.json is retried (3 tries, 1 s apart) before it can read as another login
+    w, ns = vworld(['local_d1'])
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: config.json unreadable for all 3 tries: could not check (the login could not be read), NOT superseded', 'could not check (the app\'s login could not be read:' in verify_text(w) and 'superseded' not in verify_text(w) and sleeps.count(1) == 2, verify_text(w) + str(sleeps))
+    w, ns = vworld(['local_d1'])
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w')))
+    check('verify: config.json readable again on a retry: the check goes on normally (differences=0)', 'differences=0' in verify_text(w), verify_text(w))
+    # the install must still be the live one at the END too (after the stores were read)
+    w, ns = vworld(['local_d1'])
+    real_sup, ncall = SS._supersession, [0]
+
+    def late(a_, seats_, inst_, sleep_=None):
+        ncall[0] += 1
+        return real_sup(a_, seats_, inst_, sleep_ or (lambda s_: None)) if ncall[0] < 3 else ('superseded', 'superseded: the app is no longer on this seat\'s login from this switch')
+    SS._supersession = late
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        SS._supersession = real_sup
+    check('verify: superseded between the reads and the result (the third look): superseded, no OK/differences result', 'superseded' in verify_text(w) and 'differences=-' in verify_text(w) and 'OK' not in verify_text(w) and ncall[0] == 3, verify_text(w) + str(ncall))
+    # the config: a readable file WITHOUT the pin key is a real difference, not an unread store
+    w, ns = vworld(['local_d1'])
+    json.dump({'preferences': {'epitaxyPrefs': {}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+    sleeps = []
+    SS.run_verify(ns, pids=lambda: [1], sleep=sleeps.append)
+    check('verify: a readable config that lacks the pin key: config DIFFERS (differences=1), not unread, and it is not retried', 'config: DIFFERS' in verify_text(w) and 'differences=1' in verify_text(w) and sleeps.count(1) == 0, verify_text(w) + str(sleeps))
+    # done(): when the atomic replace fails, the REAL result is written directly (and the temp file removed); only if that fails too, a could-not-check verify.txt
+    for both_fail in (False, True):
+        w, ns = vworld(['local_d1'])
+        real_replace2, real_wt = os.replace, SS.write_text
+
+        def bad_replace(src, dst, *a_, **k_):
+            if str(dst).endswith('verify.txt'):
+                raise OSError('access denied')
+            return real_replace2(src, dst, *a_, **k_)
+
+        def bad_write(p_, t_):
+            if p_.endswith('verify.txt') and 'differences=-' not in t_ and 'differences=0' in t_:
+                raise OSError('disk full')          # the real result (differences=0) cannot be written directly either
+            return real_wt(p_, t_)
+        os.replace = bad_replace
+        if both_fail:
+            SS.write_text = bad_write
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            os.replace, SS.write_text = real_replace2, real_wt
+        rpt = open(os.path.join(w.seats, SS.WORK, 'v2', 'report.txt')).read()
+        gone = not os.path.exists(os.path.join(w.seats, SS.WORK, 'v2', 'verify.txt.tmp'))
+        if both_fail:
+            check('verify: the replace AND the direct write of the real text fail: a could-not-check verify.txt (differences=-), report.txt says the same, no temp file',
+                  'could not check (access denied)' in verify_text(w) and 'differences=-' in verify_text(w) and 'last check: could not check (access denied)' in rpt and gone, verify_text(w) + rpt)
+        else:
+            check('verify: the replace fails: the REAL result is written directly (differences=0, not a could-not-check), report.txt agrees, no temp file',
+                  'differences=0' in verify_text(w) and 'could not check' not in verify_text(w) and 'last check: 0 differences' in rpt and gone, verify_text(w) + rpt)
+    # a LATER ACTIVATION of this seat (a newer generation whose install.json names this seat, or a departure marker whose dep names a newer generation) turns
+    # "recreated" / "live state unreadable" into a silent superseded; an aborted or refused later switch (no install.json), or one into another seat, does not
+    def gen_world(later=None):
+        w, ns = vworld(['local_d1'])
+        wd = os.path.join(w.seats, SS.WORK)
+        shutil.rmtree(os.path.join(wd, 'v2'))
+        ns.gen = '20261101-100000-aaaa1111'
+        os.makedirs(os.path.join(wd, ns.gen))
+        json.dump({'gen': ns.gen, 'target': 'D', 'pair': 'stash', 'pins': ['local_d1'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(wd, ns.gen, SS.INSTALL), 'w'))
+        if later:
+            time.sleep(0.02)
+            os.makedirs(os.path.join(wd, '20261101-100500-bbbb2222'))
+            if later == 'install-D':
+                json.dump({'gen': '20261101-100500-bbbb2222', 'target': 'D', 'pair': 'stash', 'pins': [], 'created': {'ls': 1, 'idb': 2}}, open(os.path.join(wd, '20261101-100500-bbbb2222', SS.INSTALL), 'w'))
+            elif later == 'install-C':
+                json.dump({'gen': '20261101-100500-bbbb2222', 'target': 'C', 'pair': 'stash', 'pins': [], 'created': {'ls': 1, 'idb': 2}}, open(os.path.join(wd, '20261101-100500-bbbb2222', SS.INSTALL), 'w'))
+            elif later == 'departure':
+                json.dump({'dep': '20261101-100500-bbbb2222'}, open(os.path.join(w.seats, 'D', SS.DEPARTURE), 'w'))
+        return w, ns, wd
+
+    # R18 P2-1: a busy seat lock around the copy is RETRIED (a keep-alive, a capture, an aborted --relaunch hold it without replacing the install); only a spent budget ends the check,
+    # visibly: "could not check" (last check failed), or the real superseded reason when a later switch exists
+    import threading
+
+    def busy_verify(later, hold_for, budget=1.0):
+        w, ns, wd = gen_world(later)
+        saved = (SS.RECOPY_WAIT, SS.COPY_BUDGET, SS.RECOPY_PAUSE)
+        SS.RECOPY_WAIT, SS.COPY_BUDGET, SS.RECOPY_PAUSE = 0, budget, 0.05
+        lkp = os.path.join(w.seats, '.seat-write.lock')
+        lk = os.open(lkp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        state_ = {'lk': lk}
+
+        def release():
+            if state_['lk'] is not None:
+                os.close(state_['lk'])
+                os.unlink(lkp)
+                state_['lk'] = None
+        timer = threading.Timer(hold_for, release) if hold_for is not None else None
+        if timer:
+            timer.start()
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            SS.RECOPY_WAIT, SS.COPY_BUDGET, SS.RECOPY_PAUSE = saved
+            if timer:
+                timer.cancel()
+            release()
+        return w, ns, open(os.path.join(wd, ns.gen, 'verify.txt')).read()
+    w_, ns_, vt = busy_verify(None, 0.6, budget=10.0)
+    check('R18 P2-1: the lock is freed after ~0.6 s: the copy is retried and the check runs (nothing superseded, no "could not check")', 'superseded' not in vt and 'could not check' not in vt and 'differences=' in vt, vt)
+    w_, ns_, vt = busy_verify(None, None, budget=1.0)
+    check('R18 P2-1: the lock stays held and no later switch exists: a VISIBLE failure line (differences=-, "could not check: the seat lock stayed busy for 1 s ..."), not superseded',
+          'differences=-' in vt and 'could not check: the seat lock stayed busy for 1 s when the live databases were to be copied' in vt and 'superseded' not in vt, vt)
+    w_, ns_, vt = busy_verify('install-D', None, budget=1.0)
+    check('R18 P2-1: the lock stays held and a later switch into this seat exists: superseded, with its real reason', 'superseded: a later switch took this seat over' in vt, vt)
+
+    # R19 P1 / P3: the seat lock goes busy at a RE-copy of one store after another store was already read cleanly: the drop that was seen is recorded, not discarded;
+    # a lock that cannot be taken for another reason ends the check as "could not check (<why>)" with ONE pair of parentheses
+    def lock_fail_verify(fail_on, msg, torn_idb, live=()):
+        w, ns = vworld(list(live))
+        saved = (SS.Lock, SS.read_idb_pins, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE)
+        real_lock, real_idb = SS.Lock, SS.read_idb_pins
+        calls = {'n': 0}
+
+        def lock_factory(path, **kw):
+            if os.path.basename(path) == '.seat-write.lock':
+                calls['n'] += 1
+                if calls['n'] == fail_on:
+                    raise SS.Skip(msg)
+            return real_lock(path, **kw)
+
+        def torn(path):
+            r = real_idb(path)
+            return (r[0], r[1], r[2], types.SimpleNamespace(clean=False))
+        SS.Lock, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE = lock_factory, 0, 0, 0
+        if torn_idb:
+            SS.read_idb_pins = torn
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            SS.Lock, SS.read_idb_pins, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE = saved
+        return w, verify_text(w)
+    w_, vt = lock_fail_verify(2, 'seat lock busy', True)
+    pj = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    check('R19-1: Local Storage read with a drop, IndexedDB torn, then the seat lock busy past the budget at the re-copy: dropped-pending.json is written and the line says so',
+          os.path.exists(pj) and json.load(open(pj))['dropped'] == ['local_d1'] and 'could not check: the seat lock stayed busy' in vt and
+          'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt and 'differences=-' in vt, vt)
+    w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock (WinError 5: denied)', False)
+    check('R19-3: a seat lock that cannot be taken for another reason: "could not check ..." with ONE pair of parentheses, differences=-',
+          'could not check: the seat lock could not be taken when the live databases were to be copied (WinError 5: denied)' in vt and '((' not in vt and '))' not in vt and 'differences=-' in vt, vt)
+
+    # R20: the early ending names the ids; (a) a REAL supersession after Local Storage was read (a later activation appears while IndexedDB is re-copied): the file is written and the
+    # body still starts with "superseded"; (b) nothing read as dropped: no clause, no file; (c) a marker with another `created` does not pick the record up; (d) the marker already
+    # merged: the caveat, not "recorded"; (e) databases recreated: "not recorded"; (f) the Skip's own parentheses: exactly one pair is taken off
+    def mid_verify(hook, live=()):
+        w, ns = vworld(list(live))
+        real_idb, real_lc, real_mm = SS.read_idb_pins, SS.live_created, SS._marker_already_merged
+        st_ = {'fired': False}
+
+        def torn(path):
+            r = real_idb(path)
+            if not st_['fired']:
+                st_['fired'] = True
+                hook(w, ns, st_)
+            return (r[0], r[1], r[2], types.SimpleNamespace(clean=False))
+        SS.read_idb_pins = torn
+        SS.live_created = lambda app: ({'ls': 9, 'idb': 9} if st_.get('recreated') else real_lc(app))
+        SS._marker_already_merged = lambda a_, i_: bool(st_.get('merged'))
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            SS.read_idb_pins, SS.live_created, SS._marker_already_merged = real_idb, real_lc, real_mm
+        return w, verify_text(w)
+
+    def later_install(w, ns, st_):
+        """a later switch into D rewrote D's baseline (its `created` is no longer this install's): the real supersession (1 of 3) while IndexedDB is being re-copied"""
+        bp_ = os.path.join(w.seats, 'D', SS.BASELINE)
+        b_ = json.load(open(bp_))
+        b_['created'] = {'ls': 5, 'idb': 6}
+        json.dump(b_, open(bp_, 'w'))
+    w_, vt = mid_verify(later_install)
+    body1 = [l_ for l_ in vt.splitlines() if l_ and not l_.startswith(('seat ', 'gen ', 'differences='))][0]
+    check('R20-2a: a real supersession after Local Storage was read: dropped-pending.json is written, the first body line still starts with "superseded" and names the id',
+          os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)) and body1.startswith('superseded') and 'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in body1, vt)
+    pj_ = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    mk_ = {'baseline': {'gen': 'b1'}, 'created': {'ls': 111, 'idb': 222}}
+    check('R20-2c: the record is picked up by a marker with the same baseline gen and `created`', SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', mk_) == ['local_d1'])
+    check('R20-2c: a marker with a different `created` does not pick the record up (nor a different baseline gen, nor another seat)',
+          SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', dict(mk_, created={'ls': 1, 'idb': 2})) == [] and
+          SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', dict(mk_, baseline={'gen': 'other'})) == [] and
+          SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'C', mk_) == [])
+    w_, vt = mid_verify(later_install, live=['local_d1'])
+    check('R20-2b: nothing was read as dropped: no clause and no dropped-pending.json', 'dropped ' not in vt.replace('dropped-pending', '') and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    w_, vt = mid_verify(lambda w, ns, st_: (later_install(w, ns, st_), st_.update(merged=True)))
+    check('R21-1: the marker of this activation already merged: the record is still saved and the caveat ("re-pin them") is added', 'the departure was merged' in vt and 're-pin them' in vt and
+          'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt, vt)
+    # the live creation times differ from the install's (modelled by patching live_created: what a recreated store or a later switch's install looks like from here); the target's marker is
+    # unmerged: the record is saved, with the per-id store, and a marker taken before that (its `created` = this install's) picks it up. (The mock is not a real later switch.)
+    w_, vt = mid_verify(lambda w, ns, st_: st_.update(recreated=True))
+    mk2_ = {'baseline': {'gen': 'b1'}, 'created': {'ls': 111, 'idb': 222}}
+    check('R21-1: live creation times differ from the install\'s (patched live_created), marker unmerged: the record is saved ("dropped local_d1 (Local Storage) recorded"), no "recreated" wording, and pending_dropped_for picks it up for that marker',
+          'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt and 'not recorded: the databases were recreated' not in vt and
+          'the departure was merged' not in vt and SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', mk2_) == ['local_d1'], vt)
+    # the save fails (no readable baseline): the ids stay in the line, "not recorded: the seat has no readable baseline", and the merged caveat when merged
+    def no_baseline(w, ns, st_):
+        os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+        st_.update(merged=True)
+    w_, vt = mid_verify(no_baseline)
+    check('R21-1: the save fails (no readable baseline): the ids and "not recorded: the seat has no readable baseline" stay, plus the merged caveat', 'dropped local_d1 (Local Storage) not recorded: the seat has no readable baseline' in vt and
+          'the departure was merged' in vt and 're-pin them' in vt and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    # R22 P3-3: the reason a record was not saved is carried into the text: "could not be written (<err>)" (the save failed) next to "no readable baseline"
+    w_, ns_ = vworld([])
+    real_wt_ = SS.write_text
+    def wt_fail(path, text):
+        if path.endswith(SS.PENDING_DROPPED + '.tmp'):
+            raise OSError('disk full')
+        return real_wt_(path, text)
+    SS.write_text = wt_fail
+    try:
+        line_ = SS.narrow_baseline(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'local_d1'})
+    finally:
+        SS.write_text = real_wt_
+    check('R22-3: the pending record cannot be written: narrow_baseline says "the dropped set was not recorded: could not be written (disk full)" and still narrows the baseline',
+          'baseline narrowed; the dropped set was not recorded: could not be written (disk full)' in line_, line_)
+    check('R22-3: save_pending_dropped returns None when saved, "no readable baseline" without one', SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'}) is None and
+          (os.unlink(os.path.join(w_.seats, 'D', SS.BASELINE)) or SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'})) == 'no readable baseline')
+    # R23-5: a baseline whose gen is not a string -> "the baseline has no gen" (nothing written)
+    w_, ns_ = vworld([])
+    bp_ = os.path.join(w_.seats, 'D', SS.BASELINE)
+    bj_ = json.load(open(bp_))
+    bj_['gen'] = 7
+    json.dump(bj_, open(bp_, 'w'))
+    check('R23-5: a baseline whose gen is not a string: save_pending_dropped says "the baseline has no gen" and writes nothing',
+          SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'}) == 'the baseline has no gen' and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)))
+    # R23-6: the early-ending note when the pending record cannot be written: "not recorded: could not be written (<err>)", the ids stay
+    real_wt2 = SS.write_text
+    def wt_fail2(path, text):
+        if path.endswith(SS.PENDING_DROPPED + '.tmp'):
+            raise OSError('disk full')
+        return real_wt2(path, text)
+    SS.write_text = wt_fail2
+    try:
+        w_, vt = mid_verify(later_install)
+    finally:
+        SS.write_text = real_wt2
+    check('R23-6: the early-ending note when the record cannot be written: "dropped local_d1 (Local Storage) not recorded: could not be written (disk full)", no pending file',
+          'dropped local_d1 (Local Storage) not recorded: could not be written (disk full)' in vt and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    # R22 P3-5: per-id attribution with two stores: a missing from Local Storage only, b from both
+    w_, ns_ = vworld([])
+    w_.set_pins('D', ['local_a'])
+    shutil.rmtree(os.path.join(w_.app, 'IndexedDB'))
+    shutil.copytree(os.path.join(w_.seats, 'D', 'IndexedDB'), os.path.join(w_.app, 'IndexedDB'))          # IndexedDB holds local_a; Local Storage holds nothing
+    json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': ['local_a', 'local_b'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w_.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+    real_sup = SS._supersession
+    ncall = {'n': 0}
+    def sup(a_, seats_, inst_, sleep_=None):
+        ncall['n'] += 1
+        return ('superseded', 'superseded: a later switch rewrote this seat\'s baseline') if ncall['n'] >= 3 else real_sup(a_, seats_, inst_, (lambda s__: None))
+    SS._supersession = sup
+    try:
+        SS.run_verify(ns_, pids=lambda: [1], sleep=lambda s__: None)
+    finally:
+        SS._supersession = real_sup
+    vt = verify_text(w_)
+    check('R22-5: a pin missing from Local Storage only and one missing from both stores: "local_a (Local Storage), local_b (Local Storage and IndexedDB)"',
+          'dropped local_a (Local Storage), local_b (Local Storage and IndexedDB) recorded in dropped-pending.json' in vt, vt)
+    w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock ((5) denied (x))', False)
+    check('R20-5: exactly one pair of parentheses is taken off the lock failure text (the inner ones stay)', 'copied ((5) denied (x))' in vt, vt)
+
+    def run_gen(w, ns, wd, **kw):
+        SS.run_verify(ns, pids=lambda: [1], sleep=kw.get('sleep', lambda s_: None))
+        return open(os.path.join(wd, ns.gen, 'verify.txt')).read()
+    RECR = 'could not check (the live databases were recreated after this install)'
+    for later, silent in ((None, False), ('install-D', True), ('departure', True), ('aborted', False), ('install-C', False)):
+        w, ns, wd = gen_world(later)
+        LIVE['ls'] = 999
+        vt = run_gen(w, ns, wd)
+        LIVE['ls'] = 111
+        check('verify: recreated databases, later generation = %s: %s' % (later, 'silent superseded naming it' if silent else 'still a failed check'),
+              ((silent and 'superseded: a later switch took this seat over (20261101-100500-bbbb2222)' in vt) or (not silent and RECR in vt and 'superseded' not in vt)), vt)
+    # the same rule for an unreadable login and an unreadable baseline
+    w, ns, wd = gen_world('install-D')
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    check('verify: an unreadable login (3 tries) with a later activation of this seat: silent superseded', 'superseded: a later switch took this seat over' in run_gen(w, ns, wd))
+    w, ns, wd = gen_world('aborted')
+    open(os.path.join(w.app, 'config.json'), 'wb').write(b'{"lastKnown')
+    vt = run_gen(w, ns, wd)
+    check('verify: an unreadable login with only an ABORTED later generation (no install.json): still a failed check', 'could not check (the app\'s login could not be read' in vt and 'superseded' not in vt, vt)
+    w, ns, wd = gen_world('install-D')
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    check('verify: an unreadable baseline with a later activation of this seat: silent superseded', 'superseded: a later switch took this seat over' in run_gen(w, ns, wd))
+    w, ns, wd = gen_world('aborted')
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    sleeps = []
+    vt = run_gen(w, ns, wd, sleep=sleeps.append)
+    check('verify: an unreadable baseline is read 3 times (1 s apart); with only an aborted later generation it is a failed check', sleeps.count(1) == 2 and 'baseline or live state unreadable' in vt and 'superseded' not in vt, vt + str(sleeps))
+    # a baseline unreadable on the FIRST read and readable on the second: the check goes on normally
+    w, ns, wd = gen_world()
+    bpath = os.path.join(w.seats, 'D', SS.BASELINE)
+    good = open(bpath, 'rb').read()
+    open(bpath, 'wb').write(b'{"gen":')
+    first = []
+
+    def heal(sec):
+        if sec == 1:             # the retry pause of the baseline read (the settle pause is 0)
+            first.append(sec)
+            open(bpath, 'wb').write(good)
+    vt = run_gen(w, ns, wd, sleep=heal)
+    check('verify: a baseline unreadable on the first read and readable on the second: the check goes on (differences=0)', 'differences=0' in vt and first.count(1) >= 1, vt + str(first))
+    # _still_installed (used under the seat lock) never sleeps
+    w, ns, wd = gen_world()
+    os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+    real_sleep, naps = SS.time.sleep, []
+    SS.time.sleep = naps.append
+    try:
+        SS._still_installed(ns, SS.list_seats(w.seats), {'created': {'ls': 111, 'idb': 222}})
+    finally:
+        SS.time.sleep = real_sleep
+    check('_still_installed (called under the seat lock) never sleeps for its retries', naps == [], str(naps))
+    # nothing escapes: an unexpected error still leaves a verify.txt (no file would read as "pending" for ever)
+    w, ns = vworld(['local_d1'])
+    json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': [['not', 'hashable']], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    check('verify: an unexpected error inside the check (unhashable pins in the install record) still writes verify.txt: could not check, differences=-', 'could not check (TypeError' in verify_text(w) and 'differences=-' in verify_text(w), verify_text(w))
+    w, ns = vworld(['local_d1'])
+    real_mk = tempfile.mkdtemp
+    tempfile.mkdtemp = lambda *a_, **k_: (_ for _ in ()).throw(OSError('disk full'))
+    try:
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    finally:
+        tempfile.mkdtemp = real_mk
+    check('verify: tempfile.mkdtemp failing still writes verify.txt', 'could not check (OSError: disk full)' in verify_text(w), verify_text(w))
+
+    # ---- `dropped`: what a drop at launch does across a stash-lineage CONTINUATION. The baseline a continuation gets is what claude-app-rotator.ps1 writes (helper below):
+    # every field of the old baseline with `created` renewed; when the departure marker that carries it was MERGED into the state the drop is consumed (dropped and
+    # dropped_created go); otherwise `dropped` stays, minus the pins the installed stash already holds, tied to the new activation (dropped_created = new created).
+    def rotator_continue(b, merged, stash_pins, created):
+        c = dict(b, created=created)
+        if merged:
+            c.pop('dropped', None)
+            c.pop('dropped_created', None)
+        elif 'dropped' in c:
+            back = [x for x in c['dropped'] if x in stash_pins]                # re-pinned: no longer dropped, and back in `pins` (narrow_baseline took them out of both)
+            c['pins'] = list(c['pins']) + [x for x in back if x not in c['pins']]
+            c['dropped'] = [x for x in c['dropped'] if x not in stash_pins]
+            if c['dropped']:
+                c['dropped_created'] = created
+            else:
+                c.pop('dropped')
+                c.pop('dropped_created', None)
+        return c
+    NEW = {'ls': 111, 'idb': 333}
+
+    def continued_departure(w, cont, stash_now, dep='dd2'):
+        """D, on the continued activation, departs holding `stash_now`; -> the stage's committed global pins and the staged list for the other seat."""
+        json.dump(cont, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+        w.set_pins('D', stash_now)
+        w.marker('D', cont, dep=dep, at=6, created=(NEW['ls'], NEW['idb']))
+        g = w.stage('D', 'C', 'dep2')
+        return w.committed()['pins'], g.pins()
+
+    def dropped_world(lineage=True):
+        w, ns = vworld([], lineage=lineage)       # lineage: an earlier merge of D observed the pin (the observed path); without it compute() compares against base['pins']
+        w.set_pins('C', ['local_c1'])
+        w.rec('ac', 'local_c1', 'cli1')
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        return w, json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    w, b = dropped_world()
+    check('dropped: the verifier records which activation the drop belongs to (dropped_created = the install\'s creation times)', b['dropped'] == ['local_d1'] and b['dropped_created'] == {'ls': 111, 'idb': 222}, str(b))
+    # (b) the user re-pins X, the departure is MERGED, the continuation consumed the drop, the user really unpins X: the unpin propagates
+    check('dropped: the user re-pins the dropped session, the departure is merged: pinned', depart_D(w, ['local_d1']) == {'cli1': True})
+    cont = rotator_continue(b, True, ['local_d1'], NEW)
+    pins_, staged = continued_departure(w, cont, [])
+    check('dropped, MERGED then continued: the consumed drop does not swallow a real unpin: it propagates (global False) and is removed on the other seat',
+          'dropped' not in cont and 'dropped_created' not in cont and pins_ == {'cli1': False} and staged == [], str(cont) + str(pins_) + str(staged))
+    # (a) the departure was never merged (stage skipped or killed): the drop stays and is tied to the new activation, so it is still no unpin; the control shows the finding
+    for renewed, want in ((True, {'cli1': True}), (False, {'cli1': False})):
+        w, b = dropped_world()
+        cont = rotator_continue(b, False, [], NEW)
+        if not renewed:
+            cont['dropped_created'] = b['dropped_created']                  # CONTROL: the stale dropped_created of the first activation
+        pins_, _ = continued_departure(w, cont, [])
+        check('dropped, NOT merged, then continued (%s): %s' % ('dropped_created renewed to the new activation' if renewed else 'CONTROL, stale dropped_created',
+              'the drop is still no unpin' if renewed else 'it would be read as an unpin (the finding the renewal guards against)'), pins_ == want, str(pins_))
+    # the user re-pinned X but that departure was never merged: the installed stash holds X, so X is no longer "dropped" (the renewal removes it, AND puts it back into
+    # `pins`) and a real unpin later propagates; on the observed path (lineage) and on the path that compares against base['pins'] (no merged observed)
+    for lineage in (True, False):
+        for removed, want in ((True, {'cli1': False}), (False, {'cli1': True})):
+            w, b = dropped_world(lineage)
+            w.set_pins('D', ['local_d1'])                                       # the stash the continuation installs holds the re-pinned session
+            cont = rotator_continue(b, False, ['local_d1'], NEW) if removed else dict(b, created=NEW, dropped_created=NEW)
+            pins_, _ = continued_departure(w, cont, [])
+            check('dropped, re-pinned but NOT merged, then continued, %s (%s): %s' % ('observed path' if lineage else 'base[pins] path',
+                  'the pin the installed stash holds leaves `dropped` and returns to `pins`' if removed else 'CONTROL, kept in `dropped`, not back in `pins`',
+                  'the later real unpin propagates' if removed else 'it would be swallowed'),
+                  pins_ == want and (removed == ('dropped' not in cont)) and (removed == ('local_d1' in cont['pins'])), str(pins_) + str(cont))
+    # compute()'s own guard (dropped_created must equal the marker's created) also protects a baseline that still carries a stale drop, whoever wrote it
+    w, b = dropped_world()
+    pins_, _ = continued_departure(w, dict(b, created=NEW), [])
+    check('dropped: a baseline that still carries a drop of an EARLIER activation (stale dropped_created) does not swallow a real unpin: compute\'s guard', pins_ == {'cli1': False}, str(pins_))
+    w, ns = vworld([])
+    w.set_pins('C', ['local_c1'])
+    w.rec('ac', 'local_c1', 'cli1')
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    old_fmt = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    del old_fmt['dropped_created']                                          # an old-format baseline: its dropped list counts as matching
+    json.dump(old_fmt, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    check('dropped: a baseline without dropped_created (old format) still shields the drop for its activation', depart_D(w, []) == {'cli1': True})
+
+    # ---- design review 3, B: --reset removes every baseline and marker (legacy seats too), the state file LAST; a held lock changes nothing
+    def reset_world():
+        w = two(fresh())
+        w.state({'cli1': True})
+        w.set_pins('D', ['local_d1'])
+        w.set_pins('C', [])
+        w.marker('C', w.baseline('C', ['local_c1']), dep='stale', at=10)         # a stale marker: C unpinned it long ago; the state that knew about it is gone
+        os.unlink(os.path.join(w.seats, SS.STATE))                               # deleted by hand
+        legacy = os.path.join(w.seats, 'L')                                      # a legacy seat: no owner-uuid.txt, only meta.txt, with a marker
+        os.makedirs(legacy)
+        open(os.path.join(legacy, 'meta.txt'), 'w').write('captured')
+        json.dump({'dep': 'x'}, open(os.path.join(legacy, SS.DEPARTURE), 'w'))
+        return w
+    w = reset_world()
+    g = w.stage('C', 'D', 'ctl')
+    check('B setup (control): with the state deleted by hand the stale marker REPLAYS and takes the pin off D', g.staged and g.pins() == [], str(g.pins()) + g.out)
+    w = reset_world()
+    with contextlib.redirect_stdout(io.StringIO()):
+        rc = SS.main(['--reset', '--seats', w.seats, '--app', w.app])
+    gone = not any(os.path.exists(os.path.join(w.seats, x)) for x in ('C/' + SS.BASELINE, 'C/' + SS.DEPARTURE, 'L/' + SS.DEPARTURE, SS.STATE, SS.STATE + '.tmp'))
+    check('B: --reset removes every seat\'s baseline and marker (the legacy seat too) and the state file', rc == 0 and gone)
+    g = w.stage('C', 'D', 'aft')
+    check('B: after --reset nothing replays: the pin stays on D', seat_pins(w, 'D') == ['local_d1'] and g.result['status'] in ('nothing', 'synced') and not (g.staged and g.pins() == []), g.out + str(g.result))
+    w = reset_world()
+    lk = os.open(os.path.join(w.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = SS.main(['--reset', '--seats', w.seats, '--app', w.app])
+    finally:
+        os.close(lk)
+        os.unlink(os.path.join(w.seats, '.seat-write.lock'))
+    kept = all(os.path.exists(os.path.join(w.seats, *x)) for x in (('C', SS.BASELINE), ('C', SS.DEPARTURE), ('L', SS.DEPARTURE)))
+    check('B: --reset under a held seat lock refuses and changes nothing', rc == 1 and 'refused' in out.getvalue() and kept, out.getvalue())
+
+
+def idle_priority():
+    """Owner rule 10e: the test and every child it starts run at IDLE priority."""
+    if os.name == 'nt':
+        import ctypes
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000040)
+
+
+def main():
+    idle_priority()
+    tmp = tempfile.mkdtemp(prefix='sidebar-sync-test-')
+    try:
+        test_ldb(tmp)
+        test_v8_versions()
+        test_logic(tmp)
+    finally:
+        SS.live_created = REAL_LIVE_CREATED
+        shutil.rmtree(tmp, ignore_errors=True)
+    if FAILS:
+        print('%d FAILED: %s' % (len(FAILS), ', '.join(FAILS)))
+        return 1
+    print('test-sidebar-sync: %d checks passed' % PASSES[0])
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
