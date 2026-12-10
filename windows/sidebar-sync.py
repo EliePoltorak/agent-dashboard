@@ -112,6 +112,18 @@ def list_seats(seats_root):
     return out
 
 
+def owner_file_state(seats_root, name):
+    """Why a seat folder is not in list_seats(): 'empty' (owner-uuid.txt exists and holds nothing but whitespace), 'unreadable' (it exists and cannot be read as text), else 'missing'."""
+    f = os.path.join(seats_root, name, 'owner-uuid.txt')
+    if not os.path.isfile(f):
+        return 'missing'
+    try:
+        with open(f, encoding='utf-8-sig') as fh:
+            return 'ok' if fh.read().strip() else 'empty'
+    except (OSError, ValueError):
+        return 'unreadable'
+
+
 class Rec:
     __slots__ = ('sid', 'cli', 'archived', 'last', 'title')
 
@@ -766,7 +778,13 @@ def run_dry(a):
         print('dry run: %s is not a seat with an owner-uuid.txt' % a.target)
         return 1
     if t not in seats:
-        print('dry run: %s has no owner-uuid.txt; the dry run covers only seats with an owner' % t)
+        why = owner_file_state(a.seats, t)
+        if why == 'empty':          # the rotator's Test-SwitchTarget REFUSES a seat whose owner-uuid.txt exists but is empty
+            print('dry run: a switch to %s is refused: its owner-uuid.txt is empty (re-capture it)' % t)
+        elif why == 'unreadable':
+            print('dry run: a switch to %s cannot be previewed: its owner-uuid.txt cannot be read (re-capture it)' % t)
+        else:
+            print('dry run: %s has no owner-uuid.txt; the dry run covers only seats with an owner' % t)
         return 1
     a.target = t
     failed_record = os.path.exists(os.path.join(a.seats, '.install-failed.json'))
@@ -774,7 +792,14 @@ def run_dry(a):
     live_seat = next((s for s, u in seats.items() if uuid and u.casefold() == uuid.casefold()), '')
     lv = next((s for s in seats if a.leaving and s.casefold() == a.leaving.casefold()), '')
     if a.leaving and not lv:
-        print('--leaving %s is not a seat with an owner-uuid.txt; the dry run covers only seats with an owner' % a.leaving)
+        lf = next((n for n in folders if n.casefold() == a.leaving.casefold()), None)
+        why = owner_file_state(a.seats, lf) if lf else 'missing'
+        if why == 'empty':
+            print('--leaving %s: its owner-uuid.txt is empty, so the rotator would not accept it as a seat (re-capture it); the dry run covers only seats with an owner' % lf)
+        elif why == 'unreadable':
+            print('--leaving %s: its owner-uuid.txt cannot be read; the dry run covers only seats with an owner' % lf)
+        else:
+            print('--leaving %s is not a seat with an owner-uuid.txt; the dry run covers only seats with an owner' % a.leaving)
         return 2
     if lv and lv.casefold() == a.target.casefold():
         print('--leaving %s is the target; a switch needs a different seat to leave' % lv)

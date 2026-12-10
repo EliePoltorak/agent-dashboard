@@ -933,7 +933,16 @@ def test_logic(tmp):
     w = dry_world()
     open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').write('  \n')
     rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
-    check('R34-3c: ... and with an EMPTY one', rc == 1 and 'D has no owner-uuid.txt; the dry run covers only seats with an owner' in txt, txt)
+    check('R38-1: a target whose owner-uuid.txt EXISTS but is empty: the real switch is refused (Test-SwitchTarget), so "a switch to D is refused: its owner-uuid.txt is empty (re-capture it)" (exit 1), not "has no owner-uuid.txt"',
+          rc == 1 and 'a switch to D is refused: its owner-uuid.txt is empty (re-capture it)' in txt and 'has no owner-uuid.txt' not in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write(b'\xff\xfe\x00\x01')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R38-1: an unreadable owner-uuid.txt is said to be unreadable (exit 1)', rc == 1 and 'owner-uuid.txt cannot be read' in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').write('\n')
+    rc, txt = dry_rc(w, '--target', 'C', '--leaving', 'D', '--leaving-stash')
+    check('R38-1: --leaving a seat whose owner-uuid.txt is empty: exit 2 with an accurate message ("its owner-uuid.txt is empty")', rc == 2 and '--leaving D: its owner-uuid.txt is empty' in txt, txt)
     w = dry_world()
     os.remove(os.path.join(w.seats, 'C', 'owner-uuid.txt'))
     open(os.path.join(w.seats, 'C', 'meta.txt'), 'w').write('uuid=ac\n')                                  # the live seat is known only through its meta.txt: not mirrored
