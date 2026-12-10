@@ -731,7 +731,7 @@ function Test-LeavingNeedsRedo($fj) {
   $read = 0
   foreach ($g in $gens) {
     $rj = Read-JsonFile (Join-Path (Join-Path $SidebarWork $g) 'result.json')
-    if ($rj -isnot [System.Collections.IDictionary]) { $rj = Read-JsonFile (Join-Path (Join-Path $SidebarWork $g) 'decision.json') }          # a stage cut short after its commit left only this
+    if ($rj -isnot [System.Collections.IDictionary]) { $rj = Read-JsonFile (Join-Path (Join-Path $SidebarWork $g) 'decision.json') }          # a stage cut short before result.json left only this
     if ($rj -isnot [System.Collections.IDictionary]) { continue }
     $read++
     foreach ($k in @('not_synced', 'dismissed')) {
@@ -912,8 +912,8 @@ function Register-NotSyncedSeats([string]$note, $res) {
   $note
 }
 function Read-StageDecision([string]$gdir, [string]$target, [string]$gen) {
-  # <gen>\decision.json: what the stage decided right after it committed the state ({target, gen, not_synced, dismissed}). Kept only when it names THIS switch's target and generation;
-  # missing, malformed or another switch's -> $null (nothing is assumed). Lets a stage that was killed or crashed after the commit still carry its "not synced" seats.
+  # <gen>\decision.json: what the stage decided, written just BEFORE it commits the state ({target, gen, not_synced, dismissed}). Kept only when it names THIS switch's target and generation;
+  # missing, malformed or another switch's -> $null (nothing is assumed). Lets a stage that was killed or crashed after the decision (its state commit may or may not have happened) still carry its "not synced" seats.
   $j = Read-JsonFile (Join-Path $gdir 'decision.json')
   if ($j -is [System.Collections.IDictionary] -and $j['target'] -eq $target -and $j['gen'] -eq $gen) { $j } else { $null }
 }
@@ -1628,10 +1628,10 @@ function Invoke-Switch([string]$label) {
         $rp = Join-Path $gdir 'report.txt'
         if (-not $stage.ran) {
           $nb = if ($baselineFailed) { '; the baseline could not be saved' } else { '' }
-          # the stage did not finish, but it may have committed the state first: its decision.json still names the seats whose departure could not be read
+          # the stage did not finish (its state commit may not have happened): its decision.json still names the seats whose departure could not be read
           $dec = Read-StageDecision $gdir $label $gen
           $decNs = @(try { $dec['not_synced'] } catch { @() })
-          $decLine = if ($decNs.Count) { "; edits on $($decNs -join ', ') were not synced (the stage was cut short after it committed the state)" } else { '' }
+          $decLine = if ($decNs.Count) { "; edits on $($decNs -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" } else { '' }
           Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($stage.reason)$nb)" $dec) $gdir "skipped: $($stage.reason)$nb$decLine"
         }
         elseif ($partial) { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: partial ($partial)" $res) $gdir '' }

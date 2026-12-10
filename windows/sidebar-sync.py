@@ -8,7 +8,7 @@ Called by claude-app-rotator.ps1 (which holds the seat lock with the app closed 
                                                           dropped at launch out of the seat's baseline (`pins`, `dropped`) so it is not later read as an unpin
                                                           (its copies of the live databases are taken under the seat lock, a busy lock retried for up to 90 s; the dropped set is also recorded in <gen>\\dropped-pending.json BEFORE the seat lock is waited for: honoured at the seat's next
                                                           departure for the same baseline gen + creation times, and carried across a stash-install continuation; removed with its gen dir)
-  --dry-run --target <seat>                               print what a switch to <seat> would change; changes no pin state, baseline or profile (only temp snapshots and, at most, an empty .sync-history.lock), works with the app open
+  --dry-run --target <seat>                               print what a switch to <seat> would change; changes no pin state, baseline or profile (only temp snapshots and, at most, an empty .sync-history.lock), works with the app open; its snapshot is taken under .seat-write.lock (up to 5 s; busy: prints "try again" and exits 1)
   --forget  <seat>                                        drop a seat's baseline and its departure marker (README reset steps)
   --reset                                                 drop EVERY seat's baseline and marker, then the state file (last), under the seat lock
 

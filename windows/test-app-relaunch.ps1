@@ -1512,7 +1512,7 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_NOTSYNCED = 'C' }
   $ln = @($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]
   Check 'R13-1: a seat in both the rotator''s lost list and the stage''s not_synced is named ONCE on the last line' ($ln -match 'edits on C not synced' -and ([regex]::Matches($ln, 'edits on')).Count -eq 1 -and ([regex]::Matches($ln, 'not synced')).Count -eq 1) "last=[$ln] $($r.out)"
-  # R17 P2-1: a stage that failed AFTER it committed the state left <gen>\decision.json: its not-synced seats are on the skipped note too; a file of another target/gen or a malformed one changes nothing
+  # R17 P2-1 / R19: a stage that failed after the decision (before or after its state commit) left <gen>\decision.json: its not-synced seats are on the skipped note too; a file of another target/gen or a malformed one changes nothing
   foreach ($dc in @(@('r17a', '{"target":"D","gen":"GEN","not_synced":["C"],"dismissed":[]}', $true), @('r17b', '{"target":"E","gen":"GEN","not_synced":["C"],"dismissed":[]}', $false),
                     @('r17c', '{"target":"D","gen":"OTHER","not_synced":["C"],"dismissed":[]}', $false), @('r17d', '{"target":"D","gen":"GEN","not_synced":', $false))) {
     $sc = New-Scenario $dc[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'
@@ -1521,7 +1521,7 @@ Invoke-Switch 'D'
     $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'exit1'; STUB_LOG = $env:STUB_LOG }
     $ln = @($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]
     $rep = Rdf "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt"
-    if ($dc[2]) { Check 'R17 P2-1: a stage that failed after its state commit: decision.json''s not-synced seat C is on the skipped note and in report.txt' ($ln -match 'Sidebar: edits on C not synced; skipped' -and $rep -match 'edits on C were not synced') "last=[$ln] report=[$rep]" }
+    if ($dc[2]) { Check 'R17 P2-1: a stage cut short (its state commit may not have happened): decision.json''s not-synced seat C is on the skipped note and in report.txt' ($ln -match 'Sidebar: edits on C not synced; skipped' -and $rep -match 'edits on C were not synced') "last=[$ln] report=[$rep]" }
     else { Check "R17 P2-1: decision.json that is not this switch's ($($dc[0])): the skipped note is unchanged (no `"edits on`")" ($ln -match 'Sidebar: skipped' -and $ln -notmatch 'edits on') "last=[$ln]" }
   }
   # C3: the result is validated ONCE and kept in memory; an outcome the stage did not state is never read as a match

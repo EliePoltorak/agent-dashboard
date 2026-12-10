@@ -573,7 +573,7 @@ def test_logic(tmp):
         SS.stage_databases = real_sd
     dj1 = os.path.join(w.seats, SS.WORK, 'k1', SS.DECISION)
     d1 = json.load(open(dj1)) if os.path.exists(dj1) else None
-    check('R17-P2-1: decision.json is written right after the state commit even when stage_databases dies (a non-Skip exception): target, gen, not_synced, dismissed; no .tmp left',
+    check('R17-P2-1: decision.json is written BEFORE the state commit, so it exists even when stage_databases dies (a non-Skip exception): target, gen, not_synced, dismissed; no .tmp left',
           d1 == {'target': 'D', 'gen': 'k1', 'not_synced': [], 'dismissed': []} and not os.path.exists(dj1 + '.tmp') and not os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'result.json')), str(d1))
     # the same with a departure that cannot be read: the warning survives the kill
     wk = two(fresh())
