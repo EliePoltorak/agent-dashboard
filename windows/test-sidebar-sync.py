@@ -775,6 +775,23 @@ def test_logic(tmp):
     w.marker('D', w.baseline('D', ['local_d1'], manifest=(2, 2), gen='bm'), dep='dm', at=5, created=(999, 999))
     check('a marker whose creation times differ from its baseline\'s: marker_ok is false', w.stage('C', 'D', 'gm3').f('stash-result.json')['marker_ok'] is False)
 
+    # ---- R39-2: a pin that is UNCHANGED since the seat's baseline is still recorded when the state has no entry for it yet (the stage that would have recorded it was skipped after writing
+    # baseline-stash.json): the departure of D carries X (pinned in the baseline and now), the state knows nothing about cli1 -> the state records X as pinned and the next seat entered gets it
+    w = two(fresh())
+    w.state({})                                             # no entry for cli1: nothing ever recorded D's pin
+    w.set_pins('D', ['local_d1'])
+    w.marker('D', w.baseline('D', ['local_d1'], gen='bu'), dep='du', at=5)      # D left with X pinned, as it was in its baseline
+    g = w.stage('D', 'C', 'gu1')
+    check('R39-2: a departure with a pin UNCHANGED since the baseline, for a cli the state has no entry for: the state records it as pinned (the `cli not in state_pins` clause)',
+          w.committed() is not None and w.committed()['pins'] == {'cli1': True}, str(w.committed()) + g.out)
+    check('R39-2: ... and the next seat entered (C) gets the pin', g.staged and g.pins() == ['local_c1'], str(g.pins()) + g.out)
+    w = two(fresh())                                        # control: with an entry in the state, an unchanged pin is no evidence (it must not undo another seat's change)
+    w.state({'cli1': False})
+    w.set_pins('D', ['local_d1'])
+    w.marker('D', w.baseline('D', ['local_d1'], gen='bu'), dep='du', at=5)
+    w.stage('D', 'C', 'gu2')
+    check('R39-2 (control): with the state already holding cli1 (unpinned), the unchanged pin is no evidence: the state stays unpinned', w.committed()['pins'] == {'cli1': False}, str(w.committed()))
+
     # ---- a copy that fails part-way leaves no half-made directory behind (each destination is registered before it is copied)
     w = two(fresh())
     w.set_pins('D', ['local_d1'])
