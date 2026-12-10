@@ -394,7 +394,7 @@ try {
   $b1 = New-Bk 'g1'; Remove-EmptySwapBackup $b1 'g1'
   $b2 = New-Bk 'g2' -Sub; 'moved' | Set-Content "$b2\Local Storage\marker.txt"; Remove-EmptySwapBackup $b2 'g2'
   $b2e = New-Bk 'g2e' -Sub; Remove-EmptySwapBackup $b2e 'g2e'          # an empty folder left by a failed Move-Item holds nothing
-  Check 'R21-3: a copies-only backup folder (also one with an EMPTY leftover subfolder) is removed, one holding a moved file below its top level is kept' ((-not (Test-Path $b1)) -and (-not (Test-Path $b2e)) -and (Test-Path "$b2\Local Storage\marker.txt"))
+  Check 'R21-3: a copies-only backup folder (also one whose top-level folder is BARE and empty) is removed, one holding a moved file below its top level is kept' ((-not (Test-Path $b1)) -and (-not (Test-Path $b2e)) -and (Test-Path "$b2\Local Storage\marker.txt"))
   $script:SentinelPrev = $false
   $b3 = New-Bk 'g3'; Remove-EmptySwapBackup $b3 'g3'
   Check 'R21-3: the failed-install sentinel that was there could not be read ($SentinelPrev is a bool): the folder is kept' (Test-Path $b3)
@@ -403,16 +403,56 @@ try {
   $b4 = New-Bk 'g4'; Remove-EmptySwapBackup $b4 'g4'
   $b5 = New-Bk 'g5'; Remove-EmptySwapBackup $b5 'g5'
   Check 'R21-3: a sentinel still on disk that names this generation keeps the folder (repair advice never points at a deleted folder); one naming another generation does not' ((Test-Path $b4) -and -not (Test-Path $b5))
-  # R23-1: Test-FailedMoveLeftData: nothing below the path -> $false; anything (a file, hidden or not, an EMPTY sub-folder) -> $true
-  $tf0 = Join-Path $rsRoot 'tf0'; $tf1 = Join-Path $rsRoot 'tf1'; $tf2 = Join-Path $rsRoot 'tf2'; $tf3 = Join-Path $rsRoot 'tf3'
-  foreach ($d in $tf1, $tf2, $tf3) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
-  New-Item -ItemType Directory -Path "$tf2\sub" -Force | Out-Null
-  'x' | Set-Content "$tf3\f.ldb"
+  # R24-1: Test-FailedMoveLeftData($bkDir, $liveDir): a FILE below the backup folder, or a DIRECTORY below it whose live twin is gone, is real movement; an empty sub-folder whose live twin
+  # exists proves nothing (the copy fallback creates each sub-folder before it moves its first file); a bare empty folder and a missing one are false
+  $lv = Join-Path $rsRoot 'live'; New-Item -ItemType Directory -Path "$lv\a\sub", "$lv\b", "$lv\c", "$lv\d", "$lv\e" -Force | Out-Null
+  $tf0 = Join-Path $rsRoot 'tf0'; $tf1 = Join-Path $rsRoot 'tf1'; $tf2 = Join-Path $rsRoot 'tf2'; $tf3 = Join-Path $rsRoot 'tf3'; $tf5 = Join-Path $rsRoot 'tf5'; $tf6 = Join-Path $rsRoot 'tf6'
+  New-Item -ItemType Directory -Path $tf1, "$tf2\sub", "$tf3\sub", $tf5, "$tf6\x" -Force | Out-Null
+  'x' | Set-Content "$tf5\f.ldb"
   $tf4 = Join-Path $rsRoot 'tf4'; New-Item -ItemType Directory -Path $tf4 -Force | Out-Null; 'h' | Set-Content "$tf4\hid.ldb"; (Get-Item -LiteralPath "$tf4\hid.ldb" -Force).Attributes = 'Hidden'
-  Check 'R23-1: Test-FailedMoveLeftData: a missing path and a bare empty folder are $false; an empty sub-folder, one file and a hidden file are each $true' ((-not (Test-FailedMoveLeftData $tf0)) -and (-not (Test-FailedMoveLeftData $tf1)) -and (Test-FailedMoveLeftData $tf2) -and (Test-FailedMoveLeftData $tf3) -and (Test-FailedMoveLeftData $tf4)) "tf0=$(Test-FailedMoveLeftData $tf0) tf1=$(Test-FailedMoveLeftData $tf1) tf2=$(Test-FailedMoveLeftData $tf2) tf3=$(Test-FailedMoveLeftData $tf3) tf4=$(Test-FailedMoveLeftData $tf4)"
-  $b6 = New-Bk 'g6' -Sub; New-Item -ItemType Directory -Path "$b6\Local Storage\deeper" -Force | Out-Null; Remove-EmptySwapBackup $b6 'g6'
+  $r1 = @{
+    missing         = (-not (Test-FailedMoveLeftData $tf0 "$lv\a"))
+    bare            = (-not (Test-FailedMoveLeftData $tf1 "$lv\b"))
+    emptySubTwin    = (-not (Test-FailedMoveLeftData $tf2 "$lv\a"))              # sub exists in the backup AND live: nothing proven
+    emptySubGone    = (Test-FailedMoveLeftData $tf3 "$lv\c")                       # live c has no 'sub': it was moved
+    file            = (Test-FailedMoveLeftData $tf5 "$lv\d")
+    hidden          = (Test-FailedMoveLeftData $tf4 "$lv\e")
+    liveGoneContent = (Test-FailedMoveLeftData $tf6 "$lv\nope")                  # the live folder is gone entirely: any content counts
+  }
+  Check 'R24-1: Test-FailedMoveLeftData: missing path, bare empty folder and an empty sub-folder whose live twin exists are $false; an empty sub-folder whose live twin is gone, a file, a hidden file and any content with the live folder gone are $true' (-not ($r1.Values -contains $false)) (($r1.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')
+  $savedApp = $AppDir; $AppDir = $lv
+  $b6 = New-Bk 'g6' -Sub; New-Item -ItemType Directory -Path "$b6\Local Storage\deeper" -Force | Out-Null; New-Item -ItemType Directory -Path "$lv\Local Storage" -Force | Out-Null; Remove-EmptySwapBackup $b6 'g6'
+  $b8 = New-Bk 'g8' -Sub; New-Item -ItemType Directory -Path "$b8\Local Storage\deeper" -Force | Out-Null; New-Item -ItemType Directory -Path "$lv\Local Storage\deeper" -Force | Out-Null; Remove-EmptySwapBackup $b8 'g8'
   $b7 = New-Bk 'g7' -Sub; New-Item -ItemType Directory -Path "$b7\Session Storage" -Force | Out-Null; Remove-EmptySwapBackup $b7 'g7'
-  Check 'R23-1: Remove-EmptySwapBackup keeps a folder with an empty sub-folder below a top-level folder (a half move) and removes one whose top-level folders are bare and empty' ((Test-Path "$b6\Local Storage\deeper") -and -not (Test-Path $b7))
+  $AppDir = $savedApp
+  Check 'R24-1: Remove-EmptySwapBackup keeps a folder with an empty sub-folder whose live twin is gone (moved), removes one whose empty sub-folder still has its live twin, and removes one whose top-level folders are BARE and empty' ((Test-Path "$b6\Local Storage\deeper") -and -not (Test-Path $b8) -and -not (Test-Path $b7)) "b6=$(Test-Path $b6) b8=$(Test-Path $b8) b7=$(Test-Path $b7)"
+  # R24-2/3/4/6: the half move is ON RECORD in the sentinel (carried across attempts, once each) and the advice is read from it
+  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction SilentlyContinue
+  $long = 'Seat-Name-16-Char'.Substring(0, 16)
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-120000-aaaaaaaa' "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" '' @{ dir = 'Session Storage'; backup = "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" })
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-130000-bbbbbbbb' "$rsRoot\.swap-backups\20261125-130000-bbbbbbbb" '')
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-140000-cccccccc' "$rsRoot\.swap-backups\20261125-140000-cccccccc" '' @{ dir = 'Network'; backup = "$rsRoot\.swap-backups\20261125-140000-cccccccc" })
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-150000-dddddddd' "$rsRoot\.swap-backups\20261125-150000-dddddddd" '' @{ dir = 'Network'; backup = "$rsRoot\.swap-backups\20261125-140000-cccccccc" })
+  $fh = Read-InstallFailed
+  Check 'R24-2: Set-InstallSentinel carries every half-moved folder across attempts, once each (a later attempt without one keeps the earlier; the same one again is not repeated)' (@($fh.halfMoved).Count -eq 2 -and @($fh.halfMoved)[0].dir -eq 'Session Storage' -and @($fh.halfMoved)[1].dir -eq 'Network' -and $fh.leaving -eq 'C') (($fh | ConvertTo-Json -Depth 6 -Compress))
+  $adv = Get-RepairAdvice
+  Check 'R24-3: with a half move on record (re-capture fine) the advice says part is in the backup and the rest is live, run a seat switch, do not restore by hand, and never says "The old login is in"' ($adv -match "Part of 'Session Storage' is in .*20261125-120000-aaaaaaaa, the rest is in the live profile: run a seat switch \(the seat copies are whole\); do not restore by hand\." -and $adv -notmatch 'The old login is in' -and $adv -notmatch 'put the old login back by hand') $adv
+  $note = Get-RepairNote 'x'
+  Check 'R24-4: the last-line repair note for a half move names --switch <leaving>, says half moved / use the seat copy, and fits (with the 33-character prefix) in 200' ($note -match 'half moved: use the seat copy' -and ('Switch failed, app NOT reopened. ' + $note).Length -le 200) "$($note.Length) $note"
+  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
+  [void](Set-InstallSentinel 'failed' $long $long '20261125-120000-aaaaaaaa' "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" $long @{ dir = 'Session Storage'; backup = "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" })
+  $adv2 = Get-RepairAdvice; $note2 = Get-RepairNote 'x'
+  Check 'R24-3: a half move with a FAILED re-capture: "No intact copy of ... move the contents of <bk>\<dir> back into the live ... without overwriting, then run --clear-install-failed", never "restore by hand" with a seat switch' ($adv2 -match "No intact copy of 'Session Storage' exists: move the contents of .*20261125-120000-aaaaaaaa\\Session Storage back into the live 'Session Storage' without overwriting, then run --clear-install-failed\." -and $adv2 -notmatch 'run a seat switch') $adv2
+  Check 'R24-4: the last line for a half move with a 16-character seat name and a failed re-capture fits in 200 with its prefix' (('Switch failed, app NOT reopened. ' + $note2).Length -le 200 -and $note2 -match 'Half moved') "$($note2.Length) $note2"
+  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-120000-aaaaaaaa' "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" '')
+  Check 'R24-3: with no half move on record the advice is the usual one (the old login is in <bk>, the by-hand route is offered)' ((Get-RepairAdvice) -match 'The old login is in .*20261125-120000-aaaaaaaa' -and (Get-RepairAdvice) -match 'run --clear-install-failed') (Get-RepairAdvice)
+  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
+  $script:ClearedBackup = 'X:\bk\one'; $script:ClearedHalf = @('X:\bk\two')
+  $bl = Get-BackupLine 'X:\bk\now'
+  Check 'R24-6: Get-BackupLine names this switch''s backup, the original backup of the failed install it repaired and the half-moved backups' ($bl -eq 'Previous login backed up at: X:\bk\now (the failed install this switch repaired had backed up the original login at: X:\bk\one) (folders that were half moved are in: X:\bk\two)') $bl
+  $script:ClearedBackup = $null; $script:ClearedHalf = @()
+  Check 'R24-6: Get-BackupLine with nothing cleared is the plain line' ((Get-BackupLine 'X:\bk\now') -eq 'Previous login backed up at: X:\bk\now')
   $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
   $script:LostDepartures = @()
   $script:SidebarNote = ''
@@ -1373,7 +1413,7 @@ Invoke-Switch 'D'"
   # R22 P1-1: the locked file sorts AFTER another file in the folder. PowerShell 7's copy-and-delete fallback for a failed folder move stops at the locked file, so on Windows the earlier file is
   # already in the backup and the rest is still live: the folder is half moved and must NOT be reported as intact (FAILED, everything kept, sentinel failed, app not reopened). If the
   # runtime does not do that fallback, nothing is in the backup and the outcome is the clean REFUSED (backup removed). The two outcomes are accepted, each only together with ITS consistent
-  # state: "the backup's Session Storage holds a file" <=> FAILED + backup kept + sentinel failed + not reopened.
+  # state: "Test-FailedMoveLeftData says the backup's Session Storage holds moved data (a file, or a sub-folder whose live twin is gone)" <=> FAILED + backup kept + sentinel failed + not reopened.
   $sc = New-Scenario 's7b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   Set-Content -LiteralPath "$sc\AppData\Claude\Session Storage\000001.ldb" -Value 'early'
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
@@ -1381,7 +1421,7 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
   $bkl = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
-  $held = [bool]($bkl | Where-Object { @(Get-ChildItem -LiteralPath "$($_.FullName)\Session Storage" -Recurse -File -Force -ErrorAction SilentlyContinue).Count -gt 0 })
+  $held = [bool]($bkl | Where-Object { Test-FailedMoveLeftData "$($_.FullName)\Session Storage" "$app\Session Storage" })          # the same function the rotator uses
   $sjb = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
   $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   if ($held) {
