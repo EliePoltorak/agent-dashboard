@@ -406,7 +406,7 @@ try {
   # R27-3: the failed-install record holds FACTS only and the advice is fixed wording plus recorded values: four lines (backups, re-capture / live login / unreadable record, the repair, the by-hand route)
   $bkp = { param($g) "$rsRoot\.swap-backups\$g" }
   $g1 = '20261125-120000-aaaaaaaa'; $g2 = '20261125-130000-bbbbbbbb'
-  $reset = { Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath ((Get-InstallFailedPath) + '.unreadable') -Force -ErrorAction SilentlyContinue; $script:Uncaptured = $false }
+  $reset = { Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction SilentlyContinue; Get-ChildItem -LiteralPath (Split-Path (Get-InstallFailedPath)) -Filter '.install-failed.json.unreadable*' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue; $script:Uncaptured = $false }
   $long16 = 'Seat-Name-16-Char'.Substring(0, 16)
   $banned = 'original|whole copy|intact|part of'
   & $reset
@@ -431,7 +431,7 @@ try {
   Set-Content -LiteralPath (Get-InstallFailedPath) -Value '{ not json'
   [void](Set-InstallSentinel 'failed' 'D' 'C' $g2 (& $bkp $g2) '')
   $adv4 = Get-RepairAdvice; $f4 = Read-InstallFailed
-  Check 'R27-3: line 2 (backupUnknown): "An earlier record was unreadable (kept as <file>); its backups are not listed." and no other line-2 claim' ($f4.backupUnknown -and $adv4 -match [regex]::Escape("An earlier record was unreadable (kept as $(Get-InstallFailedPath).unreadable); its backups are not listed.") -and $adv4 -notmatch 're-captured before|matched no captured|re-capture of seat' -and $adv4 -notmatch $banned) $adv4
+  Check 'R27-3: line 2 (backupUnknown): "An earlier record was unreadable (kept as <file>); its backups are not listed." and no other line-2 claim' ($f4.backupUnknown -and $adv4 -match [regex]::Escape("An earlier record was unreadable (kept as $($f4.unreadableKept)); its backups are not listed.") -and $f4.unreadableKept -like "*.install-failed.json.unreadable-$g2" -and $adv4 -notmatch 're-captured before|matched no captured|re-capture of seat' -and $adv4 -notmatch $banned) $adv4
   Check 'R28-4: backupUnknown keeps the listed backups and says the folders are whole in one of them OR in a backup the unreadable record named' ($adv4 -match 'whole in one of them or in a backup the unreadable record named\.' -and $adv4.Contains((& $bkp $g2))) $adv4
   Set-Content -LiteralPath (Get-InstallFailedPath) -Value '{ not json'
   $advU = Get-RepairAdvice
@@ -440,6 +440,19 @@ try {
   [void](Set-InstallSentinel 'failed' 'D' 'C' $g1 (& $bkp $g1) '')
   $advS = Get-RepairAdvice -Status
   Check 'R28-7: the --status advice does not point at --status ("Run --switch C to repair." and no "details: --status")' ($advS -match ' Run --switch C to repair\. If you restored' -and $advS -notmatch 'details: --status') $advS
+  & $reset
+  # R29-4: each unreadable record is kept under its own name and never overwritten (also for the same gen twice)
+  & $reset
+  Set-Content -LiteralPath (Get-InstallFailedPath) -Value 'garbage one'
+  [void](Set-InstallSentinel 'failed' 'D' 'C' $g1 (& $bkp $g1) '')
+  $k1 = (Read-InstallFailed).unreadableKept
+  Set-Content -LiteralPath (Get-InstallFailedPath) -Value 'garbage two'
+  [void](Set-InstallSentinel 'failed' 'D' 'C' $g2 (& $bkp $g2) '')
+  $k2 = (Read-InstallFailed).unreadableKept
+  Set-Content -LiteralPath (Get-InstallFailedPath) -Value 'garbage three'
+  [void](Set-InstallSentinel 'failed' 'D' 'C' $g2 (& $bkp $g2) '')
+  $k3 = (Read-InstallFailed).unreadableKept
+  Check 'R29-4: three successive unreadable records are kept as three different files (.unreadable-<gen>, a counter when the name exists), each with its own text, and the record names that exact file' ($k1 -and $k2 -and $k3 -and @($k1, $k2, $k3 | Select-Object -Unique).Count -eq 3 -and (Get-Content -LiteralPath $k1 -Raw).Trim() -eq 'garbage one' -and (Get-Content -LiteralPath $k2 -Raw).Trim() -eq 'garbage two' -and (Get-Content -LiteralPath $k3 -Raw).Trim() -eq 'garbage three' -and $k1 -like "*.unreadable-$g1" -and $k2 -like "*.unreadable-$g2") "$k1 | $k2 | $k3"
   & $reset
   # the last line: a short constant sentence and the seat name, within 167 characters (200 with the 33-character prefix) for a 16-character name; the details are in --status
   & $reset
@@ -459,6 +472,14 @@ try {
   Check 'R27-3: an unreadable earlier record ($SentinelPrev is a bool) lists nothing' ((Get-BackupLine 'X:\bk\now') -eq 'Backup of what was live in this switch: X:\bk\now')
   $script:SentinelPrev = $null
   & $reset
+  # R29-7: Remove-SidebarDirs removes only the folders Install-SidebarPair created in this switch; a folder at a final path that is not in the list stays
+  $savedApp = $AppDir; $AppDir = Join-Path $rsRoot 'app'
+  New-Item -ItemType Directory -Path "$AppDir\Local Storage", "$AppDir\IndexedDB.new", "$AppDir\IndexedDB" -Force | Out-Null
+  'foreign' | Set-Content "$AppDir\Local Storage\f.txt"; 'ours' | Set-Content "$AppDir\IndexedDB.new\o.txt"
+  $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:SidebarCreated.Add("$AppDir\IndexedDB.new"); $script:SidebarCreated.Add("$AppDir\IndexedDB")
+  Remove-SidebarDirs
+  Check 'R29-7: Remove-SidebarDirs removes the folders this switch created (a .new copy, a placed final) and leaves a final folder it did not create' (-not (Test-Path "$AppDir\IndexedDB.new") -and -not (Test-Path "$AppDir\IndexedDB") -and (Test-Path "$AppDir\Local Storage\f.txt"))
+  $AppDir = $savedApp
   $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
   $script:LostDepartures = @()
   $script:SidebarNote = ''
@@ -1112,7 +1133,7 @@ Invoke-SwitchRelaunch 'D'
   Check 'after the failed install the live profile is D''s login without its sidebar databases' ((Rdf "$app\config.json") -match 'ud' -and -not (Test-Path "$app\Local Storage") -and -not (Test-Path "$app\IndexedDB"))
   Set-Content "$app\Network\marker.txt" 'live-broken'                      # what a leaving switch would otherwise save over the stash
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
-  Check 'a retry of the same switch is a FULL install from the seat copy, not "nothing to swap", and the sentinel is removed' ($r.rc -eq 0 -and $r.out -notmatch 'nothing to swap' -and $r.out -match 'FAILED or was cut short and left the live profile incomplete' -and (Rdf "$app\$ls") -eq 'D-stash' -and (Rdf "$app\$idb") -eq 'D-stash' -and (Rdf "$app\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  Check 'a retry of the same switch is a FULL install from the seat copy, not "nothing to swap", and the sentinel is removed' ($r.rc -eq 0 -and $r.out -notmatch 'nothing to swap' -and $r.out -match 'FAILED or was cut short and may have left the live profile incomplete' -and (Rdf "$app\$ls") -eq 'D-stash' -and (Rdf "$app\$idb") -eq 'D-stash' -and (Rdf "$app\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
   Check 'the retry did not save the broken live profile over the seat''s stash (its Network folder is still the good copy) and wrote no departure marker for it' ((Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and -not (Test-Path "$st\D\sidebar-departure.json")) (Rdf "$st\D\Network\marker.txt")
   Check 'the retry says the sidebar was skipped because an earlier install failed, and says the pin changes made on C were handed to the sync and reach D at its next switch in unless that sync reports them (a note that promises nothing, and does not say they were lost)' ($r.out -match 'Sidebar: skipped \(install failed; pins from C: see report.txt\)' -and ((Rdf "$st\.sidebar-sync-work\$(@(Get-ChildItem "$st\.sidebar-sync-work" -Directory | Sort-Object CreationTimeUtc)[-1].Name)\report.txt") -replace '\r?\n', ' ') -match 'pin changes made on C were handed to the sync by the failed switch; D gets them at its next switch in unless that sync reports them as not synced') $r.out
   # a switch AWAY from the broken seat does not re-capture it either
@@ -1213,13 +1234,13 @@ Invoke-SwitchRelaunch 'D'
   $msgLine = @($r.out -split "`r?`n" | Where-Object { $_ -match 'Switched to seat D; .* failed' -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   $last = @($r.out -split "`r?`n" | Where-Object { $_ -match 'Relaunched the Claude app on seat D' -and $_ -notmatch '^\s' }) | Select-Object -Last 1          # the relaunch's own last line (it may start with 'Sidebar:')
   Check 'an error after the install completed: "Switched to seat D; <step> failed: <why>", rc 1, the app IS reopened on the target, the history sync and the heartbeat still ran, .active is D, no sentinel' ($r.rc -eq 1 -and $r.out -match 'Switched to seat D; .* failed: ' -and $r.out -match 'LAUNCHED' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json") -and $r.out -match 'HISTSYNC-RAN' -and $r.out -match 'HEARTBEAT-STARTED' -and $msgLine -match 'removing the staged sidebar copies failed' -and $last -and $last -match 'failed' -and $last.Length -le 200) "rc=$($r.rc) msg=[$msgLine] last=[$last] $($r.out)"
-  # an UNREADABLE existing sentinel followed by a failed install: it is kept as .unreadable, the original backup is recorded as UNKNOWN and this attempt's backup is never called the old login
+  # an UNREADABLE existing sentinel followed by a failed install: it is kept as .unreadable-<gen>, the original backup is recorded as UNKNOWN and this attempt's backup is never called the old login
   $sc = New-Scenario 'r9e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
   Set-Content "$st\.install-failed.json" 'garbage { not json'
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
-  Check 'an unreadable sentinel then a failed install: the old file is kept as .unreadable, backupUnknown is set and backup empty, and the advice says the original backup is unknown (it does not call this attempt''s backup the old login)' ($r.rc -eq 1 -and $sj -and $sj.backupUnknown -eq $true -and -not $sj.backup -and (Rdf "$st\.install-failed.json.unreadable") -eq 'garbage { not json' -and $r.out -match 'An earlier record was unreadable \(kept as .*install-failed\.json\.unreadable\); its backups are not listed\.' -and $r.out -notmatch 'The old login is in') "rc=$($r.rc) $($r.out)"
+  Check 'an unreadable sentinel then a failed install: the old file is kept as .unreadable-<gen> (the exact name is in unreadableKept), backupUnknown is set and backup empty, and the advice says the original backup is unknown (it does not call this attempt''s backup the old login)' ($r.rc -eq 1 -and $sj -and $sj.backupUnknown -eq $true -and -not $sj.backup -and $sj.unreadableKept -like '*install-failed.json.unreadable-*' -and (Rdf $sj.unreadableKept) -eq 'garbage { not json' -and $r.out -match 'An earlier record was unreadable \(kept as .*install-failed\.json\.unreadable-[^)]*\); its backups are not listed\.' -and $r.out -notmatch 'The old login is in') "rc=$($r.rc) $($r.out)"
   # a leaving seat whose RE-CAPTURE failed is not recorded as `leaving`: the advice says so
   $sc = New-Scenario 'r9f'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1292,7 +1313,7 @@ Invoke-SwitchRelaunch 'D'
   $sc = New-Scenario 'r10c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
   Set-Content "$st\.install-failed.json" 'garbage { original' -NoNewline
-  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force) if (`"`$Destination`" -like '*.unreadable') { throw 'denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force) if (`"`$Destination`" -like '*.unreadable*') { throw 'denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'the .unreadable copy fails: REFUSED (nothing was switched, live profile untouched) and the unreadable original is still there, unchanged' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not record this switch as in progress' -and (Rdf "$st\.install-failed.json") -eq 'garbage { original' -and (Rdf "$app\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
   # an EMPTY owner-uuid.txt (and meta.txt, .active) in an unrelated seat must not abort the switch

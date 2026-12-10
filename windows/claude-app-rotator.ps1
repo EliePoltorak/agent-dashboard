@@ -621,6 +621,7 @@ $script:LostDepartures  = @()         # seats whose departure was not recorded, 
 $script:SwitchFailedLate = $false      # an error after the install had completed: the tail still runs, then the switch exits 1 (Invoke-SwitchRelaunch exits after reopening and starting the heartbeat)
 $script:SwitchError     = ''          # the message of the error that ended Invoke-Switch's try early (caught there), whitespace collapsed, cut to ~60 characters
 $script:LastWarn         = ''          # a warning the LAST line must carry whatever else it says (the sentinel could not be removed after a complete install)
+$script:SidebarCreated   = New-Object System.Collections.Generic.List[string]       # the sidebar folders Install-SidebarPair created in this switch (Remove-SidebarDirs removes only these)
 $script:SentinelPrev     = $null       # the failed-install sentinel's text as it was before this switch wrote ahead ($null: none)
 $script:MarkerUndo       = $null       # @{ seat; raw } the departure marker as it was before this switch replaced it ($raw $null: none), until the seat's re-capture begins
 $script:LostWhy          = @()         # report lines for departures that were not recorded, with the reason (a seat with no owner-uuid.txt)
@@ -710,9 +711,9 @@ function Read-InstallFailed {
   #   leaving  the seat that was live at the FIRST attempt, recorded only when its re-capture succeeded     recaptureFailed  that seat when its re-capture FAILED (its stash may be stale)
   #   uncaptured  $true when, at the FIRST attempt, the live login matched no captured seat
   #   backup   the backup of the FIRST attempt     attempts  @(@{ gen; seat; backup; ... }) every attempt, oldest first
-  #   backupUnknown / unreadableKept  an earlier record could not be read (and whether it was kept as .unreadable)
+  #   backupUnknown / unreadableKept  an earlier record could not be read (and the exact name of the copy it was kept as, .install-failed.json.unreadable-<gen>; empty when it was not kept)
   # Login folders are RENAMED (Move-DirAtomic), so each one that was live is either still live or whole in one of the attempts' backups: nothing here describes a split folder.
-  $o = @{ ok = $false; state = 'unreadable'; seat = ''; leaving = ''; gen = ''; backup = ''; backupUnknown = $false; unreadableKept = $false; recaptureFailed = ''; attempts = @(); uncaptured = $false }
+  $o = @{ ok = $false; state = 'unreadable'; seat = ''; leaving = ''; gen = ''; backup = ''; backupUnknown = $false; unreadableKept = ''; recaptureFailed = ''; attempts = @(); uncaptured = $false }
   $j = Read-JsonFile (Get-InstallFailedPath)
   if ($j -isnot [System.Collections.IDictionary]) { Start-Sleep -Milliseconds 300; $j = Read-JsonFile (Get-InstallFailedPath) }          # once more: a writer may be replacing it right now
   if ($j -isnot [System.Collections.IDictionary]) { return $o }
@@ -721,7 +722,7 @@ function Read-InstallFailed {
   try { if ($j['attempts']) { $o.attempts = @($j['attempts']) } } catch {}
   try { $o.uncaptured = [bool]$j['uncaptured'] } catch {}
   try { $o.backupUnknown = [bool]$j['backupUnknown'] } catch {}
-  try { $o.unreadableKept = [bool]$j['unreadableKept'] } catch {}
+  try { if ($j['unreadableKept'] -is [string]) { $o.unreadableKept = [string]$j['unreadableKept'] } elseif ($j['unreadableKept']) { $o.unreadableKept = '(a copy was kept)' } } catch {}
   $o
 }
 function Test-LeavingNeedsRedo($fj) {
@@ -769,17 +770,20 @@ function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [s
   # Writes the sentinel (atomically) in `state`. An existing readable one keeps its ORIGINAL `leaving`, `backup` and `uncaptured` (a second attempt backs up the already broken
   # profile) and gets this attempt added to `attempts` (the same gen is updated, not repeated). `leaving` is only ever a seat whose re-capture SUCCEEDED; a seat whose
   # re-capture failed is `recaptureFailed` instead (its stash is then not the good copy). An existing UNPARSABLE sentinel is first copied to
-  # .install-failed.json.unreadable, and the new one records the original backup as UNKNOWN (`backupUnknown`): this attempt's backup holds the already broken profile, so it is
+  # .install-failed.json.unreadable-<gen> (a name that is never reused), and the new one records the original backup as UNKNOWN (`backupUnknown`): this attempt's backup holds the already broken profile, so it is
   # never named as the old login. -> $true when written, $false (said) when not.
   try {
-    $old = $null; $unreadable = $false; $kept = $false
+    $old = $null; $unreadable = $false; $kept = ''
     if (Test-InstallFailed) {
       $old = Read-InstallFailed
       if (-not $old.ok) {
         $unreadable = $true; $old = $null
         # the unreadable original is KEPT before anything overwrites it; if it cannot be kept nothing is written (the write-ahead then refuses: "Nothing was switched")
-        try { Copy-Item -LiteralPath (Get-InstallFailedPath) -Destination ((Get-InstallFailedPath) + '.unreadable') -Force -ErrorAction Stop; $kept = $true }
-        catch { Write-Host "  (could not keep the unreadable $(Get-InstallFailedPath) as .unreadable: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
+        # each unreadable record is kept under its OWN name (.unreadable-<gen>, a counter after it when that name exists): an earlier copy is never overwritten
+        $kn = (Get-InstallFailedPath) + ".unreadable-$gen"; $kc = 1
+        while (Test-Path -LiteralPath $kn) { $kc++; $kn = (Get-InstallFailedPath) + ".unreadable-$gen-$kc" }
+        try { Copy-Item -LiteralPath (Get-InstallFailedPath) -Destination $kn -ErrorAction Stop; $kept = $kn }
+        catch { Write-Host "  (could not keep the unreadable $(Get-InstallFailedPath) as $kn : $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
       }
     }
     $att = @(); $lv = $leaving; $ob = $bk; $rf = $recapFailed; $unk = $unreadable; $ukept = $kept; $unc = [bool]$script:Uncaptured
@@ -870,7 +874,7 @@ function Get-FailedFacts($f) {
   $bks = @(Get-AttemptBackups $f)
   $tail = if ($f.backupUnknown) { ' or in a backup the unreadable record named' } else { '' }
   $o = "Failed attempts' backups, oldest first: $(if ($bks.Count) { $bks -join ', ' } else { '(none recorded)' }). Each login folder that was live is either still live or whole in one of them$tail."
-  if ($f.backupUnknown) { $o += " An earlier record was unreadable ($(if ($f.unreadableKept) { "kept as $(Get-InstallFailedPath).unreadable" } else { 'not kept' })); its backups are not listed." }
+  if ($f.backupUnknown) { $o += " An earlier record was unreadable ($(if ($f.unreadableKept) { "kept as $($f.unreadableKept)" } else { 'not kept' })); its backups are not listed." }
   elseif ($f.recaptureFailed) { $o += " The re-capture of seat $($f.recaptureFailed) failed; its stash may be stale." }
   elseif ($f.leaving) { $o += " Seat $($f.leaving) was re-captured before the first attempt." }
   elseif ($f.uncaptured) { $o += ' The live login matched no captured seat.' }
@@ -895,7 +899,7 @@ function Invoke-ClearInstallFailed {
     Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
     Clear-InstallFailed
     if (Test-InstallFailed) { exit 1 }
-    Write-Host "Cleared. Make sure the live profile is whole (a login that is not half-installed): a switch to any seat installs one in full." -ForegroundColor Green
+    Write-Host "Cleared. Only clear this after restoring the live profile by hand: the next switch saves the live profile over the seat it is logged in as. If you have not restored it, run --switch <seat> instead (it does not save a profile while this record exists)." -ForegroundColor Green
   } finally { $lk.Dispose() }
 }
 function Undo-DepartureMarker {
@@ -1222,7 +1226,7 @@ function Install-SidebarPair([string]$from) {
     $tmp = "$AppDir\$d.new"
     if (-not (Remove-DirStrict $tmp)) { $ok = $false; break }
     Mirror-Dir "$from\$d" $tmp
-    $made.Add($tmp)
+    $made.Add($tmp); $script:SidebarCreated.Add($tmp)
     if ($script:RobocopyRc -ge 8) { $ok = $false; break }
     if ((@(Get-FileSet "$from\$d") -join "`n") -ne (@(Get-FileSet $tmp) -join "`n")) { $ok = $false; break }
   }
@@ -1231,7 +1235,7 @@ function Install-SidebarPair([string]$from) {
     foreach ($tmp in $made) {
       $final = $tmp.Substring(0, $tmp.Length - 4)
       if (Test-Path -LiteralPath $final) { $ok = $false; break }
-      try { Move-DirAtomic $tmp $final; $placed.Add($final) }
+      try { Move-DirAtomic $tmp $final; $placed.Add($final); $script:SidebarCreated.Add($final) }
       catch { $ok = $false; break }          # a rename that throws moved nothing and left nothing at $final: there is no partial copy to remove, and whatever is at $final now is not this switch's to delete
     }
     if (-not $ok) { foreach ($f in $placed) { if (-not (Remove-DirStrict $f)) { Write-Host "  (could not remove $f)" -ForegroundColor DarkYellow } } }
@@ -1240,8 +1244,9 @@ function Install-SidebarPair([string]$from) {
   $ok
 }
 function Remove-SidebarDirs {
-  # last resort after a failed install: only ever the two dirs of this switch's own copy
-  foreach ($d in $SidebarDirs) { [void](Remove-DirStrict "$AppDir\$d"); [void](Remove-DirStrict "$AppDir\$d.new") }
+  # last resort after both sidebar installs failed: removes ONLY the folders Install-SidebarPair itself created in this switch (its .new copies and any final folder it placed; tracked in
+  # $script:SidebarCreated). A folder at a final path that this switch did not create (something else put it there after the move-aside) is left alone: it is not ours to delete.
+  foreach ($p in @($script:SidebarCreated | Select-Object -Unique)) { [void](Remove-DirStrict $p) }
 }
 function Invoke-AppHistorySync([switch]$Quiet) {
   # -Quiet is used while --relaunch holds the seat lock: the sync then skips AT ONCE if another run holds its own lock (an interactive run would
@@ -1327,7 +1332,7 @@ function Invoke-Switch([string]$label) {
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:Uncaptured = $false; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
+  $script:Uncaptured = $false; $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
   $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1348,7 +1353,8 @@ function Invoke-Switch([string]$label) {
     $fj = $null
     if ($brokenLive) {
       $fj = Read-InstallFailed
-      if ($fj.ok) { Write-Host "An earlier install (gen $($fj.gen) into seat '$($fj.seat)', $($fj.state)) FAILED or was cut short and left the live profile incomplete: it is not saved over any seat, and this switch installs the seat copy in full." -ForegroundColor DarkYellow }
+      # the record is written BEFORE any folder moves, so its presence is a possibility, not proof: "in-progress" can only mean the switch was cut short
+      if ($fj.ok) { Write-Host "An earlier install (gen $($fj.gen) into seat '$($fj.seat)', $($fj.state)) $(if ($fj.state -eq 'in-progress') { 'was cut short' } else { 'FAILED or was cut short' }) and may have left the live profile incomplete: it is not saved over any seat, and this switch installs the seat copy in full." -ForegroundColor DarkYellow }
       else { Write-Host "$(Get-InstallFailedPath) exists but cannot be read: treated as a failed install. The live profile is not saved over any seat, and this switch installs the seat copy in full." -ForegroundColor DarkYellow }
       $prev = ''
     }
@@ -1570,7 +1576,7 @@ function Invoke-Switch([string]$label) {
       $installVerified = $false
       if ($stagedAvail -and (Install-SidebarPair $gdir)) { $pair = 'staged'; $installVerified = $true }
       else {
-        # a failed staged install tried to leave nothing in place (whole or not at all: its cleanup removes what a failed rename left, and says so when it cannot; anything left in place makes the next Install-SidebarPair refuse); the stash pair goes into the same empty paths by the same method
+        # a failed staged install leaves nothing at the final paths (a rename that fails moves nothing; its .new copies and any folder it placed are removed, and it says so when one cannot be; the stash install refuses when a final path is occupied); the stash pair goes into the same empty paths by the same method
         if (Install-SidebarPair $src) { $pair = 'stash'; $installVerified = $true }
         else {
           Remove-SidebarDirs
@@ -1810,7 +1816,7 @@ function Invoke-Capture([string]$label) {
     # a failed install left the live profile incomplete or foreign: a capture would save it as this seat's login
     if (Test-InstallFailed) {
       $f = Read-InstallFailed
-      Write-Host "REFUSED: an earlier install failed; capturing the live login would save a broken one. $(Get-RepairNote 'capture' $f)" -ForegroundColor Red
+      Write-Host "REFUSED: an earlier install failed; capturing the live login could save a broken one. $(Get-RepairNote 'capture' $f)" -ForegroundColor Red
       exit 1
     }
     # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
