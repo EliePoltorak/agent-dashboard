@@ -1472,48 +1472,19 @@ Invoke-Switch 'D'"
   Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   Check 'move-aside refusal: the app is reopened on the old login only because it was verified intact' ($r.out -match 'LAUNCHED' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
-  # R22 P1-1: the locked file sorts AFTER another file in the folder. PowerShell 7's copy-and-delete fallback for a failed folder move stops at the locked file, so on Windows the earlier file is
-  # already in the backup and the rest is still live: the folder is half moved and must NOT be reported as intact (FAILED, everything kept, sentinel failed, app not reopened). If the
-  # runtime does not do that fallback, nothing is in the backup and the outcome is the clean REFUSED (backup removed). The two outcomes are accepted, each only together with ITS consistent
-  # state: "Test-FailedMoveLeftData says the backup's Session Storage holds moved data (a file, or a sub-folder whose live twin is gone)" <=> FAILED + backup kept + sentinel failed + not reopened.
-  $sc = New-Scenario 's7b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  Set-Content -LiteralPath "$sc\AppData\Claude\Session Storage\000001.ldb" -Value 'early'
-  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  # R26-A: the lock is taken only AFTER the re-capture of Session Storage (a Mirror-Dir wrapper): a file locked during the re-capture makes robocopy fail, the re-capture is INCOMPLETE and no seat
-  # holds an intact copy (that is s7c below). Here the re-capture succeeds, so the seat copy of C is whole and the advice says so.
-  $body = "`$script:fs = `$null`n`$origMirror = `${function:Mirror-Dir}`nfunction Mirror-Dir(`$src, `$dst) { & `$origMirror `$src `$dst; if (`$src -like '*\Session Storage' -and -not `$script:fs) { `$script:fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None') } }`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { if (`$script:fs) { `$script:fs.Dispose() } }"
-  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
-  $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
-  $bkl = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
-  # $held is computed INDEPENDENTLY of the function under test: any file under the backup's Session Storage, or a sub-folder there whose twin under the live Session Storage is missing
-  $held = [bool]($bkl | Where-Object {
-      $bd = "$($_.FullName)\Session Storage"
-      if (-not (Test-Path -LiteralPath $bd)) { $false }
-      else { [bool](@(Get-ChildItem -LiteralPath $bd -Recurse -Force -ErrorAction SilentlyContinue) | Where-Object { (-not $_.PSIsContainer) -or -not (Test-Path -LiteralPath (Join-Path "$app\Session Storage" $_.FullName.Substring($bd.Length).TrimStart('\', '/'))) }) }
-    })
-  $sjb = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
-  $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
-  if ($held) {
-    Check 'R22-1: the failed move left a file in the backup (the copy fallback): FAILED / keep-everything (failed sentinel, backup kept with the moved file, app NOT reopened), never "everything was put back"' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: Session Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $sjb -and $sjb.state -eq 'failed' -and $bkl.Count -eq 1 -and $r.out -notmatch 'LAUNCHED' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$($bkl[0].FullName)\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C' -and @($sjb.halfMoved).Count -ge 1 -and @($sjb.halfMoved)[0].dir -eq 'Session Storage' -and $r.out -match "Run --switch C to repair: that seat's copy is whole\. Do not restore by hand\.") $listing
-  } else {
-    Check 'R22-1: nothing was left in the backup (no copy fallback): the clean REFUSED, the old login intact, the backup folder removed, no sentinel' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$app\Session Storage\000001.ldb") -eq 'early' -and $bkl.Count -eq 0 -and -not $sjb) $listing
-  }
-
-  # R26-A (the CI failure of s7b): the file is locked from the START, so the re-capture of 'C' itself fails (robocopy cannot read it): the run says INCOMPLETE (it used to print "Re-captured" regardless),
-  # recaptureFailed is on record, and if the move-aside then half-moves (the copy fallback) NO seat holds an intact copy: the facts, and the next switch is BLOCKED. Without the fallback it is the
-  # clean REFUSED (backup removed, no sentinel). Each outcome is accepted only with its consistent state.
-  $sc = New-Scenario 's7c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  Set-Content -LiteralPath "$sc\AppData\Claude\Session Storage\000001.ldb" -Value 'early'
-  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
-  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
-  $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
-  $sjc = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
-  Check 'R26-A: the re-capture of C failed on the locked file: the run says INCOMPLETE and never "Re-captured"' ($r.out -match "Re-capture of 'C' INCOMPLETE" -and $r.out -notmatch "Re-captured 'C'") $r.out
-  if ($sjc -and $sjc.state -eq 'failed') {
-    Check 'R26-A: half-moved + failed re-capture: recaptureFailed is C on record, the advice is "No seat holds an intact copy ... merged back by hand", never "Run --switch C ... whole"; the app is not reopened' ($sjc.recaptureFailed -eq 'C' -and @($sjc.halfMoved).Count -ge 1 -and $r.out -match 'No seat holds an intact copy of this login' -and $r.out -notmatch "that seat's copy is whole" -and $r.out -notmatch 'LAUNCHED') $r.out
-  } else {
-    Check 'R26-A: no half move (no copy fallback): the clean REFUSED, no sentinel' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and -not $sjc) $r.out
+  # R27-2: the locked file sorts AFTER another file in the folder (and the lock is held from the start, so the re-capture of C fails too). Login folders are RENAMED (Move-DirAtomic), never copied and
+  # deleted: the rename of Session Storage throws with nothing moved, so there is exactly ONE outcome: the clean REFUSED, exit 1, no sentinel, no backup holding a moved file, and the live Session
+  # Storage tree exactly as before (both files live).
+  foreach ($nm in @('s7b', 's7c')) {
+    $sc = New-Scenario $nm; $env:STUB_LOG = Join-Path $sc 'stub.log'
+    Set-Content -LiteralPath "$sc\AppData\Claude\Session Storage\000001.ldb" -Value 'early'
+    $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
+    $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + $(if ($nm -eq 's7b') { "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" } else { '' }) + "try { " + $(if ($nm -eq 's7b') { "Invoke-SwitchRelaunch 'D'" } else { "Invoke-Switch 'D'" }) + " } finally { `$fs.Dispose() }"
+    $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+    $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
+    $bkFiles = @(Get-ChildItem "$st\.swap-backups" -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Parent -and $_.Directory.Parent.Name -ne '.swap-backups' })
+    $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
+    Check "R27-2: $nm : a locked file in Session Storage: the clean REFUSED (exit 1), no failed-install record, no moved file left in any swap backup, the live Session Storage untouched (000001.ldb and marker.txt both live)" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and $r.out -notmatch 'FAILED:' -and -not (Test-Path "$st\.install-failed.json") -and $bkFiles.Count -eq 0 -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$app\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C') $listing
   }
 
   # R26-4: an ORIGINAL login split between a backup and the live profile with NO seat copy blocks the switch: exit 1, the facts, nothing closed, moved, backed up or touched
@@ -1528,26 +1499,29 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{}
   Check 'R26-1: a half move of a LATER attempt (after an attempt that got past its move-aside, uncaptured) is not blocked and the advice names the first backup as the whole original login' ($r.out -match 'BLOCKED=False' -and $r.out -match 'ADVICE=The original login is whole in .*20261125-110000-aaaaaaaa\. A later attempt split ''Network'' of a partial install of seat D') $r.out
 
-  # R23 P3-2: Install-SidebarPair: the final Move-Item throws AFTER its copy fallback created the final folder: that partial copy is removed again, the function returns $false, and no .new is left
+  # R23 P3-2: Install-SidebarPair: if the final rename throws having left a partial final folder (defensive: a plain rename cannot), that partial copy is removed again, the function returns $false, and no .new is left
   $sc = New-Scenario 'r23a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = "Remove-Item -LiteralPath '$sc\AppData\Claude\Local Storage', '$sc\AppData\Claude\IndexedDB' -Recurse -Force`n" +
-    "function Move-Item { [CmdletBinding()] param(`$LiteralPath, `$Destination, [switch]`$Force) if (`$Destination -like '*\Local Storage' -and `$LiteralPath -like '*.new') { New-Item -ItemType Directory -Path `$Destination -Force | Out-Null; 'partial' | Set-Content (Join-Path `$Destination 'partial.txt'); throw 'locked' }; Microsoft.PowerShell.Management\Move-Item -LiteralPath `$LiteralPath -Destination `$Destination -ErrorAction Stop }`n" +
+    "function Move-DirAtomic([string]`$src, [string]`$dst) { if (`$dst -like '*\Local Storage' -and `$src -like '*.new') { New-Item -ItemType Directory -Path `$dst -Force | Out-Null; 'partial' | Set-Content (Join-Path `$dst 'partial.txt'); throw 'locked' }; [System.IO.Directory]::Move(`$src, `$dst) }`n" +
     "`$ok = Install-SidebarPair '$sc\.claude-app-seats\D'; Write-Host ('RESULT=' + `$ok); Write-Host ('LSFINAL=' + (Test-Path -LiteralPath '$sc\AppData\Claude\Local Storage')); Write-Host ('LSNEW=' + (Test-Path -LiteralPath '$sc\AppData\Claude\Local Storage.new')); Write-Host ('IDBNEW=' + (Test-Path -LiteralPath '$sc\AppData\Claude\IndexedDB.new'))"
   $r = Invoke-Scenario $sc $body @{ STUB_LOG = $env:STUB_LOG }
   Check 'R23-3: a rename that throws after the fallback created the final folder: the partial copy is removed, Install-SidebarPair returns False, no .new folder is left' ($r.out -match 'RESULT=False' -and $r.out -match 'LSFINAL=False' -and $r.out -match 'LSNEW=False' -and $r.out -match 'IDBNEW=False') $r.out
 
-  # R21 P2-2: the app recreates a moved folder before the put-back: Move-Item -Force would nest the backup inside it. Now it is NOT moved, counts as not put back, and everything is kept
+  # R21 P2-2: the app recreates a moved folder before the put-back: moving the backup into it would nest it. Now it is NOT moved, counts as not put back, and everything is kept
   # (the failed sentinel, the backup folder with its subfolder), with the repair message
   $sc = New-Scenario 'r21a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
   $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" +
-    "function Move-Item { [CmdletBinding()] param(`$LiteralPath, `$Destination, [switch]`$Force) if (`$LiteralPath -like '*\AppData\Claude\Session Storage') { New-Item -ItemType Directory -Path '$sc\AppData\Claude\Local Storage' -Force | Out-Null; 'recreated' | Set-Content '$sc\AppData\Claude\Local Storage\recreated.txt' }; Microsoft.PowerShell.Management\Move-Item -LiteralPath `$LiteralPath -Destination `$Destination -Force:`$Force -ErrorAction Stop }`n" +
+    "function Move-DirAtomic([string]`$src, [string]`$dst) { if (`$src -like '*\AppData\Claude\Session Storage') { New-Item -ItemType Directory -Path '$sc\AppData\Claude\Local Storage' -Force | Out-Null; 'recreated' | Set-Content '$sc\AppData\Claude\Local Storage\recreated.txt' }; [System.IO.Directory]::Move(`$src, `$dst) }`n" +
     "try { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
   $bkd = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
   $sjn = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
   Check 'R21-2: a folder recreated before the put-back is not moved into: refused with the keep-everything message, the failed sentinel kept, the backup folder kept WITH its subfolder, nothing nested' ($r.rc -eq 1 -and $r.out -match 'could not move the current login aside and could not put back: Local Storage' -and $sjn -and $sjn.state -eq 'failed' -and $bkd.Count -eq 1 -and (Test-Path "$($bkd[0].FullName)\Local Storage") -and -not (Test-Path "$app\Local Storage\Local Storage")) "rc=$($r.rc) $($r.out) bk=$($bkd.Count)"
+  # R27-1: ...and a RETRY then succeeds: every login folder (the recreated one included) is renamed into a fresh backup, the seat copy installed, the record cleared, the app reopened
+  $r2 = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  Check 'R27-1: after the blocked put-back, a retry switch succeeds: exit 0, the failed-install record is cleared, the live login is seat D''s, and the first backup is still there' ($r2.rc -eq 0 -and -not (Test-Path "$st\.install-failed.json") -and (Rdf "$st\.active") -eq 'D' -and (Test-Path "$($bkd[0].FullName)\Local Storage")) "rc=$($r2.rc) $($r2.out)"
 
   # 8) same-seat switch stages nothing and swaps nothing (it used to reload the older stash over the live profile)
   $sc = New-Scenario 's8'; $env:STUB_LOG = Join-Path $sc 'stub.log'

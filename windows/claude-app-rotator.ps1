@@ -1341,6 +1341,12 @@ function Remove-DirStrict([string]$path) {
   if (Test-Path -LiteralPath $path) { try { Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop } catch {} }
   -not (Test-Path -LiteralPath $path)
 }
+function Move-DirAtomic([string]$src, [string]$dst) {
+  # A plain directory RENAME (MoveFileEx without the copy flag): the whole folder moves or nothing does. It throws when a file inside is locked, when $dst exists, or when $dst is on another volume.
+  # Never Move-Item: PowerShell 7 falls back to copy-and-delete file by file when a folder rename fails, and stops at the first locked file, leaving the folder split between the two places.
+  # Every move of a login folder (move-aside, put-back) and every final rename of a sidebar database goes through here.
+  [System.IO.Directory]::Move($src, $dst)
+}
 function Install-SidebarPair([string]$from) {
   # The two sidebar dirs of $from (a seat stash or a staging gen) are installed WHOLE or not at all: each is mirrored (not /E) into an EMPTY sibling
   # "<dir>.new", its file set is checked against the source exactly, and only then is it renamed into place (the live path is empty: the old login was
@@ -1363,7 +1369,7 @@ function Install-SidebarPair([string]$from) {
     foreach ($tmp in $made) {
       $final = $tmp.Substring(0, $tmp.Length - 4)
       if (Test-Path -LiteralPath $final) { $ok = $false; break }
-      try { Move-Item -LiteralPath $tmp -Destination $final -ErrorAction Stop; $placed.Add($final) }
+      try { Move-DirAtomic $tmp $final; $placed.Add($final) }
       catch { $ok = $false; if (-not (Remove-DirStrict $final)) { Write-Host "  (could not remove the partial copy $final left by a failed rename)" -ForegroundColor DarkYellow }; break }          # $final did not exist before (checked above): whatever a failed Move-Item's copy fallback left there is this switch's own partial copy, and the stash fallback needs the path free
     }
     if (-not $ok) { foreach ($f in $placed) { if (-not (Remove-DirStrict $f)) { Write-Host "  (could not remove $f)" -ForegroundColor DarkYellow } } }
@@ -1648,7 +1654,7 @@ function Invoke-Switch([string]$label) {
       }
       $moved = New-Object System.Collections.Generic.List[string]; $failed = $null
       foreach ($d in @($LoginDirs | Where-Object { Test-Path -LiteralPath "$AppDir\$_" })) {
-        try { Move-Item -LiteralPath "$AppDir\$d" -Destination "$bk\$d" -Force -ErrorAction Stop } catch { $failed = $d; break }
+        try { Move-DirAtomic "$AppDir\$d" "$bk\$d" } catch { $failed = $d; break }
         if ((Test-Path -LiteralPath "$AppDir\$d") -or -not (Test-Path -LiteralPath "$bk\$d")) { $failed = $d; break }
         $moved.Add($d)
       }
@@ -1661,7 +1667,7 @@ function Invoke-Switch([string]$label) {
         $notBack = New-Object System.Collections.Generic.List[string]
         foreach ($d in $moved) {
           if (Test-Path -LiteralPath "$AppDir\$d") { $notBack.Add($d); continue }
-          try { Move-Item -LiteralPath "$bk\$d" -Destination "$AppDir\$d" -Force -ErrorAction Stop } catch {}
+          try { Move-DirAtomic "$bk\$d" "$AppDir\$d" } catch {}
         }
         $bad = @($LoginDirs | Where-Object {
           ($moved -contains $_ -or $_ -eq $failed) -and (
