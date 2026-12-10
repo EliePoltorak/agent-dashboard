@@ -746,6 +746,19 @@ Check 'fallback passes over a seat whose cached session or weekly cap is still i
 $script:fbDefault = @{}
 Check 'Invoke-CheckRotate routes the fallback through Select-RotationTarget' ($src -match 'Select-RotationTarget \$sessBar -UnknownExcept \$act') 'the fallback picks a seat itself again'
 
+# 13. a CAPPED active seat takes the least-used usable seat even over the proactive bar (2026-12-10 / 2026-12-09 stalls).
+#     Select-RotationTarget over stub rows shaped like the 12-10 01:08 ranking: B 85, A 87 usable; C, E, F, D excluded.
+$MinHeadroom = 10
+function UsableRow([string]$l, [int]$s5) { [pscustomobject]@{ label = $l; usable = $true; s5 = $s5 / 100.0; w7 = 0.2; w7reset = [int64]1000 } }
+$script:fbRows = @((UsableRow 'A' 87), (UsableRow 'B' 85), [pscustomobject]@{ label = 'D'; usable = $false; s5 = 1.0 })
+$w = Select-RotationTarget 85
+Check 'at the 85 bar B (85) and A (87) are both refused' ($null -eq $w) "picked '$($w.label)'"
+$w = Select-RotationTarget 100 -LeastUsed
+Check 'relaxed bar picks the least-used usable seat, B' ($w.label -eq 'B') "picked '$($w.label)'"
+$script:fbRows = @([pscustomobject]@{ label = 'D'; usable = $false; s5 = 1.0 })
+Check 'relaxed bar still refuses an unusable (capped / app) seat' ($null -eq (Select-RotationTarget 100 -LeastUsed)) 'picked an excluded seat'
+Check 'Invoke-CheckRotateCore relaxes the bar only when the active seat is capped' ($src -match '(?s)if \(-not \$win -and \$capped\) \{\s*\$win = Select-RotationTarget 100 -LeastUsed') 'the capped branch is missing, or fires on proactive triggers'
+
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "all checks passed" -ForegroundColor Green
