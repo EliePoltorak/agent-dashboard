@@ -1251,6 +1251,13 @@ function Install-SidebarPair([string]$from) {
   foreach ($tmp in $made) { if (Remove-DirStrict $tmp) { [void]$script:SidebarCreated.Remove($tmp) } else { Write-Host "  (could not remove $tmp)" -ForegroundColor DarkYellow } }
   $ok
 }
+function Remove-StagedSidebarCopies([string]$gdir) {
+  # The staged sidebar copies of a switch ($gdir\Local Storage and $gdir\IndexedDB, built by the stage; IndexedDB can be huge) are dead weight once the switch is over, whatever way it ended:
+  # ONLY those two folders go, and only when $gdir is a generation folder directly under $SidebarWork (never an empty or foreign path). result.json, decision.json, report.txt, the baseline,
+  # config and install files stay (the repair path and the verifier read them). A copy that cannot be removed is only said, never fatal.
+  if (-not $gdir -or ((Split-Path -Path $gdir -Parent) -ne $SidebarWork)) { return }
+  foreach ($d in $SidebarDirs) { if (-not (Remove-DirStrict (Join-Path $gdir $d))) { Write-Host "  (sidebar: could not remove the staged $d copy in $gdir)" -ForegroundColor DarkYellow } }
+}
 function Remove-SidebarDirs {
   # last resort after both sidebar installs failed: removes ONLY the folders Install-SidebarPair itself created in this switch (its .new copies and any final folder it placed; tracked in
   # $script:SidebarCreated). A folder at a final path that this switch did not create (something else put it there after the move-aside) is left alone: it is not ours to delete.
@@ -1341,7 +1348,7 @@ function Invoke-Switch([string]$label) {
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
   $script:Uncaptured = $false; $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
-  $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''
+  $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''; $gdir = $null
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
     # reopened by the switch ahead of it, or the target's snapshot changed.
@@ -1633,11 +1640,11 @@ function Invoke-Switch([string]$label) {
           }
         }
       }
-      # The installed pair is live now, so the full staged copies are dead weight (ten generations are kept): they go; the small files (baseline.json, config
+      # The installed pair is live now, so the full staged copies are dead weight (ten generations are kept): they go (here, and in the finally of every other exit: Remove-StagedSidebarCopies); the small files (baseline.json, config
       # files, install.json, report.txt, verify.txt) stay. Nothing after this reads them: the baseline, the config and the verifier use only those small files and
       # the live app. A copy that cannot be removed is only said, never fatal.
       $step = 'removing the staged sidebar copies'
-      foreach ($d in $SidebarDirs) { if (-not (Remove-DirStrict "$gdir\$d")) { Write-Host "  (sidebar: could not remove the staged $d copy in $gdir)" -ForegroundColor DarkYellow } }
+      Remove-StagedSidebarCopies $gdir
       # 3) the target's baseline and the shared config. The config outcome for the INSTALLED pair (an explicit one from the stage's own validated files, never a
       # default) is settled first (match, prepared -> commit, or refused); the baseline is then written ONCE, atomically, only when that outcome is match or
       # committed. A refused or failed config leaves the stores disagreeing: the old baseline stays, its `created` no longer matches the new databases, so
@@ -1757,6 +1764,8 @@ function Invoke-Switch([string]$label) {
   } finally {
     Undo-DepartureMarker
     Release-SwitchLock
+    # every exit (a refusal, a FAILED install, an error, the success path again): the staged sidebar copies are of no use any more (the stash fallback and the install are over); never runs before $gdir is set
+    try { Remove-StagedSidebarCopies $gdir } catch { Write-Host "  (sidebar: could not remove the staged copies: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
   if (-not $completed) {
     $why = if ($script:SwitchError) { $script:SwitchError } else { '?' }

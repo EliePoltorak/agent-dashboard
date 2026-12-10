@@ -489,6 +489,16 @@ try {
   New-Item -ItemType Directory -Path "$AppDir\IndexedDB" -Force | Out-Null; 'later' | Set-Content "$AppDir\IndexedDB\l.txt"
   Remove-SidebarDirs
   Check 'R30-3: ...and a second Remove-SidebarDirs leaves it' (Test-Path "$AppDir\IndexedDB\l.txt")
+  # R31-1: Remove-StagedSidebarCopies removes only the two staged folders of a generation directly under $SidebarWork; nothing for an empty or foreign path
+  $savedWork = $SidebarWork; $SidebarWork = Join-Path $rsRoot 'work'
+  $gdx = Join-Path $SidebarWork 'g1'
+  New-Item -ItemType Directory -Path "$gdx\Local Storage", "$gdx\IndexedDB" -Force | Out-Null; 'r' | Set-Content "$gdx\result.json"; 'b' | Set-Content "$gdx\baseline.json"
+  $foreign = Join-Path $rsRoot 'foreign'; New-Item -ItemType Directory -Path "$foreign\Local Storage" -Force | Out-Null
+  Remove-StagedSidebarCopies $foreign; Remove-StagedSidebarCopies ''; Remove-StagedSidebarCopies $null
+  $keptForeign = Test-Path "$foreign\Local Storage"
+  Remove-StagedSidebarCopies $gdx
+  Check 'R31-1: Remove-StagedSidebarCopies removes the two staged folders and keeps the small files; it leaves a path that is not a generation folder under the work folder, and does nothing for an empty path' ($keptForeign -and -not (Test-Path "$gdx\Local Storage") -and -not (Test-Path "$gdx\IndexedDB") -and (Test-Path "$gdx\result.json") -and (Test-Path "$gdx\baseline.json"))
+  $SidebarWork = $savedWork
   $AppDir = $savedApp
   $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
   $script:LostDepartures = @()
@@ -1140,6 +1150,8 @@ Invoke-SwitchRelaunch 'D'
   $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
   Check 'a failed sidebar install leaves the sentinel in state failed (seat, leaving seat, gen, first backup, one attempt)' ($r.rc -eq 1 -and $sj -and $sj.state -eq 'failed' -and $sj.seat -eq 'D' -and $sj.leaving -eq 'C' -and $sj.gen -eq $gen -and $sj.backup -match 'swap-backups' -and @($sj.attempts).Count -eq 1) "rc=$($r.rc) $($r.out)"
   Check 'the FAILED message gives the repair "Run --switch C to repair; details: --status.", names the first backup path, and mentions --clear-install-failed (for someone who restored by hand)' ($r.out -match 'Run --switch C to repair; details: --status\.' -and $r.out.Contains($sj.backup) -and $r.out -match '--clear-install-failed') $r.out
+  $gd7 = "$st\.sidebar-sync-work\$gen"
+  Check 'R31-1: after the FAILED install the staged Local Storage and IndexedDB copies are gone, result.json and the small files stay' ((Test-Path "$gd7\result.json") -and -not (Test-Path "$gd7\Local Storage") -and -not (Test-Path "$gd7\IndexedDB")) ((Get-ChildItem $gd7 -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',')
   Check 'after the failed install the live profile is D''s login without its sidebar databases' ((Rdf "$app\config.json") -match 'ud' -and -not (Test-Path "$app\Local Storage") -and -not (Test-Path "$app\IndexedDB"))
   Set-Content "$app\Network\marker.txt" 'live-broken'                      # what a leaving switch would otherwise save over the stash
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
@@ -1487,6 +1499,14 @@ Invoke-Switch 'D'"
     $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
     Check "R27-2: $nm : a locked file in Session Storage: the clean REFUSED (exit 1), no failed-install record, no moved file left in any swap backup, the live Session Storage untouched (000001.ldb and marker.txt both live)" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and $r.out -notmatch 'FAILED:' -and -not (Test-Path "$st\.install-failed.json") -and $bkFiles.Count -eq 0 -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$app\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C') $listing
   }
+
+  # R31-1: a REFUSED switch (the move-aside fails on a locked file) after the stage built its staged copies: the two staged folders are removed in the finally, result.json stays
+  $sc = New-Scenario 'r31a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "try { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  $gd = "$sc\.claude-app-seats\.sidebar-sync-work\$gen"
+  Check 'R31-1: a REFUSED switch removes the staged Local Storage and IndexedDB copies and keeps result.json' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Test-Path "$gd\result.json") -and -not (Test-Path "$gd\Local Storage") -and -not (Test-Path "$gd\IndexedDB")) "rc=$($r.rc) $((Get-ChildItem $gd -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',') $($r.out)"
 
   # R23/R28-6: Install-SidebarPair: a final rename that throws moved nothing (nothing at the final path to remove): the function returns $false, no final folder exists and no .new is left
   $sc = New-Scenario 'r23a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
