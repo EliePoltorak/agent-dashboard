@@ -792,6 +792,42 @@ def test_logic(tmp):
     w.stage('D', 'C', 'gu2')
     check('R39-2 (control): with the state already holding cli1 (unpinned), the unchanged pin is no evidence: the state stays unpinned', w.committed()['pins'] == {'cli1': False}, str(w.committed()))
 
+    # ---- R40-1: a log damaged MID-FILE (a torn record, then a newer write in a later 32 KB block): read_snapshot stops at the damage and returns the OLD value; the pin readers must not use it
+    def damage_ls_log(w_, seat, newer_pins):
+        d_ = os.path.join(w_.seats, seat, *SS.LS_DIR)
+        j_, snap_ = SS.read_ls_pins(d_)
+        n_, log_ = snap_.logs[-1]
+        data_ = bytearray(open(log_, 'rb').read())
+        data_ += struct.pack('<IHB', 0xdeadbeef, 20, 1) + b'x' * 5                    # a torn record: 5 of its 20 bytes
+        seq_ = max(snap_.max_seq, snap_.manifest.last_sequence) + 1
+
+        def batch_(sq, k, v):
+            return struct.pack('<QI', sq, 1) + b'\x01' + L_.uvarint(len(k)) + k + L_.uvarint(len(v)) + v
+        pad_ = L_.BLOCK - len(data_) % L_.BLOCK                                       # filler up to the next block boundary, then the NEWER write in the next block (leveldb skips to it)
+        data_ += L_.frame_record(batch_(seq_, b'pad', b'p' * (pad_ - 7 - 12 - 1 - 1 - 3 - 3)), len(data_))
+        j_['value'] = list(newer_pins)
+        data_ += L_.frame_record(batch_(seq_ + 1, L_.ls_key(SS.LS_PIN_NAME), L_.ls_encode(SS.jdump(j_))), len(data_))
+        open(log_, 'wb').write(bytes(data_))
+    import sidebar_ldb as L_
+    w = two(fresh())
+    w.set_pins('C', ['local_c1'])
+    damage_ls_log(w, 'C', [])                                  # the newer value (nothing pinned) sits after the damage
+    stale_ = L_.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR))
+    check('R40-1 (setup): read_snapshot of such a log is NOT clean and returns the OLD value (the stale read the readers must not trust)',
+          not stale_.clean and json.loads(L_.ls_decode(stale_.entries[L_.ls_key(SS.LS_PIN_NAME)][1]))['value'] == ['local_c1'])
+    pc_ = SS.read_pins(*SS.seat_dirs(os.path.join(w.seats, 'C')))
+    check('R40-1: read_pins reports the damaged store as unreadable with the specific reason (not a stale pin list)', not pc_.ok and SS.UNCLEAN_WHY in pc_.why and 'Local Storage' in pc_.why, pc_.why)
+    w.state({'cli1': False})
+    w.marker('C', w.baseline('C', ['local_c1'], gen='bc', write=False), dep='dc', at=5)      # C's departure marker: its stash is what the departure is read from
+    g = w.stage('C', 'D', 'gd1')
+    check('R40-1: a stage whose LEAVING seat has such a log lists it under not synced, and nothing is merged from the stale value (the state is unchanged, D gets no pin)',
+          g.result['not_synced'] == ['C'] and w.committed()['pins'] == {'cli1': False} and not g.staged, str(g.result) + g.out)
+    w = two(fresh())
+    w.set_pins('D', ['local_d1'])
+    damage_ls_log(w, 'D', [])
+    g = w.stage('C', 'D', 'gd2')
+    check('R40-1: a damaged TARGET stash is skipped with that reason (never merged from stale data)', g.result['status'] == 'skipped' and SS.UNCLEAN_WHY in g.result['reason'] and not g.staged, str(g.result))
+
     # ---- a copy that fails part-way leaves no half-made directory behind (each destination is registered before it is copied)
     w = two(fresh())
     w.set_pins('D', ['local_d1'])

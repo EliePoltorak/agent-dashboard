@@ -175,6 +175,9 @@ def _str_list(x):
     return isinstance(x, list) and all(isinstance(s, str) for s in x)
 
 
+UNCLEAN_WHY = "the pin store's log is damaged mid-file; the app rewrites it in time"
+
+
 def read_ls_pins(ls_dir):
     snap = L.read_snapshot(ls_dir)
     e = snap.entries.get(L.ls_key(LS_PIN_NAME))
@@ -209,6 +212,11 @@ def read_pins(ls_dir, idb_dir):
         idb, ik, iraw, isnap = read_idb_pins(idb_dir)
     except (L.LdbError, OSError, ValueError) as e:
         return Pins(False, 'pin stores unreadable (%s)' % e)
+    # a snapshot that is not clean stopped at the first damaged log record: what it holds is what PRECEDES the damage, and leveldb itself would go on reading after it, so a later write may be missing
+    # here (a stale value). It is never used for a decision (the same rule as the verify's read_store); the damage heals when the app rewrites the log
+    for what, sn in (('Local Storage', lsnap), ('IndexedDB', isnap)):
+        if not sn.clean:
+            return Pins(False, 'pin stores unreadable (%s: %s)' % (what, UNCLEAN_WHY))
     if set(ls['value']) != set(idb['state']['starredIds']):
         return Pins(False, 'Local Storage and IndexedDB disagree about the pins')
     p = Pins(True, '', list(ls['value']), {'ls': lsnap.manifest.number, 'idb': isnap.manifest.number})

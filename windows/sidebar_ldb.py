@@ -184,7 +184,9 @@ def log_records(path):
 
 
 def _scan_log(path):
-    """-> (records, clean, end): log_records plus `end`, the file offset just after the last complete logical record (where a reader stops)."""
+    """-> (records, clean, end): log_records plus `end`, the file offset just after the last complete logical record (where THIS reader stops).
+    It stops at the FIRST damaged or incomplete record. leveldb's own recovery skips the rest of the 32 KB block and goes on reading, so records written after a
+    mid-file damage are seen by leveldb and NOT by this scanner: `clean` False means the records returned are only those that precede the damage."""
     with open(path, 'rb') as f:
         data = f.read()
     recs, pos, frag, clean, end = [], 0, None, True, 0
@@ -349,7 +351,9 @@ def table_path(d, n):
 
 
 class Snapshot:
-    """What leveldb would see on open: .entries {user_key: (seq, value)} (deletions removed), .max_seq, .manifest, .logs [(n, path)], .clean."""
+    """The tables plus the records of the recovery log(s) that PRECEDE the first damaged record: .entries {user_key: (seq, value)} (deletions removed), .max_seq,
+    .manifest, .logs [(n, path)], .clean. When .clean is True this is what leveldb sees on open. When it is False (a torn tail, or damage in the middle of a log)
+    the snapshot can be STALE (a later write after the damage is missing): a caller must not use it for a decision, only retry, report or refuse."""
 
     def __init__(self):
         self.entries = {}
@@ -360,6 +364,7 @@ class Snapshot:
 
 
 def read_snapshot(d):
+    """-> Snapshot (see its docstring). Check `.clean` before trusting `.entries`: a snapshot that is not clean can hold stale values."""
     mf = read_manifest(d)
     snap = Snapshot()
     snap.manifest = mf
