@@ -621,6 +621,7 @@ $script:LostDepartures  = @()         # seats whose departure was not recorded, 
 $script:SwitchFailedLate = $false      # an error after the install had completed: the tail still runs, then the switch exits 1 (Invoke-SwitchRelaunch exits after reopening and starting the heartbeat)
 $script:SwitchError     = ''          # the message of the error that ended Invoke-Switch's try early (caught there), whitespace collapsed, cut to ~60 characters
 $script:LastWarn         = ''          # a warning the LAST line must carry whatever else it says (the sentinel could not be removed after a complete install)
+$script:ClearRecordWarn  = 'Could not remove .install-failed.json: run --clear-install-failed --yes.'       # the last line's warning when the record stays after a complete install (also read by the tests)
 $script:SidebarCreated   = New-Object System.Collections.Generic.List[string]       # the sidebar folders Install-SidebarPair created in this switch (Remove-SidebarDirs removes only these)
 $script:SentinelPrev     = $null       # the failed-install sentinel's text as it was before this switch wrote ahead ($null: none)
 $script:MarkerUndo       = $null       # @{ seat; raw } the departure marker as it was before this switch replaced it ($raw $null: none), until the seat's re-capture begins
@@ -890,7 +891,7 @@ function Get-RepairAdvice($f = $null, [switch]$Status) {
 }
 function Invoke-ClearInstallFailed([switch]$Yes) {
   # --clear-install-failed [--yes]: for someone who restored the live profile by hand. WITHOUT --yes nothing is cleared (exit 1): it prints the facts and why (once the record is gone the next switch
-  # saves the live profile over the seat it is logged in as, so a broken profile would overwrite that seat's stash). WITH --yes the record is removed. No record: nothing to clear (with or without --yes).
+  # saves the live profile over the seat it is logged in as (the next switch to a different seat, if that login matches a captured seat), so a broken profile would overwrite that seat's stash). WITH --yes the record is removed. No record: nothing to clear (with or without --yes).
   if (-not (Test-InstallFailed)) { Write-Host "No failed-install record ($(Get-InstallFailedPath)): nothing to clear." -ForegroundColor DarkGray; return }
   $lk = Try-EnterSeatLock
   if (-not $lk) { Write-Host "BLOCKED: $(Join-Path $SeatRoot '.seat-write.lock') is held (another switch or the seat keep-alive). Re-run in a minute." -ForegroundColor Red; exit 1 }
@@ -899,14 +900,14 @@ function Invoke-ClearInstallFailed([switch]$Yes) {
     if (-not $Yes) {
       Write-Host "Failed-install record $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
       Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
-      Write-Host "Not cleared. Clear this only after restoring the live profile by hand: once it is gone, the next switch saves the live profile over the seat it is logged in as. If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists. To clear: --clear-install-failed --yes" -ForegroundColor Red
+      Write-Host "Not cleared. Clear this only after restoring the live profile by hand: once it is gone, the next switch to a different seat saves the live profile over the seat it is logged in as (if that login matches a captured seat). If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists. To clear: --clear-install-failed --yes" -ForegroundColor Red
       exit 1
     }
     Write-Host "Removing $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
     Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
     Clear-InstallFailed
     if (Test-InstallFailed) { exit 1 }
-    Write-Host "Cleared. The next switch saves the live profile over the seat it is logged in as." -ForegroundColor Green
+    Write-Host "Cleared. The next switch to a different seat saves the live profile over the seat it is logged in as (if that login matches a captured seat)." -ForegroundColor Green
   } finally { $lk.Dispose() }
 }
 function Undo-DepartureMarker {
@@ -1272,10 +1273,10 @@ function Invoke-AppSeatPublish {
 }
 
 function Test-SeatName([string]$l) {
-  # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own), no path separator,
+  # a seat name is one plain folder name: no leading dot (.active and .swap-backups are the rotator's own) and no leading '-' (a flag such as --yes must never become a seat: `--capture --yes` and `--switch --yes` are refused), no path separator,
   # no wildcard (the copy steps read seat paths as PowerShell wildcards), and no trailing dot or space (Windows drops it: 'B.' is B).
   # No backtick either (PowerShell reads `` in a path as an escape), no control character, and no Windows device name (NUL, CON.txt, 'nul .txt', COM1, COM¹, CONIN$...). Checked before --capture writes, before a switch, and for --rotate's candidates.
-  [bool]($l -and $l -notmatch '^\.' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|$)')
+  [bool]($l -and $l -notmatch '^[.-]' -and $l -notmatch '[\\/:*?"<>|\[\]`]' -and $l -notmatch '[. ]$' -and $l -notmatch '[\x00-\x1f]' -and $l -notmatch '^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9\u00b9\u00b2\u00b3]) *(\.|$)')
 }
 function Test-SeatRoot {
   # the capture and switch copy steps read the seat root as a PowerShell wildcard path: a [ ] * or ? in it (a profile folder like
@@ -1605,7 +1606,7 @@ function Invoke-Switch([string]$label) {
       # the backups of the failed-install record this install repairs are named by Get-BackupLine (from $script:SentinelPrev, read before this switch wrote ahead)
       Clear-InstallFailed          # a complete install: the live profile is whole again
       $installed = $true; $step = 'recording the active seat'
-      if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed --yes.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed --yes (or switch again), or the next relaunch is refused." -ForegroundColor Red }
+      if (Test-InstallFailed) { $script:LastWarn = $script:ClearRecordWarn; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed --yes (or switch again), or the next relaunch is refused." -ForegroundColor Red }
       # .active moves RIGHT after the install is complete: whatever fails below, the record of which seat the app is on is already true
       $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
       Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
@@ -1823,7 +1824,7 @@ function Invoke-Capture([string]$label) {
     # a failed install left the live profile incomplete or foreign: a capture would save it as this seat's login
     if (Test-InstallFailed) {
       $f = Read-InstallFailed
-      $what = if ($f.state -eq 'in-progress') { 'an earlier switch was cut short' } else { 'an earlier install failed' }
+      $what = if (-not $f.ok) { 'an earlier install may have failed' } elseif ($f.state -eq 'in-progress') { 'an earlier switch was cut short' } else { 'an earlier install failed' }
       Write-Host "REFUSED: $what; capturing the live login could save a broken one. $(Get-RepairNote 'capture' $f)" -ForegroundColor Red
       exit 1
     }

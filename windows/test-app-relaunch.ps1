@@ -290,6 +290,8 @@ try {
   Check 'a reused PID: the new instance behind it is asked too' ((Close-AppGracefully) -eq $true -and $script:sends -eq 2) "sends=$script:sends"
   Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
+  Check 'R30b-3: Test-SeatName refuses a label starting with "-" (--yes, -x, --): a flag never becomes a seat; a dash inside a name is fine' (-not (Test-SeatName '--yes') -and -not (Test-SeatName '-x') -and -not (Test-SeatName '--') -and (Test-SeatName 'work-2'))
+  Check 'R30b-2: the LastWarn string is the real one: it ends "run --clear-install-failed --yes."' ($script:ClearRecordWarn -eq 'Could not remove .install-failed.json: run --clear-install-failed --yes.')
   Check 'Test-SeatName: COM0 and LPT0 are plain names, COM1 and LPT¹ are devices' ((Test-SeatName 'COM0') -and (Test-SeatName 'LPT0') -and -not (Test-SeatName 'COM1') -and -not (Test-SeatName "LPT$([char]0xB9)"))
   # a helper is known by its --type= switch; a main process, a switch inside another argument, or an unreadable command line is not one
   function Get-CimInstance { if ($script:cl -eq 'throw') { throw 'WMI' }; if ($script:cl -eq 'gone') { return }; [pscustomobject]@{ CommandLine = $script:cl } }
@@ -1222,10 +1224,10 @@ Invoke-SwitchRelaunch 'D'
   Check '--capture is refused while a failed install is on record, and says how to repair' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier install failed; capturing the live login could save a broken one\.' -and $r.out -match 'Run --switch C to repair; details: --status\.') "rc=$($r.rc) $($r.out)"
   # R30-1: WITHOUT --yes nothing is cleared (exit 1): the facts and the warning are printed; WITH --yes the record is removed and the text after it does not tell anyone to "run --switch ... instead"
   $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed" @{}
-  Check 'R30-1: --clear-install-failed without --yes: exit 1, the record stays, the facts and the "Not cleared. ... To clear: --clear-install-failed --yes" warning are shown' ($r.rc -eq 1 -and (Test-Path "$st\.install-failed.json") -and $r.out -match "Failed-install record .*install-failed\.json: state failed, seat 'D'" -and $r.out -match 'Failed attempts'' backups' -and $r.out -match 'Not cleared\. Clear this only after restoring the live profile by hand: once it is gone, the next switch saves the live profile over the seat it is logged in as\. If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists\. To clear: --clear-install-failed --yes') "rc=$($r.rc) $($r.out)"
+  Check 'R30-1: --clear-install-failed without --yes: exit 1, the record stays, the facts and the "Not cleared. ... To clear: --clear-install-failed --yes" warning are shown' ($r.rc -eq 1 -and (Test-Path "$st\.install-failed.json") -and $r.out -match "Failed-install record .*install-failed\.json: state failed, seat 'D'" -and $r.out -match 'Failed attempts'' backups' -and $r.out -match 'Not cleared\. Clear this only after restoring the live profile by hand: once it is gone, the next switch to a different seat saves the live profile over the seat it is logged in as \(if that login matches a captured seat\)\. If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists\. To clear: --clear-install-failed --yes') "rc=$($r.rc) $($r.out)"
   $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed -Yes" @{}
   $post = @($r.out -split "`r?`n" | Where-Object { $_ -match '^Cleared\.' })
-  Check 'R30-1: --clear-install-failed --yes prints what it removes, removes the sentinel, and its post-clear text is only "Cleared. The next switch saves the live profile over the seat it is logged in as." (no "--switch ... instead")' ($r.rc -eq 0 -and $r.out -match "Removing .*install-failed\.json: state failed, seat 'D'" -and -not (Test-Path "$st\.install-failed.json") -and $post.Count -eq 1 -and $post[0].Trim() -eq 'Cleared. The next switch saves the live profile over the seat it is logged in as.' -and $post[0] -notmatch 'instead') "rc=$($r.rc) $($r.out)"
+  Check 'R30-1: --clear-install-failed --yes prints what it removes, removes the sentinel, and its post-clear text is only "Cleared. The next switch to a different seat saves the live profile over the seat it is logged in as (if that login matches a captured seat)." (no "--switch ... instead")' ($r.rc -eq 0 -and $r.out -match "Removing .*install-failed\.json: state failed, seat 'D'" -and -not (Test-Path "$st\.install-failed.json") -and $post.Count -eq 1 -and $post[0].Trim() -eq 'Cleared. The next switch to a different seat saves the live profile over the seat it is logged in as (if that login matches a captured seat).' -and $post[0] -notmatch 'instead') "rc=$($r.rc) $($r.out)"
   $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed" @{}
   $r3 = Invoke-Scenario $sc "Invoke-ClearInstallFailed -Yes" @{}
   Check 'R30-1: with no record, --clear-install-failed (with or without --yes) says there is nothing to clear and exits 0' ($r.rc -eq 0 -and $r3.rc -eq 0 -and $r.out -match 'nothing to clear' -and $r3.out -match 'nothing to clear') "$($r.out) | $($r3.out)"
@@ -1233,6 +1235,9 @@ Invoke-SwitchRelaunch 'D'
   @{ state = 'in-progress'; seat = 'D'; leaving = 'C'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
   $r = Invoke-Scenario $sc "Invoke-Capture 'E'" @{}
   Check 'R30-4: --capture with an in-progress record: "REFUSED: an earlier switch was cut short; capturing the live login could save a broken one."' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier switch was cut short; capturing the live login could save a broken one\.') "rc=$($r.rc) $($r.out)"
+  Set-Content "$st\.install-failed.json" 'garbage { not json' -NoNewline
+  $r = Invoke-Scenario $sc "Invoke-Capture 'E'" @{}
+  Check 'R30b-3: --capture with an UNREADABLE record: "REFUSED: an earlier install may have failed; capturing the live login could save a broken one."' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier install may have failed; capturing the live login could save a broken one\.') "rc=$($r.rc) $($r.out)"
   Remove-Item "$st\.install-failed.json" -Force -ErrorAction SilentlyContinue
   # --relaunch: an error that ends the switch early used to unwind through Invoke-SwitchRelaunch's try/finally and the script exited 0 ("Done" on the dashboard): it is caught in
   # Invoke-Switch, so the guard runs and exits 1 in both modes (here after the move-aside: the in-progress sentinel is in place and the app is not reopened)
@@ -1424,7 +1429,7 @@ Invoke-Switch 'D'"
   Check 'the live login is no captured seat: report.txt says the edits of this visit will not sync (no baseline is written)' ($rep -match 'edits made on seat D during this visit will not sync') "report=[$rep] $($r.out)"
   # the last line keeps the ACTION text within 200 characters when LastWarn, a warning note of 80 characters and the deferred / exit-3 message all coincide: the note is the one that is cut
   foreach ($m in @('Switched to seat Personal; reopening deferred: history sync busy, open the app yourself.', 'Switched to seat Personal, but the Claude app could not be reopened; open it from the Start menu.')) {
-    $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; $script:SidebarNote = 'Sidebar: ' + ('x' * 71); $script:SidebarWarn = $true
+    $script:LastWarn = $script:ClearRecordWarn; $script:SidebarNote = 'Sidebar: ' + ('x' * 71); $script:SidebarWarn = $true
     $ll = Format-LastLine $m
     Check "Format-LastLine with LastWarn + an 80-character warning note + '$($m.Substring(0, 30))...': at most 200 characters, the action text and --clear-install-failed intact" ($ll.Length -le 200 -and $ll.Contains($m) -and $ll.Contains('--clear-install-failed')) "len=$($ll.Length) [$ll]"
   }
