@@ -877,8 +877,8 @@ def read_install(a):
     return j if isinstance(j, dict) and j.get('gen') == a.gen and j.get('target') == a.target and isinstance(j.get('pins'), list) else None
 
 
-SAFE_GEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
-GEN_NAME = re.compile(r'^\d{8}-\d{6}(-[0-9a-f]{4,12})?$')
+SAFE_GEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z')
+GEN_NAME = re.compile(r'^\d{8}-\d{6}(-[0-9a-f]{4,12})?\Z')
 
 
 def _gen_key(path):

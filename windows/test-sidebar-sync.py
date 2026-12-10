@@ -832,7 +832,7 @@ def test_logic(tmp):
     w = dry_world()
     before_ = (tree_(w.seats), tree_(w.app))
     bad_ok = True
-    for g_ in ('../C', '..\\C', '..', '.', 'a/b', 'a\\b', 'C:x', '-x', ''):
+    for g_ in ('../C', '..\\C', '..', '.', 'a/b', 'a\\b', 'C:x', '-x', '', 'abc\n', '20261125-120000\n'):
         for mode_ in ('--stage', '--verify'):
             argv_ = [mode_, '--seats', w.seats, '--app', w.app, '--target', 'D', '--gen', g_] + (['--leaving', 'C'] if mode_ == '--stage' else [])
             err_ = io.StringIO()
@@ -843,7 +843,7 @@ def test_logic(tmp):
                 rc_ = e_.code
             if not rc_:
                 bad_ok = False
-    check('R34-1: --stage and --verify with a path in --gen (../C, a\\b, .., ., C:x, -x, empty) exit non-zero', bad_ok)
+    check('R34-1/R35-1: --stage and --verify with a path in --gen (../C, a\\b, .., ., C:x, -x, empty) or a TRAILING NEWLINE (abc\\n) exit non-zero', bad_ok)
     check('R34-1: ... and the seats and the app folder are exactly as they were (nothing created, written or touched)', (tree_(w.seats), tree_(w.app)) == before_)
     check('R34-1: a rotator generation name (<stamp>-<hex>) passes the check', bool(SS.SAFE_GEN.match('20261125-120000-aaaaaaaa')) and bool(SS.GEN_NAME.match('20261125-120000-aaaaaaaa')))
 
