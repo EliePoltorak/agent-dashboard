@@ -224,10 +224,11 @@ def read_pins(ls_dir, idb_dir):
         idb, ik, iraw, isnap = read_idb_pins(idb_dir)
     except (L.LdbError, OSError, ValueError) as e:
         return Pins(False, 'pin stores unreadable (%s)' % e)
-    # a snapshot that is not clean stopped at the first damaged log record: what it holds is what PRECEDES the damage, and leveldb itself would go on reading after it, so a later write may be missing
-    # here (a stale value). It is never used for a decision (the same rule as the verify's read_store); the damage heals when the app rewrites the log
+    # a snapshot with damage MID-FILE (a CRC-valid record in a later block) stopped at the first damaged log record: what it holds is what PRECEDES the damage, and leveldb itself goes on
+    # reading after it, so a later write may be missing here (a stale value). It is never used for a decision; the damage heals when the app rewrites the log. A torn TAIL alone (nothing valid
+    # after it) is not refused: the records equal what leveldb sees
     for what, sn in (('Local Storage', lsnap), ('IndexedDB', isnap)):
-        if not sn.clean:
+        if sn.damaged_mid:
             return Pins(False, 'pin stores unreadable (%s: %s)' % (what, UNCLEAN_WHY))
     if set(ls['value']) != set(idb['state']['starredIds']):
         return Pins(False, 'Local Storage and IndexedDB disagree about the pins')

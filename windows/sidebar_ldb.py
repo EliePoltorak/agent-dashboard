@@ -176,6 +176,11 @@ def read_table(path):
 
 # ---- logs ----------------------------------------------------------------------------------------------------------------
 
+def log_damaged_mid(path):
+    """True when the log has damage with a CRC-valid record in a later block (see _scan_log_ex); False for a clean log and for a torn or garbage tail."""
+    return _scan_log_ex(path)[3]
+
+
 def log_records(path):
     """-> (records, clean). Every complete, CRC-valid logical record in a leveldb log file; `clean` is False when anything follows the
     last good record (a torn or corrupt tail, an unfinished fragment). A zero-filled tail (block padding) is clean."""
@@ -185,8 +190,34 @@ def log_records(path):
 
 def _scan_log(path):
     """-> (records, clean, end): log_records plus `end`, the file offset just after the last complete logical record (where THIS reader stops).
-    It stops at the FIRST damaged or incomplete record. leveldb's own recovery skips the rest of the 32 KB block and goes on reading, so records written after a
-    mid-file damage are seen by leveldb and NOT by this scanner: `clean` False means the records returned are only those that precede the damage."""
+    It stops at the FIRST damaged or incomplete record (see _scan_log_ex for whether the damage is mid-file)."""
+    recs, clean, end, _ = _scan_log_ex(path)
+    return recs, clean, end
+
+
+def _valid_record_from(data, start):
+    """True when a CRC-valid FULL or FIRST-fragment record starts at a position a leveldb reader would reach in a block at or after offset `start` (a multiple of BLOCK):
+    each later block is walked record by record from its start; a CRC mismatch or an impossible header ends the walk of that block (leveldb drops the rest of it)."""
+    for b in range(start, len(data), BLOCK):
+        pos, end_b = b, min(b + BLOCK, len(data))
+        while pos + 7 <= end_b:
+            crc, ln, typ = struct.unpack('<IHB', data[pos:pos + 7])
+            if typ not in (1, 2, 3, 4) or pos + 7 + ln > end_b:
+                break
+            if mask_crc(crc32c(bytes([typ]) + data[pos + 7:pos + 7 + ln])) != crc:
+                break
+            if typ in (1, 2):
+                return True
+            pos += 7 + ln
+    return False
+
+
+def _scan_log_ex(path):
+    """-> (records, clean, end, damaged_mid): the log's complete logical records, `end` (the file offset just after the last complete logical record, where THIS reader stops),
+    and whether the damage is MID-FILE. The scanner stops at the FIRST damaged or incomplete record. leveldb's own recovery skips the rest of that 32 KB block and goes on
+    reading, so records written after the damage are seen by leveldb and NOT by this scanner. `clean` False and `damaged_mid` False is a torn or garbage TAIL (nothing valid
+    after the damage): the records returned equal leveldb's view. `damaged_mid` True means a CRC-valid record exists in a LATER block: the records returned are only those that
+    precede the damage and the snapshot may be stale."""
     with open(path, 'rb') as f:
         data = f.read()
     recs, pos, frag, clean, end = [], 0, None, True, 0
@@ -238,7 +269,8 @@ def _scan_log(path):
             end = pos
     if frag is not None:
         clean = False
-    return recs, clean, end
+    damaged_mid = (not clean) and _valid_record_from(data, (pos // BLOCK + 1) * BLOCK)
+    return recs, clean, end, damaged_mid
 
 
 def decode_batch(rec):
@@ -352,8 +384,9 @@ def table_path(d, n):
 
 class Snapshot:
     """The tables plus the records of the recovery log(s) that PRECEDE the first damaged record: .entries {user_key: (seq, value)} (deletions removed), .max_seq,
-    .manifest, .logs [(n, path)], .clean. When .clean is True this is what leveldb sees on open. When it is False (a torn tail, or damage in the middle of a log)
-    the snapshot can be STALE (a later write after the damage is missing): a caller must not use it for a decision, only retry, report or refuse."""
+    .manifest, .logs [(n, path)], .clean, .damaged_mid. .clean True: this is what leveldb sees on open. .clean False and .damaged_mid False: a torn or garbage TAIL (nothing
+    valid after the damage), so the records equal leveldb's view (writers still refuse it). .damaged_mid True: a later block holds a CRC-valid record that this reader does not
+    see, so the snapshot may be STALE: a caller must not use it for a decision, only retry, report or refuse."""
 
     def __init__(self):
         self.entries = {}
@@ -361,10 +394,11 @@ class Snapshot:
         self.manifest = None
         self.logs = []
         self.clean = True
+        self.damaged_mid = False
 
 
 def read_snapshot(d):
-    """-> Snapshot (see its docstring). Check `.clean` before trusting `.entries`: a snapshot that is not clean can hold stale values."""
+    """-> Snapshot (see its docstring). Check `.damaged_mid` before trusting `.entries` for a decision (and `.clean` before writing): a mid-file damage means later writes may be missing."""
     mf = read_manifest(d)
     snap = Snapshot()
     snap.manifest = mf
@@ -387,6 +421,8 @@ def read_snapshot(d):
             raise LdbError('log %06d unreadable: %s' % (n, e))
         if not clean:
             snap.clean = False
+            if log_damaged_mid(p):
+                snap.damaged_mid = True
         for rec in recs:
             seq, ops = decode_batch(rec)
             for j, (t, k, v) in enumerate(ops):
