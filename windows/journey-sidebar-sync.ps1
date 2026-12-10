@@ -39,6 +39,10 @@ function Record([string]$name, [bool]$ok, [string]$detail = '') {
   $line = "{0}  {1}{2}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name, $(if ($detail) { "  ($detail)" } else { '' })
   $script:results.Add($line); Say $line $(if ($ok) { 'Green' } else { 'Red' })
 }
+function Remind-Restore {
+  # step 5 (restore) is a manual step the journey cannot run for you: whenever the journey ends early after a session was picked, the test session may still be pinned (or unpinned) on a seat
+  if ($script:cli) { Say "Step 5 still applies: put the test session ($($script:cli)) back to UNPINNED on both seats, by hand, as it was when the journey started." 'Yellow' }
+}
 function Invoke-Sync([string[]]$a) {
   # stderr is read too, so a failure names its real reason; only stdout is returned (it is JSON for the callers). A nonzero exit is an error, never an empty answer.
   $all = @(& py -3 -I $sync @a --seats $seats 2>&1)
@@ -107,7 +111,7 @@ Say "Step 1. The test session is: ""$($info.pick.title)""   (it must be visible 
 
 # ---- step 2: pin on From, switch to To
 Say "Step 2a. In the app, on seat $From, PIN the session named above (right-click it in the sidebar > Pin). Then CLOSE NOTHING." 'White'
-if (-not (Ask 'Is it pinned now?')) { return }
+if (-not (Ask 'Is it pinned now?')) { Remind-Restore; return }
 $gen = Switch-To $To
 $v = Wait-Verify $To $gen
 Record "step 2: the sync's own check for THIS switch (gen $gen) found no differences" $v.ok $v.text
@@ -118,7 +122,7 @@ Record 'step 2: you SEE it pinned on the target' (Ask 'Is it pinned on this seat
 
 # ---- step 3: unpin on To, switch back
 Say "Step 3a. Now UNPIN it on seat $To." 'White'
-if (-not (Ask 'Is it unpinned now?')) { return }
+if (-not (Ask 'Is it unpinned now?')) { Remind-Restore; return }
 $gen = Switch-To $From
 $v = Wait-Verify $From $gen
 Record "step 3: the sync's own check for THIS switch (gen $gen) found no differences" $v.ok $v.text
@@ -147,8 +151,7 @@ Say "Step 5. Restore the original state: the test session should be UNPINNED on 
 Record 'step 5: you restored the original state' (Ask 'Done?')
 } catch {
   Say "Journey stopped: $_" 'Red'; $allOk = $false
-  # step 5 (restore) is a manual step the journey cannot run for you: after a failure in a later step the test session may still be pinned (or unpinned) on a seat
-  if ($cli) { Say "Step 5 still applies: put the test session ($cli) back to UNPINNED on both seats, by hand, as it was when the journey started." 'Yellow' }
+  Remind-Restore
 }
 Say ''
 Say '==== paste this block into the PR comment ====' 'White'
