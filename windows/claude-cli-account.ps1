@@ -1477,7 +1477,7 @@ function Select-RotationTarget {
   $roomy   = @($viable | Where-Object { ([int][math]::Round($_.s5 * 100)) -le ($Bar - $MinHeadroom) })
   $ordered = if ($roomy) { @($roomy | Sort-Object { [int64]$_.w7reset }) } else { @($viable | Sort-Object s5) }
   # One ranking, one pass, each seat probed once: a seat the loop below rejects (Fable-capped) is never tried again.
-  if ($OverBarFallback) { $ordered = @($ordered) + @($usable | Where-Object { @($ordered).label -notcontains $_.label } | Sort-Object s5) }
+  if ($OverBarFallback) { $ordered = @($ordered) + @($usable | Where-Object { @($ordered).label -notcontains $_.label -and ([int][math]::Round($_.s5 * 100)) -lt 100 } | Sort-Object s5) }
   foreach ($c in $ordered) {
     $fu = Get-UsageCached $c.label $true 'fable' '-fable'
     if ($fu.access -eq 'disabled') { continue }                       # the Fable probe was an explicit access refusal: never a target

@@ -769,6 +769,8 @@ $w = Select-RotationTarget 85 -OverBarFallback
 Check 'an under-bar seat still beats an over-bar one' ($w.label -eq 'B') "picked '$($w.label)'"
 $w = Select-RotationTarget 40
 Check 'without the switch nothing over the bar is taken' ($null -eq $w) "picked '$($w.label)'"
+$script:fbRows = @((UsableRow 'B' 100), (UsableRow 'C' 104))
+Check 'over-bar fallback never takes a seat at or past 100%' ($null -eq (Select-RotationTarget 85 -OverBarFallback)) 'picked a seat already at the wall'
 $script:fbFableProbe = @{}
 Check 'Invoke-CheckRotateCore passes the fallback only when the active seat is capped' ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\(\[bool\]\$capped\)') 'the call site no longer ties the fallback to $capped'
 
