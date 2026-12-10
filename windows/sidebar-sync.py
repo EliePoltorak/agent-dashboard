@@ -744,6 +744,11 @@ def read_live_account(app_dir):
     return jread(os.path.join(app_dir, 'config.json')).get('lastKnownAccountUuid') or ''
 
 
+def same_uuid(x, y):
+    """Two account uuids are the same account when they differ at most in case (the rotator compares with PowerShell -eq / -ne, which ignore case)."""
+    return isinstance(x, str) and isinstance(y, str) and x.casefold() == y.casefold()
+
+
 def live_account(app_dir):
     try:
         return read_live_account(app_dir)
@@ -997,8 +1002,8 @@ def _supersession(a, seats, inst, sleep=time.sleep):
         return _overtaken_or(a, 'could not check (the app\'s login could not be read: %s)' % err)
     mine = seats.get(a.target)
     if not isinstance(b, dict) or b.get('created') != inst.get('created'):
-        return 'superseded', (login if acct != mine else 'superseded: a later switch rewrote this seat\'s baseline')
-    if acct != mine:
+        return 'superseded', (login if not same_uuid(acct, mine) else 'superseded: a later switch rewrote this seat\'s baseline')
+    if not same_uuid(acct, mine):
         return 'superseded', login
     try:
         lc = live_created(a.app)
@@ -1382,7 +1387,8 @@ def run_journey(a):
                         out['nocopy'] = {'cli': cli, 'title': copies[0].title}
             print(json.dumps(out))
             return 0
-        seat = next((s for s, u in seats.items() if u == live_account(a.app)), '')
+        live_u = live_account(a.app)
+        seat = next((s for s, u in seats.items() if live_u and same_uuid(u, live_u)), '')
         v = read_view(a.app, seats[seat]) if seat else View({})
         ls, idb = snapshot_live_locked(a.seats, a.app, tmp)
         sids = v.sids(a.cli)

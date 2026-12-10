@@ -1132,6 +1132,11 @@ def test_logic(tmp):
     json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))
     SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
     check('verify: another login is live -> superseded, nothing compared', 'superseded' in open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read())
+    json.dump({'lastKnownAccountUuid': 'AD'}, open(os.path.join(w.app, 'config.json'), 'w'))      # R38-5: the same account in another case is still the target's login (PowerShell -ne ignores case)
+    SS.run_verify(ns, pids=lambda: [1], sleep=lambda s: None)
+    v = open(os.path.join(w.seats, SS.WORK, 'g7', 'verify.txt')).read()
+    check('R38-5: verify: a live login that differs from the seat owner only in case is NOT "another login" (the check compares the stores)', 'superseded' not in v and 'differences=' in v, v)
+    check('R38-5: same_uuid ignores case, and is False for None and non-strings', SS.same_uuid('AD', 'ad') and not SS.same_uuid('ad', None) and not SS.same_uuid(None, None) and not SS.same_uuid('ad', 'ac'))
     json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
     b_ = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
     b_['created'] = {'ls': 5, 'idb': 6}
