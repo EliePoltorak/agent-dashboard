@@ -1073,6 +1073,7 @@ Invoke-SwitchRelaunch 'D'
   $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
   $r = Invoke-Scenario $sc "function Write-JsonAtomic { param(`$p, `$o) if (`$p -like '*install-failed*') { throw 'disk full' } else { Set-Content `$p (`$o | ConvertTo-Json -Depth 9) } }`nInvoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'the write-ahead sentinel cannot be written: REFUSED, nothing was switched (the live profile is untouched), exit 1' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not record this switch as in progress' -and (Rdf "$app\$ls") -eq 'live-C' -and (Rdf "$app\config.json") -match 'uc' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  Check 'R20-4: the refused write-ahead leaves no swap backup folder behind (copies of login files only, nothing moved)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Out-String))
   # a refusal AFTER the re-capture and the stage (the move-aside could not go through, everything put back): the NEW departure marker is kept (the state the stage committed
   # references its dep), and no sentinel is left (none before)
   foreach ($pre in @($true, $false)) {
@@ -1338,6 +1339,7 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
   Check 'move-aside fails on the second dir: the first is moved back, live login intact, nothing cleared' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\$ls") -eq 'live-C' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
+  Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -ErrorAction SilentlyContinue | Out-String))
   Check 'move-aside refusal: the app is reopened on the old login only because it was verified intact' ($r.out -match 'LAUNCHED' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
   # 8) same-seat switch stages nothing and swaps nothing (it used to reload the older stash over the live profile)

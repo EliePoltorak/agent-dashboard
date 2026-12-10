@@ -793,6 +793,16 @@ function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [s
     $true
   } catch { Write-Host "  (could not write $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow; $false }
 }
+function Remove-EmptySwapBackup([string]$bk) {
+  # A switch REFUSED before it changed anything must not leave its backup folder behind: every leftover counts against $SwapKeep (10) in the pruning, so ten refusals would push every
+  # real backup out. Removed only when nothing was MOVED into it: no sub-folder (the login folders are moved, files are only copied, and the originals of those are still live). A folder
+  # that holds anything moved (also a half-moved one) is kept; a removal that fails is reported, never fatal.
+  try {
+    if (-not $bk -or -not (Test-Path -LiteralPath $bk)) { return }
+    if (@(Get-ChildItem -LiteralPath $bk -Directory -Force -ErrorAction Stop).Count -gt 0) { return }
+    Remove-Item -LiteralPath $bk -Recurse -Force -ErrorAction Stop
+  } catch { Write-Host "  (could not remove the unused swap backup folder $bk : $($_.Exception.Message))" -ForegroundColor DarkYellow }
+}
 function Restore-InstallSentinel {
   # the refusal after which the profile is whole again (everything put back): the sentinel is what it was before this switch wrote ahead (none = removed)
   if ($script:SentinelPrev -is [bool]) { return }          # the record that was there could not be read: it is not "restored" as empty, the current one stays
@@ -1422,15 +1432,15 @@ function Invoke-Switch([string]$label) {
           else { $stage.result = $res0; $stage.pair = $res0['pair'] }          # the stage already COMMITTED the state itself: nothing to publish, nothing to delete
         }
       }
-      $bk = Join-Path $SeatRoot ".swap-backups\$gen"
-      New-Item -ItemType Directory -Path $bk -Force | Out-Null
       # 1) back up current login (files copied, dirs MOVED aside = reversible, nothing deleted). Every dir that existed must end up gone from the
       # live path and present in the backup; otherwise what was moved goes back, and the switch stops (S62, S75).
-      Assert-Closed
+      Assert-Closed          # before the backup folder exists: a refusal here leaves nothing behind
+      $bk = Join-Path $SeatRoot ".swap-backups\$gen"
+      New-Item -ItemType Directory -Path $bk -Force | Out-Null
       foreach ($f in $LoginFiles) {
         if (Test-Path "$AppDir\$f") {
           try { Copy-Item "$AppDir\$f" "$bk\$f" -Force -ErrorAction Stop }
-          catch { Write-Host "REFUSED: could not back up the current login's $f ($($_.Exception.Message)). Nothing was switched." -ForegroundColor Red; exit 1 }
+          catch { Write-Host "REFUSED: could not back up the current login's $f ($($_.Exception.Message)). Nothing was switched." -ForegroundColor Red; Remove-EmptySwapBackup $bk; exit 1 }
         }
       }
       # WRITE AHEAD, after the login-file backups and before the first folder is moved: from here on a kill or a crash leaves the live profile incomplete, and the sentinel
@@ -1438,6 +1448,7 @@ function Invoke-Switch([string]$label) {
       $script:SentinelPrev = if (Test-InstallFailed) { try { [IO.File]::ReadAllText((Get-InstallFailedPath)) } catch { $false } } else { $null }      # $false: it exists but cannot be read (never "restored" as empty)
       if (-not (Set-InstallSentinel 'in-progress' $label $leavingGood $gen $bk $leavingBad)) {
         Write-Host "REFUSED: could not record this switch as in progress ($(Get-InstallFailedPath)). Nothing was switched." -ForegroundColor Red
+        Remove-EmptySwapBackup $bk
         exit 1
       }
       $moved = New-Object System.Collections.Generic.List[string]; $failed = $null
@@ -1453,6 +1464,7 @@ function Invoke-Switch([string]$label) {
           $script:ProfileIntact = $true
           Restore-InstallSentinel          # everything is back: the profile is whole again, the sentinel is what it was before this switch
           Write-Host "REFUSED: could not move the current login ('$failed') aside; everything moved so far was put back. Nothing was switched." -ForegroundColor Red
+          Remove-EmptySwapBackup $bk          # nothing is left in it that is not a copy; a half-moved folder would still be there and keeps it
         } else {
           $script:ProfileIntact = $false
           [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
