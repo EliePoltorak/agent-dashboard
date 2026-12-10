@@ -386,7 +386,7 @@ try {
   Set-SidebarNote 'Sidebar: nothing to sync.' '' '' 6>$null
   Check 'P3-2: seat names with $0 and $& are named literally in the rendered note' ($script:SidebarNote -eq 'Sidebar: edits on a$0b, c$&d not synced; nothing to sync.') $script:SidebarNote
   Check 'P3-2: Add-NotePrefix keeps a prefix with $0 literal and leaves a note without the Sidebar: start alone' ((Add-NotePrefix 'Sidebar: x' 'edits on $0 not synced; ') -eq 'Sidebar: edits on $0 not synced; x' -and (Add-NotePrefix 'other' 'p; ') -eq 'other')
-  # R20/R21: Remove-EmptySwapBackup removes a copies-only backup folder, and keeps one with a subfolder, one whose sentinel could not be read, and one a still-present sentinel names
+  # R20/R21/R22: Remove-EmptySwapBackup removes a copies-only backup folder (also one with a subfolder that holds no file), and keeps one with a file below its top level, one whose sentinel could not be read, and one a still-present sentinel names
   $rsRoot = Join-Path ([IO.Path]::GetTempPath()) ('rsb' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path $rsRoot -Force | Out-Null
   $savedSeatRoot = $SeatRoot; $SeatRoot = $rsRoot; $savedPrev = $script:SentinelPrev
   function New-Bk([string]$n, [switch]$Sub) { $d = Join-Path $rsRoot $n; New-Item -ItemType Directory -Path $d -Force | Out-Null; 'x' | Set-Content "$d\config.json"; if ($Sub) { New-Item -ItemType Directory -Path "$d\Local Storage" -Force | Out-Null }; $d }
@@ -1359,6 +1359,26 @@ Invoke-Switch 'D'"
   Check 'move-aside fails on the second dir: the first is moved back, live login intact, nothing cleared' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\$ls") -eq 'live-C' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
   Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   Check 'move-aside refusal: the app is reopened on the old login only because it was verified intact' ($r.out -match 'LAUNCHED' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
+
+  # R22 P1-1: the locked file sorts AFTER another file in the folder. PowerShell 7's copy-and-delete fallback for a failed folder move stops at the locked file, so on Windows the earlier file is
+  # already in the backup and the rest is still live: the folder is half moved and must NOT be reported as intact (FAILED, everything kept, sentinel failed, app not reopened). If the
+  # runtime does not do that fallback, nothing is in the backup and the outcome is the clean REFUSED (backup removed). The two outcomes are accepted, each only together with ITS consistent
+  # state: "the backup's Session Storage holds a file" <=> FAILED + backup kept + sentinel failed + not reopened.
+  $sc = New-Scenario 's7b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  Set-Content -LiteralPath "$sc\AppData\Claude\Session Storage\000001.ldb" -Value 'early'
+  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
+  $bkl = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
+  $held = [bool]($bkl | Where-Object { @(Get-ChildItem -LiteralPath "$($_.FullName)\Session Storage" -Recurse -File -Force -ErrorAction SilentlyContinue).Count -gt 0 })
+  $sjb = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
+  if ($held) {
+    Check 'R22-1: the failed move left a file in the backup (the copy fallback): FAILED / keep-everything (failed sentinel, backup kept with the moved file, app NOT reopened), never "everything was put back"' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: Session Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $sjb -and $sjb.state -eq 'failed' -and $bkl.Count -eq 1 -and $r.out -notmatch 'LAUNCHED') $listing
+  } else {
+    Check 'R22-1: nothing was left in the backup (no copy fallback): the clean REFUSED, the old login intact, the backup folder removed, no sentinel' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and $bkl.Count -eq 0 -and -not $sjb) $listing
+  }
 
   # R21 P2-2: the app recreates a moved folder before the put-back: Move-Item -Force would nest the backup inside it. Now it is NOT moved, counts as not put back, and everything is kept
   # (the failed sentinel, the backup folder with its subfolder), with the repair message

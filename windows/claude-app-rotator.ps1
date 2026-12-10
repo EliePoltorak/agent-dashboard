@@ -793,17 +793,23 @@ function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [s
     $true
   } catch { Write-Host "  (could not write $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow; $false }
 }
+function Test-FailedMoveLeftData([string]$path) {
+  # A failed Move-Item of a login FOLDER can be PowerShell 7's copy-and-delete fallback, which stops at the first locked file: the files before it are already in the backup folder and the
+  # rest are still live. $true when the backup copy of the folder holds ANY file (or cannot be enumerated: fail closed): that folder is then half-moved and is never reported as intact.
+  if (-not (Test-Path -LiteralPath $path)) { return $false }
+  try { return (@(Get-ChildItem -LiteralPath $path -Recurse -File -Force -ErrorAction Stop).Count -gt 0) } catch { return $true }
+}
 function Remove-EmptySwapBackup([string]$bk, [string]$gen = '') {
   # A switch REFUSED before it changed anything must not leave its backup folder behind: every leftover counts against $SwapKeep (10) in the pruning, so ten refusals would push every
   # real backup out. Removed only when nothing was MOVED into it: no file below its top level (the login folders are moved, files are only copied, and the originals of those are still live). A folder
   # that holds any moved file (also a half-moved one) is kept; a removal that fails is reported, never fatal. Also kept, so the repair advice never points at a deleted folder: when the
-  # failed-install sentinel that was there before could not be read (its record stays as it is), and when a sentinel that names THIS generation (or this folder) is still on disk.
+  # failed-install sentinel that was there before could not be read (its record stays as it is), and when a sentinel that names THIS generation is still on disk.
   try {
     if (-not $bk -or -not (Test-Path -LiteralPath $bk)) { return }
     if ($script:SentinelPrev -is [bool]) { return }
     if (Test-InstallFailed) {
       $raw = try { [IO.File]::ReadAllText((Get-InstallFailedPath)) } catch { $null }
-      if ($null -eq $raw -or ($gen -and $raw.Contains($gen)) -or $raw.Contains($bk)) { return }
+      if ($null -eq $raw -or ($gen -and $raw.Contains($gen))) { return }
     }
     # judged by FILES, not folders: a failed Move-Item of a folder can leave an EMPTY folder of that name here (the CI run of s7 did), which holds nothing. Any file below the top level is
     # profile data that was moved or copied in: the folder is kept (the top-level files are only the login-file copies, whose originals are still live).
@@ -1181,7 +1187,8 @@ function Install-SidebarPair([string]$from) {
     foreach ($tmp in $made) {
       $final = $tmp.Substring(0, $tmp.Length - 4)
       if (Test-Path -LiteralPath $final) { $ok = $false; break }
-      try { Move-Item -LiteralPath $tmp -Destination $final -ErrorAction Stop; $placed.Add($final) } catch { $ok = $false; break }
+      try { Move-Item -LiteralPath $tmp -Destination $final -ErrorAction Stop; $placed.Add($final) }
+      catch { $ok = $false; [void](Remove-DirStrict $final); break }          # $final did not exist before (checked above): whatever a failed Move-Item's copy fallback left there is this switch's own partial copy, and the stash fallback needs the path free
     }
     if (-not $ok) { foreach ($f in $placed) { [void](Remove-DirStrict $f) } }
   }
@@ -1467,6 +1474,8 @@ function Invoke-Switch([string]$label) {
         $moved.Add($d)
       }
       if ($failed) {
+        # The folder that FAILED can be half moved (PowerShell 7 falls back to copy-and-delete file by file and stops at the first locked file): if its backup copy holds any file it is NOT intact
+        # (files are no longer where they were), so it counts as bad below and the keep-everything branch runs. Nothing is moved back file by file.
         # Put back only into a path that is still FREE: Move-Item -Force into an existing folder would nest the backup inside it (and look like a success). A folder that something recreated
         # meanwhile is not touched and counts as NOT put back; a moved folder counts as restored only when it is gone from the backup and not nested in the live one.
         $notBack = New-Object System.Collections.Generic.List[string]
@@ -1477,12 +1486,13 @@ function Invoke-Switch([string]$label) {
         $bad = @($LoginDirs | Where-Object {
           ($moved -contains $_ -or $_ -eq $failed) -and (
             -not (Test-Path -LiteralPath "$AppDir\$_") -or
+            ($_ -eq $failed -and (Test-FailedMoveLeftData "$bk\$_")) -or
             ($moved -contains $_ -and (($notBack -contains $_) -or (Test-Path -LiteralPath "$bk\$_") -or (Test-Path -LiteralPath "$AppDir\$_\$_")))) })
         if ($bad.Count -eq 0) {
           $script:ProfileIntact = $true
           Restore-InstallSentinel          # everything is back: the profile is whole again, the sentinel is what it was before this switch
           Write-Host "REFUSED: could not move the current login ('$failed') aside; everything moved so far was put back. Nothing was switched." -ForegroundColor Red
-          Remove-EmptySwapBackup $bk $gen          # nothing is left in it that is not a copy; a half-moved folder would still be there and keeps it
+          Remove-EmptySwapBackup $bk $gen          # nothing is left in it that is not a copy; a half-moved folder (any file in it) never gets here, and one that holds a file is kept anyway
         } else {
           $script:ProfileIntact = $false
           [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
@@ -1511,7 +1521,7 @@ function Invoke-Switch([string]$label) {
       $installVerified = $false
       if ($stagedAvail -and (Install-SidebarPair $gdir)) { $pair = 'staged'; $installVerified = $true }
       else {
-        # a failed staged install left nothing in place (whole or not at all); the stash pair goes into the same empty paths by the same method
+        # a failed staged install left nothing in place (whole or not at all: a rename that failed has the partial copy its fallback made removed again, in Install-SidebarPair); the stash pair goes into the same empty paths by the same method
         if (Install-SidebarPair $src) { $pair = 'stash'; $installVerified = $true }
         else {
           Remove-SidebarDirs
