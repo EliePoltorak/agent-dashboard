@@ -854,28 +854,34 @@ function Get-RepairNote([string]$why, $f = $null, [int]$max = 167) {
   if ($n.Length -le $max) { $n } else { 'Run a seat switch to repair; details: --status.' }
 }
 function Get-BackupLine([string]$bk) {
-  # "Previous login backed up at: <this switch's backup>", plus the backups of the failed-install record this switch cleared, read from $script:SentinelPrev (the record's text as it was BEFORE this
-  # switch's own write-ahead): "(the failed install this switch repaired had moved folders into: <backups>)". The pruning of the same run keeps those backups (see $keepNamed).
-  $t = "Previous login backed up at: $bk"
+  # "Backup of what was live in this switch: <this switch's backup>", plus the backups of the failed-install record this switch cleared, read from $script:SentinelPrev (the record's text as it was BEFORE
+  # this switch's own write-ahead): "(the failed install this switch repaired recorded these backups: <backups>)". Neutral facts only. The pruning of the same run keeps those backups (see $keepNamed).
+  $t = "Backup of what was live in this switch: $bk"
   $rb = @(); if ($script:SentinelPrev -is [string]) { $rb = @(Get-RecordedBackups $script:SentinelPrev) }
   $other = @($rb | Where-Object { $_ -and $_ -ne $bk })
-  if ($other.Count) { $t += " (the failed install this switch repaired had moved folders into: $($other -join ', '))" }
+  if ($other.Count) { $t += " (the failed install this switch repaired recorded these backups: $($other -join ', '))" }
   $t
 }
 function Get-FailedFacts($f) {
   # FACTS only: fixed wording plus recorded values. The backups of the failed attempts (oldest first), and exactly one line about the re-capture / the live login / an unreadable earlier record.
+  # The "either still live or whole in one of them" claim is made only for a record that was read; with an unreadable earlier record the backups it named are unknown, and a record that cannot be
+  # read at all says only that.
+  if (-not $f.ok) { return 'The record could not be read; its backups are not known.' }
   $bks = @(Get-AttemptBackups $f)
-  $o = "Failed attempts' backups, oldest first: $(if ($bks.Count) { $bks -join ', ' } else { '(none recorded)' }). Each login folder that was live is either still live or whole in one of them."
+  $tail = if ($f.backupUnknown) { ' or in a backup the unreadable record named' } else { '' }
+  $o = "Failed attempts' backups, oldest first: $(if ($bks.Count) { $bks -join ', ' } else { '(none recorded)' }). Each login folder that was live is either still live or whole in one of them$tail."
   if ($f.backupUnknown) { $o += " An earlier record was unreadable ($(if ($f.unreadableKept) { "kept as $(Get-InstallFailedPath).unreadable" } else { 'not kept' })); its backups are not listed." }
   elseif ($f.recaptureFailed) { $o += " The re-capture of seat $($f.recaptureFailed) failed; its stash may be stale." }
   elseif ($f.leaving) { $o += " Seat $($f.leaving) was re-captured before the first attempt." }
   elseif ($f.uncaptured) { $o += ' The live login matched no captured seat.' }
   $o
 }
-function Get-RepairAdvice($f = $null) {
-  # the console form of the advice: the facts (Get-FailedFacts), the repair, and how to clear the record for someone who restored by hand
+function Get-RepairAdvice($f = $null, [switch]$Status) {
+  # the console form of the advice: the facts (Get-FailedFacts), the repair, and how to clear the record for someone who restored by hand. `--status` itself leaves out "details: --status".
   if (-not $f) { $f = Read-InstallFailed }
-  $run = if ($f.leaving) { "Run --switch $($f.leaving) to repair; details: --status." } else { 'Run --switch <seat> to repair; details: --status.' }
+  $det = if ($Status) { '' } else { ' details: --status.' }
+  $run = if ($f.leaving) { "Run --switch $($f.leaving) to repair;$det" } else { "Run --switch <seat> to repair;$det" }
+  if ($Status) { $run = $run.TrimEnd(';') + '.' }
   "$(Get-FailedFacts $f) $run If you restored the login by hand instead, run --clear-install-failed."
 }
 function Invoke-ClearInstallFailed {
@@ -1198,8 +1204,8 @@ function Remove-DirStrict([string]$path) {
   -not (Test-Path -LiteralPath $path)
 }
 function Move-DirAtomic([string]$src, [string]$dst) {
-  # A plain directory RENAME (MoveFileEx without the copy flag): the whole folder moves or nothing does. It throws when a file inside is locked, when $dst exists, or when $dst is on another volume.
-  # Never Move-Item: PowerShell 7 falls back to copy-and-delete file by file when a folder rename fails, and stops at the first locked file; a plain rename moves the whole folder or nothing.
+  # A plain directory RENAME: the whole folder moves or nothing does (a locked file inside, an existing $dst, or a $dst on another volume makes it throw: a rename does not copy across volumes).
+  # Never Move-Item: PowerShell 7 falls back to copy-and-delete file by file when a folder rename fails, and stops at the first locked file.
   # Every move of a login folder (move-aside, put-back) and every final rename of a sidebar database goes through here.
   [System.IO.Directory]::Move($src, $dst)
 }
@@ -1226,7 +1232,7 @@ function Install-SidebarPair([string]$from) {
       $final = $tmp.Substring(0, $tmp.Length - 4)
       if (Test-Path -LiteralPath $final) { $ok = $false; break }
       try { Move-DirAtomic $tmp $final; $placed.Add($final) }
-      catch { $ok = $false; if (-not (Remove-DirStrict $final)) { Write-Host "  (could not remove the partial copy $final left by a failed rename)" -ForegroundColor DarkYellow }; break }          # $final did not exist before (checked above): whatever a failed Move-Item's copy fallback left there is this switch's own partial copy, and the stash fallback needs the path free
+      catch { $ok = $false; break }          # a rename that throws moved nothing and left nothing at $final: there is no partial copy to remove, and whatever is at $final now is not this switch's to delete
     }
     if (-not $ok) { foreach ($f in $placed) { if (-not (Remove-DirStrict $f)) { Write-Host "  (could not remove $f)" -ForegroundColor DarkYellow } } }
   }
@@ -1875,7 +1881,7 @@ switch ($mode) {
     if ($liveSeat -and $active -and $liveSeat -ne $active) {
       Write-Host "NOTE: live login ($liveSeat) != last switch ($active) -- someone logged in/out manually in the app." -ForegroundColor Yellow
     }
-    if (Test-InstallFailed) { $f = Read-InstallFailed; Write-Host "FAILED INSTALL on record      : state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)' ($(Get-InstallFailedPath)); $(Get-RepairAdvice $f)" -ForegroundColor Red }
+    if (Test-InstallFailed) { $f = Read-InstallFailed; Write-Host "FAILED INSTALL on record      : state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)' ($(Get-InstallFailedPath)); $(Get-RepairAdvice $f -Status)" -ForegroundColor Red }
     Write-Host "Captured profiles:"
     $profs = Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' }
     if ($profs) {

@@ -432,6 +432,15 @@ try {
   [void](Set-InstallSentinel 'failed' 'D' 'C' $g2 (& $bkp $g2) '')
   $adv4 = Get-RepairAdvice; $f4 = Read-InstallFailed
   Check 'R27-3: line 2 (backupUnknown): "An earlier record was unreadable (kept as <file>); its backups are not listed." and no other line-2 claim' ($f4.backupUnknown -and $adv4 -match [regex]::Escape("An earlier record was unreadable (kept as $(Get-InstallFailedPath).unreadable); its backups are not listed.") -and $adv4 -notmatch 're-captured before|matched no captured|re-capture of seat' -and $adv4 -notmatch $banned) $adv4
+  Check 'R28-4: backupUnknown keeps the listed backups and says the folders are whole in one of them OR in a backup the unreadable record named' ($adv4 -match 'whole in one of them or in a backup the unreadable record named\.' -and $adv4.Contains((& $bkp $g2))) $adv4
+  Set-Content -LiteralPath (Get-InstallFailedPath) -Value '{ not json'
+  $advU = Get-RepairAdvice
+  Check 'R28-4: an unreadable record says only "The record could not be read; its backups are not known." (no claim about folders being live or whole)' ($advU.StartsWith('The record could not be read; its backups are not known.') -and $advU -notmatch 'whole in one of them|still live') $advU
+  & $reset
+  [void](Set-InstallSentinel 'failed' 'D' 'C' $g1 (& $bkp $g1) '')
+  $advS = Get-RepairAdvice -Status
+  Check 'R28-7: the --status advice does not point at --status ("Run --switch C to repair." and no "details: --status")' ($advS -match ' Run --switch C to repair\. If you restored' -and $advS -notmatch 'details: --status') $advS
+  & $reset
   # the last line: a short constant sentence and the seat name, within 167 characters (200 with the 33-character prefix) for a 16-character name; the details are in --status
   & $reset
   [void](Set-InstallSentinel 'failed' $long16 $long16 $g1 (& $bkp $g1) '')
@@ -441,13 +450,13 @@ try {
   Check 'R27-3: Get-RepairNote with no seat on record: "Run a seat switch to repair; details: --status."' ((Get-RepairNote 'x') -eq 'Run a seat switch to repair; details: --status.')
   # Get-BackupLine: this switch's backup plus the backups of the record it cleared (from $script:SentinelPrev, the text before the write-ahead), neutral wording
   $script:SentinelPrev = $null
-  Check 'R27-3: Get-BackupLine with no earlier record is the plain line' ((Get-BackupLine 'X:\bk\now') -eq 'Previous login backed up at: X:\bk\now')
+  Check 'R27-3: Get-BackupLine with no earlier record is the plain line' ((Get-BackupLine 'X:\bk\now') -eq 'Backup of what was live in this switch: X:\bk\now')
   $script:SentinelPrev = (@{ state = 'failed'; seat = 'D'; leaving = 'C'; gen = 'g1'; backup = 'X:\bk\one'; attempts = @(@{ gen = 'g1'; seat = 'D'; backup = 'X:\bk\one' }, @{ gen = 'g2'; seat = 'E'; backup = 'X:\bk\two' }) } | ConvertTo-Json -Depth 5 -Compress)
   $bl = Get-BackupLine 'X:\bk\now'
-  Check 'R27-3: Get-BackupLine names this switch''s backup and the backups of the cleared record: "(the failed install this switch repaired had moved folders into: <backups>)", never original/intact/part of' ($bl -eq 'Previous login backed up at: X:\bk\now (the failed install this switch repaired had moved folders into: X:\bk\one, X:\bk\two)' -and $bl -notmatch $banned) $bl
-  Check 'R27-3: a recorded backup that is this switch''s own folder is not listed as another' ((Get-BackupLine 'X:\bk\one') -eq 'Previous login backed up at: X:\bk\one (the failed install this switch repaired had moved folders into: X:\bk\two)') (Get-BackupLine 'X:\bk\one')
+  Check 'R27-3: Get-BackupLine names this switch''s backup and the backups of the cleared record: "(the failed install this switch repaired recorded these backups: <backups>)", neutral wording only' ($bl -eq 'Backup of what was live in this switch: X:\bk\now (the failed install this switch repaired recorded these backups: X:\bk\one, X:\bk\two)' -and $bl -notmatch $banned -and $bl -notmatch 'Previous login|moved folders into') $bl
+  Check 'R27-3: a recorded backup that is this switch''s own folder is not listed as another' ((Get-BackupLine 'X:\bk\one') -eq 'Backup of what was live in this switch: X:\bk\one (the failed install this switch repaired recorded these backups: X:\bk\two)') (Get-BackupLine 'X:\bk\one')
   $script:SentinelPrev = $false
-  Check 'R27-3: an unreadable earlier record ($SentinelPrev is a bool) lists nothing' ((Get-BackupLine 'X:\bk\now') -eq 'Previous login backed up at: X:\bk\now')
+  Check 'R27-3: an unreadable earlier record ($SentinelPrev is a bool) lists nothing' ((Get-BackupLine 'X:\bk\now') -eq 'Backup of what was live in this switch: X:\bk\now')
   $script:SentinelPrev = $null
   & $reset
   $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -1433,13 +1442,13 @@ Invoke-Switch 'D'"
     Check "R27-2: $nm : a locked file in Session Storage: the clean REFUSED (exit 1), no failed-install record, no moved file left in any swap backup, the live Session Storage untouched (000001.ldb and marker.txt both live)" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and $r.out -notmatch 'FAILED:' -and -not (Test-Path "$st\.install-failed.json") -and $bkFiles.Count -eq 0 -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$app\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C') $listing
   }
 
-  # R23 P3-2: Install-SidebarPair: if the final rename throws having left a partial final folder (defensive: a plain rename cannot), that partial copy is removed again, the function returns $false, and no .new is left
+  # R23/R28-6: Install-SidebarPair: a final rename that throws moved nothing (nothing at the final path to remove): the function returns $false, no final folder exists and no .new is left
   $sc = New-Scenario 'r23a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = "Remove-Item -LiteralPath '$sc\AppData\Claude\Local Storage', '$sc\AppData\Claude\IndexedDB' -Recurse -Force`n" +
-    "function Move-DirAtomic([string]`$src, [string]`$dst) { if (`$dst -like '*\Local Storage' -and `$src -like '*.new') { New-Item -ItemType Directory -Path `$dst -Force | Out-Null; 'partial' | Set-Content (Join-Path `$dst 'partial.txt'); throw 'locked' }; [System.IO.Directory]::Move(`$src, `$dst) }`n" +
+    "function Move-DirAtomic([string]`$src, [string]`$dst) { if (`$dst -like '*\Local Storage' -and `$src -like '*.new') { throw 'locked' }; [System.IO.Directory]::Move(`$src, `$dst) }`n" +
     "`$ok = Install-SidebarPair '$sc\.claude-app-seats\D'; Write-Host ('RESULT=' + `$ok); Write-Host ('LSFINAL=' + (Test-Path -LiteralPath '$sc\AppData\Claude\Local Storage')); Write-Host ('LSNEW=' + (Test-Path -LiteralPath '$sc\AppData\Claude\Local Storage.new')); Write-Host ('IDBNEW=' + (Test-Path -LiteralPath '$sc\AppData\Claude\IndexedDB.new'))"
   $r = Invoke-Scenario $sc $body @{ STUB_LOG = $env:STUB_LOG }
-  Check 'R23-3: a rename that throws after the fallback created the final folder: the partial copy is removed, Install-SidebarPair returns False, no .new folder is left' ($r.out -match 'RESULT=False' -and $r.out -match 'LSFINAL=False' -and $r.out -match 'LSNEW=False' -and $r.out -match 'IDBNEW=False') $r.out
+  Check 'R23-3: a final rename that throws: Install-SidebarPair returns False, no final folder and no .new folder is left' ($r.out -match 'RESULT=False' -and $r.out -match 'LSFINAL=False' -and $r.out -match 'LSNEW=False' -and $r.out -match 'IDBNEW=False') $r.out
 
   # R21 P2-2: the app recreates a moved folder before the put-back: moving the backup into it would nest it. Now it is NOT moved, counts as not put back, and everything is kept
   # (the failed sentinel, the backup folder with its subfolder), with the repair message
