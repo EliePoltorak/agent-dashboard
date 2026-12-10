@@ -194,11 +194,8 @@ foreach ($case in $fix) {
 }
 # every refusal fixture (the proxy's own reply included), recorded as an API-error turn, is an access stop for the session resumer
 $resAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'), [ref]$null, [ref]$null)
-# Test-StoppedByLimit calls Get-LocalStdoutKind (which calls Get-EntryKindText) for a user entry, so load those with it.
-foreach ($fn in 'Get-EntryKindText', 'Get-LocalStdoutKind', 'Test-StoppedByLimit') {
-  $tsl = $resAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
-  . ([scriptblock]::Create($tsl.Extent.Text))
-}
+$tsl = $resAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-StoppedByLimit' }, $true)
+. ([scriptblock]::Create($tsl.Extent.Text))
 $LimitErrors = @('rate_limit', 'billing_error')
 function Get-SessionFile([int]$p) { [pscustomobject]@{ sessionId = 's'; status = 'idle' } }
 foreach ($case in @($fix | Where-Object { $_.disabled })) {
@@ -327,6 +324,94 @@ $script:head['C'] = 0.20
 $rc = Invoke-CheckRotate 0 $false $true 'test'
 Check 'app-identity A is not the automatic target' ((Get-ActiveLabel) -eq 'C') (Get-ActiveLabel)
 Check 'that exclusion is the identity rule' ((Get-AppSeatLabel) -eq 'A')
+
+# --- the PEER's app seat (the other machine's desktop app, pushed by the laptop to ~/.claude-app-seats/.peer-app-seat) is excluded too ---
+# One contract with the box's GitHub reader: Get-PublishedAppSeat parses and judges staleness for both.
+$pubNow = [DateTimeOffset]::UtcNow
+$pp = Get-PublishedAppSeat "app-seat: d`npublished: x`nhost: h" $pubNow.AddMinutes(-3) 15
+Check 'published seat: a fresh body parses, upper-cased' (($pp.seat -eq 'D') -and $pp.fresh) ($pp | ConvertTo-Json -Compress)
+$pp = Get-PublishedAppSeat 'app-seat: D' $pubNow.AddMinutes(-20) 15
+Check 'published seat: older than 15 min is stale but still names the seat' (($pp.seat -eq 'D') -and -not $pp.fresh) ($pp | ConvertTo-Json -Compress)
+$pp = Get-PublishedAppSeat "published: x" $pubNow 15
+Check 'published seat: no app-seat line is not fresh and names nothing' (($pp.seat -eq '') -and -not $pp.fresh)
+$pp = Get-PublishedAppSeat 'app-seat: D' $null 15
+Check 'published seat: no update time is not fresh' (-not $pp.fresh)
+$pp = Get-PublishedAppSeat 'app-seat: DD' $pubNow 15
+Check 'published seat: a label that is not one letter is refused' ($pp.seat -eq '')
+
+function Set-PeerSeat([string]$Body, [int]$AgeMin = 0) {
+  $f = Join-Path (Join-Path $env:USERPROFILE '.claude-app-seats') '.peer-app-seat'
+  New-Item -ItemType Directory -Path (Split-Path $f) -Force | Out-Null
+  Remove-Item -LiteralPath "$f.stale" -Force -ErrorAction SilentlyContinue
+  Set-Content -LiteralPath $f -Value $Body -Encoding ASCII -NoNewline
+  (Get-Item -LiteralPath $f).LastWriteTimeUtc = [DateTime]::UtcNow.AddMinutes(-$AgeMin)
+  $script:PeerSeatDone = $false
+}
+function Invoke-PeerCase([string]$PeerBody, [int]$AgeMin = 0) {
+  # B is subscription-disabled and active, so a rotation is forced; the local app is on F; A is by far the best seat, C the next.
+  Reset-Case; Clear-AppIdentity; Set-AppIdentity 'F'
+  if ($PeerBody) { Set-PeerSeat $PeerBody $AgeMin } else { $script:PeerSeatDone = $false }
+  Set-Active 'B'; $script:plan['B'] = 'disabled'; $script:head['A'] = 0.01; $script:head['C'] = 0.20
+  $null = Invoke-CheckRotate 0 $false $true 'test'
+  Get-ActiveLabel
+}
+Check 'peer app on A, fresh: A (the best seat) is not the target, C is' ((Invoke-PeerCase "app-seat: A`npublished: x`nhost: ElieLaptop") -eq 'C')
+Check 'peer app on A, fresh: the label set holds the local app seat and the peer seat' ((((Get-AppSeatLabels) | Sort-Object) -join ',') -eq 'A,F') ((Get-AppSeatLabels) -join ',')
+Check 'peer app on A, file 40 min old (stale): last known A is still excluded' ((Invoke-PeerCase "app-seat: A`npublished: x`nhost: ElieLaptop" 40) -eq 'C')
+$staleLog = (Get-Content (Join-Path $Root '.rotate-log.txt') -Raw -ErrorAction SilentlyContinue)
+$script:PeerSeatDone = $false      # a second run, as a fresh process would be
+Invoke-CheckRotate 0 $false $true 'test' | Out-Null
+Check 'peer stale is logged once, not on every run' (([regex]::Matches((Get-Content (Join-Path $Root '.rotate-log.txt') -Raw), 'PEER APP-SEAT STALE')).Count -eq 1)
+Check 'peer app on A, no peer file: nothing is excluded for it, A is the target' ((Invoke-PeerCase '') -eq 'A')
+Check 'peer file with no app-seat line: nothing is excluded for it, A is the target' ((Invoke-PeerCase "published: x`nhost: h") -eq 'A')
+# the watcher moves a Windows CLI off the seat the peer's app is on, even though that seat is healthy
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'F'; Set-PeerSeat "app-seat: B`npublished: x"; Set-Active 'B'; $script:head['A'] = 0.30
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI sitting on the peer app seat is rotated off it' ((Get-ActiveLabel) -ne 'B') (Get-ActiveLabel)
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'F'; Set-PeerSeat "app-seat: C`npublished: x"; Set-Active 'B'
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI not on the peer app seat is left alone' ((Get-ActiveLabel) -eq 'B') (Get-ActiveLabel)
+# --- #98: the watcher also moves a Windows CLI off THIS machine's own desktop-app seat, never the app itself ---
+function Get-AppConfigUuid { (Get-Content (Join-Path (Join-Path $env:APPDATA 'Claude') 'config.json') -Raw | ConvertFrom-Json).lastKnownAccountUuid }
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'; $script:head['A'] = 0.30
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI on its own healthy app seat is rotated off it' ((Get-ActiveLabel) -ne 'B') (Get-ActiveLabel)
+Check 'the app seat is never the target, and the app identity is untouched' ((Get-AppConfigUuid) -eq 'uuid-B') (Get-AppConfigUuid)
+Check 'rotating off the app seat logs the reason' ((Get-Content (Join-Path $Root '.rotate-log.txt') -Raw) -match "is the seat a Claude desktop app is on \('B'\)")
+# the app switches onto the seat the CLI is already using (the case that burnt the app's 5-hour usage)
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'F'; $script:PeerSeatDone = $false; Set-Active 'B'
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI off the app seat is left alone' ((Get-ActiveLabel) -eq 'B') (Get-ActiveLabel)
+Set-AppIdentity 'B'; $script:PeerSeatDone = $false
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'app switched onto the CLI seat: the CLI moves off it' ((Get-ActiveLabel) -ne 'B') (Get-ActiveLabel)
+# both machines' app seats are avoided at once; the best seat is the peer's, the next is the local app's, so the target is the third
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; Set-PeerSeat "app-seat: A`npublished: x"; Set-Active 'B'; $script:head['A'] = 0.01; $script:head['C'] = 0.20
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'local app on B, peer app on A: the CLI on B goes to C, never A' ((Get-ActiveLabel) -eq 'C') (Get-ActiveLabel)
+# every other seat is over the 85% bar: the CLI still leaves the app seat, for the least-used one (never shares it)
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'
+$script:head['A'] = 0.88; $script:head['C'] = 0.97; $script:head['D'] = 0.93; $script:head['E'] = 0.99; $script:head['F'] = 0.91
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI on the app seat, every other seat 88-99%: takes the least-used (A), not the app seat' ((Get-ActiveLabel) -eq 'A') (Get-ActiveLabel)
+Check 'the relaxed pick is logged' ((Get-Content (Join-Path $Root '.rotate-log.txt') -Raw) -match "is the desktop-app seat and no usable seat is under the 85% bar")
+# the realistic case: the CLI's app seat is itself at 90%; the others are 88-99%
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'
+$script:head['B'] = 0.90; $script:head['A'] = 0.88; $script:head['C'] = 0.97; $script:head['D'] = 0.93; $script:head['E'] = 0.99; $script:head['F'] = 0.91
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI on an app seat that is itself at 90%, others 88-99%: still moves to the least-used (A)' ((Get-ActiveLabel) -eq 'A') (Get-ActiveLabel)
+# a seat already at 100% is still not a target
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'
+foreach ($l in 'A','C','D','E','F') { $script:head[$l] = 1.0 }
+$rc = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI on the app seat, every other seat at 100%: stays put (exit 3)' ((Get-ActiveLabel) -eq 'B' -and $rc -eq 3) "rc=$rc active=$(Get-ActiveLabel)"
+# nothing else usable: stay put and stay loud (NO USABLE TARGET, returns 3)
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'
+foreach ($l in 'A','C','D','E','F') { $script:plan[$l] = 'http401' }
+$rc = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI on the app seat with no usable alternative stays put (exit 3)' ((Get-ActiveLabel) -eq 'B' -and $rc -eq 3 -and (Get-AppConfigUuid) -eq 'uuid-B') "rc=$rc active=$(Get-ActiveLabel)"
+$script:PeerSeatDone = $false
+Clear-AppIdentity
 
 # --- the best seat's Fable probe is an explicit 403: that seat is rejected, the next one is the target ---
 Reset-Case

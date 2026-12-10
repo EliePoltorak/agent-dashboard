@@ -760,7 +760,7 @@ function Show-Usage {
 # that seat twice as fast and takes the app down together with the CLI.
 # Ground truth is the app's live account uuid in %APPDATA%\Claude\config.json, matched to a
 # captured seat's owner-uuid.txt. The exclusion is that identity, whichever label it is — there
-# is no reserved letter. An explicit --switch still overrides.
+# is no reserved letter. An explicit --switch still applies, but the watcher (#98) moves the CLI off an app seat at its next check.
 # claude-app-rotator.ps1 is emphatic that its own .active pointer DRIFTS whenever you log in or
 # out inside the app by hand, so .active is only the fallback for a uuid matching no captured seat.
 # LINUX-PORT (owner ruling 2026-10-20): the box must never use the seat the laptop's Claude desktop
@@ -773,6 +773,15 @@ function Show-Usage {
 # LAST KNOWN seat, so that seat stays excluded, and the episode is logged once (not every tick).
 # One read per pwsh run (~1s); --check-rotate, --best, --usage and --switch best all pass here.
 $AppSeatSyncTitle = 'app-seat heartbeat (laptop -> box rotator)'
+# THE contract for reading a published heartbeat, shared by every reader (the box via the GitHub issue, the DELL via the
+# file the laptop pushes): line 1 `app-seat: <letter>`; age = now - the time the transport last UPDATED it (GitHub updated_at /
+# the file's mtime on the reading machine, never the body's own `published:` line, so laptop clock skew cannot fake it);
+# older than StaleMin = stale. A reader keeps excluding the LAST KNOWN seat when this says stale.
+function Get-PublishedAppSeat([string]$Body, $UpdatedUtc, [double]$StaleMin = 15) {
+  $seat = if ($Body -match '(?m)^app-seat:\s*([A-Za-z])\s*$') { $Matches[1].ToUpper() } else { '' }
+  $ageMin = if ($UpdatedUtc) { ([DateTimeOffset]::UtcNow - [DateTimeOffset]$UpdatedUtc).TotalMinutes } else { [double]::MaxValue }
+  [pscustomobject]@{ seat = $seat; ageMin = $ageMin; fresh = ($seat -ne '' -and $ageMin -le $StaleMin) }
+}
 function Sync-AppSeatFromLaptop {
   if ($env:CLAUDE_ROTATOR_SKIP_APP_SYNC -eq '1') { return }
   if ($script:AppSeatSynced) { return }; $script:AppSeatSynced = $true
@@ -798,9 +807,8 @@ function Sync-AppSeatFromLaptop {
     $c.issue = [int]$n; $c.unconfLogged = $false; & $save
   }
   $raw = & $gh "repos/$($c.repo)/issues/$($c.issue)" '[.updated_at, .body] | @json'
-  $seat = ''; $upd = $null
-  if ($raw) { try { $r = ($raw -join "`n") | ConvertFrom-Json; $v = $r[0]; $upd = if ($v -is [datetime]) { [DateTimeOffset]::new($v.ToUniversalTime()) } else { [DateTimeOffset]::Parse([string]$v, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal) }; if ([string]$r[1] -match '(?m)^app-seat:\s*([A-Za-z])\s*$') { $seat = $Matches[1].ToUpper() } } catch {} }
-  $ageMin = if ($upd) { ([DateTimeOffset]::UtcNow - $upd).TotalMinutes } else { [double]::MaxValue }
+  $seat = ''; $upd = $null; $ageMin = [double]::MaxValue
+  if ($raw) { try { $r = ($raw -join "`n") | ConvertFrom-Json; $v = $r[0]; $upd = if ($v -is [datetime]) { [DateTimeOffset]::new($v.ToUniversalTime()) } else { [DateTimeOffset]::Parse([string]$v, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal) }; $pub = Get-PublishedAppSeat ([string]$r[1]) $upd ([double]$c.staleMin); $seat = $pub.seat; $ageMin = $pub.ageMin } catch {} }
   if (-not $seat -or $ageMin -gt [double]$c.staleMin) {
     if (-not $c.staleLogged) {
       $why = if (-not $raw) { 'heartbeat unreadable (gh/network)' } elseif (-not $seat) { 'heartbeat has no app-seat line' } else { "heartbeat is {0:n0} min old (> $($c.staleMin))" -f $ageMin }
@@ -816,6 +824,28 @@ function Sync-AppSeatFromLaptop {
   }
   $c.lastSeen = $seat; $c.lastUpdated = $upd.ToString('o'); & $save
 }
+# PEER app seat: the seat ANOTHER machine's desktop app is on, for a rotator that has no GitHub access of its own (the DELL: its gh
+# token is invalid) and, in the other direction, for the laptop. app-seat-publish.ps1 (laptop, every 5 min) writes it to
+# ~/.claude-app-seats/.peer-app-seat on the OTHER machine over ssh (rotator.local.json "appSeatPeers"): the laptop's own seat to the DELL
+# (push), the DELL's seat to the laptop (pull: the laptop's sshd is off, so the DELL cannot push). This reads that file under the SAME
+# rules as Sync-AppSeatFromLaptop via Get-PublishedAppSeat: stale -> the last known seat (the file's own) stays excluded, logged once;
+# no file -> nothing known, nothing excluded.
+function Get-PeerAppSeatLabel {
+  if ($script:PeerSeatDone) { return $script:PeerSeat }; $script:PeerSeatDone = $true; $script:PeerSeat = ''
+  $f = Join-Path (Join-Path $env:USERPROFILE '.claude-app-seats') '.peer-app-seat'
+  if (-not (Test-Path -LiteralPath $f)) { return '' }
+  $pub = Get-PublishedAppSeat $(try { Get-Content -LiteralPath $f -Raw -ErrorAction Stop } catch { '' }) (Get-Item -LiteralPath $f).LastWriteTimeUtc 15
+  $flag = Join-Path (Split-Path $f) '.peer-app-seat.stale'
+  if ($pub.fresh) { if (Test-Path -LiteralPath $flag) { Remove-Item -LiteralPath $flag -Force -ErrorAction SilentlyContinue; Write-RotateLog "PEER APP-SEAT fresh again (the other machine's app on '$($pub.seat)')" Gray } }
+  elseif (-not (Test-Path -LiteralPath $flag)) {
+    $why = if (-not $pub.seat) { 'peer file has no app-seat line' } else { "peer file is {0:n0} min old (> 15)" -f $pub.ageMin }
+    Write-RotateLog "PEER APP-SEAT STALE: $why - FAIL-SAFE, still excluding last known peer app seat '$($pub.seat)'" DarkYellow
+    try { Set-Content -LiteralPath $flag -Value '1' -Encoding ASCII } catch {}
+  }
+  $script:PeerSeat = $pub.seat; return $script:PeerSeat
+}
+# Every seat a CLI rotation must keep off: this machine's own desktop app, plus the other machine's when it is published here.
+function Get-AppSeatLabels { @(@(Get-AppSeatLabel; Get-PeerAppSeatLabel) | Where-Object { $_ } | Select-Object -Unique) }
 function Get-AppSeatLabel {
   $appRoot = Join-Path $env:USERPROFILE '.claude-app-seats'
   if ($IsLinux) { Sync-AppSeatFromLaptop }   # LINUX-PORT: live laptop app seat -> .active (see above)
@@ -842,7 +872,7 @@ function Rank-Accounts {
   param([bool]$Refresh = $true, [bool]$WithFable = $true)
   $cands = Get-Candidates
   if (-not $cands) { return @() }
-  $appSeat = Get-AppSeatLabel
+  $appSeats = @(Get-AppSeatLabels)
   Prefetch-Usage $cands $Refresh $WithFable
   $rows = foreach ($l in $cands) {
     $u  = Get-UsageCached $l $false
@@ -872,7 +902,7 @@ function Rank-Accounts {
     $fCapLive = ($fu.ok -and $fu.oi7_stat -eq 'rejected')
     $fCapped = $fCapLive -or ($fNoWin -and (Test-FableCapCached $l))
     $fDenied = ($fu.access -eq 'disabled')     # Fable's explicit access refusal rules the seat out, like Haiku's does above
-    $isApp   = ($appSeat -and ($l -ieq $appSeat))
+    $isApp   = ($appSeats -contains $l)     # -contains is case-insensitive
     $why = if ($isApp) { 'claude-account (desktop app) is on this seat' }
            elseif ($fDenied) { 'Fable access refused (403)' }
            elseif ($capped -and $fCapped) { if ($capLive -and $fCapLive) { 'capped + fable capped' } else { 'capped + fable capped (cached cap in force)' } }
@@ -1235,13 +1265,14 @@ function Invoke-CheckRotateCore {
     }
   }
 
-  # LINUX-PORT (owner ruling 2026-10-20): never SIT on the laptop desktop app's current seat either.
-  # Rank-Accounts already keeps that identity out of every target list; this makes the watcher move
-  # off it when the app switches onto the seat the box is using. Identity, not a reserved letter.
-  # Proactive, like a session-bar rotation: $capped stays unset, so no session pings.
-  if (-not $trigger -and $IsLinux) {
-    $appNow = Get-AppSeatLabel
-    if ($appNow -and ($act -ieq $appNow)) { $trigger = "is the seat the laptop's Claude desktop app is on ('$appNow') - the box never shares it (owner, 2026-10-20)" }
+  # Never SIT on a seat a Claude desktop app is on (owner ruling 2026-10-20 for the box; agent-dashboard #98 for a Windows machine).
+  # Rank-Accounts already keeps those identities out of every target list; this makes the watcher move
+  # off one when an app switches onto the seat the CLI is using, which doubles the burn on that seat and takes the app down with the CLI.
+  # The set is this machine's own app seat plus the other machine's when published here (Get-AppSeatLabels). Identity, not a reserved letter.
+  # Proactive, like a session-bar rotation: $capped stays unset, so no session pings. The app itself is never touched, only the CLI seat.
+  $appNow = @(Get-AppSeatLabels) | Where-Object { $act -ieq $_ } | Select-Object -First 1
+  if (-not $trigger) {
+    if ($appNow) { $trigger = "is the seat a Claude desktop app is on ('$appNow') - the CLI never shares it (owner, 2026-10-20; #98)" }
   }
 
   # ---- Fable: free baseline, then armed-and-escalating only once it is genuinely at risk ----
@@ -1317,7 +1348,19 @@ function Invoke-CheckRotateCore {
     if ($capped -eq 'access') { Write-SeatHealth $false $act 'subscription_disabled' }
     return 3
   }
-  $win = Select-RotationTarget $sessBar
+  # The bar is a PROACTIVE margin for a seat that still works. When the active seat is already blocked
+  # (session, weekly or access cap) it protects nothing, and a seat at 85-99% is better than one at 100%.
+  # 2026-12-10 01:08-01:21 and 2026-12-09 15:26-16:01 stalled every worker 13-35 min on NO USABLE TARGET
+  # with B/A (85-87%) or D/A (85-88%) uncapped. Still excluded: capped, fable-capped, access-refused, app seat.
+  # A FABLE cap alone keeps the bar (behaviour unchanged by this fallback; an app seat that is also Fable-capped relaxes it): Fable and Gate C sessions wait until
+  # another seat is under it. Whether a Fable cap should relax the bar too is the owner's call.
+  # Being on an app seat relaxes it too (coordinator, from the owner's 02:28 words that a CLI on the app seat burnt the app's usage):
+  # a 85-99% seat beats sharing the app seat, so the CLI never stays on it however busy the others are.
+  $overBar = ([bool]$capped -and $capped -ne 'fable') -or [bool]$appNow
+  $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar
+  if ($win -and $overBar -and [int][math]::Round($win.s5 * 100) -ge $sessBar) {
+    Write-RotateLog "'$act' is $(if ($appNow) { 'the desktop-app seat' } else { 'capped' }) and no usable seat is under the $sessBar% bar - taking the least-used usable seat, '$($win.label)'" DarkYellow
+  }
   # Access refusal only: if ranking learned nothing because the network failed, step once to the
   # first eligible seat in label order. Do not mark those seats disabled. Do not touch a seat the
   # desktop-app identity rule already excludes. One pick, no second wave of probes.
@@ -1326,15 +1369,15 @@ function Invoke-CheckRotateCore {
     if ($win) { Write-RotateLog "fallback '$($win.label)' with usage unknown (network); not marked disabled" DarkYellow }
   }
   if (-not $win) {
-    # Never rotate onto a fable-capped seat to escape this, and never onto one that would
-    # re-trigger next tick. Surface loudly and leave it to the owner — the same boundary
-    # codex_failover_review.py draws around redeeming a reset.
+    # Never rotate onto a fable-capped seat to escape this, and (unless the active seat is already blocked,
+    # see $overBar above) never onto one that would re-trigger next tick. Surface loudly and leave it to
+    # the owner — the same boundary codex_failover_review.py draws around redeeming a reset.
     $detail = (Rank-Accounts $false $false | ForEach-Object {
                  $sTxt = if ($null -eq $_.s5) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.s5*100) }
                  $wTxt = if ($null -eq $_.w7) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.w7*100) }
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
-    Write-RotateLog "  every alternative is capped, fable-capped, the desktop-app seat, or already >= $sessBar% session. Owner action needed." Red
+    Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
     if ($capped -eq 'access') { Write-SeatHealth $false $act 'exhausted' }
     return 3
   }
@@ -1441,15 +1484,15 @@ function Test-FableCapCached {
 # enough to look broken, and long enough to burn several more points at ~2%/min. Fable is only
 # needed to REJECT a capped target, so buy it one candidate at a time — normally exactly one.
 function Select-RotationTarget {
-  param([int]$Bar, [string]$UnknownExcept)
+  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback)   # -OverBarFallback: the active seat is capped or an app seat, so after every under-bar seat try the rest, least used first
   if ($PSBoundParameters.ContainsKey('UnknownExcept')) {
     # The access-refusal fallback: usage unknown (network), so no session bar, but every other exclusion
     # still holds - the active seat, the desktop-app seat, a seat marked disabled, and a seat whose cached
     # reading says a cap is still in force (see Test-CapCached). Only a seat whose probe failed on the network qualifies:
     # a 401 (dead token), a 5xx, or a missing token is a seat the CLI cannot use, not an unknown one.
-    $appSeat = Get-AppSeatLabel
+    $appSeats = @(Get-AppSeatLabels)
     $unknown = @(Rank-Accounts $false $false | Where-Object {
-      $_.access -eq 'unknown' -and $_.net -and $_.label -ne $UnknownExcept -and -not ($appSeat -and ($_.label -ieq $appSeat)) -and -not (Read-AccessDisabled $_.label)
+      $_.access -eq 'unknown' -and $_.net -and $_.label -ne $UnknownExcept -and -not ($appSeats -contains $_.label) -and -not (Read-AccessDisabled $_.label)
     } | Sort-Object label)
     foreach ($c in $unknown) {
       if (Test-CapCached $c.label 'default') { continue }             # a session or weekly cap still in force: the seat cannot serve
@@ -1458,9 +1501,9 @@ function Select-RotationTarget {
     }
     return $null
   }
-  $viable = @(Rank-Accounts $true $false | Where-Object {
-                $_.usable -and ([int][math]::Round($_.s5 * 100)) -lt $Bar })
-  if (-not $viable) { return $null }
+  $usable = @(Rank-Accounts $true $false | Where-Object { $_.usable })
+  $viable = @($usable | Where-Object { ([int][math]::Round($_.s5 * 100)) -lt $Bar })
+  if (-not $viable -and -not $OverBarFallback) { return $null }
   # Among viable seats, prefer the one whose WEEKLY window renews SOONEST (owner, 2026-08-16):
   # that quota is use-it-or-lose-it, so burn the most perishable first. It costs nothing to know —
   # the reset epoch rides along on the session probe we already paid for. Same reasoning as
@@ -1469,6 +1512,8 @@ function Select-RotationTarget {
   # bar would win purely on renewal date and re-trigger a rotation minutes later.
   $roomy   = @($viable | Where-Object { ([int][math]::Round($_.s5 * 100)) -le ($Bar - $MinHeadroom) })
   $ordered = if ($roomy) { @($roomy | Sort-Object { [int64]$_.w7reset }) } else { @($viable | Sort-Object s5) }
+  # One ranking, one pass, each seat probed once: a seat the loop below rejects (Fable-capped) is never tried again.
+  if ($OverBarFallback) { $ordered = @($ordered) + @($usable | Where-Object { @($ordered).label -notcontains $_.label -and ([int][math]::Round($_.s5 * 100)) -lt 100 } | Sort-Object s5) }
   foreach ($c in $ordered) {
     $fu = Get-UsageCached $c.label $true 'fable' '-fable'
     if ($fu.access -eq 'disabled') { continue }                       # the Fable probe was an explicit access refusal: never a target
