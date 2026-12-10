@@ -1553,11 +1553,11 @@ def test_logic(tmp):
     w_, vt = mid_verify(lambda w, ns, st_: (later_install(w, ns, st_), st_.update(merged=True)))
     check('R21-1: the marker of this activation already merged: the record is still saved and the caveat ("re-pin them") is added', 'the departure was merged' in vt and 're-pin them' in vt and
           'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt, vt)
-    # a later switch (another seat's pair installed) ALSO changed the live creation times; the target's marker is unmerged: the record is saved, with the per-id store, and a marker taken
-    # before that (its `created` = this install's) picks it up
+    # the live creation times differ from the install's (modelled by patching live_created: what a recreated store or a later switch's install looks like from here); the target's marker is
+    # unmerged: the record is saved, with the per-id store, and a marker taken before that (its `created` = this install's) picks it up. (The mock is not a real later switch.)
     w_, vt = mid_verify(lambda w, ns, st_: st_.update(recreated=True))
     mk2_ = {'baseline': {'gen': 'b1'}, 'created': {'ls': 111, 'idb': 222}}
-    check('R21-1: live creation times changed by a later switch, marker unmerged: the record is saved ("dropped local_d1 (Local Storage) recorded"), no "recreated" wording, and pending_dropped_for picks it up for that marker',
+    check('R21-1: live creation times differ from the install\'s (patched live_created), marker unmerged: the record is saved ("dropped local_d1 (Local Storage) recorded"), no "recreated" wording, and pending_dropped_for picks it up for that marker',
           'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt and 'not recorded: the databases were recreated' not in vt and
           'the departure was merged' not in vt and SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', mk2_) == ['local_d1'], vt)
     # the save fails (no readable baseline): the ids stay in the line, "not recorded: the seat has no readable baseline", and the merged caveat when merged
@@ -1567,6 +1567,41 @@ def test_logic(tmp):
     w_, vt = mid_verify(no_baseline)
     check('R21-1: the save fails (no readable baseline): the ids and "not recorded: the seat has no readable baseline" stay, plus the merged caveat', 'dropped local_d1 (Local Storage) not recorded: the seat has no readable baseline' in vt and
           'the departure was merged' in vt and 're-pin them' in vt and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    # R22 P3-3: the reason a record was not saved is carried into the text: "could not be written (<err>)" (the save failed) next to "no readable baseline"
+    w_, ns_ = vworld([])
+    real_wt_ = SS.write_text
+    def wt_fail(path, text):
+        if path.endswith(SS.PENDING_DROPPED + '.tmp'):
+            raise OSError('disk full')
+        return real_wt_(path, text)
+    SS.write_text = wt_fail
+    try:
+        line_ = SS.narrow_baseline(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'local_d1'})
+    finally:
+        SS.write_text = real_wt_
+    check('R22-3: the pending record cannot be written: narrow_baseline says "the dropped set was not recorded: could not be written (disk full)" and still narrows the baseline',
+          'baseline narrowed; the dropped set was not recorded: could not be written (disk full)' in line_, line_)
+    check('R22-3: save_pending_dropped returns None when saved, "no readable baseline" without one', SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'}) is None and
+          (os.unlink(os.path.join(w_.seats, 'D', SS.BASELINE)) or SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'})) == 'no readable baseline')
+    # R22 P3-5: per-id attribution with two stores: a missing from Local Storage only, b from both
+    w_, ns_ = vworld([])
+    w_.set_pins('D', ['local_a'])
+    shutil.rmtree(os.path.join(w_.app, 'IndexedDB'))
+    shutil.copytree(os.path.join(w_.seats, 'D', 'IndexedDB'), os.path.join(w_.app, 'IndexedDB'))          # IndexedDB holds local_a; Local Storage holds nothing
+    json.dump({'gen': 'v2', 'target': 'D', 'pair': 'stash', 'pins': ['local_a', 'local_b'], 'created': {'ls': 111, 'idb': 222}}, open(os.path.join(w_.seats, SS.WORK, 'v2', SS.INSTALL), 'w'))
+    real_sup = SS._supersession
+    ncall = {'n': 0}
+    def sup(a_, seats_, inst_, sleep_=None):
+        ncall['n'] += 1
+        return ('superseded', 'superseded: a later switch rewrote this seat\'s baseline') if ncall['n'] >= 3 else real_sup(a_, seats_, inst_, (lambda s__: None))
+    SS._supersession = sup
+    try:
+        SS.run_verify(ns_, pids=lambda: [1], sleep=lambda s__: None)
+    finally:
+        SS._supersession = real_sup
+    vt = verify_text(w_)
+    check('R22-5: a pin missing from Local Storage only and one missing from both stores: "local_a (Local Storage), local_b (Local Storage and IndexedDB)"',
+          'dropped local_a (Local Storage), local_b (Local Storage and IndexedDB) recorded in dropped-pending.json' in vt, vt)
     w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock ((5) denied (x))', False)
     check('R20-5: exactly one pair of parentheses is taken off the lock failure text (the inner ones stay)', 'copied ((5) denied (x))' in vt, vt)
 

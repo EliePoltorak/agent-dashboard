@@ -958,8 +958,8 @@ def narrow_baseline(a, seats, inst, dropped):
     was merged without having read it (the seat was left, and the next stage merged it, before this check got here): every "baseline not narrowed" line then says so
     instead of "recorded ... for the next departure". -> the line for verify.txt.'''
     ids = ', '.join(sorted(dropped))
-    saved = save_pending_dropped(a, seats, inst, dropped)
-    rec = '; recorded in %s for the next departure' % PENDING_DROPPED if saved else ''
+    unsaved = save_pending_dropped(a, seats, inst, dropped)          # None: saved, else why not
+    rec = '; recorded in %s for the next departure' % PENDING_DROPPED if unsaved is None else '; the dropped set was not recorded: %s' % unsaved
 
     def not_narrowed(why):
         if _marker_already_merged(a, inst):
@@ -984,7 +984,7 @@ def narrow_baseline(a, seats, inst, dropped):
             os.replace(bp + '.tmp', bp)
     except (Skip, OSError, ValueError) as e:
         return not_narrowed(str(e))
-    return 'missing after launch, not treated as unpins: %s%s' % (ids, ' (recorded in %s for the next departure; the baseline was also narrowed)' % PENDING_DROPPED if saved else ' (baseline narrowed)')
+    return 'missing after launch, not treated as unpins: %s%s' % (ids, ' (recorded in %s for the next departure; the baseline was also narrowed)' % PENDING_DROPPED if unsaved is None else ' (baseline narrowed; the dropped set was not recorded: %s)' % unsaved)
 
 
 def _marker_already_merged(a, inst):
@@ -1005,7 +1005,8 @@ PENDING_DROPPED = 'dropped-pending.json'
 
 def save_pending_dropped(a, seats, inst, dropped):
     '''The dropped ids are written to <gen>\\dropped-pending.json, with the baseline's gen and the install's creation times, and the next departure's compute treats them as
-    dropped, not unpinned (see load_markers). Nothing is written (False) when the baseline is absent or unreadable: there is no lineage to key the record on. Never raises.'''
+    dropped, not unpinned (see load_markers). -> None when it was saved, else the REASON it was not (text for verify.txt): "no readable baseline" (there is no lineage to key the record
+    on, nothing is written) or "could not be written (<err>)". Never raises.'''
     try:
         bgen = None
         try:
@@ -1014,13 +1015,13 @@ def save_pending_dropped(a, seats, inst, dropped):
         except (OSError, ValueError):
             pass
         if bgen is None:
-            return False
+            return 'no readable baseline'
         pp = os.path.join(a.seats, WORK, a.gen, PENDING_DROPPED)
         write_text(pp + '.tmp', jdump({'target': a.target, 'baseline_gen': bgen, 'created': inst.get('created'), 'dropped': sorted(dropped)}))
         os.replace(pp + '.tmp', pp)             # atomic, like verify.txt: the loader reads dropped-pending.json only, never a half-written .tmp
-        return True
-    except (OSError, ValueError):
-        return False
+        return None
+    except (OSError, ValueError) as e:
+        return 'could not be written (%s)' % e
 
 
 class Superseded(Exception):
@@ -1145,10 +1146,10 @@ def _verify(a, pids, sleep, done):
             gone_ = set()
             for n in stores:
                 gone_ |= base - reads[n]
+            unsaved = save_pending_dropped(a, seats, inst, gone_)          # None: saved, else why not; FIRST, then the merged look (the same order as narrow_baseline)
             merged = _marker_already_merged(a, inst)
-            saved = save_pending_dropped(a, seats, inst, gone_)
             who = ', '.join('%s (%s)' % (i, ' and '.join(n for n in stores if i not in reads[n])) for i in sorted(gone_))
-            note = '; dropped %s' % who + (' recorded in %s' % PENDING_DROPPED if saved else ' not recorded: the seat has no readable baseline')
+            note = '; dropped %s' % who + (' recorded in %s' % PENDING_DROPPED if unsaved is None else ' not recorded: %s' % ('the seat has no readable baseline' if unsaved == 'no readable baseline' else unsaved))
             if merged:
                 note += '; the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)'
             return note
