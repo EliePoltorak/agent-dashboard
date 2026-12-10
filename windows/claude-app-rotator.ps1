@@ -722,7 +722,7 @@ function Read-InstallFailed {
 }
 function Test-LeavingNeedsRedo($fj) {
   # Do the leaving seat's pin changes need to be REDONE? The stage that handled the leaving seat ran in the FIRST failed attempt, so every gen named in the sentinel's `attempts` (and the
-  # latest gen) is read. $true when any of those result.json lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (the stage's own list of FULL markers with `baseline: null`, a first departure without a
+  # latest gen) is read. Each gen's result.json is read, or its decision.json when the stage was cut short before result.json (same not_synced / dismissed lists). $true when any of those lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (the stage's own list of FULL markers with `baseline: null`, a first departure without a
   # baseline: nothing to compare), or when NONE of them could be read (unknown: say redo). $false only when at least one was read and none lists the seat.
   $gens = @()
   foreach ($a in @($fj.attempts)) { try { if ($a -is [System.Collections.IDictionary] -and $a['gen']) { $gens += [string]$a['gen'] } } catch {} }
@@ -1389,7 +1389,7 @@ function Invoke-Switch([string]$label) {
       }
       if (-not $prev -and $brokenLive) {
         # A's departure was merged by the failed switch's stage (the state is committed BEFORE the install), or A's marker is still pending and the next stage merges it: those
-        # pin changes are applied to THIS seat at its next switch in. "Redo" is said when ANY failed attempt's result.json lists the leaving seat as not synced or dismissed, or when none
+        # pin changes are applied to THIS seat at its next switch in. "Redo" is said when ANY failed attempt's result.json (or its decision.json, when the stage was cut short before writing result.json) lists the leaving seat as not synced or dismissed, or when none
         # could be read (Test-LeavingNeedsRedo); otherwise the note promises nothing (the later sync can still report them). Nothing at all when the
         # seat entered IS the one that was left (its stash holds them).
         if ($fj -and $fj.leaving -and $fj.leaving -ne $label) {
