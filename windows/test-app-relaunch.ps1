@@ -1041,7 +1041,7 @@ function Find-AppLauncher { @{ file = 'fake-claude.exe'; args = @() } }
 function Test-RealChildLaunch(`$FilePath, `$ArgumentList, `$Stub) {
   # a scenario must never start a REAL child by accident: cmd/pwsh/powershell/python/py running one of the repo's scripts (the publisher, the history sync, the keep-alive, the rotator, sidebar-sync.py) is a trip; only the test's own stage stub passes
   `$al = (@(`$ArgumentList) -join ' ')
-  ((`$FilePath -match '(^|[\\/])(cmd|pwsh|powershell|python3?|py)(\.exe)?`$') -and (`$al -match '(app-seat-publish|sync-app-history|claude-app-seat-keepalive|app-login-token|usage-app-install|sidebar-sync\.py|claude-app-rotator)') -and (`$al -notmatch [regex]::Escape(`$Stub)))
+  ((`$FilePath -match '(^|[\\/])(cmd|pwsh|powershell|py(thon[0-9.]*w?|w)?)(\.exe)?`$') -and (`$al -match '(app-seat-publish|sync-app-history|claude-app-seat-keepalive|app-login-token|usage-app-install|sidebar-sync\.py|claude-app-rotator)') -and (`$al -notmatch [regex]::Escape(`$Stub)))
 }
 function Start-Process {
   param(`$FilePath, `$ArgumentList, [switch]`$PassThru, `$WindowStyle, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory)
