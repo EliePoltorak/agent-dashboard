@@ -772,8 +772,14 @@ def run_dry(a):
     failed_record = os.path.exists(os.path.join(a.seats, '.install-failed.json'))
     uuid = live_account(a.app)
     live_seat = next((s for s, u in seats.items() if uuid and u.casefold() == uuid.casefold()), '')
-    lv = next((s for s in seats if a.leaving and s.casefold() == a.leaving.casefold()), a.leaving)
-    if a.leaving and not a.leaving_stash and lv.casefold() != live_seat.casefold():
+    lv = next((s for s in seats if a.leaving and s.casefold() == a.leaving.casefold()), '')
+    if a.leaving and not lv:
+        print('--leaving %s is not a seat with an owner-uuid.txt; the dry run covers only seats with an owner' % a.leaving)
+        return 2
+    if lv and lv.casefold() == a.target.casefold():
+        print('--leaving %s is the target; a switch needs a different seat to leave' % lv)
+        return 2
+    if lv and not a.leaving_stash and lv.casefold() != live_seat.casefold():
         print('--leaving %s is not the live seat; add --leaving-stash to preview from its stash' % a.leaving)
         return 2
     leaving = lv or live_seat
@@ -785,7 +791,7 @@ def run_dry(a):
     if stash_uuid and stash_uuid.casefold() != seats[a.target].casefold():
         print(refused)
         return 1
-    if leaving.casefold() == a.target.casefold() and not failed_record:
+    if live_seat.casefold() == a.target.casefold() and not failed_record:
         print('dry run: %s is the seat the app is on: a switch to it stages nothing' % a.target)
         return 0
     if not stash_uuid:
