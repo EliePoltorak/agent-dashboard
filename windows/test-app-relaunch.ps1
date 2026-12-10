@@ -386,6 +386,23 @@ try {
   Set-SidebarNote 'Sidebar: nothing to sync.' '' '' 6>$null
   Check 'P3-2: seat names with $0 and $& are named literally in the rendered note' ($script:SidebarNote -eq 'Sidebar: edits on a$0b, c$&d not synced; nothing to sync.') $script:SidebarNote
   Check 'P3-2: Add-NotePrefix keeps a prefix with $0 literal and leaves a note without the Sidebar: start alone' ((Add-NotePrefix 'Sidebar: x' 'edits on $0 not synced; ') -eq 'Sidebar: edits on $0 not synced; x' -and (Add-NotePrefix 'other' 'p; ') -eq 'other')
+  # R20/R21: Remove-EmptySwapBackup removes a copies-only backup folder, and keeps one with a subfolder, one whose sentinel could not be read, and one a still-present sentinel names
+  $rsRoot = Join-Path ([IO.Path]::GetTempPath()) ('rsb' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path $rsRoot -Force | Out-Null
+  $savedSeatRoot = $SeatRoot; $SeatRoot = $rsRoot; $savedPrev = $script:SentinelPrev
+  function New-Bk([string]$n, [switch]$Sub) { $d = Join-Path $rsRoot $n; New-Item -ItemType Directory -Path $d -Force | Out-Null; 'x' | Set-Content "$d\config.json"; if ($Sub) { New-Item -ItemType Directory -Path "$d\Local Storage" -Force | Out-Null }; $d }
+  $script:SentinelPrev = $null
+  $b1 = New-Bk 'g1'; Remove-EmptySwapBackup $b1 'g1'
+  $b2 = New-Bk 'g2' -Sub; Remove-EmptySwapBackup $b2 'g2'
+  Check 'R21-3: a copies-only backup folder is removed, one holding a subfolder (something moved into it) is kept' ((-not (Test-Path $b1)) -and (Test-Path "$b2\Local Storage"))
+  $script:SentinelPrev = $false
+  $b3 = New-Bk 'g3'; Remove-EmptySwapBackup $b3 'g3'
+  Check 'R21-3: the failed-install sentinel that was there could not be read ($SentinelPrev is a bool): the folder is kept' (Test-Path $b3)
+  $script:SentinelPrev = $null
+  '{"state":"in-progress","gen":"g4","backup":"x"}' | Set-Content "$rsRoot\.install-failed.json"
+  $b4 = New-Bk 'g4'; Remove-EmptySwapBackup $b4 'g4'
+  $b5 = New-Bk 'g5'; Remove-EmptySwapBackup $b5 'g5'
+  Check 'R21-3: a sentinel still on disk that names this generation keeps the folder (repair advice never points at a deleted folder); one naming another generation does not' ((Test-Path $b4) -and -not (Test-Path $b5))
+  $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
   $script:LostDepartures = @()
   $script:SidebarNote = ''
   # R11-4: the mark is written only when the FINAL note still carries the verify fragment: a note rewritten by the late-error path, or cut by the 200-character fit, did not show the check
@@ -1342,6 +1359,19 @@ Invoke-Switch 'D'"
   Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -ErrorAction SilentlyContinue | Out-String))
   Check 'move-aside refusal: the app is reopened on the old login only because it was verified intact' ($r.out -match 'LAUNCHED' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
+  # R21 P2-2: the app recreates a moved folder before the put-back: Move-Item -Force would nest the backup inside it. Now it is NOT moved, counts as not put back, and everything is kept
+  # (the failed sentinel, the backup folder with its subfolder), with the repair message
+  $sc = New-Scenario 'r21a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" +
+    "function Move-Item { [CmdletBinding()] param(`$LiteralPath, `$Destination, [switch]`$Force) if (`$LiteralPath -like '*\AppData\Claude\Session Storage') { New-Item -ItemType Directory -Path '$sc\AppData\Claude\Local Storage' -Force | Out-Null; 'recreated' | Set-Content '$sc\AppData\Claude\Local Storage\recreated.txt' }; Microsoft.PowerShell.Management\Move-Item -LiteralPath `$LiteralPath -Destination `$Destination -Force:`$Force -ErrorAction Stop }`n" +
+    "try { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
+  $bkd = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
+  $sjn = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'R21-2: a folder recreated before the put-back is not moved into: refused with the keep-everything message, the failed sentinel kept, the backup folder kept WITH its subfolder, nothing nested' ($r.rc -eq 1 -and $r.out -match 'could not move the current login aside and could not put back: Local Storage' -and $sjn -and $sjn.state -eq 'failed' -and $bkd.Count -eq 1 -and (Test-Path "$($bkd[0].FullName)\Local Storage") -and -not (Test-Path "$app\Local Storage\Local Storage")) "rc=$($r.rc) $($r.out) bk=$($bkd.Count)"
+
   # 8) same-seat switch stages nothing and swaps nothing (it used to reload the older stash over the live profile)
   $sc = New-Scenario 's8'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $r = Invoke-Scenario $sc "Invoke-Switch 'C'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
@@ -1696,6 +1726,7 @@ Invoke-Switch 'D'
   $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*swap-backups*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'the backup copy of config.json fails: REFUSED before anything is moved (exit 1, live login untouched)' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not back up the current login' -and (Rdf "$sc\AppData\Claude\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
+  Check 'R21-4: the refused login-file backup leaves no swap backup folder behind' (@(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Out-String))
   $sc = New-Scenario 'r5f'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*AppData*Claude*config.json' -and `"`$Path`" -like '*claude-app-seats*D*') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
