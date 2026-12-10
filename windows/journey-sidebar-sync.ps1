@@ -39,7 +39,14 @@ function Record([string]$name, [bool]$ok, [string]$detail = '') {
   $line = "{0}  {1}{2}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name, $(if ($detail) { "  ($detail)" } else { '' })
   $script:results.Add($line); Say $line $(if ($ok) { 'Green' } else { 'Red' })
 }
-function Invoke-Sync([string[]]$a) { (& py -3 -I $sync @a --seats $seats | Out-String).Trim() }
+function Invoke-Sync([string[]]$a) {
+  # stderr is read too, so a failure names its real reason; only stdout is returned (it is JSON for the callers). A nonzero exit is an error, never an empty answer.
+  $all = @(& py -3 -I $sync @a --seats $seats 2>&1)
+  $rc = $LASTEXITCODE
+  $text = (($all | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] } | Out-String).Trim())
+  if ($rc -ne 0) { throw ("sidebar-sync {0} failed (exit {1}): {2}" -f ($a -join ' '), $rc, (($all | ForEach-Object { "$_" } | Out-String).Trim())) }
+  $text
+}
 function Get-Stores([string]$cli) { (Invoke-Sync @('--journey', 'stores', '--target', $To, '--cli', $cli)) | ConvertFrom-Json }
 function Switch-To([string]$seat) {
   # --relaunch closes the app (never force-kills it), switches, and reopens it. A nonzero exit stops the journey. -> the generation of THIS switch,
@@ -138,7 +145,11 @@ if ($info.nocopy) {
 # ---- step 5: restore
 Say "Step 5. Restore the original state: the test session should be UNPINNED on both seats (it was when we started)." 'White'
 Record 'step 5: you restored the original state' (Ask 'Done?')
-} catch { Say "Journey stopped: $_" 'Red'; $allOk = $false }
+} catch {
+  Say "Journey stopped: $_" 'Red'; $allOk = $false
+  # step 5 (restore) is a manual step the journey cannot run for you: after a failure in a later step the test session may still be pinned (or unpinned) on a seat
+  if ($cli) { Say "Step 5 still applies: put the test session ($cli) back to UNPINNED on both seats, by hand, as it was when the journey started." 'Yellow' }
+}
 Say ''
 Say '==== paste this block into the PR comment ====' 'White'
 $results | ForEach-Object { Write-Host $_ }
