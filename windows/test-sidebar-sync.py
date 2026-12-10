@@ -509,8 +509,29 @@ def test_logic(tmp):
     json.dump({'dep': 'dOnPurpose', 'dismissed': True}, open(os.path.join(w.seats, 'C', SS.DEPARTURE), 'w'))
     g = w.stage('C', 'D')
     check('R12-2: a DISMISSED marker {dep, dismissed: true} (on purpose) is silent, recorded once as merged', g.result['not_synced'] == [] and g.result['dismissed'] == [] and w.committed()['seats']['C'] == {'dep': 'dOnPurpose'} and w.committed()['pins'] == {'cli1': False}, str(g.result))
+    # R40-2: owner-uuid.txt is read the way PowerShell's Get-Content reads it: a UTF-16 (LE or BE) or UTF-32 BOM selects that encoding, a UTF-8 BOM is dropped, no BOM is UTF-8
+    for label_, raw in (('UTF-16 LE with BOM', 'ad'.encode('utf-16')), ('UTF-16 BE with BOM', b'\xfe\xff' + 'ad'.encode('utf-16-be')), ('UTF-8 with BOM', b'\xef\xbb\xbfad\r\n'),
+                        ('UTF-32 LE with BOM', 'ad'.encode('utf-32')), ('plain UTF-8', b'ad\n')):
+        w = two(fresh())
+        open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write(raw)
+        check('R40-2: owner-uuid.txt as %s: the seat is listed with its uuid' % label_, SS.list_seats(w.seats).get('D') == 'ad' and SS.owner_file_state(w.seats, 'D') == 'ok', str(SS.list_seats(w.seats)))
+    w = two(fresh())
+    w.state({'cli1': False})
+    w.set_pins('C', ['local_c1'])
+    w.marker('C', w.baseline('C', ['local_c1'], gen='bc', write=False), dep='dc', at=5)
+    open(os.path.join(w.seats, 'C', 'owner-uuid.txt'), 'wb').write(b'\xc3(')                 # the LEAVING seat's owner file cannot be decoded
+    g = w.stage('C', 'D', 'gl1')
+    check('R40-2: a leaving seat whose owner-uuid.txt cannot be read is listed in not_synced with that reason (its marker is not silently ignored)',
+          g.result['not_synced'] == ['C'] and 'its owner-uuid.txt cannot be read' in g.f('report.txt'), str(g.result) + g.f('report.txt'))
+    w = two(fresh())
+    open(os.path.join(w.seats, 'C', 'owner-uuid.txt'), 'w').write('\n')
+    g = w.stage('C', 'D', 'gl2')
+    check('R40-2: ... an EMPTY owner file says "is empty"; a seat that is fine is not listed', g.result['not_synced'] == ['C'] and 'its owner-uuid.txt is empty' in g.f('report.txt'), g.f('report.txt'))
+    w = two(fresh())
+    w.state({'cli1': False})
+    check('R40-2 (control): a readable leaving seat is not listed as not synced just for being the leaving seat', w.stage('C', 'D', 'gl3').result['not_synced'] == [])
     # R11-5: one seat's unreadable owner file (UTF-16, a lone invalid byte) must not stop the stage: that seat is skipped, the others work
-    for label_, raw in (('UTF-16', 'abc'.encode('utf-16')), ('invalid UTF-8', b'\xff\xfe\x00\xc3(')):
+    for label_, raw in (('invalid UTF-8', b'\xc3('), ('a UTF-16 BOM followed by an odd number of bytes', b'\xff\xfe\x00\xc3(')):
         w = two(fresh())
         w.state({'cli1': True})
         os.makedirs(os.path.join(w.seats, 'X'))
@@ -989,9 +1010,13 @@ def test_logic(tmp):
     check('R38-1: a target whose owner-uuid.txt EXISTS but is empty: the real switch is refused (Test-SwitchTarget), so "a switch to D is refused: its owner-uuid.txt is empty (re-capture it)" (exit 1), not "has no owner-uuid.txt"',
           rc == 1 and 'a switch to D is refused: its owner-uuid.txt is empty (re-capture it)' in txt and 'has no owner-uuid.txt' not in txt, txt)
     w = dry_world()
-    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write(b'\xff\xfe\x00\x01')
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write(b'\xc3(')
     rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
     check('R38-1: an unreadable owner-uuid.txt is said to be unreadable (exit 1)', rc == 1 and 'owner-uuid.txt cannot be read' in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'wb').write('ad'.encode('utf-16'))
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R40-2: a dry run into a seat whose owner-uuid.txt is UTF-16 with a BOM works (the preview runs)', rc == 0 and 'pin t-local_d1' in txt and 'owner-uuid.txt' not in txt, txt)
     w = dry_world()
     open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').write('\n')
     rc, txt = dry_rc(w, '--target', 'C', '--leaving', 'D', '--leaving-stash')

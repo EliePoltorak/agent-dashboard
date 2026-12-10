@@ -91,6 +91,20 @@ def write_text(p, s):
 
 # ---- seats, records -----------------------------------------------------------------------------------------------------------
 
+def read_owner_text(path):
+    """The text of an owner-uuid.txt, stripped, decoded the way PowerShell's Get-Content (which the rotator writes and reads it with) does: a UTF-32 or UTF-16 byte-order mark
+    selects that encoding, a UTF-8 BOM is dropped, no BOM means UTF-8. Raises OSError or a UnicodeDecodeError (a ValueError) when it cannot be read."""
+    with open(path, 'rb') as fh:
+        raw = fh.read()
+    if raw.startswith((b'\xff\xfe\x00\x00', b'\x00\x00\xfe\xff')):
+        enc = 'utf-32'
+    elif raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+        enc = 'utf-16'
+    else:
+        enc = 'utf-8-sig'
+    return raw.decode(enc).strip()
+
+
 def list_seats(seats_root):
     """{seat: account uuid}: non-dot directories with owner-uuid.txt."""
     out = {}
@@ -103,8 +117,7 @@ def list_seats(seats_root):
         f = os.path.join(d, 'owner-uuid.txt')
         if not n.startswith('.') and os.path.isdir(d) and os.path.isfile(f):
             try:
-                with open(f, encoding='utf-8-sig') as fh:
-                    u = fh.read().strip()
+                u = read_owner_text(f)
             except (OSError, ValueError, UnicodeDecodeError):
                 continue                                    # one seat's unreadable owner file (UnicodeDecodeError is a ValueError) must not stop the whole stage
             if u:
@@ -118,8 +131,7 @@ def owner_file_state(seats_root, name):
     if not os.path.isfile(f):
         return 'missing'
     try:
-        with open(f, encoding='utf-8-sig') as fh:
-            return 'ok' if fh.read().strip() else 'empty'
+        return 'ok' if read_owner_text(f) else 'empty'
     except (OSError, ValueError):
         return 'unreadable'
 
@@ -666,6 +678,11 @@ def run_stage(a):
             markers = load_markers(seats_root, seats)
             views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp})
             plan = compute(seats, views, state, markers, stash, a.target, gen)
+            if a.leaving and a.leaving not in seats:
+                # the leaving seat is not a seat with a readable owner-uuid.txt, so its departure marker was never loaded: say so instead of ignoring its edits
+                why_ = {'empty': 'its owner-uuid.txt is empty', 'unreadable': 'its owner-uuid.txt cannot be read'}.get(owner_file_state(seats_root, a.leaving), 'it has no owner-uuid.txt')
+                plan.not_synced_seats.append(a.leaving)
+                plan.not_synced.append('edits made on %s were not synced: %s; redo them' % (a.leaving, why_))
             # the decision is complete: write decision.json BEFORE the commit (atomic, like verify.txt), so a stage killed at the rotator's timeout or crashing anywhere from the commit on
             # still leaves the not-synced seats the commit is about to record as dismissed. A write that fails is said on stderr, never swallowed.
             try:
