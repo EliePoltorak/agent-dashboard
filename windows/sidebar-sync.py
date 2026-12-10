@@ -769,7 +769,7 @@ def live_created(app_dir):
 
 def run_dry(a):
     # A PREVIEW that reports what the rotator would do without chasing every rule of it. It covers only seats with an owner-uuid.txt (a seat known to the rotator only by its meta.txt is not mirrored). In the rotator's
-    # order: (1) the target is resolved case-insensitively against the seat folders and must be a seat with an owner; (2) the target's stash login: a NON-EMPTY lastKnownAccountUuid that is another account's REFUSES the
+    # order: (1) the target is resolved case-insensitively against the seat folders and must be a seat with an owner (a folder with NO owner-uuid.txt: "has no owner-uuid.txt", exit 1; one whose owner-uuid.txt EXISTS but is empty: a REFUSAL like the rotator's, exit 1; an unreadable one: its own message, exit 1; --leaving gets the same three, exit 2); (2) the target's stash login: a NON-EMPTY lastKnownAccountUuid that is another account's REFUSES the
     # real switch even when the target is the live seat (Test-SwitchTarget runs before the rotator's $same path); (3) the target is the live seat (a failed-install record cancels this: nothing is the live seat
     # then): a switch to it stages nothing; (4) a missing, unreadable or empty stash login refuses the real switch; (5) a failed-install record: no seat is re-captured and no sidebar changes are staged; (6) a live login
     # that matches no seat with an owner: the rotator stages nothing for it. Uuids compare case-insensitively (PowerShell -ne). A --leaving seat other than the live one needs --leaving-stash.

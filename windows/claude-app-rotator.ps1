@@ -631,7 +631,7 @@ $script:SentinelPrev     = $null       # the failed-install sentinel's text as i
 $script:MarkerUndo       = $null       # @{ seat; raw } the departure marker as it was before this switch replaced it ($raw $null: none), until the seat's re-capture begins
 $script:LostWhy          = @()         # report lines for departures that were not recorded, with the reason (a seat with no owner-uuid.txt)
 $script:TwoVisits        = @()         # seats whose unmerged marker was replaced: two visits are folded into one delta
-$script:SidebarNote     = ''         # 'Sidebar: ...' on the last line, which the dashboard shows (200 characters): no paths in it
+$script:SidebarNote     = ''         # 'Sidebar: ...' on the last line, which the dashboard shows (200 characters): no report path in it (a reason may quote an OS error text)
 $script:SidebarWarn     = $false     # a note that needs attention goes FIRST on that line, so a cut keeps it
 $script:RobocopyRc      = 0
 
