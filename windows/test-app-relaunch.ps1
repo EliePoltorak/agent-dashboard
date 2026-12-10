@@ -1035,11 +1035,18 @@ if (-not `$env:REAL_GEN) { function New-SwitchGen { `$g = '$gen'; `$null = New-I
 function Invoke-AppHistorySync {}
 function Invoke-AppSeatPublish {}
 function Send-AppEndSession { 1 }
+if (-not `$env:REAL_HEARTBEAT) { function Start-AppSeatHeartbeat { } }          # the real one starts the box's scheduled task or app-seat-publish.ps1 (gh): a scenario that needs it sets REAL_HEARTBEAT, or defines its own stub
 if (-not `$env:REAL_VERIFY) { function Start-SidebarVerify { param(`$l, `$g) Write-Host "VERIFY `$l `$g" } }
 function Find-AppLauncher { @{ file = 'fake-claude.exe'; args = @() } }
 function Start-Process {
   param(`$FilePath, `$ArgumentList, [switch]`$PassThru, `$WindowStyle, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory)
-  if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' } else { Microsoft.PowerShell.Management\Start-Process @PSBoundParameters }
+  if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' }
+  else {
+    # a scenario must never start a REAL child by accident: cmd/pwsh/powershell running one of the repo's scripts (the publisher, the history sync, the keep-alive, the rotator, sidebar-sync.py) throws; only the test's own stub passes
+    `$al = (@(`$ArgumentList) -join ' ')
+    if ((`$FilePath -match '(^|[\\/])(cmd|pwsh|powershell)(\.exe)?`$') -and (`$al -match '(app-seat-publish|sync-app-history|claude-app-seat-keepalive|app-login-token|usage-app-install|sidebar-sync\.py|claude-app-rotator)') -and (`$al -notmatch [regex]::Escape('$stub'))) { throw "TEST GUARD: a scenario tried to start a real child: `$FilePath `$al" }
+    Microsoft.PowerShell.Management\Start-Process @PSBoundParameters
+  }
 }
 function Get-AppProcs { if (`$script:launched) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }
 function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-File', '$stub') } }
@@ -1779,9 +1786,9 @@ Invoke-Switch 'D'
   $sc = New-Scenario 'r3i'
   '{"lastKnownAccountUuid":"ud"}' | Set-Content "$sc\AppData\Claude\config.json"
   $base = "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`nfunction Invoke-Switch { `$script:SwitchDone = `$true; `$script:SidebarNote = 'Sidebar: nothing to sync.' }`nfunction Invoke-AppSeatPublish { Write-Host 'SYNC-PUBLISH-RAN' }`n"
-  $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { param(`$TaskName) if (`$TaskName -eq 'Claude app-seat heartbeat') { [pscustomobject]@{ TaskName = `$TaskName } } }`nfunction Start-ScheduledTask { param(`$TaskName) Write-Host ('HB-TASK ' + `$TaskName) }`nInvoke-SwitchRelaunch 'D'") @{}
+  $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { param(`$TaskName) if (`$TaskName -eq 'Claude app-seat heartbeat') { [pscustomobject]@{ TaskName = `$TaskName } } }`nfunction Start-ScheduledTask { param(`$TaskName) Write-Host ('HB-TASK ' + `$TaskName) }`nInvoke-SwitchRelaunch 'D'") @{ REAL_HEARTBEAT = '1' }
   Check 'C2: the existing heartbeat scheduled task is started; the publisher is NOT run synchronously; the last line is still the relaunch + sidebar result' ($r.out -match 'HB-TASK Claude app-seat heartbeat' -and $r.out -notmatch 'SYNC-PUBLISH-RAN' -and (@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]) -match '^(Relaunched the Claude app on seat D\. Sidebar: nothing to sync\.|HB-TASK .*)$' -and $r.out.IndexOf('HB-TASK') -gt $r.out.IndexOf('Relaunched the Claude app')) $r.out
-  $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { `$null }`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, [switch]`$PassThru, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory) if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' } else { Write-Host ('DETACHED ' + `$FilePath + ' :: ' + `$ArgumentList + ' :: WD=' + `$WorkingDirectory) } }`nInvoke-SwitchRelaunch 'D'") @{}
+  $r = Invoke-Scenario $sc ($base + "function Get-ScheduledTask { `$null }`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, [switch]`$PassThru, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory) if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' } else { Write-Host ('DETACHED ' + `$FilePath + ' :: ' + `$ArgumentList + ' :: WD=' + `$WorkingDirectory) } }`nInvoke-SwitchRelaunch 'D'") @{ REAL_HEARTBEAT = '1' }
   Check 'C2: with no scheduled task the publisher is started detached through cmd.exe with its output in a file, after the relaunch line' ($r.out -match 'DETACHED cmd.exe :: /d /c ".*app-seat-publish\.ps1.*> ".*\.app-seat-publish\.out" 2>&1"' -and $r.out -notmatch 'SYNC-PUBLISH-RAN' -and $r.out.Contains(' :: WD=' + $(if ($env:SystemRoot) { $env:SystemRoot } else { $env:TEMP }))) $r.out
   $sc = New-Scenario 'r3j'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $r = Invoke-Scenario $sc ("function Invoke-AppSeatPublish { Write-Host 'SYNC-PUBLISH-RAN' }`nfunction Start-AppSeatHeartbeat { Write-Host 'HEARTBEAT-STARTED' }`nInvoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
