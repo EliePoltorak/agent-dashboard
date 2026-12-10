@@ -772,7 +772,7 @@ Check 'without the switch nothing over the bar is taken' ($null -eq $w) "picked 
 $script:fbRows = @((UsableRow 'B' 100), (UsableRow 'C' 104))
 Check 'over-bar fallback never takes a seat at or past 100%' ($null -eq (Select-RotationTarget 85 -OverBarFallback)) 'picked a seat already at the wall'
 $script:fbFableProbe = @{}
-Check 'Invoke-CheckRotateCore passes the fallback only when the active seat is capped' ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\(\[bool\]\$capped\)') 'the call site no longer ties the fallback to $capped'
+Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap, never a Fable cap' (($src -match '\$overBar = \[bool\]\$capped -and \$capped -ne ''fable''') -and ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\$overBar')) 'the call site no longer limits the fallback to session, weekly and access caps'
 
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }
