@@ -1038,13 +1038,21 @@ function Send-AppEndSession { 1 }
 if (-not `$env:REAL_HEARTBEAT) { function Start-AppSeatHeartbeat { } }          # the real one starts the box's scheduled task or app-seat-publish.ps1 (gh): a scenario that needs it sets REAL_HEARTBEAT, or defines its own stub
 if (-not `$env:REAL_VERIFY) { function Start-SidebarVerify { param(`$l, `$g) Write-Host "VERIFY `$l `$g" } }
 function Find-AppLauncher { @{ file = 'fake-claude.exe'; args = @() } }
+function Test-RealChildLaunch(`$FilePath, `$ArgumentList, `$Stub) {
+  # a scenario must never start a REAL child by accident: cmd/pwsh/powershell/python/py running one of the repo's scripts (the publisher, the history sync, the keep-alive, the rotator, sidebar-sync.py) is a trip; only the test's own stage stub passes
+  `$al = (@(`$ArgumentList) -join ' ')
+  ((`$FilePath -match '(^|[\\/])(cmd|pwsh|powershell|python3?|py)(\.exe)?`$') -and (`$al -match '(app-seat-publish|sync-app-history|claude-app-seat-keepalive|app-login-token|usage-app-install|sidebar-sync\.py|claude-app-rotator)') -and (`$al -notmatch [regex]::Escape(`$Stub)))
+}
 function Start-Process {
   param(`$FilePath, `$ArgumentList, [switch]`$PassThru, `$WindowStyle, `$RedirectStandardOutput, `$RedirectStandardError, `$WorkingDirectory)
   if (`$FilePath -eq 'fake-claude.exe') { `$script:launched = `$true; Write-Host 'LAUNCHED' }
   else {
-    # a scenario must never start a REAL child by accident: cmd/pwsh/powershell running one of the repo's scripts (the publisher, the history sync, the keep-alive, the rotator, sidebar-sync.py) throws; only the test's own stub passes
-    `$al = (@(`$ArgumentList) -join ' ')
-    if ((`$FilePath -match '(^|[\\/])(cmd|pwsh|powershell)(\.exe)?`$') -and (`$al -match '(app-seat-publish|sync-app-history|claude-app-seat-keepalive|app-login-token|usage-app-install|sidebar-sync\.py|claude-app-rotator)') -and (`$al -notmatch [regex]::Escape('$stub'))) { throw "TEST GUARD: a scenario tried to start a real child: `$FilePath `$al" }
+    if (Test-RealChildLaunch `$FilePath `$ArgumentList '$stub') {
+      # the marker survives the rotator's own catch {}: Invoke-Scenario fails the scenario when it exists
+      `$msg = "TEST GUARD: a scenario tried to start a real child: `$FilePath " + (@(`$ArgumentList) -join ' ')
+      try { Set-Content -LiteralPath (Join-Path `$env:USERPROFILE 'GUARD-TRIPPED.txt') -Value `$msg } catch {}
+      throw `$msg
+    }
     Microsoft.PowerShell.Management\Start-Process @PSBoundParameters
   }
 }
@@ -1053,7 +1061,12 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
 "@
     $saved = @{}
     foreach ($k in $vars.Keys) { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $vars[$k]) }
-    try { $o = & pwsh -NoProfile -Command ($pre + "`n" + $body) 2>&1 | Out-String; @{ rc = $LASTEXITCODE; out = $o } }
+    $guardFile = Join-Path $sc 'GUARD-TRIPPED.txt'; Remove-Item -LiteralPath $guardFile -Force -ErrorAction SilentlyContinue
+    try {
+      $o = & pwsh -NoProfile -Command ($pre + "`n" + $body) 2>&1 | Out-String; $rcRun = $LASTEXITCODE
+      if (Test-Path -LiteralPath $guardFile) { Check "TEST GUARD: scenario $(Split-Path -Leaf $sc) did not try to start a real child" $false (Get-Content -LiteralPath $guardFile -Raw) }
+      @{ rc = $rcRun; out = $o }
+    }
     finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
   }
   function Rdf($p) { if (Test-Path -LiteralPath $p) { "$(Get-Content -LiteralPath $p -Raw)".Trim() } else { '<missing>' } }
