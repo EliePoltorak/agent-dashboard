@@ -12,6 +12,7 @@ import struct
 import sys
 import tempfile
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1471,6 +1472,41 @@ def test_logic(tmp):
           'differences=-' in vt and 'could not check: the seat lock stayed busy for 1 s when the live databases were to be copied' in vt and 'superseded' not in vt, vt)
     w_, ns_, vt = busy_verify('install-D', None, budget=1.0)
     check('R18 P2-1: the lock stays held and a later switch into this seat exists: superseded, with its real reason', 'superseded: a later switch took this seat over' in vt, vt)
+
+    # R19 P1 / P3: the seat lock goes busy at a RE-copy of one store after another store was already read cleanly: the drop that was seen is recorded, not discarded;
+    # a lock that cannot be taken for another reason ends the check as "could not check (<why>)" with ONE pair of parentheses
+    def lock_fail_verify(fail_on, msg, torn_idb):
+        w, ns = vworld([])
+        saved = (SS.Lock, SS.read_idb_pins, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE)
+        real_lock, real_idb = SS.Lock, SS.read_idb_pins
+        calls = {'n': 0}
+
+        def lock_factory(path, **kw):
+            if os.path.basename(path) == '.seat-write.lock':
+                calls['n'] += 1
+                if calls['n'] == fail_on:
+                    raise SS.Skip(msg)
+            return real_lock(path, **kw)
+
+        def torn(path):
+            r = real_idb(path)
+            return (r[0], r[1], r[2], types.SimpleNamespace(clean=False))
+        SS.Lock, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE = lock_factory, 0, 0, 0
+        if torn_idb:
+            SS.read_idb_pins = torn
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            SS.Lock, SS.read_idb_pins, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE = saved
+        return w, verify_text(w)
+    w_, vt = lock_fail_verify(2, 'seat lock busy', True)
+    pj = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    check('R19-1: Local Storage read with a drop, IndexedDB torn, then the seat lock busy past the budget at the re-copy: dropped-pending.json is written and the line says so',
+          os.path.exists(pj) and json.load(open(pj))['dropped'] == ['local_d1'] and 'could not check: the seat lock stayed busy' in vt and
+          'dropped set from Local Storage recorded in dropped-pending.json' in vt and 'differences=-' in vt, vt)
+    w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock (WinError 5: denied)', False)
+    check('R19-3: a seat lock that cannot be taken for another reason: "could not check ..." with ONE pair of parentheses, differences=-',
+          'could not check: the seat lock could not be taken when the live databases were to be copied (WinError 5: denied)' in vt and '((' not in vt and '))' not in vt and 'differences=-' in vt, vt)
 
     def run_gen(w, ns, wd, **kw):
         SS.run_verify(ns, pids=lambda: [1], sleep=kw.get('sleep', lambda s_: None))

@@ -1114,7 +1114,7 @@ def _verify(a, pids, sleep, done):
                     if 'cannot take the sidebar sync lock' in str(e) or time.time() >= t_end:
                         # a lock that cannot be taken for another reason will not free up by waiting; and the budget is spent
                         what = ('the seat lock stayed busy for %d s when the live databases were to be copied' % COPY_BUDGET) if 'cannot take' not in str(e) else \
-                               ('the seat lock could not be taken when the live databases were to be copied (%s)' % str(e).replace('cannot take the sidebar sync lock ', ''))
+                               ('the seat lock could not be taken when the live databases were to be copied (%s)' % str(e).replace('cannot take the sidebar sync lock', '').strip().strip('()'))
                         raise Superseded(_overtaken_or(a, 'could not check: %s' % what)[1])
                     if RECOPY_PAUSE:
                         time.sleep(RECOPY_PAUSE)
@@ -1129,6 +1129,17 @@ def _verify(a, pids, sleep, done):
         why = _supersession(a, seats, inst, sleep)
         if why:
             return done([why[1]])
+
+        def seen_drops_note():
+            '''The check is ending early (superseded, or the seat lock stayed busy at a re-copy) AFTER some store was already read cleanly: a pin missing from a store that was read
+            is still a drop, so it is recorded in dropped-pending.json (no lock needed; same keying) rather than discarded. -> the text to add to the ending line, or ''.'''
+            stores = [n for n in ('Local Storage', 'IndexedDB') if reads.get(n) is not None and (base - reads[n])]
+            if not stores:
+                return ''
+            gone_ = set()
+            for n in stores:
+                gone_ |= base - reads[n]
+            return '; dropped set from %s recorded in %s' % (' and '.join(stores), PENDING_DROPPED) if save_pending_dropped(a, seats, inst, gone_) else ''
 
         def read_store(kind):
             """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied), a store that does not read (missing table, bad block)
@@ -1177,7 +1188,7 @@ def _verify(a, pids, sleep, done):
                 got = set(fn())
                 ok = got == base
             except Superseded as e:
-                return done([str(e)])
+                return done([str(e) + seen_drops_note()])
             except Unread as e:          # not a difference, never evidence that a pin is missing, but the check is NOT clean
                 reads[name] = None
                 unread += 1
@@ -1191,7 +1202,7 @@ def _verify(a, pids, sleep, done):
             lines.append('%s: %s' % (name, 'OK' if ok else 'DIFFERS (app revert or an edit within %d s)' % a.settle))
         why = _supersession(a, seats, inst, sleep)          # nothing may have changed while the stores were read: the same outcome as the first check
         if why:
-            return done([why[1]])
+            return done([why[1] + seen_drops_note()])
         # a pin the app dropped at launch (in the install, missing from Local Storage or IndexedDB) must not be read at the next departure as the user's unpin
         dropped = set()
         for name in ('Local Storage', 'IndexedDB'):
