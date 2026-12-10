@@ -820,6 +820,32 @@ def test_logic(tmp):
     check('dry run: the live snapshot of the leaving seat fails -> its old marker is NOT previewed (no pin from a previous visit), and the line says the departure is not read',
           'pin t-local_d1' not in txt and 'departure is not read' in txt, txt)
 
+    # R34-1: --gen is one plain folder name: a path in it (../C, a\\b, .., C:x, an empty-ish or leading-dash name) is refused by the argument check, with nothing touched, for --stage and --verify
+    def tree_(root):
+        out_ = []
+        for d_, ds_, fs_ in os.walk(root):
+            for n_ in sorted(ds_ + fs_):
+                pth_ = os.path.join(d_, n_)
+                out_.append((pth_, os.path.getsize(pth_) if os.path.isfile(pth_) else -1, os.path.getmtime(pth_)))
+        return sorted(out_)
+    w = dry_world()
+    before_ = (tree_(w.seats), tree_(w.app))
+    bad_ok = True
+    for g_ in ('../C', '..\\C', '..', '.', 'a/b', 'a\\b', 'C:x', '-x', ''):
+        for mode_ in ('--stage', '--verify'):
+            argv_ = [mode_, '--seats', w.seats, '--app', w.app, '--target', 'D', '--gen', g_] + (['--leaving', 'C'] if mode_ == '--stage' else [])
+            err_ = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err_), contextlib.redirect_stdout(io.StringIO()):
+                    rc_ = SS.main(argv_)
+            except SystemExit as e_:
+                rc_ = e_.code
+            if not rc_:
+                bad_ok = False
+    check('R34-1: --stage and --verify with a path in --gen (../C, a\\b, .., ., C:x, -x, empty) exit non-zero', bad_ok)
+    check('R34-1: ... and the seats and the app folder are exactly as they were (nothing created, written or touched)', (tree_(w.seats), tree_(w.app)) == before_)
+    check('R34-1: a rotator generation name (<stamp>-<hex>) passes the check', bool(SS.SAFE_GEN.match('20261125-120000-aaaaaaaa')) and bool(SS.GEN_NAME.match('20261125-120000-aaaaaaaa')))
+
     # R32-1 / R33: --dry-run reports what the rotator would do, in its order: target, the live seat, the target's stash login (a REFUSAL), the failed-install record, an unknown live login
     def dry_rc(w, *argv):
         out = io.StringIO()

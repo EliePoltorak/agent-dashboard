@@ -857,6 +857,7 @@ def read_install(a):
     return j if isinstance(j, dict) and j.get('gen') == a.gen and j.get('target') == a.target and isinstance(j.get('pins'), list) else None
 
 
+SAFE_GEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$')
 GEN_NAME = re.compile(r'^\d{8}-\d{6}(-[0-9a-f]{4,12})?$')
 
 
@@ -1383,6 +1384,9 @@ def main(argv=None):
     a.app = a.app or os.path.join(os.environ.get('APPDATA', ''), 'Claude')
     if (a.stage or a.verify) and not (a.gen and a.target):
         p.error('--stage/--verify need --gen and --target')
+    # --gen becomes a folder name under the work dir (and --verify reads and writes in it): one plain name, never a path ('../C', 'a\\b', 'C:x', '..'). The rotator's generations (<stamp>-<hex>, GEN_NAME) always pass.
+    if (a.stage or a.verify) and not SAFE_GEN.match(a.gen):
+        p.error('--gen must be one plain folder name (letters, digits, - and _), not a path: %r' % a.gen)
     if a.stage and not a.leaving:
         p.error('--stage needs --leaving')
     if a.dry_run and not a.target:
