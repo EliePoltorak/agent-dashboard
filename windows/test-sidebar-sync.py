@@ -1503,7 +1503,7 @@ def test_logic(tmp):
     pj = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
     check('R19-1: Local Storage read with a drop, IndexedDB torn, then the seat lock busy past the budget at the re-copy: dropped-pending.json is written and the line says so',
           os.path.exists(pj) and json.load(open(pj))['dropped'] == ['local_d1'] and 'could not check: the seat lock stayed busy' in vt and
-          'dropped local_d1 from Local Storage recorded in dropped-pending.json' in vt and 'differences=-' in vt, vt)
+          'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt and 'differences=-' in vt, vt)
     w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock (WinError 5: denied)', False)
     check('R19-3: a seat lock that cannot be taken for another reason: "could not check ..." with ONE pair of parentheses, differences=-',
           'could not check: the seat lock could not be taken when the live databases were to be copied (WinError 5: denied)' in vt and '((' not in vt and '))' not in vt and 'differences=-' in vt, vt)
@@ -1540,7 +1540,7 @@ def test_logic(tmp):
     w_, vt = mid_verify(later_install)
     body1 = [l_ for l_ in vt.splitlines() if l_ and not l_.startswith(('seat ', 'gen ', 'differences='))][0]
     check('R20-2a: a real supersession after Local Storage was read: dropped-pending.json is written, the first body line still starts with "superseded" and names the id',
-          os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)) and body1.startswith('superseded') and 'dropped local_d1 from Local Storage recorded in dropped-pending.json' in body1, vt)
+          os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)) and body1.startswith('superseded') and 'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in body1, vt)
     pj_ = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
     mk_ = {'baseline': {'gen': 'b1'}, 'created': {'ls': 111, 'idb': 222}}
     check('R20-2c: the record is picked up by a marker with the same baseline gen and `created`', SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', mk_) == ['local_d1'])
@@ -1551,10 +1551,22 @@ def test_logic(tmp):
     w_, vt = mid_verify(later_install, live=['local_d1'])
     check('R20-2b: nothing was read as dropped: no clause and no dropped-pending.json', 'dropped ' not in vt.replace('dropped-pending', '') and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
     w_, vt = mid_verify(lambda w, ns, st_: (later_install(w, ns, st_), st_.update(merged=True)))
-    check('R20-1: the marker of this activation already merged: the caveat ("re-pin them"), not a bare "recorded"', 'the departure was merged' in vt and 're-pin them' in vt and 'recorded in dropped-pending.json' not in vt, vt)
+    check('R21-1: the marker of this activation already merged: the record is still saved and the caveat ("re-pin them") is added', 'the departure was merged' in vt and 're-pin them' in vt and
+          'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt, vt)
+    # a later switch (another seat's pair installed) ALSO changed the live creation times; the target's marker is unmerged: the record is saved, with the per-id store, and a marker taken
+    # before that (its `created` = this install's) picks it up
     w_, vt = mid_verify(lambda w, ns, st_: st_.update(recreated=True))
-    check('R20-1: the databases were recreated: "not recorded: the databases were recreated", no file', 'dropped local_d1 from Local Storage not recorded: the databases were recreated' in vt and
-          not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    mk2_ = {'baseline': {'gen': 'b1'}, 'created': {'ls': 111, 'idb': 222}}
+    check('R21-1: live creation times changed by a later switch, marker unmerged: the record is saved ("dropped local_d1 (Local Storage) recorded"), no "recreated" wording, and pending_dropped_for picks it up for that marker',
+          'dropped local_d1 (Local Storage) recorded in dropped-pending.json' in vt and 'not recorded: the databases were recreated' not in vt and
+          'the departure was merged' not in vt and SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', mk2_) == ['local_d1'], vt)
+    # the save fails (no readable baseline): the ids stay in the line, "not recorded: the seat has no readable baseline", and the merged caveat when merged
+    def no_baseline(w, ns, st_):
+        os.unlink(os.path.join(w.seats, 'D', SS.BASELINE))
+        st_.update(merged=True)
+    w_, vt = mid_verify(no_baseline)
+    check('R21-1: the save fails (no readable baseline): the ids and "not recorded: the seat has no readable baseline" stay, plus the merged caveat', 'dropped local_d1 (Local Storage) not recorded: the seat has no readable baseline' in vt and
+          'the departure was merged' in vt and 're-pin them' in vt and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
     w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock ((5) denied (x))', False)
     check('R20-5: exactly one pair of parentheses is taken off the lock failure text (the inner ones stay)', 'copied ((5) denied (x))' in vt, vt)
 

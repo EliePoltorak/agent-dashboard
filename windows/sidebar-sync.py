@@ -1136,25 +1136,22 @@ def _verify(a, pids, sleep, done):
         def seen_drops_note():
             '''The check is ending early (superseded, or the seat lock stayed busy at a re-copy) AFTER some store was already read cleanly: a pin missing from a store that was read
             is still a drop, so it is recorded in dropped-pending.json (no lock needed; same keying) rather than discarded. -> the text to add to the ending line, or ''.
-            Honest about what the record can do: not saved when the live databases were recreated (their creation times can never match the record's key); and when the
-            marker of this very activation is already merged, the record cannot help (the same caveat as narrow_baseline's "baseline not narrowed" lines).'''
+            The record is ALWAYS saved when the seat has a baseline: it is matched at the next departure against the departure MARKER's `created` (taken before the move-aside), not the
+            current live databases, so even after a later switch changed the live creation times it can still match (a record that never matches is harmless). When the marker of this very
+            activation is already merged the record cannot help: the line says so (the same caveat as narrow_baseline's "baseline not narrowed" lines), whether or not the save worked.'''
             stores = [n for n in ('Local Storage', 'IndexedDB') if reads.get(n) is not None and (base - reads[n])]
             if not stores:
                 return ''
             gone_ = set()
             for n in stores:
                 gone_ |= base - reads[n]
-            what = '; dropped %s from %s' % (', '.join(sorted(gone_)), ' and '.join(stores))
-            try:
-                if live_created(a.app) != inst.get('created'):
-                    return what + ' not recorded: the databases were recreated'
-            except OSError:
-                pass
-            if not save_pending_dropped(a, seats, inst, gone_):
-                return ''
-            if _marker_already_merged(a, inst):
-                return what + ': the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)'
-            return what + ' recorded in %s' % PENDING_DROPPED
+            merged = _marker_already_merged(a, inst)
+            saved = save_pending_dropped(a, seats, inst, gone_)
+            who = ', '.join('%s (%s)' % (i, ' and '.join(n for n in stores if i not in reads[n])) for i in sorted(gone_))
+            note = '; dropped %s' % who + (' recorded in %s' % PENDING_DROPPED if saved else ' not recorded: the seat has no readable baseline')
+            if merged:
+                note += '; the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)'
+            return note
 
         def read_store(kind):
             """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied), a store that does not read (missing table, bad block)
