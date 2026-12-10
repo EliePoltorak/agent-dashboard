@@ -795,8 +795,8 @@ function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [s
 }
 function Remove-EmptySwapBackup([string]$bk, [string]$gen = '') {
   # A switch REFUSED before it changed anything must not leave its backup folder behind: every leftover counts against $SwapKeep (10) in the pruning, so ten refusals would push every
-  # real backup out. Removed only when nothing was MOVED into it: no sub-folder (the login folders are moved, files are only copied, and the originals of those are still live). A folder
-  # that holds anything moved (also a half-moved one) is kept; a removal that fails is reported, never fatal. Also kept, so the repair advice never points at a deleted folder: when the
+  # real backup out. Removed only when nothing was MOVED into it: no file below its top level (the login folders are moved, files are only copied, and the originals of those are still live). A folder
+  # that holds any moved file (also a half-moved one) is kept; a removal that fails is reported, never fatal. Also kept, so the repair advice never points at a deleted folder: when the
   # failed-install sentinel that was there before could not be read (its record stays as it is), and when a sentinel that names THIS generation (or this folder) is still on disk.
   try {
     if (-not $bk -or -not (Test-Path -LiteralPath $bk)) { return }
@@ -805,7 +805,10 @@ function Remove-EmptySwapBackup([string]$bk, [string]$gen = '') {
       $raw = try { [IO.File]::ReadAllText((Get-InstallFailedPath)) } catch { $null }
       if ($null -eq $raw -or ($gen -and $raw.Contains($gen)) -or $raw.Contains($bk)) { return }
     }
-    if (@(Get-ChildItem -LiteralPath $bk -Directory -Force -ErrorAction Stop).Count -gt 0) { return }
+    # judged by FILES, not folders: a failed Move-Item of a folder can leave an EMPTY folder of that name here (the CI run of s7 did), which holds nothing. Any file below the top level is
+    # profile data that was moved or copied in: the folder is kept (the top-level files are only the login-file copies, whose originals are still live).
+    $below = @(Get-ChildItem -LiteralPath $bk -Recurse -File -Force -ErrorAction Stop).Count - @(Get-ChildItem -LiteralPath $bk -File -Force -ErrorAction Stop).Count
+    if ($below -gt 0) { return }
     Remove-Item -LiteralPath $bk -Recurse -Force -ErrorAction Stop
   } catch { Write-Host "  (could not remove the unused swap backup folder $bk : $($_.Exception.Message))" -ForegroundColor DarkYellow }
 }

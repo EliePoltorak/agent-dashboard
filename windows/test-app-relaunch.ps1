@@ -392,8 +392,9 @@ try {
   function New-Bk([string]$n, [switch]$Sub) { $d = Join-Path $rsRoot $n; New-Item -ItemType Directory -Path $d -Force | Out-Null; 'x' | Set-Content "$d\config.json"; if ($Sub) { New-Item -ItemType Directory -Path "$d\Local Storage" -Force | Out-Null }; $d }
   $script:SentinelPrev = $null
   $b1 = New-Bk 'g1'; Remove-EmptySwapBackup $b1 'g1'
-  $b2 = New-Bk 'g2' -Sub; Remove-EmptySwapBackup $b2 'g2'
-  Check 'R21-3: a copies-only backup folder is removed, one holding a subfolder (something moved into it) is kept' ((-not (Test-Path $b1)) -and (Test-Path "$b2\Local Storage"))
+  $b2 = New-Bk 'g2' -Sub; 'moved' | Set-Content "$b2\Local Storage\marker.txt"; Remove-EmptySwapBackup $b2 'g2'
+  $b2e = New-Bk 'g2e' -Sub; Remove-EmptySwapBackup $b2e 'g2e'          # an empty folder left by a failed Move-Item holds nothing
+  Check 'R21-3: a copies-only backup folder (also one with an EMPTY leftover subfolder) is removed, one holding a moved file below its top level is kept' ((-not (Test-Path $b1)) -and (-not (Test-Path $b2e)) -and (Test-Path "$b2\Local Storage\marker.txt"))
   $script:SentinelPrev = $false
   $b3 = New-Bk 'g3'; Remove-EmptySwapBackup $b3 'g3'
   Check 'R21-3: the failed-install sentinel that was there could not be read ($SentinelPrev is a bool): the folder is kept' (Test-Path $b3)
@@ -1356,7 +1357,7 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
   Check 'move-aside fails on the second dir: the first is moved back, live login intact, nothing cleared' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\$ls") -eq 'live-C' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
-  Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -ErrorAction SilentlyContinue | Out-String))
+  Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   Check 'move-aside refusal: the app is reopened on the old login only because it was verified intact' ($r.out -match 'LAUNCHED' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
   # R21 P2-2: the app recreates a moved folder before the put-back: Move-Item -Force would nest the backup inside it. Now it is NOT moved, counts as not put back, and everything is kept
