@@ -1607,6 +1607,13 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc ($pre9 + "Invoke-SwitchRelaunch 'E'") @{}
   Check 'empty seat chosen to reach the sign-in prompt: still reopened' ($r.rc -eq 0 -and $r.out -match 'LAUNCHED') "rc=$($r.rc) $($r.out)"
 
+  # R37-2: a plain switch INTO a seat without an owner-uuid.txt skips the sidebar stage and says why accurately (it is not a stash-login mismatch: that case is refused before anything moves)
+  $sc = New-Scenario 'r37a' $true; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
+  $rep = Rdf "$sc\.claude-app-seats\.sidebar-sync-work\$gen\report.txt"
+  Check 'R37-2: a switch into a seat without owner-uuid.txt: report.txt says "seat D has no owner-uuid.txt (captured before owner files; re-capture it to sync its pins)", not a stash-login mismatch' ($rep -match 'skipped: seat D has no owner-uuid\.txt \(captured before owner files; re-capture it to sync its pins\)' -and $rep -notmatch 'holds no login that matches') "rc=$($r.rc) report=[$rep] out=$($r.out)"
+  Check 'R37-2: ... the note on the dashboard line says the same, and the stage was not run' ($r.out -match 'Sidebar: skipped \(seat D has no owner-uuid\.txt; re-capture it\)' -and -not (Test-Path -LiteralPath $env:STUB_LOG)) "out=$($r.out)"
+
   # 10) the verify spawn: both streams redirected to files, started detached through cmd.exe, and it does NOT keep the caller's stdout pipe open
   $sc = New-Scenario 's10'; $pidf = Join-Path $sc 'sleeper.pid'; New-Item -ItemType Directory -Path "$sc\.claude-app-seats\.sidebar-sync-work\$gen" -Force | Out-Null
   $body = "(Get-Process -Id `$PID).PriorityClass = 'Normal'`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WindowStyle, `$WorkingDirectory) Write-Host `"SPAWN `$FilePath :: `$ArgumentList :: `$WindowStyle :: CLASS=`$((Get-Process -Id `$PID).PriorityClass) :: WD=`$WorkingDirectory`" }`nfunction Get-SidebarSyncCommand { @{ file = 'C:\py\python.exe'; args = @('-I', 'C:\r\sidebar-sync.py') } }`nStart-SidebarVerify 'D' '$gen'"

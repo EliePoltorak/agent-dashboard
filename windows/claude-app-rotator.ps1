@@ -1506,7 +1506,9 @@ function Invoke-Switch([string]$label) {
         }
       }
       elseif (-not $prev) { Set-SidebarNote "Sidebar: skipped (the live login is no captured seat)" $gdir "skipped: the live login is no captured seat; edits made on seat $label during this visit will not sync (no baseline is written for it)" }
-      elseif (-not $owner -or $snapUuid -ne $owner) { Set-SidebarNote "Sidebar: skipped (seat $label has no verified login to read)" $gdir "skipped: the stash of $label holds no login that matches its owner-uuid.txt" }
+      # only a target WITHOUT an owner-uuid.txt reaches this point: an empty owner file is refused by Test-SwitchTarget, and an owned seat whose stash login is missing or another account's is refused before anything is moved
+      # (Test-SwitchTarget, and the check that follows the $same test above), so there is no "stash login does not match" case left here
+      elseif (-not $owner) { Set-SidebarNote "Sidebar: skipped (seat $label has no owner-uuid.txt; re-capture it)" $gdir "skipped: seat $label has no owner-uuid.txt (captured before owner files; re-capture it to sync its pins)" }
       else {
         $stage = Invoke-SidebarStage $prev $label $gen
         # The stash pair's own baseline + config outcome are written FIRST by the stage (stash-result.json): usable for a stash-pair install even when the
