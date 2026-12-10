@@ -1080,6 +1080,26 @@ def test_logic(tmp):
     g2 = w.stage('C', 'D', 'gen-b')
     check('a stage with nothing to stage says pair stash', g2.result['pair'] == 'stash' and g2.result['gen'] == 'gen-b' and not g2.staged)
 
+    # R39-4: --journey stores resolves the live seat with the uuid compared ignoring case (the app's config says AD, the seat owner is ad)
+    wj = two(fresh())
+    wj.set_pins('D', ['local_d1'])
+    shutil.copytree(os.path.join(wj.seats, 'D', 'Local Storage'), os.path.join(wj.app, 'Local Storage'))
+    shutil.copytree(os.path.join(wj.seats, 'D', 'IndexedDB'), os.path.join(wj.app, 'IndexedDB'))
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': ['local_d1']}}}, open(os.path.join(wj.app, 'claude_desktop_config.json'), 'w'))
+    res_ = {}
+    for label_, uu_ in (('upper-case live uuid, lower-case owner', 'AD'), ('identical case (control)', 'ad'), ('another account', 'zz')):
+        json.dump({'lastKnownAccountUuid': uu_}, open(os.path.join(wj.app, 'config.json'), 'w'))
+        out_ = io.StringIO()
+        with contextlib.redirect_stdout(out_):
+            rcj_ = SS.main(['--journey', 'stores', '--target', 'D', '--cli', 'cli1', '--seats', wj.seats, '--app', wj.app])
+        try:
+            res_[label_] = (rcj_, json.loads(out_.getvalue()))
+        except ValueError:
+            res_[label_] = (rcj_, out_.getvalue())
+    check('R39-4: --journey stores: the live seat is found when the app\'s uuid differs from the owner only in case (same answer as with identical case)',
+          res_['upper-case live uuid, lower-case owner'][0] == 0 and res_['upper-case live uuid, lower-case owner'][1].get('seat') == 'D' and res_['upper-case live uuid, lower-case owner'] == res_['identical case (control)'], str(res_))
+    check('R39-4 (control): another account resolves no seat', res_['another account'][0] == 0 and res_['another account'][1].get('seat') == '', str(res_))
+
     # R18 P3-3: --dry-run and --journey copy the live databases under the seat lock too; a busy lock -> a plain message and a non-zero exit (no retry: both are run by hand)
     for what_, argv_ in (('dry-run', ['--dry-run', '--target', 'D', '--leaving', 'C']), ('journey stores', ['--journey', 'stores', '--target', 'D', '--cli', 'cli1'])):
         wb = dry_world()
