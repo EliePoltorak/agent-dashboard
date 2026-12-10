@@ -751,10 +751,22 @@ def live_created(app_dir):
 
 
 def run_dry(a):
+    # the rotator's own gates come first, so the preview never describes a stage it would not run: (1) a failed-install record: the next switch re-captures no seat and stages no sidebar changes
+    if os.path.exists(os.path.join(a.seats, '.install-failed.json')):
+        print('dry run: a failed-install record exists; the next switch re-captures no seat and stages no sidebar changes (see claude-app-rotator --status)')
+        return 0
     seats = list_seats(a.seats)
     if a.target not in seats:
         print('dry run: %s is not a seat with an owner-uuid.txt' % a.target)
         return 1
+    # (2) the rotator skips the stage when the target's stash holds no login that matches the seat's owner-uuid.txt ("no verified login to read"): the same test, on the same two files
+    try:
+        stash_uuid = jread(os.path.join(a.seats, a.target, 'config.json')).get('lastKnownAccountUuid') or ''
+    except (OSError, ValueError, AttributeError):
+        stash_uuid = ''
+    if stash_uuid != seats[a.target]:
+        print('dry run: the switch to %s will stage nothing: its stash holds no login that matches its owner-uuid.txt (no verified login to read)' % a.target)
+        return 0
     uuid = live_account(a.app)
     leaving = a.leaving or next((s for s, u in seats.items() if u == uuid), '')
     tmp = tempfile.mkdtemp(prefix='sidebar-dry-')

@@ -284,6 +284,7 @@ class World:
         d = os.path.join(self.seats, name)
         os.makedirs(d, exist_ok=True)
         open(os.path.join(d, 'owner-uuid.txt'), 'w').write(acct + '\n')
+        json.dump({'lastKnownAccountUuid': acct}, open(os.path.join(d, 'config.json'), 'w'))      # the stash's login: the rotator stages nothing for a seat without a login that matches its owner file
         self.set_pins(name, pins, manifest)
         return d
 
@@ -818,6 +819,27 @@ def test_logic(tmp):
     txt = dry(w)
     check('dry run: the live snapshot of the leaving seat fails -> its old marker is NOT previewed (no pin from a previous visit), and the line says the departure is not read',
           'pin t-local_d1' not in txt and 'departure is not read' in txt, txt)
+
+    # R32-1: --dry-run mirrors the rotator's gates: a failed-install record, and a target whose stash holds no login matching its owner-uuid.txt, stage nothing and read no live database
+    w = dry_world()
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--seats', w.seats, '--app', w.app])
+    txt = out.getvalue()
+    check('R32-1: dry run with a failed-install record: exit 0, the line says the next switch re-captures no seat and stages no sidebar changes, and nothing else is read or previewed',
+          rc == 0 and 'a failed-install record exists; the next switch re-captures no seat and stages no sidebar changes (see claude-app-rotator --status)' in txt and 'pin ' not in txt and 'departure is not read' not in txt, txt)
+    for label_, mutate in (('no config.json in the stash', lambda p_: os.remove(p_)),
+                           ('a config.json of another account', lambda p_: json.dump({'lastKnownAccountUuid': 'someone-else'}, open(p_, 'w'))),
+                           ('an unreadable config.json', lambda p_: open(p_, 'wb').write(b'\xff\xfe not json'))):
+        w = dry_world()
+        mutate(os.path.join(w.seats, 'D', 'config.json'))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--seats', w.seats, '--app', w.app])
+        txt = out.getvalue()
+        check('R32-1: dry run, the target\'s stash has %s: exit 0 and the line says the switch to D will stage nothing (no verified login to read), with no live database read' % label_,
+              rc == 0 and 'the switch to D will stage nothing' in txt and 'no verified login to read' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
 
     # ---- F1c: a departure that could not be read is on the line the dashboard shows
     w = two(fresh())

@@ -598,7 +598,7 @@ indented `sidebar report:` line just before it, and a note that needs attention 
 **Where things are** (under `~\.claude-app-seats`): `.sidebar-sync-state.json` (the global intent: version 2, `pins`, and per seat the last departure
 merged or dismissed, `{dep, base, observed}`), per seat `sidebar-baseline.json` (its pins as installed, with the creation time of the databases just installed;
 written once, after the install) and `sidebar-departure.json` (ONE marker per seat, replaced every time you leave it),
-`.sidebar-sync-work\<gen>\` (one generation per switch, named `<stamp>-<pid/random>`, allocated under the seat lock; the staging copy, which is removed again once it is installed, `report.txt`, `verify.txt`, `decision.json` (the stage's `{target, gen, not_synced, dismissed}`, written atomically just BEFORE it commits the state, so a stage killed at its 60 s limit or crashing anywhere from the commit on still leaves the not-synced seats for the rotator's note; a write that fails is reported on stderr), and `dropped-pending.json`: written by the verify whenever it finds pins the app dropped at launch (before it waits for the seat lock), `{target, baseline_gen, created, dropped}`, honoured at a departure only for the same target + baseline gen + creation times, and carried across a stash-install lineage continuation; removed with its generation directory; newest 10 kept) and
+`.sidebar-sync-work\<gen>\` (one generation per switch, named `<stamp>-<pid/random>`, allocated under the seat lock; the staging copy, which is removed again whenever the switch ends, however it ends (only the two database folders; the small files stay), `report.txt`, `verify.txt`, `decision.json` (the stage's `{target, gen, not_synced, dismissed}`, written atomically just BEFORE it commits the state, so a stage killed at its 60 s limit or crashing anywhere from the commit on still leaves the not-synced seats for the rotator's note; a write that fails is reported on stderr), and `dropped-pending.json`: written by the verify whenever it finds pins the app dropped at launch (before it waits for the seat lock), `{target, baseline_gen, created, dropped}`, honoured at a departure only for the same target + baseline gen + creation times, and carried across a stash-install lineage continuation; removed with its generation directory; newest 10 kept) and
 `.sidebar-sync-backups\<gen>\` (the config as it was before the rotator replaced it; newest 10 kept).
 
 **No first-switch scan.** Pins spread as each seat is entered: the first stage that reads a seat merges that seat's edits into the global intent, so a
@@ -632,7 +632,7 @@ If the started marker cannot be written, the seat is not mirrored at all: its st
   newer; the two visits are merged as one delta at the later timestamp. The rotator says so on the last line (`edits on <seat> from two visits merged; check
   its pins`). Keeping every visit apart would need per-visit records, which the design rules out.
 - *An invalid departure is not synced.* A departure whose databases were recreated, with no baseline, or whose config was refused at entry, contributes nothing and
-  is reported (unchanged policy). Recreation is detected from creation times and the manifest number: a recreation inside about 15 s can go undetected (name tunneling; see #93 below).
+  is reported (unchanged policy). Recreation is detected from creation times and the manifest number: a recreation inside about 15 s can go undetected (name tunneling; related to #93: an unpin-all cap would limit the damage of an undetected recreation, and the tunneling case is noted there).
 - *A kill between the rename and the baseline write* (inside one switch) loses the edits of that one activation.
 - *An unmerged marker, the same seat entered again, then an invalid departure* loses the edits of the first activation. It takes two failed stages around one
   seat plus an invalid departure.
@@ -685,7 +685,7 @@ pins can belong to an older lineage that a stash-pair install continued; it is `
 - *Edits that cannot be trusted are not synced.* A seat whose sidebar databases were recreated (or whose baseline is missing)
   contributes nothing; the report says `edits made on D were not synced: redo them`. Nothing is ever invented from an old stash, so an old
   stash cannot resurrect a pin you removed. Recreation is detected from the folders' creation times and the manifest number; Windows' name tunneling can hand a quickly recreated folder
-  its old creation time, so a recreation inside about 15 s may go undetected (tracked in #93, the unpin-all cap).
+  its old creation time, so a recreation inside about 15 s may go undetected (related to #93: an unpin-all cap would limit the damage of an undetected recreation; the tunneling case is noted there).
 - *Unreadable seats* (for example a seat whose pin state is not a plain one-byte string) are skipped and reported, never written.
 - Same-seat `--switch X` when X is already the live login now swaps nothing (it used to reload the older stash over the live profile, losing
   everything since it was captured), unless an earlier install failed (next bullet: it then installs the seat copy in full). The history sync, the heartbeat publish and `.active` still run, so `--rotate` still advances.
@@ -730,7 +730,7 @@ pins can belong to an older lineage that a stash-pair install continued; it is `
 What it does write: temporary snapshot copies of the live databases in a temp folder (removed when it ends), and it may create, and leave behind, an empty
 `.sync-history.lock` in the seat root (it takes that lock the way the history sync does, so no history write happens while it reads):
 `py -3 -I windows\sidebar-sync.py --dry-run --target <seat>` prints the pin changes with titles, plus the skipped, no-copy, pinned-elsewhere and
-not-synced lines.
+not-synced lines. It mirrors the rotator's gates first and then stages nothing: with a failed-install record it says so and exits 0 without reading any live database, and when the target's stash holds no login matching its `owner-uuid.txt` it says the switch will stage nothing (no verified login to read).
 
 **Reset steps** (a seat's sidebar got corrupted, or you want it to start clean): quit the app, then
 `py -3 -I windows\sidebar-sync.py --forget <seat>` (drops that seat's baseline and its departure marker; its next departure

@@ -96,6 +96,7 @@ def build(root):
         sd = os.path.join(seats, n)
         os.makedirs(sd, exist_ok=True)
         open(os.path.join(sd, 'owner-uuid.txt'), 'w').write(accts[n] + '\n')
+        json.dump({'lastKnownAccountUuid': accts[n]}, open(os.path.join(sd, 'config.json'), 'w'))          # the stash's login (the rotator stages nothing without it; --dry-run mirrors that)
         write_pin_dbs(os.path.join(sd, *SS.LS_DIR), os.path.join(sd, *SS.IDB_DIR), pins[n], wire[n])
     live = 'B'
     write_pin_dbs(os.path.join(app, *SS.LS_DIR), os.path.join(app, *SS.IDB_DIR), pins[live], 0x10)

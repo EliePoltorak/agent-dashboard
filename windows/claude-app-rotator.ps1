@@ -1305,7 +1305,10 @@ function Test-SwitchTarget([string]$label) {
   # $true when <label> names a captured seat whose snapshot passes the integrity gate; otherwise prints why and returns $false.
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
-  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; return $false }
+  if (-not (Test-SeatName $label)) {
+    $rn = if ($label -and (Test-Path -LiteralPath (Join-Path $SeatRoot $label))) { " A folder with that name exists in the seat root: rename the folder." } else { '' }
+    Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot or '-', path separator or wildcard.$rn" -ForegroundColor Red; return $false
+  }
   if (-not (Test-SeatRoot)) { return $false }
   if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: use the seat's own name (--list)." -ForegroundColor Red; return $false }
   $label = Resolve-Label $label
@@ -1824,7 +1827,7 @@ function Invoke-Capture([string]$label) {
   # a --relaunch would otherwise pass them while the app was closed and the old seat still installed, then copy the newly started seat's profile over
   # another seat and write its uuid as that seat's owner.
   if (-not $label) { Write-Host "Usage: --capture <label>" -ForegroundColor Red; exit 1 }
-  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot, path separator or wildcard." -ForegroundColor Red; exit 1 }
+  if (-not (Test-SeatName $label)) { Write-Host "'$label' is not a seat name: use one plain folder name, with no leading dot or '-', path separator or wildcard." -ForegroundColor Red; exit 1 }
   if (-not (Test-SeatRoot)) { exit 1 }
   if (Test-SeatAlias $label) { Write-Host "'$label' is another name (a short name) for an existing seat folder: capture under the seat's own name (--list)." -ForegroundColor Red; exit 1 }
   $seatLock = Enter-SeatLock
