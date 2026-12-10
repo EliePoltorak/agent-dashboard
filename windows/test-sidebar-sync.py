@@ -836,6 +836,7 @@ def test_logic(tmp):
     stale_ = L_.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR))
     check('R40-1 (setup): read_snapshot of such a log is NOT clean and returns the OLD value (the stale read the readers must not trust)',
           not stale_.clean and json.loads(L_.ls_decode(stale_.entries[L_.ls_key(SS.LS_PIN_NAME)][1]))['value'] == ['local_c1'])
+    check('R40-1b: the mid-file damage is flagged: damaged_mid True (a CRC-valid record sits in a later block)', stale_.damaged_mid is True)
     pc_ = SS.read_pins(*SS.seat_dirs(os.path.join(w.seats, 'C')))
     check('R40-1: read_pins reports the damaged store as unreadable with the specific reason (not a stale pin list)', not pc_.ok and SS.UNCLEAN_WHY in pc_.why and 'Local Storage' in pc_.why, pc_.why)
     w.state({'cli1': False})
@@ -848,6 +849,24 @@ def test_logic(tmp):
     damage_ls_log(w, 'D', [])
     g = w.stage('C', 'D', 'gd2')
     check('R40-1: a damaged TARGET stash is skipped with that reason (never merged from stale data)', g.result['status'] == 'skipped' and SS.UNCLEAN_WHY in g.result['reason'] and not g.staged, str(g.result))
+
+    # ---- R40-1b: a torn or garbage TAIL (nothing valid after the damage) is not mid-file damage: the records equal leveldb's view, the read is as before, and `clean` stays False for writers
+    import random
+    for label_, tail_ in (('a torn record (header + 5 of 20 bytes)', struct.pack('<IHB', 0xdeadbeef, 20, 1) + b'x' * 5),
+                          ('random garbage that spans two later blocks', random.Random(7).randbytes(70000)),
+                          ('a record header with a wrong CRC and a full payload', struct.pack('<IHB', 0x12345678, 10, 1) + b'y' * 10)):
+        w = two(fresh())
+        w.set_pins('C', ['local_c1'])
+        d_ = os.path.join(w.seats, 'C', *SS.LS_DIR)
+        log_ = SS.L.read_snapshot(d_).logs[-1][1]
+        open(log_, 'ab').write(tail_)
+        sn_ = SS.L.read_snapshot(d_)
+        pc_ = SS.read_pins(*SS.seat_dirs(os.path.join(w.seats, 'C')))
+        check('R40-1b: %s after the last record: clean False, damaged_mid False, and read_pins returns the pins as before' % label_,
+              not sn_.clean and sn_.damaged_mid is False and pc_.ok and pc_.pins == ['local_c1'], pc_.why)
+    w = two(fresh())
+    w.set_pins('C', ['local_c1'])
+    check('R40-1b (control): an undamaged log is clean and not damaged_mid', SS.L.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR)).clean and not SS.L.read_snapshot(os.path.join(w.seats, 'C', *SS.LS_DIR)).damaged_mid)
 
     # ---- a copy that fails part-way leaves no half-made directory behind (each destination is registered before it is copied)
     w = two(fresh())
