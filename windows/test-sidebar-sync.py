@@ -805,6 +805,7 @@ def test_logic(tmp):
         w.set_pins('C', ['local_c1'])                       # C's stash holds a pin made on a previous visit ...
         w.rec('ac', 'local_c1', 'cli1')
         w.marker('C', w.baseline('C', [], gen='bC'), dep='dold', at=5)      # ... which its old marker reads as a pin against an empty baseline
+        json.dump({'lastKnownAccountUuid': 'ac'}, open(os.path.join(w.app, 'config.json'), 'w'))      # the app is logged in as C: C is the live (leaving) seat
         return w
 
     def dry(w, *extra):
@@ -888,11 +889,54 @@ def test_logic(tmp):
     w = dry_world()
     json.dump({'lastKnownAccountUuid': 'a-stranger'}, open(os.path.join(w.app, 'config.json'), 'w'))   # signed in as an account no seat has captured
     rc, txt = dry_rc(w, '--target', 'D')
-    check('R33: no --leaving and the live login matches no captured seat: exit 0, "the live login is no captured seat: the switch will stage nothing", before any snapshot',
-          rc == 0 and 'the live login is no captured seat: the switch will stage nothing' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
+    check('R33/R34: no --leaving and the live login matches no seat with an owner: exit 0, "the live login matches no seat with an owner-uuid.txt; the switch will stage nothing for it", before any snapshot',
+          rc == 0 and 'the live login matches no seat with an owner-uuid.txt; the switch will stage nothing for it' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
     w = dry_world()
+    os.remove(os.path.join(w.app, 'config.json'))
     rc, txt = dry_rc(w, '--target', 'D')                                                                  # no live config at all (signed out)
-    check('R33: signed out (no live config.json) is the same: the switch will stage nothing', rc == 0 and 'the live login is no captured seat' in txt, txt)
+    check('R33: signed out (no live config.json): exit 0, "the live profile has no login (signed out); the switch will stage nothing"', rc == 0 and 'has no login (signed out); the switch will stage nothing' in txt and 'pin ' not in txt, txt)
+
+    # R34-3: the preview's corner cases
+    w = dry_world()
+    rc, txt = dry_rc(w, '--target', 'd', '--leaving', 'C', '--leaving-stash')
+    check('R34-3a: --target is resolved case-insensitively against the seat folders (d -> D) and the resolved name is used', rc == 0 and 'pin t-local_d1' in txt and ' d ' not in txt.split('\n')[0], txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    json.dump({'lastKnownAccountUuid': 'someone-else'}, open(os.path.join(w.seats, 'D', 'config.json'), 'w'))
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3b: the target is the live seat but its stash holds ANOTHER account: refused (exit 1), not "stages nothing" (Test-SwitchTarget runs before the rotator\'s $same path)', rc == 1 and 'a switch to D is refused' in txt and 'stages nothing' not in txt, txt)
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3e: ... and still refused when a failed-install record exists', rc == 1 and 'a switch to D is refused' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    os.remove(os.path.join(w.seats, 'D', 'config.json'))
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3e: the live seat + a failed-install record + a MISSING stash login: the record cancels the live-seat shortcut, so the stash is checked: refused (exit 1)', rc == 1 and 'a switch to D is refused' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3e: the live seat + a failed-install record + a good stash: the failed-record line (exit 0), not "stages nothing" for the live seat', rc == 0 and 'a failed-install record exists' in txt and 'is the seat the app is on' not in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.seats, 'D', 'owner-uuid.txt'))
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R34-3c: a target folder with NO owner-uuid.txt: "D has no owner-uuid.txt; the dry run covers only seats with an owner" (exit 1)', rc == 1 and 'D has no owner-uuid.txt; the dry run covers only seats with an owner' in txt, txt)
+    w = dry_world()
+    open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').write('  \n')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C', '--leaving-stash')
+    check('R34-3c: ... and with an EMPTY one', rc == 1 and 'D has no owner-uuid.txt; the dry run covers only seats with an owner' in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.seats, 'C', 'owner-uuid.txt'))
+    open(os.path.join(w.seats, 'C', 'meta.txt'), 'w').write('uuid=ac\n')                                  # the live seat is known only through its meta.txt: not mirrored
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R34-3c: a live seat known only through its meta.txt is not mirrored: "the live login matches no seat with an owner-uuid.txt; the switch will stage nothing for it"', rc == 0 and 'matches no seat with an owner-uuid.txt' in txt and 'pin ' not in txt, txt)
+    w = dry_world()
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'D')
+    check('R34-3d: --leaving X (not the live seat) without --leaving-stash: exit 2 and "--leaving D is not the live seat; add --leaving-stash to preview from its stash"', rc == 2 and '--leaving D is not the live seat; add --leaving-stash to preview from its stash' in txt, txt)
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'c')
+    check('R34-3d: ... --leaving c is the live seat C (case-insensitive): no error', rc != 2 and 'not the live seat' not in txt, txt)
 
     # ---- F1c: a departure that could not be read is on the line the dashboard shows
     w = two(fresh())
