@@ -1583,6 +1583,27 @@ def test_logic(tmp):
           'baseline narrowed; the dropped set was not recorded: could not be written (disk full)' in line_, line_)
     check('R22-3: save_pending_dropped returns None when saved, "no readable baseline" without one', SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'}) is None and
           (os.unlink(os.path.join(w_.seats, 'D', SS.BASELINE)) or SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'})) == 'no readable baseline')
+    # R23-5: a baseline whose gen is not a string -> "the baseline has no gen" (nothing written)
+    w_, ns_ = vworld([])
+    bp_ = os.path.join(w_.seats, 'D', SS.BASELINE)
+    bj_ = json.load(open(bp_))
+    bj_['gen'] = 7
+    json.dump(bj_, open(bp_, 'w'))
+    check('R23-5: a baseline whose gen is not a string: save_pending_dropped says "the baseline has no gen" and writes nothing',
+          SS.save_pending_dropped(ns_, SS.list_seats(w_.seats), SS.read_install(ns_), {'x'}) == 'the baseline has no gen' and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)))
+    # R23-6: the early-ending note when the pending record cannot be written: "not recorded: could not be written (<err>)", the ids stay
+    real_wt2 = SS.write_text
+    def wt_fail2(path, text):
+        if path.endswith(SS.PENDING_DROPPED + '.tmp'):
+            raise OSError('disk full')
+        return real_wt2(path, text)
+    SS.write_text = wt_fail2
+    try:
+        w_, vt = mid_verify(later_install)
+    finally:
+        SS.write_text = real_wt2
+    check('R23-6: the early-ending note when the record cannot be written: "dropped local_d1 (Local Storage) not recorded: could not be written (disk full)", no pending file',
+          'dropped local_d1 (Local Storage) not recorded: could not be written (disk full)' in vt and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
     # R22 P3-5: per-id attribution with two stores: a missing from Local Storage only, b from both
     w_, ns_ = vworld([])
     w_.set_pins('D', ['local_a'])

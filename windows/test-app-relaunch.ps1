@@ -403,6 +403,16 @@ try {
   $b4 = New-Bk 'g4'; Remove-EmptySwapBackup $b4 'g4'
   $b5 = New-Bk 'g5'; Remove-EmptySwapBackup $b5 'g5'
   Check 'R21-3: a sentinel still on disk that names this generation keeps the folder (repair advice never points at a deleted folder); one naming another generation does not' ((Test-Path $b4) -and -not (Test-Path $b5))
+  # R23-1: Test-FailedMoveLeftData: nothing below the path -> $false; anything (a file, hidden or not, an EMPTY sub-folder) -> $true
+  $tf0 = Join-Path $rsRoot 'tf0'; $tf1 = Join-Path $rsRoot 'tf1'; $tf2 = Join-Path $rsRoot 'tf2'; $tf3 = Join-Path $rsRoot 'tf3'
+  foreach ($d in $tf1, $tf2, $tf3) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+  New-Item -ItemType Directory -Path "$tf2\sub" -Force | Out-Null
+  'x' | Set-Content "$tf3\f.ldb"
+  $tf4 = Join-Path $rsRoot 'tf4'; New-Item -ItemType Directory -Path $tf4 -Force | Out-Null; 'h' | Set-Content "$tf4\hid.ldb"; (Get-Item -LiteralPath "$tf4\hid.ldb" -Force).Attributes = 'Hidden'
+  Check 'R23-1: Test-FailedMoveLeftData: a missing path and a bare empty folder are $false; an empty sub-folder, one file and a hidden file are each $true' ((-not (Test-FailedMoveLeftData $tf0)) -and (-not (Test-FailedMoveLeftData $tf1)) -and (Test-FailedMoveLeftData $tf2) -and (Test-FailedMoveLeftData $tf3) -and (Test-FailedMoveLeftData $tf4)) "tf0=$(Test-FailedMoveLeftData $tf0) tf1=$(Test-FailedMoveLeftData $tf1) tf2=$(Test-FailedMoveLeftData $tf2) tf3=$(Test-FailedMoveLeftData $tf3) tf4=$(Test-FailedMoveLeftData $tf4)"
+  $b6 = New-Bk 'g6' -Sub; New-Item -ItemType Directory -Path "$b6\Local Storage\deeper" -Force | Out-Null; Remove-EmptySwapBackup $b6 'g6'
+  $b7 = New-Bk 'g7' -Sub; New-Item -ItemType Directory -Path "$b7\Session Storage" -Force | Out-Null; Remove-EmptySwapBackup $b7 'g7'
+  Check 'R23-1: Remove-EmptySwapBackup keeps a folder with an empty sub-folder below a top-level folder (a half move) and removes one whose top-level folders are bare and empty' ((Test-Path "$b6\Local Storage\deeper") -and -not (Test-Path $b7))
   $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
   $script:LostDepartures = @()
   $script:SidebarNote = ''
@@ -1375,10 +1385,18 @@ Invoke-Switch 'D'"
   $sjb = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
   $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   if ($held) {
-    Check 'R22-1: the failed move left a file in the backup (the copy fallback): FAILED / keep-everything (failed sentinel, backup kept with the moved file, app NOT reopened), never "everything was put back"' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: Session Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $sjb -and $sjb.state -eq 'failed' -and $bkl.Count -eq 1 -and $r.out -notmatch 'LAUNCHED') $listing
+    Check 'R22-1: the failed move left a file in the backup (the copy fallback): FAILED / keep-everything (failed sentinel, backup kept with the moved file, app NOT reopened), never "everything was put back"' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: Session Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $sjb -and $sjb.state -eq 'failed' -and $bkl.Count -eq 1 -and $r.out -notmatch 'LAUNCHED' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$($bkl[0].FullName)\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C') $listing
   } else {
     Check 'R22-1: nothing was left in the backup (no copy fallback): the clean REFUSED, the old login intact, the backup folder removed, no sentinel' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and $bkl.Count -eq 0 -and -not $sjb) $listing
   }
+
+  # R23 P3-2: Install-SidebarPair: the final Move-Item throws AFTER its copy fallback created the final folder: that partial copy is removed again, the function returns $false, and no .new is left
+  $sc = New-Scenario 'r23a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $body = "Remove-Item -LiteralPath '$sc\AppData\Claude\Local Storage', '$sc\AppData\Claude\IndexedDB' -Recurse -Force`n" +
+    "function Move-Item { [CmdletBinding()] param(`$LiteralPath, `$Destination, [switch]`$Force) if (`$Destination -like '*\Local Storage' -and `$LiteralPath -like '*.new') { New-Item -ItemType Directory -Path `$Destination -Force | Out-Null; 'partial' | Set-Content (Join-Path `$Destination 'partial.txt'); throw 'locked' }; Microsoft.PowerShell.Management\Move-Item -LiteralPath `$LiteralPath -Destination `$Destination -ErrorAction Stop }`n" +
+    "`$ok = Install-SidebarPair '$sc\.claude-app-seats\D'; Write-Host ('RESULT=' + `$ok); Write-Host ('LSFINAL=' + (Test-Path -LiteralPath '$sc\AppData\Claude\Local Storage')); Write-Host ('LSNEW=' + (Test-Path -LiteralPath '$sc\AppData\Claude\Local Storage.new')); Write-Host ('IDBNEW=' + (Test-Path -LiteralPath '$sc\AppData\Claude\IndexedDB.new'))"
+  $r = Invoke-Scenario $sc $body @{ STUB_LOG = $env:STUB_LOG }
+  Check 'R23-3: a rename that throws after the fallback created the final folder: the partial copy is removed, Install-SidebarPair returns False, no .new folder is left' ($r.out -match 'RESULT=False' -and $r.out -match 'LSFINAL=False' -and $r.out -match 'LSNEW=False' -and $r.out -match 'IDBNEW=False') $r.out
 
   # R21 P2-2: the app recreates a moved folder before the put-back: Move-Item -Force would nest the backup inside it. Now it is NOT moved, counts as not put back, and everything is kept
   # (the failed sentinel, the backup folder with its subfolder), with the repair message

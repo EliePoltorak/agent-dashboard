@@ -1005,16 +1005,18 @@ PENDING_DROPPED = 'dropped-pending.json'
 
 def save_pending_dropped(a, seats, inst, dropped):
     '''The dropped ids are written to <gen>\\dropped-pending.json, with the baseline's gen and the install's creation times, and the next departure's compute treats them as
-    dropped, not unpinned (see load_markers). -> None when it was saved, else the REASON it was not (text for verify.txt): "no readable baseline" (there is no lineage to key the record
-    on, nothing is written) or "could not be written (<err>)". Never raises.'''
+    dropped, not unpinned (see load_markers). -> None when it was saved, else the REASON it was not (text for verify.txt): "no readable baseline" / "the baseline has no gen" (there is no lineage to key
+    the record on, nothing is written) or "could not be written (<err>)". Never raises.'''
     try:
         bgen = None
         try:
             b = jread(os.path.join(a.seats, a.target, BASELINE))
-            bgen = b.get('gen') if isinstance(b, dict) and isinstance(b.get('gen'), str) else None
+            if not isinstance(b, dict):
+                return 'no readable baseline'
+            bgen = b.get('gen')
+            if not isinstance(bgen, str):
+                return 'the baseline has no gen'
         except (OSError, ValueError):
-            pass
-        if bgen is None:
             return 'no readable baseline'
         pp = os.path.join(a.seats, WORK, a.gen, PENDING_DROPPED)
         write_text(pp + '.tmp', jdump({'target': a.target, 'baseline_gen': bgen, 'created': inst.get('created'), 'dropped': sorted(dropped)}))
