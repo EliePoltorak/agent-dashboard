@@ -1321,7 +1321,8 @@ function Invoke-CheckRotateCore {
   # (session, weekly or access cap) it protects nothing, and a seat at 85-99% is better than one at 100%.
   # 2026-12-10 01:08-01:21 and 2026-12-09 15:26-16:01 stalled every worker 13-35 min on NO USABLE TARGET
   # with B/A (85-87%) or D/A (85-88%) uncapped. Still excluded: capped, fable-capped, access-refused, app seat.
-  # A FABLE cap is not a block: that seat still serves every other model, so it keeps the bar.
+  # A FABLE cap keeps the bar (behaviour unchanged by this fallback): Fable and Gate C sessions wait until
+  # another seat is under it. Whether a Fable cap should relax the bar too is the owner's call.
   $overBar = [bool]$capped -and $capped -ne 'fable'
   $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar
   if ($win -and $overBar -and [int][math]::Round($win.s5 * 100) -ge $sessBar) {

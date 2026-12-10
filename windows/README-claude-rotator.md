@@ -193,12 +193,13 @@ the bar. So when `$capped` is set, `Invoke-CheckRotateCore` calls `Select-Rotati
 one ranking, one pass. Seats under the bar are tried first in the usual order, then every other
 usable seat, least used first. Each seat's Fable probe runs once, so a Fable-rejected seat is never
 retried. Capped, fable-capped, access-refused and desktop-app seats stay excluded. Proactive
-triggers keep the 85 bar, and so does a **Fable** cap: that seat still serves every other model, so
-leaving it for a seat that caps within minutes would turn a partial block into a total one.
+triggers keep the 85 bar, and so does a **Fable** cap: that is today's behaviour, left unchanged,
+so Fable and Gate C sessions wait until another seat is under the bar. Whether a Fable cap should
+relax the bar too is the owner's call, not decided here.
 Downside: a seat taken at 85–99% can cap again within minutes; the 3-per-10-minutes rate cap is
-what stops a loop (it also means a rotation can be delayed by up to 10 minutes). Until that seat
-caps or another frees up, every tick logs the red `TRIGGER` / `NO USABLE TARGET ... Owner action
-needed` pair for it: that is the designed state, not a fault. Agent decision, not an owner ruling. Test: `test-rotate-projection.ps1` §13.
+what stops a loop (it also means a rotation can be delayed by up to 10 minutes). After an over-bar
+rotation, until that seat caps or another frees up, every tick logs the red `TRIGGER` /
+`NO USABLE TARGET ... Owner action needed` pair for it: that is the designed state, not a fault. Agent decision, not an owner ruling. Test: `test-rotate-projection.ps1` §13.
 
 **The bar is 85 as of 2026-09-23 — the owner lowered it after a third cap, and the projection did
 not save that one.** Seat C capped at 100% on 2026-09-23 16:29. ⚠ Be exact about why, because the
