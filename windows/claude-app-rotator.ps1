@@ -11,11 +11,11 @@ WHY THIS EXISTS
 
 SAFETY CONTRACT
   - Login folders are only RENAMED whole into a timestamped backup (reversible) before
-    the new ones are copied in; caches / vm_bundles are never touched. The few
-    deletions a switch makes (its own temp copies, old generations, a marker it
-    replaced) are listed in README-claude-rotator.md under "What it deletes". It also
-    rewrites the pin list in claude_desktop_config.json, keeping the old file under
-    .sidebar-sync-backups.
+    the new ones are copied in; caches / vm_bundles are never touched. Re-capturing the
+    departing seat MIRRORS the live login over its stash (robocopy /MIR), removing
+    stash files that are no longer live; the other deletions are listed in
+    README-claude-rotator.md under "What it deletes". It also rewrites the pin list in
+    claude_desktop_config.json, keeping the old file under .sidebar-sync-backups.
   - REQUIRES the desktop app fully quit (capture + switch/rotate). Quitting the app
     also ends any CLI session bridged through it, so RUN THIS FROM A PLAIN TERMINAL,
     NOT from inside a Claude session.
