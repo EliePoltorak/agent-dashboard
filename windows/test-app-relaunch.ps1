@@ -426,27 +426,47 @@ try {
   $b7 = New-Bk 'g7' -Sub; New-Item -ItemType Directory -Path "$b7\Session Storage" -Force | Out-Null; Remove-EmptySwapBackup $b7 'g7'
   $AppDir = $savedApp
   Check 'R24-1: Remove-EmptySwapBackup keeps a folder with an empty sub-folder whose live twin is gone (moved), removes one whose empty sub-folder still has its live twin, and removes one whose top-level folders are BARE and empty' ((Test-Path "$b6\Local Storage\deeper") -and -not (Test-Path $b8) -and -not (Test-Path $b7)) "b6=$(Test-Path $b6) b8=$(Test-Path $b8) b7=$(Test-Path $b7)"
-  # R24-2/3/4/6: the half move is ON RECORD in the sentinel (carried across attempts, once each) and the advice is read from it
-  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction SilentlyContinue
+  # R24-2 / R25: the half moves are ON RECORD in the sentinel (every folder, carried across attempts, once each) with `uncaptured`, and the advice is FACTS read from it
+  $bkp = { param($g) "$rsRoot\.swap-backups\$g" }
   $long = 'Seat-Name-16-Char'.Substring(0, 16)
-  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-120000-aaaaaaaa' "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" '' @{ dir = 'Session Storage'; backup = "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" })
-  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-130000-bbbbbbbb' "$rsRoot\.swap-backups\20261125-130000-bbbbbbbb" '')
-  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-140000-cccccccc' "$rsRoot\.swap-backups\20261125-140000-cccccccc" '' @{ dir = 'Network'; backup = "$rsRoot\.swap-backups\20261125-140000-cccccccc" })
-  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-150000-dddddddd' "$rsRoot\.swap-backups\20261125-150000-dddddddd" '' @{ dir = 'Network'; backup = "$rsRoot\.swap-backups\20261125-140000-cccccccc" })
+  $script:Uncaptured = $false
+  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction SilentlyContinue
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-120000-aaaaaaaa' (& $bkp '20261125-120000-aaaaaaaa') '' @(@{ dir = 'Session Storage'; backup = (& $bkp '20261125-120000-aaaaaaaa') }, @{ dir = 'Network'; backup = (& $bkp '20261125-120000-aaaaaaaa') }))
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-130000-bbbbbbbb' (& $bkp '20261125-130000-bbbbbbbb') '')
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-140000-cccccccc' (& $bkp '20261125-140000-cccccccc') '' @{ dir = 'Network'; backup = (& $bkp '20261125-140000-cccccccc') })
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-150000-dddddddd' (& $bkp '20261125-150000-dddddddd') '' @{ dir = 'Network'; backup = (& $bkp '20261125-140000-cccccccc') })
   $fh = Read-InstallFailed
-  Check 'R24-2: Set-InstallSentinel carries every half-moved folder across attempts, once each (a later attempt without one keeps the earlier; the same one again is not repeated)' (@($fh.halfMoved).Count -eq 2 -and @($fh.halfMoved)[0].dir -eq 'Session Storage' -and @($fh.halfMoved)[1].dir -eq 'Network' -and $fh.leaving -eq 'C') (($fh | ConvertTo-Json -Depth 6 -Compress))
-  $adv = Get-RepairAdvice
-  Check 'R24-3: with a half move on record (re-capture fine) the advice says part is in the backup and the rest is live, run a seat switch, do not restore by hand, and never says "The old login is in"' ($adv -match "Part of 'Session Storage' is in .*20261125-120000-aaaaaaaa, the rest is in the live profile: run a seat switch \(the seat copies are whole\); do not restore by hand\." -and $adv -notmatch 'The old login is in' -and $adv -notmatch 'put the old login back by hand') $adv
-  $note = Get-RepairNote 'x'
-  Check 'R24-4: the last-line repair note for a half move names --switch <leaving>, says half moved / use the seat copy, and fits (with the 33-character prefix) in 200' ($note -match 'half moved: use the seat copy' -and ('Switch failed, app NOT reopened. ' + $note).Length -le 200) "$($note.Length) $note"
+  Check 'R24-2: Set-InstallSentinel records EVERY half-moved folder of an attempt, carries them across attempts and does not repeat one (3 entries: two from the first attempt, one from the third)' (@($fh.halfMoved).Count -eq 3 -and @($fh.halfMoved | Where-Object { $_.dir -eq 'Network' }).Count -eq 2 -and $fh.leaving -eq 'C') (($fh | ConvertTo-Json -Depth 6 -Compress))
+  # 1) leaving whole (re-capture fine, live login was a captured seat): switch to it; facts, no by-hand route
+  $adv = Get-RepairAdvice; $note = Get-RepairNote 'x'
+  Check 'R25-3: a half move on record, leaving set, no failed re-capture, captured: "Run --switch C to repair: that seat''s copy is whole. Do not restore by hand." (advice and last line), no "old login"' ($adv -eq "Run --switch C to repair: that seat's copy is whole. Do not restore by hand." -and $note -eq $adv -and $adv -notmatch 'old login') "$adv | $note"
+  Check 'R25-3: Get-AttemptBackups lists every attempt backup, oldest first' ((@(Get-AttemptBackups $fh) -join '|') -eq ((@('20261125-120000-aaaaaaaa', '20261125-130000-bbbbbbbb', '20261125-140000-cccccccc', '20261125-150000-dddddddd') | ForEach-Object { & $bkp $_ }) -join '|')) (@(Get-AttemptBackups $fh) -join '|')
+  # 2) the re-capture failed: no seat copy
   Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
-  [void](Set-InstallSentinel 'failed' $long $long '20261125-120000-aaaaaaaa' "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" $long @{ dir = 'Session Storage'; backup = "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" })
-  $adv2 = Get-RepairAdvice; $note2 = Get-RepairNote 'x'
-  Check 'R24-3: a half move with a FAILED re-capture: "No intact copy of ... move the contents of <bk>\<dir> back into the live ... without overwriting, then run --clear-install-failed", never "restore by hand" with a seat switch' ($adv2 -match "No intact copy of 'Session Storage' exists: move the contents of .*20261125-120000-aaaaaaaa\\Session Storage back into the live 'Session Storage' without overwriting, then run --clear-install-failed\." -and $adv2 -notmatch 'run a seat switch') $adv2
-  Check 'R24-4: the last line for a half move with a 16-character seat name and a failed re-capture fits in 200 with its prefix' (('Switch failed, app NOT reopened. ' + $note2).Length -le 200 -and $note2 -match 'Half moved') "$($note2.Length) $note2"
+  [void](Set-InstallSentinel 'failed' $long '' '20261125-120000-aaaaaaaa' (& $bkp '20261125-120000-aaaaaaaa') $long @{ dir = 'Session Storage'; backup = (& $bkp '20261125-120000-aaaaaaaa') })
+  [void](Set-InstallSentinel 'failed' $long '' '20261125-130000-bbbbbbbb' (& $bkp '20261125-130000-bbbbbbbb') '' @{ dir = 'Session Storage'; backup = (& $bkp '20261125-130000-bbbbbbbb') })
+  $adv2 = Get-RepairAdvice; $note2 = Get-RepairNote 'x'; $fa = Read-InstallFailed
+  $ia = $adv2.IndexOf('20261125-120000-aaaaaaaa'); $ib = $adv2.IndexOf('20261125-130000-bbbbbbbb')
+  Check 'R25-3: the re-capture failed (two attempts): "No seat holds an intact copy ... Its parts are in: <both backups, oldest first> and the live profile. Do not run --clear-install-failed until ... merged back by hand", never "the old login"' ($adv2 -match '^No seat holds an intact copy of this login\. Its parts are in: ' -and $ia -gt 0 -and $ib -gt $ia -and $adv2 -match 'and the live profile\. Do not run --clear-install-failed until the folders are merged back by hand \(README: .Half-moved folder.\)\.$' -and $adv2 -notmatch 'old login' -and $adv2 -notmatch 'seat switch') $adv2
+  Check 'R25-6: the last line for that case fits in 167 characters (200 with the 33-character prefix) and says no seat holds an intact copy' ($note2.Length -le 167 -and $note2 -match '^No seat holds an intact copy') "$($note2.Length) $note2"
+  # 3) uncaptured: the live login matched no seat at the FIRST attempt: carried by later attempts
   Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
-  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-120000-aaaaaaaa' "$rsRoot\.swap-backups\20261125-120000-aaaaaaaa" '')
-  Check 'R24-3: with no half move on record the advice is the usual one (the old login is in <bk>, the by-hand route is offered)' ((Get-RepairAdvice) -match 'The old login is in .*20261125-120000-aaaaaaaa' -and (Get-RepairAdvice) -match 'run --clear-install-failed') (Get-RepairAdvice)
+  $script:Uncaptured = $true
+  [void](Set-InstallSentinel 'failed' 'D' '' '20261125-120000-aaaaaaaa' (& $bkp '20261125-120000-aaaaaaaa') '' @{ dir = 'Local Storage'; backup = (& $bkp '20261125-120000-aaaaaaaa') })
+  $script:Uncaptured = $false
+  [void](Set-InstallSentinel 'failed' 'D' 'C' '20261125-130000-bbbbbbbb' (& $bkp '20261125-130000-bbbbbbbb') '')
+  $fu = Read-InstallFailed; $adv3 = Get-RepairAdvice
+  Check 'R25-1/3: `uncaptured` is recorded at the first attempt and carried by a later one; even with `leaving` set the advice is the no-intact-copy facts' ($fu.uncaptured -and $adv3 -match '^No seat holds an intact copy' -and $adv3 -notmatch 'Run --switch') $adv3
+  # 4) in-memory record (the sentinel could not be updated): the same facts from a hashtable
+  $mem = @{ halfMoved = @(@{ dir = 'Network'; backup = 'X:\bk\one' }); leaving = 'C'; recaptureFailed = ''; uncaptured = $false; attempts = @(@{ gen = 'g'; backup = 'X:\bk\one' }); backup = 'X:\bk\one'; ok = $true }
+  Check 'R25-5: the advice and the last line can be built from an in-memory record (when the sentinel could not be written)' ((Get-RepairAdvice $mem) -eq "Run --switch C to repair: that seat's copy is whole. Do not restore by hand." -and (Get-RepairNote 'x' $mem) -eq (Get-RepairAdvice $mem))
+  # 5) no half move on record: the usual advice, by-hand route offered; the note drops the parenthetical detail rather than a seat name
+  Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
+  [void](Set-InstallSentinel 'failed' 'D' $long '20261125-120000-aaaaaaaa' (& $bkp '20261125-120000-aaaaaaaa') $long)
+  $adv4 = Get-RepairAdvice
+  Check 'R25-3: with no half move on record the advice is the usual one (the old login is in <bk>, the by-hand route is offered)' ($adv4 -match 'run --clear-install-failed' -and $adv4 -match 'The old login is in ') $adv4
+  $nlong = Get-RepairNote ('x' * 120)
+  Check 'R25-6: a generic repair note that would exceed the limit drops the parenthetical detail, never a seat name (16-character names, a long reason): at most 167 characters, the seat names whole' ($nlong.Length -le 167 -and $nlong.Contains($long)) "$($nlong.Length) $nlong"
   Remove-Item -LiteralPath (Get-InstallFailedPath) -Force
   $script:ClearedBackup = 'X:\bk\one'; $script:ClearedHalf = @('X:\bk\two')
   $bl = Get-BackupLine 'X:\bk\now'
@@ -1030,6 +1050,19 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   $left = @(Get-ChildItem $swp -Directory | ForEach-Object { $_.Name })
   Check 'swap-backups prune: 10 kept of 12, the two CREATED first (names 11 and 10, the highest) are removed, the lowest names (created last) and the new backup stay' ($left.Count -eq 10 -and -not ($left -like '20201101-000011-*') -and -not ($left -like '20201101-000010-*') -and ($left -like '20201101-000001-*') -and ($left -like '20201101-000002-*') -and ($left -contains $gen)) "left=$($left -join ',') rc=$($r.rc)"
 
+  # R25: a switch that CLEARS a failed-install record never prunes, in that run, the backup the record named: 11 older backups + the new one = 12, the record names the OLDEST-created one (name 11)
+  $sc = New-Scenario 's1c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $swp = Join-Path $sc '.claude-app-seats\.swap-backups'
+  foreach ($n in 1..11) {
+    $d = New-Item -ItemType Directory -Path (Join-Path $swp ('20201101-0000{0:d2}-0000000{1}' -f $n, ($n % 10))) -Force
+    $d.CreationTimeUtc = [DateTime]::new(2020, 12, 1, 0, 0, 0, [DateTimeKind]::Utc).AddHours(-$n)
+  }
+  $oldest = Join-Path $swp '20201101-000011-00000001'
+  @{ state = 'failed'; seat = 'D'; leaving = 'C'; gen = '20261001-000000'; backup = $oldest; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$sc\.claude-app-seats\.install-failed.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; REAL_GEN = '1' }
+  $left = @(Get-ChildItem $swp -Directory | ForEach-Object { $_.Name })
+  Check 'R25-5: the switch that clears a failed-install record keeps the backup the record named (the oldest, otherwise pruned) in that run, and the "backed up at" line names it' ($r.rc -eq 0 -and ($left -contains '20201101-000011-00000001') -and -not ($left -like '20201101-000010-*') -and -not (Test-Path "$sc\.claude-app-seats\.install-failed.json") -and $r.out.Contains($oldest)) "rc=$($r.rc) left=$($left -join ',') $($r.out)"
+
   # 2) the checkpoint is written after a good re-capture only (a live database dir missing -> none)
   $sc = New-Scenario 's2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force
@@ -1421,13 +1454,18 @@ Invoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
   $bkl = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
-  $held = [bool]($bkl | Where-Object { Test-FailedMoveLeftData "$($_.FullName)\Session Storage" "$app\Session Storage" })          # the same function the rotator uses
+  # $held is computed INDEPENDENTLY of the function under test: any file under the backup's Session Storage, or a sub-folder there whose twin under the live Session Storage is missing
+  $held = [bool]($bkl | Where-Object {
+      $bd = "$($_.FullName)\Session Storage"
+      if (-not (Test-Path -LiteralPath $bd)) { $false }
+      else { [bool](@(Get-ChildItem -LiteralPath $bd -Recurse -Force -ErrorAction SilentlyContinue) | Where-Object { (-not $_.PSIsContainer) -or -not (Test-Path -LiteralPath (Join-Path "$app\Session Storage" $_.FullName.Substring($bd.Length).TrimStart('\', '/'))) }) }
+    })
   $sjb = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
   $listing = ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   if ($held) {
-    Check 'R22-1: the failed move left a file in the backup (the copy fallback): FAILED / keep-everything (failed sentinel, backup kept with the moved file, app NOT reopened), never "everything was put back"' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: Session Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $sjb -and $sjb.state -eq 'failed' -and $bkl.Count -eq 1 -and $r.out -notmatch 'LAUNCHED' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$($bkl[0].FullName)\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C') $listing
+    Check 'R22-1: the failed move left a file in the backup (the copy fallback): FAILED / keep-everything (failed sentinel, backup kept with the moved file, app NOT reopened), never "everything was put back"' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: Session Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $sjb -and $sjb.state -eq 'failed' -and $bkl.Count -eq 1 -and $r.out -notmatch 'LAUNCHED' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$($bkl[0].FullName)\Session Storage\000001.ldb") -eq 'early' -and (Rdf "$app\$ls") -eq 'live-C' -and @($sjb.halfMoved).Count -ge 1 -and @($sjb.halfMoved)[0].dir -eq 'Session Storage' -and $r.out -match "Run --switch C to repair: that seat's copy is whole\. Do not restore by hand\.") $listing
   } else {
-    Check 'R22-1: nothing was left in the backup (no copy fallback): the clean REFUSED, the old login intact, the backup folder removed, no sentinel' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and $bkl.Count -eq 0 -and -not $sjb) $listing
+    Check 'R22-1: nothing was left in the backup (no copy fallback): the clean REFUSED, the old login intact, the backup folder removed, no sentinel' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$app\Session Storage\000001.ldb") -eq 'early' -and $bkl.Count -eq 0 -and -not $sjb) $listing
   }
 
   # R23 P3-2: Install-SidebarPair: the final Move-Item throws AFTER its copy fallback created the final folder: that partial copy is removed again, the function returns $false, and no .new is left
