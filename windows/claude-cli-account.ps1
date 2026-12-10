@@ -1352,7 +1352,7 @@ function Invoke-CheckRotateCore {
   # (session, weekly or access cap) it protects nothing, and a seat at 85-99% is better than one at 100%.
   # 2026-12-10 01:08-01:21 and 2026-12-09 15:26-16:01 stalled every worker 13-35 min on NO USABLE TARGET
   # with B/A (85-87%) or D/A (85-88%) uncapped. Still excluded: capped, fable-capped, access-refused, app seat.
-  # A FABLE cap keeps the bar (behaviour unchanged by this fallback): Fable and Gate C sessions wait until
+  # A FABLE cap alone keeps the bar (behaviour unchanged by this fallback; an app seat that is also Fable-capped relaxes it): Fable and Gate C sessions wait until
   # another seat is under it. Whether a Fable cap should relax the bar too is the owner's call.
   # Being on an app seat relaxes it too (coordinator, from the owner's 02:28 words that a CLI on the app seat burnt the app's usage):
   # a 85-99% seat beats sharing the app seat, so the CLI never stays on it however busy the others are.
@@ -1484,7 +1484,7 @@ function Test-FableCapCached {
 # enough to look broken, and long enough to burn several more points at ~2%/min. Fable is only
 # needed to REJECT a capped target, so buy it one candidate at a time — normally exactly one.
 function Select-RotationTarget {
-  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback)   # -OverBarFallback: the active seat is capped, so after every under-bar seat try the rest, least used first
+  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback)   # -OverBarFallback: the active seat is capped or an app seat, so after every under-bar seat try the rest, least used first
   if ($PSBoundParameters.ContainsKey('UnknownExcept')) {
     # The access-refusal fallback: usage unknown (network), so no session bar, but every other exclusion
     # still holds - the active seat, the desktop-app seat, a seat marked disabled, and a seat whose cached

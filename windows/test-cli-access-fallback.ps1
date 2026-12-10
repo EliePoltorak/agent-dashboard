@@ -194,11 +194,8 @@ foreach ($case in $fix) {
 }
 # every refusal fixture (the proxy's own reply included), recorded as an API-error turn, is an access stop for the session resumer
 $resAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'claude-resume-sessions.ps1'), [ref]$null, [ref]$null)
-# Test-StoppedByLimit calls Get-LocalStdoutKind (which calls Get-EntryKindText) for a user entry, so load those with it.
-foreach ($fn in 'Get-EntryKindText', 'Get-LocalStdoutKind', 'Test-StoppedByLimit') {
-  $tsl = $resAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true)
-  . ([scriptblock]::Create($tsl.Extent.Text))
-}
+$tsl = $resAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-StoppedByLimit' }, $true)
+. ([scriptblock]::Create($tsl.Extent.Text))
 $LimitErrors = @('rate_limit', 'billing_error')
 function Get-SessionFile([int]$p) { [pscustomobject]@{ sessionId = 's'; status = 'idle' } }
 foreach ($case in @($fix | Where-Object { $_.disabled })) {
@@ -398,6 +395,11 @@ $script:head['A'] = 0.88; $script:head['C'] = 0.97; $script:head['D'] = 0.93; $s
 $null = Invoke-CheckRotate 0 $false $true 'test'
 Check 'CLI on the app seat, every other seat 88-99%: takes the least-used (A), not the app seat' ((Get-ActiveLabel) -eq 'A') (Get-ActiveLabel)
 Check 'the relaxed pick is logged' ((Get-Content (Join-Path $Root '.rotate-log.txt') -Raw) -match "is the desktop-app seat and no usable seat is under the 85% bar")
+# the realistic case: the CLI's app seat is itself at 90%; the others are 88-99%
+Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'
+$script:head['B'] = 0.90; $script:head['A'] = 0.88; $script:head['C'] = 0.97; $script:head['D'] = 0.93; $script:head['E'] = 0.99; $script:head['F'] = 0.91
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'CLI on an app seat that is itself at 90%, others 88-99%: still moves to the least-used (A)' ((Get-ActiveLabel) -eq 'A') (Get-ActiveLabel)
 # a seat already at 100% is still not a target
 Reset-Case; Clear-AppIdentity; Set-AppIdentity 'B'; $script:PeerSeatDone = $false; Set-Active 'B'
 foreach ($l in 'A','C','D','E','F') { $script:head[$l] = 1.0 }

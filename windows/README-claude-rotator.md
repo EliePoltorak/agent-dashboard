@@ -189,10 +189,10 @@ burn warrants, instead of giving up headroom on quiet days.
 margin for a seat that still works; once sessions are blocked it protects nothing. On 2026-12-10
 01:08–01:21 and 2026-12-09 15:26–16:01 the watcher saw the cap in seconds, then logged
 `NO USABLE TARGET` for 13 and 35 minutes while B/A (85–87%) and D/A (85–88%) sat uncapped but over
-the bar. So when `$capped` is set, `Invoke-CheckRotateCore` calls `Select-RotationTarget -OverBarFallback`:
+the bar. So when `$capped` is set, or the active seat is a desktop-app seat (#98), `Invoke-CheckRotateCore` calls `Select-RotationTarget -OverBarFallback`:
 one ranking, one pass. Seats under the bar are tried first in the usual order, then every other
 usable seat, least used first. Each seat's Fable probe runs once, so a Fable-rejected seat is never
-retried. Capped, fable-capped, access-refused and desktop-app seats stay excluded. Proactive
+retried. Capped, fable-capped, access-refused and desktop-app seats stay excluded. Other proactive
 triggers keep the 85 bar, and so does a **Fable** cap: that is today's behaviour, left unchanged,
 so Fable and Gate C sessions wait until another seat is under the bar. Whether a Fable cap should
 relax the bar too is the owner's call, not decided here.
@@ -312,7 +312,7 @@ backstop for when the seat caps anyway.
 session, one parked on a question, and one still working all get nothing: a nudge there just
 burns a turn of tokens. `claude-resume-sessions.ps1` reads `~/.claude/sessions/<pid>.json` for the
 session id and status, and pings only an idle session whose newest real exchange is the CLI's
-`rate_limit` / `billing_error` stop. Harness-written user lines after that stop do not count as an answer: background-task notices, `/compact` and `/rate-limit-options` echoes, local-command output, the compact summary, and cache plugin resends of these. A cancelled automatic continue counts as an answer: the stdout form when it is the newest real entry (harness lines after it are looked past), unless a newer armed one replaced it; the notice form decides nothing itself, but entries older than it are read as before (the first user or assistant entry counts). A `busy`, `waiting` or `shell` session is never touched. If the
+`rate_limit` / `billing_error` stop. A `busy`, `waiting` or `shell` session is never touched. If the
 session file or transcript can't be read, it pings anyway (fail-open) and says so. `-All` restores
 the old ping-everyone behaviour. The rotate log counts the skips (`skipped N not stopped by a limit`).
 
@@ -431,7 +431,7 @@ errors, so this usually shows up as a pause, not a failure.
   `~\.claude\settings.json`. When any session stops on `rate_limit` / `billing_error`, or on a
   subscription-disabled 403 (`oauth_org_not_allowed`), it launches `--check-rotate --now` and
   returns at once. If the hook event has no `error` field, it reads only the transcript's newest
-  API-error token. An access-refusal token found only behind harness lines is not acted on, since it may belong to an earlier stop. A normal stop does not fire. This is the backstop for sessions that don't go
+  API-error token. A normal stop does not fire. This is the backstop for sessions that don't go
   through the proxy. On a 403 refusal it first writes the refusal marker (`<seat>\access-disabled.json`,
   as the proxy does) for the seat the stopping session ran on, found by matching its
   `CLAUDE_CODE_OAUTH_TOKEN` against the seats' `token.txt` (never `.active`, which another session may
@@ -1049,7 +1049,7 @@ exists.
 
 **Two machines, one app seat each (agent-dashboard #98, #99).** The CLI never sits on, and never rotates onto, a seat a Claude
 desktop app is on: this machine's own app seat and, when published here, the other machine's. The watcher moves a CLI that is on one
-off it like a cap would (no session ping), on every platform, to the least-used usable seat even when every other seat is at 85-99% (the CLI never shares an app seat; an explicit `--switch` onto one is undone at the next tick). `rotator.local.json` `"appSeatPeers": ["user@host"]` (laptop only,
+off it like a cap would (no session ping), on every platform, to the least-used usable seat even when every other seat is at 85-99% (the CLI never shares an app seat; an explicit `--switch` onto one is normally undone at the next tick, unless the 3-per-10-minutes rate cap is active or no other seat is usable). `rotator.local.json` `"appSeatPeers": ["user@host"]` (laptop only,
 machine-local, ssh key auth) makes `app-seat-publish.ps1` (task `Claude app-seat heartbeat`, every 5 min) do both directions over the
 laptop's outbound ssh: it writes the laptop's app seat to `~/.claude-app-seats/.peer-app-seat` on the peer, and **pulls** the peer's
 app seat (the lifted `Get-AppSeatLabel`, run by `pwsh` on the peer) into the same-named file here, because the laptop's sshd is off
