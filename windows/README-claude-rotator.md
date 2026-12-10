@@ -185,6 +185,22 @@ a rotation lands"*. That happened on 2026-09-20 and again on 2026-09-22. Project
 flatly lowering the number was the **agent's** substitution — it lowers the effective bar only when
 burn warrants, instead of giving up headroom on quiet days.
 
+**The bar does not apply once the active seat is already capped** (2026-12-10). The 85 bar is a
+margin for a seat that still works; once sessions are blocked it protects nothing. On 2026-12-10
+01:08–01:21 and 2026-12-09 15:26–16:01 the watcher saw the cap in seconds, then logged
+`NO USABLE TARGET` for 13 and 35 minutes while B/A (85–87%) and D/A (85–88%) sat uncapped but over
+the bar. So when `$capped` is set, `Invoke-CheckRotateCore` calls `Select-RotationTarget -OverBarFallback`:
+one ranking, one pass. Seats under the bar are tried first in the usual order, then every other
+usable seat, least used first. Each seat's Fable probe runs once, so a Fable-rejected seat is never
+retried. Capped, fable-capped, access-refused and desktop-app seats stay excluded. Proactive
+triggers keep the 85 bar, and so does a **Fable** cap: that is today's behaviour, left unchanged,
+so Fable and Gate C sessions wait until another seat is under the bar. Whether a Fable cap should
+relax the bar too is the owner's call, not decided here.
+Downside: a seat taken at 85–99% can cap again within minutes; the 3-per-10-minutes rate cap is
+what stops a loop (it also means a rotation can be delayed by up to 10 minutes). After an over-bar
+rotation, until that seat caps or another frees up, every tick logs the red `TRIGGER` /
+`NO USABLE TARGET ... Owner action needed` pair for it: that is the designed state, not a fault. Agent decision, not an owner ruling. Test: `test-rotate-projection.ps1` §13.
+
 **The bar is 85 as of 2026-09-23 — the owner lowered it after a third cap, and the projection did
 not save that one.** Seat C capped at 100% on 2026-09-23 16:29. ⚠ Be exact about why, because the
 obvious reading is wrong and this note was first written with it: **90 was not too high for that
@@ -269,7 +285,7 @@ and takes the app down together with the CLI. Detected from the app's live accou
 same ground truth `claude-app-rotator.ps1` uses, and for its reason: that script's `.active`
 pointer drifts whenever you log in or out inside the app by hand, so it is only the fallback.
 The exclusion lives in `Rank-Accounts`, so `--best` honours it too; an explicit
-`--switch <label>` still overrides, deliberately. No label is reserved by letter. Profiles kept
+`--switch <label>` onto an app seat takes effect, but the watcher (since #98) moves the CLI off it again at its next check (<= 5 min), so it is not a way to share an app seat. No label is reserved by letter. Profiles kept
 under `~/.claude-cli-accounts/.inactive` are old identities, not candidates, because that
 directory is hidden. A subscription-disabled 403 (`oauth_org_not_allowed`) is a different event:
 the active seat is refused and the watcher rotates. A timeout is not that refusal and does not
@@ -1030,6 +1046,15 @@ the example placeholders), `repoClone` (a local clone of this repo, used by `rot
 the live folder is not where `rotator-sync.py` sits, `liveDir`. Extra shell functions that must not be in
 the repo go in `rotator-functions.local.ps1` (git-ignored), which `rotator-functions.ps1` dot-sources if it
 exists.
+
+**Two machines, one app seat each (agent-dashboard #98, #99).** The CLI never sits on, and never rotates onto, a seat a Claude
+desktop app is on: this machine's own app seat and, when published here, the other machine's. The watcher moves a CLI that is on one
+off it like a cap would (no session ping), on every platform, to the least-used usable seat even when every other seat is at 85-99% (the CLI never shares an app seat; an explicit `--switch` onto one is undone at the next tick). `rotator.local.json` `"appSeatPeers": ["user@host"]` (laptop only,
+machine-local, ssh key auth) makes `app-seat-publish.ps1` (task `Claude app-seat heartbeat`, every 5 min) do both directions over the
+laptop's outbound ssh: it writes the laptop's app seat to `~/.claude-app-seats/.peer-app-seat` on the peer, and **pulls** the peer's
+app seat (the lifted `Get-AppSeatLabel`, run by `pwsh` on the peer) into the same-named file here, because the laptop's sshd is off
+and a peer cannot push to it. Both machines read that file with `Get-PeerAppSeatLabel`, the same parse and 15-minute staleness rule
+as the box's GitHub heartbeat (`Get-PublishedAppSeat`); a stale or missing answer keeps the last known seat excluded and is logged once. If the peer is gone for good, delete `~/.claude-app-seats/.peer-app-seat` to stop excluding its last seat.
 
 | Command | What it does |
 |---|---|
