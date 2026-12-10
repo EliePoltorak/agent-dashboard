@@ -702,6 +702,17 @@ function Get-LiveCreation {
 }
 function Get-InstallFailedPath { Join-Path $SeatRoot '.install-failed.json' }
 function Test-InstallFailed { Test-Path -LiteralPath (Get-InstallFailedPath) }       # the FILE is what counts: an unparsable one is present too (fail closed)
+function Get-HalfMoveSidePath { (Get-InstallFailedPath) -replace '\.json$', '.halfmoved.json' }
+function ConvertTo-HalfEntries($list) {
+  # the entries of a sentinel's `halfMoved` / `notPutBack` as hashtables of strings (dir, backup, gen, installOf) and `original` (a bool; an entry without it, from an older record, is `original`:
+  # the claim that claims less)
+  foreach ($e in @($list)) {
+    if ($e -isnot [System.Collections.IDictionary]) { continue }
+    $o = @{ dir = [string]$e['dir']; backup = [string]$e['backup']; gen = [string]$e['gen']; installOf = [string]$e['installOf']; original = $true }
+    try { if ($null -ne $e['original']) { $o.original = [bool]$e['original'] } } catch {}
+    $o
+  }
+}
 function Read-InstallFailed {
   # The sentinel's fields as STRINGS, never throwing, whatever the file holds: @{ ok; state; seat; leaving; gen; backup; attempts }. ok = $false when it could not be
   # parsed (the fields are then empty and state is 'unreadable'). The sentinel is the failed-install record of the live profile:
@@ -710,15 +721,25 @@ function Read-InstallFailed {
   #   leaving  the seat that was live at the FIRST attempt (its stash was re-captured then and is the good copy)
   #   backup   the backup of the old login from the FIRST attempt (a later attempt backs up the broken profile: those are in `attempts`)
   #   uncaptured  $true when, at the FIRST attempt, the live login matched NO captured seat (so no stash holds it: no seat copy of the original login exists)
-  #   halfMoved  @(@{ dir; backup }): login folders whose move-aside failed part way (some of it is in that attempt's backup, the rest is still live); every attempt that half-moved is listed
-  $o = @{ ok = $false; state = 'unreadable'; seat = ''; leaving = ''; gen = ''; backup = ''; backupUnknown = $false; unreadableKept = $false; recaptureFailed = ''; attempts = @(); halfMoved = @(); uncaptured = $false }
+  #   halfMoved  @(@{ dir; backup; gen; original; installOf }): login folders whose move-aside failed part way (some of it is in that attempt's backup, the rest is still live); every attempt that half-moved is listed. `original` is $true when the live profile
+  #   at that attempt was still the ORIGINAL login (no earlier attempt got past its move-aside); otherwise `installOf` names the target seat of the most recent earlier attempt that did (a partial install)
+  #   notPutBack @(@{ dir; backup }): folders that are WHOLE in that backup and gone from the live profile (the put-back failed); attempts[i].movedAside: that attempt got past its move-aside
+  $o = @{ ok = $false; state = 'unreadable'; seat = ''; leaving = ''; gen = ''; backup = ''; backupUnknown = $false; unreadableKept = $false; recaptureFailed = ''; attempts = @(); halfMoved = @(); notPutBack = @(); uncaptured = $false; fromMemory = $false }
   $j = Read-JsonFile (Get-InstallFailedPath)
   if ($j -isnot [System.Collections.IDictionary]) { Start-Sleep -Milliseconds 300; $j = Read-JsonFile (Get-InstallFailedPath) }          # once more: a writer may be replacing it right now
   if ($j -isnot [System.Collections.IDictionary]) { return $o }
   $o.ok = $true; $o.state = 'failed'
   foreach ($k in @('state', 'seat', 'leaving', 'gen', 'backup', 'recaptureFailed')) { try { if ($null -ne $j[$k]) { $o[$k] = [string]$j[$k] } } catch {} }
   try { if ($j['attempts']) { $o.attempts = @($j['attempts']) } } catch {}
-  try { if ($j['halfMoved']) { $o.halfMoved = @(@($j['halfMoved']) | Where-Object { $_ -is [System.Collections.IDictionary] } | ForEach-Object { @{ dir = [string]$_['dir']; backup = [string]$_['backup'] } }) } } catch {}
+  $o.halfMoved = @(ConvertTo-HalfEntries $j['halfMoved']); $o.notPutBack = @(ConvertTo-HalfEntries $j['notPutBack'])
+  # the best-effort side file written when the record itself could not be updated after a half move (Write-HalfMoveSideFile): merged in, once each
+  try {
+    $sj = Read-JsonFile (Get-HalfMoveSidePath)
+    if ($sj -is [System.Collections.IDictionary]) {
+      foreach ($e in @(ConvertTo-HalfEntries $sj['halfMoved'])) { if (-not @($o.halfMoved | Where-Object { $_.dir -eq $e.dir -and $_.backup -eq $e.backup })) { $o.halfMoved = @($o.halfMoved) + @($e) } }
+      foreach ($e in @(ConvertTo-HalfEntries $sj['notPutBack'])) { if (-not @($o.notPutBack | Where-Object { $_.dir -eq $e.dir -and $_.backup -eq $e.backup })) { $o.notPutBack = @($o.notPutBack) + @($e) } }
+    }
+  } catch {}
   try { $o.uncaptured = [bool]$j['uncaptured'] } catch {}
   try { $o.backupUnknown = [bool]$j['backupUnknown'] } catch {}
   try { $o.unreadableKept = [bool]$j['unreadableKept'] } catch {}
@@ -765,13 +786,24 @@ function Get-FailedInstallPinNote([string]$leaving, [bool]$redo) {
   # the part that matters), so it states no promise and fits with a 16-character seat name (the long wording is in report.txt). $redo = the changes must be made again.
   if ($redo) { "Sidebar: skipped (install failed; redo pins made on $leaving)" } else { "Sidebar: skipped (install failed; pins from ${leaving}: see report.txt)" }
 }
-function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [string]$gen, [string]$bk, [string]$recapFailed = '', $halfMoved = $null) {          # $halfMoved: one @{ dir; backup } or a list of them
+function New-HalfEntries($list, $earlierAttempts, [string]$gen) {
+  # entries for this attempt's half-moved / not-put-back folders: {dir, backup, gen, original, installOf}. `original` = no EARLIER attempt got past its move-aside (the live profile was still the
+  # original login: the first attempt, or every earlier one failed in its move-aside; an earlier attempt that was killed is unknown and counts as not past, which claims less); otherwise
+  # `installOf` = the target seat of the most recent earlier attempt that did get past it (its partial install is what the live profile held).
+  $past = @(@($earlierAttempts) | Where-Object { $_ -is [System.Collections.IDictionary] -and $_['movedAside'] })
+  foreach ($h in @($list)) {
+    if (-not $h) { continue }
+    @{ dir = [string]$h.dir; backup = [string]$h.backup; gen = $gen; original = [bool](-not $past.Count); installOf = $(if ($past.Count) { [string]$past[-1]['seat'] } else { '' }) }
+  }
+}
+function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [string]$gen, [string]$bk, [string]$recapFailed = '', $halfMoved = $null, $notPutBack = $null, [bool]$movedAside = $false) {          # $halfMoved: one @{ dir; backup } or a list of them
   # Writes the sentinel (atomically) in `state`. An existing readable one keeps its ORIGINAL `leaving` and `backup` (a second attempt backs up the already broken
   # profile) and gets this attempt added to `attempts` (the same gen is updated, not repeated). `leaving` is only ever a seat whose re-capture SUCCEEDED; a seat whose
   # re-capture failed is `recaptureFailed` instead (its stash is then not the good copy). An existing UNPARSABLE sentinel is first copied to
   # .install-failed.json.unreadable, and the new one records the original backup as UNKNOWN (`backupUnknown`): this attempt's backup holds the already broken profile, so it is
   # never named as the old login. `halfMoved` (@{ dir; backup }, from the attempt that half-moved a login folder) is ADDED to the list an existing sentinel already carries (every half-moved
-  # folder stays on record, once each). -> $true when written, $false (said) when not.
+  # folder stays on record, once each; each gets `gen`, and `original` / `installOf` from the EARLIER attempts' `movedAside`). `notPutBack`: folders whole in the backup and gone from the live profile (added the
+  # same way). `movedAside`: this attempt got past its move-aside (kept once true for a gen). -> $true when written, $false (said) when not.
   try {
     $old = $null; $unreadable = $false; $kept = $false
     if (Test-InstallFailed) {
@@ -783,20 +815,22 @@ function Set-InstallSentinel([string]$state, [string]$seat, [string]$leaving, [s
         catch { Write-Host "  (could not keep the unreadable $(Get-InstallFailedPath) as .unreadable: $($_.Exception.Message))" -ForegroundColor DarkYellow; return $false }
       }
     }
-    $att = @(); $lv = $leaving; $ob = $bk; $rf = $recapFailed; $unk = $unreadable; $ukept = $kept; $hm = @(); $unc = [bool]$script:Uncaptured
+    $att = @(); $lv = $leaving; $ob = $bk; $rf = $recapFailed; $unk = $unreadable; $ukept = $kept; $hm = @(); $npb = @(); $unc = [bool]$script:Uncaptured; $ma = $movedAside
     if ($old) {
       $att = @($old.attempts | Where-Object { $_ -is [System.Collections.IDictionary] -and [string]$_['gen'] -ne $gen })
-      $hm = @($old.halfMoved); $unc = [bool]$old.uncaptured          # like `leaving`: what the FIRST attempt saw stays
+      $hm = @($old.halfMoved); $npb = @($old.notPutBack); $unc = [bool]$old.uncaptured
+      foreach ($pa in @($old.attempts | Where-Object { $_ -is [System.Collections.IDictionary] -and [string]$_['gen'] -eq $gen })) { try { if ($pa['movedAside']) { $ma = $true } } catch {} }          # like `leaving`: what the FIRST attempt saw stays
       if ($old.leaving) { $lv = $old.leaving }
       if ($old.recaptureFailed -and -not $lv) { $rf = $old.recaptureFailed }
       if ($old.backupUnknown) { $unk = $true; $ukept = $old.unreadableKept }
       elseif ($old.backup) { $ob = $old.backup }
     }
     if ($unk) { $ob = '' }
-    foreach ($h in @($halfMoved)) { if ($h -and -not @($hm | Where-Object { $_.dir -eq $h.dir -and $_.backup -eq $h.backup })) { $hm = @($hm) + @(@{ dir = [string]$h.dir; backup = [string]$h.backup }) } }
+    foreach ($e in @(New-HalfEntries $halfMoved $att $gen)) { if (-not @($hm | Where-Object { $_.dir -eq $e.dir -and $_.backup -eq $e.backup })) { $hm = @($hm) + @($e) } }
+    foreach ($e in @(New-HalfEntries $notPutBack $att $gen)) { if (-not @($npb | Where-Object { $_.dir -eq $e.dir -and $_.backup -eq $e.backup })) { $npb = @($npb) + @($e) } }
     $now = [DateTime]::UtcNow.ToFileTimeUtc()
-    $att = @($att) + @(@{ gen = $gen; seat = $seat; backup = $bk; state = $state; at = $now })
-    Write-JsonAtomic (Get-InstallFailedPath) @{ state = $state; seat = $seat; leaving = $lv; recaptureFailed = $rf; gen = $gen; backup = $ob; backupUnknown = $unk; unreadableKept = $ukept; at = $now; attempts = $att; halfMoved = @($hm); uncaptured = $unc }
+    $att = @($att) + @(@{ gen = $gen; seat = $seat; backup = $bk; state = $state; at = $now; movedAside = [bool]$ma })
+    Write-JsonAtomic (Get-InstallFailedPath) @{ state = $state; seat = $seat; leaving = $lv; recaptureFailed = $rf; gen = $gen; backup = $ob; backupUnknown = $unk; unreadableKept = $ukept; at = $now; attempts = $att; halfMoved = @($hm); notPutBack = @($npb); uncaptured = $unc }
     $true
   } catch { Write-Host "  (could not write $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow; $false }
 }
@@ -842,12 +876,14 @@ function Restore-InstallSentinel {
   if ($null -eq $script:SentinelPrev) { Clear-InstallFailed }
   else { try { [IO.File]::WriteAllText((Get-InstallFailedPath), [string]$script:SentinelPrev) } catch { Write-Host "  (could not restore $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow } }
 }
+function Remove-HalfMoveSideFile { try { Remove-Item -LiteralPath (Get-HalfMoveSidePath) -Force -ErrorAction SilentlyContinue } catch {} }
 function Clear-InstallFailed {
   # removes the sentinel, once more after a short pause when it is still there (a scanner or the dashboard may hold it for a moment); said when it stays
   for ($i = 0; $i -lt 2; $i++) {
     try { Remove-Item -LiteralPath (Get-InstallFailedPath) -Force -ErrorAction Stop } catch { if (Test-Path -LiteralPath (Get-InstallFailedPath)) { if ($i -eq 0) { Start-Sleep -Milliseconds 300; continue } Write-Host "  (could not remove $(Get-InstallFailedPath): $($_.Exception.Message))" -ForegroundColor DarkYellow } }
     break
   }
+  Remove-HalfMoveSideFile
 }
 function Get-AttemptBackups($f) {
   # every backup folder the failed install attempts named, oldest attempt first (then the original backup when no attempt names it): the parts of a half-moved login are spread over them
@@ -857,23 +893,62 @@ function Get-AttemptBackups($f) {
   @($l | Select-Object -Unique)
 }
 function Test-SeatCopyWhole($f) {
-  # $true only when the seat that was live at the FIRST attempt was captured and re-captured fine (`leaving` set, no `recaptureFailed`, not `uncaptured`): then its stash holds the whole login
-  [bool]($f.leaving -and -not $f.recaptureFailed -and -not $f.uncaptured)
+  # $true only when the seat that was live at the FIRST attempt was captured and re-captured fine (`leaving` set, no `recaptureFailed`, not `uncaptured`) and no earlier record was lost
+  # (`backupUnknown`): then its stash holds the whole login
+  [bool]($f.leaving -and -not $f.recaptureFailed -and -not $f.uncaptured -and -not $f.backupUnknown)
 }
-function Get-RepairNote([string]$why, $f = $null) {
-  # the last line's repair advice after a failed install (at most 167 characters: the caller's "Switch failed, app NOT reopened. " prefix and this fit the dashboard's 200): the retry, or a switch
+function Get-HalfMoveDirs($entries) {
+  # "'Local Storage', 'Network'": the folder names of these entries, each once
+  $d = @(@($entries) | ForEach-Object { $_.dir } | Where-Object { $_ } | Select-Object -Unique)
+  ($d | ForEach-Object { "'$_'" }) -join ', '
+}
+function Get-OtherBackups($f) {
+  # attempt backups that hold NO part of a half-moved or not-put-back folder (shown by --status / --clear-install-failed only)
+  $parts = @(@($f.halfMoved) + @($f.notPutBack) | ForEach-Object { $_.backup })
+  @(Get-AttemptBackups $f | Where-Object { $parts -notcontains $_ })
+}
+function Get-HalfMoveState($f) {
+  # 'original-intact' | 'original-split' | 'later-only' | '' (nothing half moved). `original-split`: some folder of the ORIGINAL login is split between a backup and the live profile;
+  # `original-intact`: and a seat copy of that login is whole; `later-only`: only a LATER attempt (a partial install of some seat) was split, the original login is whole in the first backup.
+  if (-not @($f.halfMoved).Count) { return '' }
+  if (@(@($f.halfMoved) | Where-Object { $_.original }).Count) { if (Test-SeatCopyWhole $f) { return 'original-intact' } else { return 'original-split' } }
+  'later-only'
+}
+function Test-SwitchBlocked {
+  # An ORIGINAL login that is split between a backup and the live profile with NO seat copy to repair it from blocks every switch (also --rotate and the dashboard): nothing is closed, moved or
+  # touched. Only --clear-install-failed (which prints the facts first) is the way past, once the folders are merged back by hand (README: "Half-moved folder"). -> $true (said) when blocked.
+  if (-not (Test-InstallFailed)) { return $false }
+  $f = Read-InstallFailed
+  if (-not $f.ok -or (Get-HalfMoveState $f) -ne 'original-split') { return $false }
+  Write-Host "REFUSED: an earlier install left a login folder split between a swap backup and the live profile, and no seat holds an intact copy. $(Get-HalfMoveAdvice $f)" -ForegroundColor Red
+  $true
+}
+function Get-RepairNote([string]$why, $f = $null, [int]$max = 167) {
+  # the last line's repair advice after a failed install (at most $max = 167 characters: the caller's "Switch failed, app NOT reopened. " prefix and this fit the dashboard's 200): the retry, or a switch
   # to the seat that was live at the first failure (its stash is the good copy), and the ORIGINAL backup by generation name (no full path). An unknown original backup or a failed re-capture is
-  # said, never papered over. A half-moved login folder on record (read from the sentinel; $f can be given when the record could not be written) states FACTS only (see Get-HalfMoveAdvice).
-  # When the line would be too long the parenthetical detail is dropped, never a seat name.
+  # said, never papered over. A half-moved login folder on record (read from the sentinel; $f can be given when the record could not be written) states FACTS only and names the folders
+  # (see Get-HalfMoveAdvice); too long: the folder names go before anything else, never a seat name. `fromMemory` adds "(record not updated)".
   if (-not $f) { $f = Read-InstallFailed }
-  $max = 167
-  if (@($f.halfMoved).Count) {
-    if (Test-SeatCopyWhole $f) { return "Run --switch $($f.leaving) to repair: that seat's copy is whole. Do not restore by hand." }
-    $leaves = @(Get-AttemptBackups $f | ForEach-Object { Split-Path $_ -Leaf })
-    $base = 'No seat holds an intact copy of this login; do not clear the record'
-    $full = "$base. Parts are in .swap-backups\$($leaves -join ', ') and the live profile (--status)."
-    if ($full.Length -le $max) { return $full }
-    return "$base. See --status (README: Half-moved folder)."
+  $tail = if ($f.fromMemory) { ' (record not updated)' } else { '' }
+  $st = Get-HalfMoveState $f
+  if ($st) {
+    $orig = @(@($f.halfMoved) | Where-Object { $_.original })
+    $nonorig = @(@($f.halfMoved) | Where-Object { -not $_.original })
+    $dq = Get-HalfMoveDirs $(if ($orig.Count) { $orig } else { $nonorig })
+    $cands = switch ($st) {
+      'original-intact' { @("Split: $dq. Run --switch $($f.leaving) to repair: that seat's copy is whole. Do not restore by hand.$tail", "Run --switch $($f.leaving) to repair: that seat's copy is whole. Do not restore by hand.$tail") }
+      'original-split' {
+        $lead = if ($f.backupUnknown) { 'An earlier record was unreadable; its backups are not listed.' } else { 'No seat holds an intact copy.' }
+        @("$lead Split: $dq. Switching is blocked until merged by hand (see --status).$tail", "$lead Switching is blocked until merged by hand (see --status).$tail")
+      }
+      default {
+        $lf = if ($f.backup) { Split-Path ([string]$f.backup) -Leaf } else { '' }
+        $who = if ($lf) { "Original login whole in .swap-backups\$lf" } else { 'Original login backup unknown' }
+        @("$who; a later attempt split $dq of a partial install. Run --switch <a seat>; do not merge by hand.$tail", "$who. Run --switch <a seat>; do not merge by hand.$tail")
+      }
+    }
+    foreach ($c in $cands) { if ($c.Length -le $max) { return $c } }
+    return @($cands)[-1]
   }
   $leaf = if ($f.backup) { Split-Path ([string]$f.backup) -Leaf } else { '' }
   $run = if ($f.leaving) { "Run --switch $($f.leaving) or this switch again" } else { 'Run a seat switch' }
@@ -886,20 +961,52 @@ function Get-RepairNote([string]$why, $f = $null) {
   "$run to repair."
 }
 function Get-BackupLine([string]$bk) {
-  # "Previous login backed up at: <this switch's backup>", plus the ORIGINAL backup (and the half-moved backups) of the failed install this switch repaired when they are other folders: all are kept
+  # What a switch that repaired (and cleared) a failed-install record says about the backups. The backup of THIS switch holds what was live (the broken or partial profile), not "the previous login".
+  #  - the cleared record had half moves of the ORIGINAL login: never "the original login": "part of the login was in: <those backups>; the rest moved into <bk>"
+  #  - the cleared record was still 'in-progress' (the earlier switch was killed): "part or all of the login was moved into <its backup>; the rest into <bk>"
+  #  - otherwise the plain line, plus the ORIGINAL backup of the failed install and any other half-moved / not-put-back backups. Every one of these is kept by the pruning of the same run.
+  $oh = @($script:ClearedHalfOrig | Where-Object { $_ -and $_ -ne $bk } | Select-Object -Unique)
+  if ($oh.Count) { return "Part of the login was in: $($oh -join ', '); the rest moved into $bk." }
+  if ($script:ClearedState -eq 'in-progress' -and $script:ClearedBackup -and $script:ClearedBackup -ne $bk) { return "Part or all of the login was moved into $($script:ClearedBackup); the rest into $bk." }
   $t = "Previous login backed up at: $bk"
   if ($script:ClearedBackup -and $script:ClearedBackup -ne $bk) { $t += " (the failed install this switch repaired had backed up the original login at: $($script:ClearedBackup))" }
   $hb = @($script:ClearedHalf | Where-Object { $_ -and $_ -ne $bk -and $_ -ne $script:ClearedBackup } | Select-Object -Unique)
-  if ($hb.Count) { $t += " (folders that were half moved are in: $($hb -join ', '))" }
+  if ($hb.Count) { $t += " (other folders of the failed install are in: $($hb -join ', '))" }
   $t
 }
 function Get-HalfMoveAdvice($f) {
-  # FACTS, not instructions that could be wrong in a corner case. With a half-moved login folder on record: when the seat that was live at the first attempt was captured and its re-capture
-  # worked, its copy is whole: say to switch to it. In every other case (the live login matched no seat, the re-capture failed, or `leaving` is unknown) NO seat holds an intact copy: say where the
-  # parts are (every attempt's backup, oldest first, and the live profile) and that the record must not be cleared until the folders are merged back by hand (README: "Half-moved folder").
-  if (Test-SeatCopyWhole $f) { return "Run --switch $($f.leaving) to repair: that seat's copy is whole. Do not restore by hand." }
-  $bks = @(Get-AttemptBackups $f)
-  "No seat holds an intact copy of this login. Its parts are in: $($bks -join ', ') and the live profile. Do not run --clear-install-failed until the folders are merged back by hand (README: 'Half-moved folder')."
+  # FACTS, naming the folders, so no corner case gets a wrong instruction (see Get-HalfMoveState):
+  #  original-intact  the original login is split AND a seat copy is whole: switch to that seat.
+  #  original-split   the original login is split and NO seat holds an intact copy: the split folders with where the parts are; switching is blocked until they are merged back by hand.
+  #  later-only       only a partial install of some seat was split by a LATER attempt: the original login is whole in the first backup, that seat's copy is whole: switch to any seat, do not merge.
+  # Folders listed as not put back (whole in a backup, gone from the live profile) are added to the merge step. Other attempt backups are NOT parts of the login and are listed only by
+  # --status / --clear-install-failed.
+  $st = Get-HalfMoveState $f
+  $orig = @(@($f.halfMoved) | Where-Object { $_.original })
+  $npb = if (@($f.notPutBack).Count) { " Also move back into the live profile: " + ((@($f.notPutBack) | ForEach-Object { "'$($_.dir)' (whole in $($_.backup))" }) -join '; ') + '.' } else { '' }
+  switch ($st) {
+    'original-intact' { return "Part of the login's $(Get-HalfMoveDirs $orig) is in $((@($orig | ForEach-Object { $_.backup } | Select-Object -Unique)) -join ', '), the rest is live. Run --switch $($f.leaving) to repair: that seat's copy is whole. Do not restore by hand." }
+    'original-split' {
+      $lead = if ($f.backupUnknown) { "An earlier record was unreadable (kept as $(Get-InstallFailedPath).unreadable); its backups are not listed." } else { 'No seat holds an intact copy of this login.' }
+      $split = (@($orig) | ForEach-Object { "'$($_.dir)' (part in $($_.backup), part live)" }) -join '; '
+      return "$lead Split folders: $split. Switching is blocked until you merge them back by hand (README: 'Half-moved folder'), then run --clear-install-failed.$npb"
+    }
+    default {
+      $first = if ($f.backup) { "The original login is whole in $($f.backup)." } else { "The original login's backup is unknown." }
+      $later = (@($f.halfMoved) | ForEach-Object { "A later attempt split '$($_.dir)' of a partial install of seat $($_.installOf) ($($_.backup))" }) -join '; '
+      return "$first $later; that seat's copy is whole. Run --switch <a seat> to repair. Do not merge these folders by hand."
+    }
+  }
+}
+function Get-HalfMoveFacts($f) {
+  # the full listing for --status and --clear-install-failed: every half-moved folder (which attempt, whether it was the ORIGINAL login or a partial install, where its parts are), every folder
+  # listed as not put back, and the other attempt backups that are NOT parts of the login
+  $o = @()
+  foreach ($h in @($f.halfMoved)) { $o += "Half-moved: '$($h.dir)' (attempt $($h.gen); part in $($h.backup), part live; $(if ($h.original) { 'ORIGINAL login' } else { "a partial install of seat $($h.installOf)" }))." }
+  foreach ($h in @($f.notPutBack)) { $o += "Not put back: '$($h.dir)' (whole in $($h.backup); move it back into the live profile when merging by hand)." }
+  $ob = @(Get-OtherBackups $f)
+  if ($ob.Count) { $o += "Other backups (not parts): $($ob -join ', ')." }
+  $o -join ' '
 }
 function Get-RepairAdvice($f = $null) {
   # the console form of the advice (full path of the ORIGINAL backup, and how to clear the sentinel after a repair by hand). A half-moved folder on record (read from the sentinel, or given in $f
@@ -919,7 +1026,10 @@ function Invoke-ClearInstallFailed {
   try {
     $f = Read-InstallFailed
     Write-Host "Removing $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
-    if (@($f.halfMoved).Count) { Write-Host "Half-moved login folders are on record: $(@($f.halfMoved | ForEach-Object { "'$($_.dir)' (part of it is in $($_.backup))" }) -join '; '). Backups named by the attempts: $((@(Get-AttemptBackups $f)) -join ', '). Clear the record only once the folders are merged back by hand (README: 'Half-moved folder') or the seat copy was installed in full." -ForegroundColor Yellow }
+    if (@($f.halfMoved).Count -or @($f.notPutBack).Count) {
+      Write-Host (Get-HalfMoveFacts $f) -ForegroundColor Yellow
+      Write-Host "Clear the record only once the folders are merged back by hand (README: 'Half-moved folder') or a seat copy was installed in full." -ForegroundColor Yellow
+    }
     Clear-InstallFailed
     if (Test-InstallFailed) { exit 1 }
     Write-Host "Cleared. Make sure the live profile is whole (a login that is not half-installed): a switch to any seat installs one in full." -ForegroundColor Green
@@ -1157,6 +1267,7 @@ function Invoke-SwitchRelaunch([string]$label) {
   # Exit 1 after a late error (the install was complete, a later step failed): the switch stands, the app IS reopened on the target and the heartbeat started, and the script exits 1 at the very end.
   # the switch's own refusals that need no closed app come first: a mistyped or poisoned seat must never close the app
   if (-not (Test-SwitchTarget $label)) { exit 1 }
+  if (Test-SwitchBlocked) { exit 1 }          # a split original login with no seat copy to repair it from: the app is not even closed
   $lk = Try-EnterSeatLock
   if (-not $lk) { Write-Host "BLOCKED: $(Join-Path $SeatRoot '.seat-write.lock') is held (another switch or the seat keep-alive). Re-run in a minute." -ForegroundColor Red; exit 1 }
   $script:SeatLockHeld = $lk; $script:LockOwnedByRelaunch = $true
@@ -1170,7 +1281,8 @@ function Invoke-SwitchRelaunch([string]$label) {
       if ($script:CloseAppGone -and (Test-InstallFailed)) {
         # nothing was switched, but an earlier install failed: the live profile is incomplete and is NOT reopened (the abort line says why)
         $script:CloseWhy = $script:CloseGoneWhy
-        $script:CloseSteps = 'Not reopened: an earlier install failed. Run the switch again.'
+        $room = 200 - (Format-AbortLine $script:CloseWhy 'Not reopened: ' '').Length
+        $script:CloseSteps = 'Not reopened: ' + (Get-RepairNote 'an earlier install failed' $null ([Math]::Max($room, 60)))
       }
       elseif ($script:CloseAppGone) {
         $script:CloseWhy = $script:CloseGoneWhy
@@ -1342,12 +1454,13 @@ function Get-TargetSnapshot([string]$label, [string]$src) {
 }
 function Invoke-Switch([string]$label) {
   if (-not (Test-SwitchTarget $label)) { exit 1 }          # a cheap refusal before waiting for the lock
+  if (Test-SwitchBlocked) { exit 1 }          # also --rotate and the dashboard (they run this): nothing is closed, moved or touched
   $label = Resolve-Label $label
   $src = Join-Path $SeatRoot $label
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:Uncaptured = $false; $script:ClearedBackup = $null; $script:ClearedHalf = @(); $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
+  $script:Uncaptured = $false; $script:ClearedBackup = $null; $script:ClearedHalf = @(); $script:ClearedHalfOrig = @(); $script:ClearedState = ''; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:MarkerUndo = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
   $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1434,7 +1547,8 @@ function Invoke-Switch([string]$label) {
           foreach ($d in $LoginDirs)  { if (Test-Path "$AppDir\$d") { Mirror-Dir "$AppDir\$d" "$pdst\$d"; if ($script:RobocopyRc -ge 8) { $recapOk = $false } } }
           "captured=$stamp account=$(Get-ProfileEmail $prev) uuid=$liveUuid label=$prev" | Set-Content "$pdst\meta.txt" -Encoding UTF8
           if ($recapOk) { $leavingGood = $prev; $leavingBad = '' }
-          Write-Host "Re-captured '$prev' (kept its login fresh -- no re-sign-in when you switch back)." -ForegroundColor DarkGray
+          if ($recapOk) { Write-Host "Re-captured '$prev' (kept its login fresh -- no re-sign-in when you switch back)." -ForegroundColor DarkGray }
+          else { Write-Host "Re-capture of '$prev' INCOMPLETE (a login folder could not be copied in full, e.g. a file in use): its stash is not a whole copy of the live login." -ForegroundColor DarkYellow }
           if ($recapOk -and $created.ls -and $created.idb -and -not $legacyPrev) {
             # the FULL marker, only after a good mirror: the baseline file of $prev verbatim (it is checked against `created` at the next stage)
             try { Write-DepartureMarker $prev @{ dep = $gen; at = [DateTime]::UtcNow.ToFileTimeUtc(); baseline = (Read-JsonFile (Join-Path $pdst 'sidebar-baseline.json')); created = $created }; $fullWritten = $true }
@@ -1565,16 +1679,22 @@ function Invoke-Switch([string]$label) {
           # Not the ones the app recreated before the put-back ($notBack: the backup folder is whole, the live one is new). The half moves are written INTO the sentinel (not kept in memory): every
           # later run's advice, --status and --clear-install-failed read them from there.
           $halves = @($bad | Where-Object { ($notBack -notcontains $_) -and (Test-Path -LiteralPath "$bk\$_") -and (Test-Path -LiteralPath "$AppDir\$_") -and (Test-FailedMoveLeftData "$bk\$_" "$AppDir\$_") } | ForEach-Object { @{ dir = $_; backup = $bk } })
-          $wrote = Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad $halves
+          # whole in the backup and gone from the live profile (the put-back failed): `notPutBack`, to be moved back by hand when no seat copy can repair the profile
+          $nopb = @($bad | Where-Object { -not (Test-Path -LiteralPath "$AppDir\$_") -and (Test-Path -LiteralPath "$bk\$_") -and ($halves.dir -notcontains $_) } | ForEach-Object { @{ dir = $_; backup = $bk } })
+          $wrote = Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad $halves $nopb $false
           $fmem = $null
-          if ($halves.Count -and -not $wrote) {
-            # the record could not be updated: this run still states the half-move facts, from memory (what it knows plus whatever the old record held)
+          if (($halves.Count -or $nopb.Count) -and -not $wrote) {
+            # the record could not be updated: this run still states the facts, from memory (what it knows plus whatever the old record held), and leaves a best-effort side file beside the record
             $fmem = Read-InstallFailed
-            $fmem.halfMoved = @(@($fmem.halfMoved) + @($halves))
+            $earlier = @($fmem.attempts | Where-Object { $_ -is [System.Collections.IDictionary] -and [string]$_['gen'] -ne $gen })
+            $fmem.halfMoved = @(@($fmem.halfMoved) + @(New-HalfEntries $halves $earlier $gen))
+            $fmem.notPutBack = @(@($fmem.notPutBack) + @(New-HalfEntries $nopb $earlier $gen))
             if (-not $fmem.leaving -and $leavingGood) { $fmem.leaving = $leavingGood }
             if (-not $fmem.recaptureFailed -and $leavingBad) { $fmem.recaptureFailed = $leavingBad }
             if (-not $fmem.ok) { $fmem.uncaptured = [bool]$script:Uncaptured }
             $fmem.attempts = @(@($fmem.attempts) + @(@{ gen = $gen; backup = $bk }))
+            $fmem.fromMemory = $true
+            try { Write-JsonAtomic (Get-HalfMoveSidePath) @{ gen = $gen; halfMoved = @($fmem.halfMoved); notPutBack = @($fmem.notPutBack) } } catch { Write-Host "  (could not write $(Get-HalfMoveSidePath) either: $($_.Exception.Message))" -ForegroundColor DarkYellow }
           }
           $script:RestoreNote = Get-RepairNote 'login folders not put back' $fmem
           $rec = if ($fmem) { ' (the failed-install record could not be updated)' } else { '' }
@@ -1582,6 +1702,9 @@ function Invoke-Switch([string]$label) {
         }
         exit 1
       }
+      # the move-aside is complete: from here the live profile is the install's, not the original login. Recorded in the sentinel (best effort: unknown counts as "not past", which claims less),
+      # so a LATER attempt's half move is not reported as the original login's.
+      [void](Set-InstallSentinel 'in-progress' $label $leavingGood $gen $bk $leavingBad $null $null $true)
       $script:MarkerUndo = $null           # null already once the mirror began; still SET only when the marker write itself failed (nothing was replaced then). From the move-aside on, the switch stands and the finally never undoes a marker, so it is cleared here at the latest
       # 2) apply the chosen profile. The two sidebar dirs come from the staging gen when it built them, else from the stash; if either staged copy
       # fails both are removed (this copy created them in now-empty paths) and the stash pair goes in (S51, S63); if that fails too, stop (no relaunch).
@@ -1590,7 +1713,7 @@ function Invoke-Switch([string]$label) {
           try { Copy-Item "$src\$f" "$AppDir\$f" -Force -ErrorAction Stop }
           catch {
             $script:ProfileIntact = $false
-            [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
+            [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad $null $null $true)
             $script:RestoreNote = Get-RepairNote "$f not copied in"
             Write-Host "FAILED: could not copy the login file $f of seat '$label' in ($($_.Exception.Message)). $(Get-RepairAdvice) The app was not reopened." -ForegroundColor Red
             exit 1
@@ -1607,7 +1730,7 @@ function Invoke-Switch([string]$label) {
         else {
           Remove-SidebarDirs
           $script:ProfileIntact = $false
-          [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
+          [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad $null $null $true)
           $script:RestoreNote = Get-RepairNote 'sidebar databases not copied in'
           Write-Host "FAILED: could not copy the sidebar databases of seat '$label' in. $(Get-RepairAdvice) The app was not reopened." -ForegroundColor Red
           exit 1
@@ -1616,12 +1739,20 @@ function Invoke-Switch([string]$label) {
       # a seat that has an owner must now be THAT account's login; anything else is a failed install, like a failed sidebar install
       if ($owner -and (Get-AppAccountUuid) -ne $owner) {
         $script:ProfileIntact = $false
-        [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad)
+        [void](Set-InstallSentinel 'failed' $label $leavingGood $gen $bk $leavingBad $null $null $true)
         $script:RestoreNote = Get-RepairNote "login is not seat $label's account"
         Write-Host "FAILED: after the install the app's login is not the account of seat '$label' (expected $owner, found $(Get-AppAccountUuid)). $(Get-RepairAdvice) The app was not reopened." -ForegroundColor Red
         exit 1
       }
-      if (Test-InstallFailed) { $fjc = Read-InstallFailed; if ($fjc.ok -and $fjc.backup) { $script:ClearedBackup = [string]$fjc.backup }; if ($fjc.ok) { $script:ClearedHalf = @(@($fjc.halfMoved) | ForEach-Object { [string]$_.backup }) } }          # remembered for the "backed up at" line: the original backup of the failed install this one repairs
+      if (Test-InstallFailed) {
+        $fjc = Read-InstallFailed
+        if ($fjc.ok -and $fjc.backup) { $script:ClearedBackup = [string]$fjc.backup }
+        if ($fjc.ok) {
+          $script:ClearedState = [string]$fjc.state
+          $script:ClearedHalf = @(@($fjc.halfMoved) + @($fjc.notPutBack) | ForEach-Object { [string]$_.backup })
+          $script:ClearedHalfOrig = @(@($fjc.halfMoved) | Where-Object { $_.original } | ForEach-Object { [string]$_.backup })
+        }
+      }          # remembered for the "backed up at" line: the original backup of the failed install this one repairs
       Clear-InstallFailed          # a complete install: the live profile is whole again
       $installed = $true; $step = 'recording the active seat'
       if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed (or switch again), or the next relaunch is refused." -ForegroundColor Red }
@@ -1913,7 +2044,7 @@ switch ($mode) {
     if ($liveSeat -and $active -and $liveSeat -ne $active) {
       Write-Host "NOTE: live login ($liveSeat) != last switch ($active) -- someone logged in/out manually in the app." -ForegroundColor Yellow
     }
-    if (Test-InstallFailed) { $f = Read-InstallFailed; Write-Host "FAILED INSTALL on record      : state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)' ($(Get-InstallFailedPath)); $(if (@($f.halfMoved).Count) { Get-HalfMoveAdvice $f } else { 'run --switch <seat> to repair, or --clear-install-failed if you repaired by hand' })" -ForegroundColor Red }
+    if (Test-InstallFailed) { $f = Read-InstallFailed; Write-Host "FAILED INSTALL on record      : state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)' ($(Get-InstallFailedPath)); $(if (@($f.halfMoved).Count) { "$(Get-HalfMoveAdvice $f) $(Get-HalfMoveFacts $f)" } else { 'run --switch <seat> to repair, or --clear-install-failed if you repaired by hand' })" -ForegroundColor Red }
     Write-Host "Captured profiles:"
     $profs = Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' }
     if ($profs) {
