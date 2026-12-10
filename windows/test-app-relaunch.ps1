@@ -291,11 +291,12 @@ try {
   Set-Item function:Get-AskedAppIds $realAsked     # back to the rotator's own
   # seat identity is ordinal: a soft hyphen makes another seat, case does not
   Check 'R30b-3: Test-SeatName refuses a label starting with "-" (--yes, -x, --): a flag never becomes a seat; a dash inside a name is fine' (-not (Test-SeatName '--yes') -and -not (Test-SeatName '-x') -and -not (Test-SeatName '--') -and (Test-SeatName 'work-2'))
-  $savedRootN = $SeatRoot; $SeatRoot = Join-Path ([IO.Path]::GetTempPath()) ('sn' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path "$SeatRoot\.hidden", "$SeatRoot\-odd" -Force | Out-Null
+  $savedRootN = $SeatRoot; $SeatRoot = Join-Path ([IO.Path]::GetTempPath()) ('sn' + [guid]::NewGuid().ToString('N').Substring(0, 8)); New-Item -ItemType Directory -Path "$SeatRoot\.hidden", "$SeatRoot\-odd" -Force | Out-Null; 'f' | Set-Content "$SeatRoot\-file"
   $mn = @(& { Test-SwitchTarget '-odd' } 6>&1 | ForEach-Object { "$_" }) -join ' '
   $mn2 = @(& { Test-SwitchTarget '-nothere' } 6>&1 | ForEach-Object { "$_" }) -join ' '
+  $mn3 = @(& { Test-SwitchTarget '-file' } 6>&1 | ForEach-Object { "$_" }) -join ' '; $mn4 = @(& { Test-SwitchTarget '..' } 6>&1 | ForEach-Object { "$_" }) -join ' '
   Remove-Item $SeatRoot -Recurse -Force -ErrorAction SilentlyContinue; $SeatRoot = $savedRootN
-  Check 'R32-4: the invalid-seat-name message says "no leading dot or ''-''", and adds "rename the folder" when a folder with that name exists' ($mn -match "no leading dot or '-'" -and $mn -match 'rename the folder\.' -and $mn2 -match "no leading dot or '-'" -and $mn2 -notmatch 'rename the folder') "$mn | $mn2"
+  Check 'R32-4: the invalid-seat-name message says "no leading dot or ''-''", and adds "rename the folder" when a folder with that name exists' ($mn -match "no leading dot or '-'" -and $mn -match 'rename the folder\.' -and $mn2 -match "no leading dot or '-'" -and $mn2 -notmatch 'rename the folder' -and $mn3 -notmatch 'rename the folder' -and $mn4 -notmatch 'rename the folder') "$mn | $mn2 | $mn3 | $mn4"
   Check 'R30b-2: the LastWarn string is the real one: it ends "run --clear-install-failed --yes."' ($script:ClearRecordWarn -eq 'Could not remove .install-failed.json: run --clear-install-failed --yes.')
   Check 'Test-SeatName: COM0 and LPT0 are plain names, COM1 and LPT¹ are devices' ((Test-SeatName 'COM0') -and (Test-SeatName 'LPT0') -and -not (Test-SeatName 'COM1') -and -not (Test-SeatName "LPT$([char]0xB9)"))
   # a helper is known by its --type= switch; a main process, a switch inside another argument, or an unreadable command line is not one

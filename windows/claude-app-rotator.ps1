@@ -1306,7 +1306,7 @@ function Test-SwitchTarget([string]$label) {
   # Needs no closed app, so --relaunch runs it before asking the app to quit.
   if (-not $label) { Write-Host "Usage: --switch <label>" -ForegroundColor Red; return $false }
   if (-not (Test-SeatName $label)) {
-    $rn = if ($label -and (Test-Path -LiteralPath (Join-Path $SeatRoot $label))) { " A folder with that name exists in the seat root: rename the folder." } else { '' }
+    $rn = if ($label -and @(Get-ChildItem -LiteralPath $SeatRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { [string]::Equals($_.Name, $label, [StringComparison]::Ordinal) }).Count) { " A folder with that name exists in the seat root: rename the folder." } else { '' }
     Write-Host "'$label' is not a seat name: a seat is one plain folder name, with no leading dot or '-', path separator or wildcard.$rn" -ForegroundColor Red; return $false
   }
   if (-not (Test-SeatRoot)) { return $false }

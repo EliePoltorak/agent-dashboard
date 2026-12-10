@@ -751,29 +751,35 @@ def live_created(app_dir):
 
 
 def run_dry(a):
-    # the rotator's own gates come first, so the preview never describes a stage it would not run: (1) a failed-install record: the next switch re-captures no seat and stages no sidebar changes
-    if os.path.exists(os.path.join(a.seats, '.install-failed.json')):
-        print('dry run: a failed-install record exists; the next switch re-captures no seat and stages no sidebar changes (see claude-app-rotator --status)')
-        return 0
+    # What the rotator would do, in the rotator's order: (1) the target must be a seat; (2) the live seat: a switch to the seat the app is on stages nothing and reads no stash (the rotator's $same
+    # path; a failed-install record cancels it: nothing is the live seat then); (3) the target's stash must hold the login of its owner-uuid.txt (Test-SwitchTarget / the check before the move-aside:
+    # a missing, unreadable or foreign config.json REFUSES the real switch); (4) a failed-install record: no seat is re-captured and no sidebar changes are staged; (5) a live login that matches no
+    # captured seat: the rotator stages nothing. Uuids compare case-insensitively (PowerShell -ne).
     seats = list_seats(a.seats)
     if a.target not in seats:
         print('dry run: %s is not a seat with an owner-uuid.txt' % a.target)
         return 1
-    # (2) the rotator skips the stage when the target's stash holds no login that matches the seat's owner-uuid.txt ("no verified login to read"): the same test, on the same two files
+    failed_record = os.path.exists(os.path.join(a.seats, '.install-failed.json'))
+    uuid = live_account(a.app)
+    leaving = a.leaving or next((s for s, u in seats.items() if uuid and u.casefold() == uuid.casefold()), '')
+    if leaving == a.target and not failed_record:
+        print('dry run: %s is the seat the app is on: a switch to it stages nothing' % a.target)
+        return 0
     try:
         stash_uuid = jread(os.path.join(a.seats, a.target, 'config.json')).get('lastKnownAccountUuid') or ''
     except (OSError, ValueError, AttributeError):
         stash_uuid = ''
-    if stash_uuid != seats[a.target]:
-        print('dry run: the switch to %s will stage nothing: its stash holds no login that matches its owner-uuid.txt (no verified login to read)' % a.target)
+    if not stash_uuid or str(stash_uuid).casefold() != seats[a.target].casefold():
+        print('dry run: a switch to %s is refused: its stash holds no login that matches its owner-uuid.txt (re-capture it)' % a.target)
+        return 1
+    if failed_record:
+        print('dry run: a failed-install record exists; the next switch re-captures no seat and stages no sidebar changes (see claude-app-rotator --status)')
         return 0
-    uuid = live_account(a.app)
-    leaving = a.leaving or next((s for s, u in seats.items() if u == uuid), '')
+    if not leaving:
+        print('dry run: the live login is no captured seat: the switch will stage nothing')
+        return 0
     tmp = tempfile.mkdtemp(prefix='sidebar-dry-')
     try:
-        if leaving == a.target:
-            print('dry run: %s is the seat the app is on: a switch to it stages nothing' % a.target)
-            return 0
         extra = {}
         snap_failed = False
         if leaving and not a.leaving_stash:

@@ -820,26 +820,53 @@ def test_logic(tmp):
     check('dry run: the live snapshot of the leaving seat fails -> its old marker is NOT previewed (no pin from a previous visit), and the line says the departure is not read',
           'pin t-local_d1' not in txt and 'departure is not read' in txt, txt)
 
-    # R32-1: --dry-run mirrors the rotator's gates: a failed-install record, and a target whose stash holds no login matching its owner-uuid.txt, stage nothing and read no live database
+    # R32-1 / R33: --dry-run reports what the rotator would do, in its order: target, the live seat, the target's stash login (a REFUSAL), the failed-install record, an unknown live login
+    def dry_rc(w, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = SS.main(['--dry-run', '--seats', w.seats, '--app', w.app] + list(argv))
+        return rc, out.getvalue()
     w = dry_world()
     open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--seats', w.seats, '--app', w.app])
-    txt = out.getvalue()
-    check('R32-1: dry run with a failed-install record: exit 0, the line says the next switch re-captures no seat and stages no sidebar changes, and nothing else is read or previewed',
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C')
+    check('R32-1: dry run with a failed-install record (and a good stash login): exit 0, the line says the next switch re-captures no seat and stages no sidebar changes, and nothing else is read or previewed',
           rc == 0 and 'a failed-install record exists; the next switch re-captures no seat and stages no sidebar changes (see claude-app-rotator --status)' in txt and 'pin ' not in txt and 'departure is not read' not in txt, txt)
-    for label_, mutate in (('no config.json in the stash', lambda p_: os.remove(p_)),
+    rc, txt = dry_rc(w, '--target', 'Z', '--leaving', 'C')
+    check('R33: a failed-install record with a bogus target: the target error wins (exit 1, "is not a seat")', rc == 1 and 'Z is not a seat with an owner-uuid.txt' in txt and 'failed-install' not in txt, txt)
+    for label_, mutate in (('no config.json', lambda p_: os.remove(p_)),
                            ('a config.json of another account', lambda p_: json.dump({'lastKnownAccountUuid': 'someone-else'}, open(p_, 'w'))),
                            ('an unreadable config.json', lambda p_: open(p_, 'wb').write(b'\xff\xfe not json'))):
         w = dry_world()
         mutate(os.path.join(w.seats, 'D', 'config.json'))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--seats', w.seats, '--app', w.app])
-        txt = out.getvalue()
-        check('R32-1: dry run, the target\'s stash has %s: exit 0 and the line says the switch to D will stage nothing (no verified login to read), with no live database read' % label_,
-              rc == 0 and 'the switch to D will stage nothing' in txt and 'no verified login to read' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
+        rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C')
+        check('R33: dry run, the target\'s stash has %s: the real switch is REFUSED, so exit 1 and "a switch to D is refused: its stash holds no login that matches its owner-uuid.txt (re-capture it)"' % label_,
+              rc == 1 and 'a switch to D is refused: its stash holds no login that matches its owner-uuid.txt (re-capture it)' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
+    w = dry_world()
+    os.remove(os.path.join(w.seats, 'D', 'config.json'))
+    open(os.path.join(w.seats, '.install-failed.json'), 'w').write('{"state":"failed"}')
+    rc, txt = dry_rc(w, '--target', 'D', '--leaving', 'C')
+    check('R33: a failed-install record does not hide a refusal: the stash check comes first (exit 1, refused)', rc == 1 and 'a switch to D is refused' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))            # the app is logged in as D: D is the live seat
+    os.remove(os.path.join(w.seats, 'D', 'config.json'))                                                   # ... its stash is stale, which the rotator's $same path never reads
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R33: the target is the live seat with a stale stash: "D is the seat the app is on: a switch to it stages nothing" wins (exit 0)', rc == 0 and 'D is the seat the app is on' in txt and 'refused' not in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'AD'}, open(os.path.join(w.app, 'config.json'), 'w'))            # the same account in another case: still the live seat (PowerShell -eq)
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R33: the live login is matched to the seat case-insensitively', rc == 0 and 'D is the seat the app is on' in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'AD'}, open(os.path.join(w.seats, 'D', 'config.json'), 'w'))   # the stash holds the owner's uuid in another case: not refused
+    txt = dry(w, '--leaving-stash')
+    check('R33: a stash uuid that differs from the owner file only by case is accepted (the preview runs)', 'pin t-local_d1' in txt and 'refused' not in txt, txt)
+    w = dry_world()
+    json.dump({'lastKnownAccountUuid': 'a-stranger'}, open(os.path.join(w.app, 'config.json'), 'w'))   # signed in as an account no seat has captured
+    rc, txt = dry_rc(w, '--target', 'D')
+    check('R33: no --leaving and the live login matches no captured seat: exit 0, "the live login is no captured seat: the switch will stage nothing", before any snapshot',
+          rc == 0 and 'the live login is no captured seat: the switch will stage nothing' in txt and 'departure is not read' not in txt and 'pin ' not in txt, txt)
+    w = dry_world()
+    rc, txt = dry_rc(w, '--target', 'D')                                                                  # no live config at all (signed out)
+    check('R33: signed out (no live config.json) is the same: the switch will stage nothing', rc == 0 and 'the live login is no captured seat' in txt, txt)
 
     # ---- F1c: a departure that could not be read is on the line the dashboard shows
     w = two(fresh())
