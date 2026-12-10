@@ -1510,7 +1510,12 @@ function Invoke-Switch([string]$label) {
       $moved = New-Object System.Collections.Generic.List[string]; $failed = $null
       foreach ($d in @($LoginDirs | Where-Object { Test-Path -LiteralPath "$AppDir\$_" })) {
         try { Move-DirAtomic "$AppDir\$d" "$bk\$d" } catch { $failed = $d; break }
-        if ((Test-Path -LiteralPath "$AppDir\$d") -or -not (Test-Path -LiteralPath "$bk\$d")) { $failed = $d; break }
+        if ((Test-Path -LiteralPath "$AppDir\$d") -or -not (Test-Path -LiteralPath "$bk\$d")) {
+          # the rename went through but the live path is occupied again (recreated at once) or the folder is not in the backup: it is counted as MOVED when it is in the backup, so the put-back below
+          # finds the live path taken, counts it as NOT put back, and the FAILED / record path runs (never "everything was put back")
+          if (Test-Path -LiteralPath "$bk\$d") { $moved.Add($d) }
+          $failed = $d; break
+        }
         $moved.Add($d)
       }
       if ($failed) {

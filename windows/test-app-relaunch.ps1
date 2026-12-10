@@ -1080,8 +1080,7 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   Check 'both sidebar copies fail: exit nonzero naming the backup, no relaunch' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not copy the sidebar databases' -and $r.out -match 'swap-backups' -and $r.out -notmatch 'LAUNCHED' -and $r.out -match 'NOT reopened') "rc=$($r.rc) $($r.out)"
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
-  $gn = @(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory)[0].Name       # a real generation name: <stamp>-<8 hex>
-  Check 'both sidebar copies fail: the LAST unindented line fits the dashboard''s 200 characters WHOLE (the test profile path is long), names the backup by generation, the reason, and the refusal to reopen' ($last.Length -le 200 -and $last -match 'NOT reopened' -and $last.Contains(".swap-backups\$gn") -and $last -match 'sidebar databases not copied in' -and $last -notmatch [regex]::Escape($sc)) "last=[$last] len=$($last.Length)"
+  Check 'both sidebar copies fail: the LAST unindented line is "Switch failed, app NOT reopened. Run --switch C to repair; details: --status." (at most 200 characters, no seat path); the backup path and the reason are in the output above it' ($last.Length -le 200 -and $last -match 'NOT reopened' -and $last.Contains('Run --switch C to repair; details: --status.') -and $last -notmatch [regex]::Escape($sc) -and $r.out -match '\.swap-backups\\' -and $r.out -match 'could not copy the sidebar databases') "last=[$last] len=$($last.Length)"
   $sc = New-Scenario 's4c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = @'
 function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force)
@@ -1090,7 +1089,6 @@ Invoke-SwitchRelaunch 'D'
 '@
   $r = Invoke-Scenario $sc ("function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" + $body) @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
-  $gn = @(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory)[0].Name
   Check 'config.json cannot be installed after the directories moved: exit 1, no relaunch, and the last line (200 characters at most) says the app was not reopened and to run --switch <leaving> to repair, details in --status (the details are not in the line)' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Length -le 200 -and $last.Contains("Run --switch C to repair; details: --status.") -and $last -notmatch [regex]::Escape($sc)) "rc=$($r.rc) last=[$last] len=$($last.Length)"
 
   # 4d) a FAILED install leaves a sentinel (.install-failed.json): the live profile is T's login without its sidebar databases. A retry of the SAME switch is a full
@@ -1100,8 +1098,8 @@ Invoke-SwitchRelaunch 'D'
   $body = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*IndexedDB.new'') { $script:RobocopyRc = 8 } }' + "`nInvoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
-  Check 'a failed sidebar install leaves the sentinel in state failed (seat, leaving seat, gen, ORIGINAL backup, one attempt)' ($r.rc -eq 1 -and $sj -and $sj.state -eq 'failed' -and $sj.seat -eq 'D' -and $sj.leaving -eq 'C' -and $sj.gen -eq $gen -and $sj.backup -match 'swap-backups' -and @($sj.attempts).Count -eq 1) "rc=$($r.rc) $($r.out)"
-  Check 'the FAILED message recommends --switch <leaving> or the same switch again, names the ORIGINAL backup path, and mentions --clear-install-failed (no "restore it by hand" as an equal option)' ($r.out -match 'run --switch C or the same switch again' -and $r.out.Contains($sj.backup) -and $r.out -match '--clear-install-failed') $r.out
+  Check 'a failed sidebar install leaves the sentinel in state failed (seat, leaving seat, gen, first backup, one attempt)' ($r.rc -eq 1 -and $sj -and $sj.state -eq 'failed' -and $sj.seat -eq 'D' -and $sj.leaving -eq 'C' -and $sj.gen -eq $gen -and $sj.backup -match 'swap-backups' -and @($sj.attempts).Count -eq 1) "rc=$($r.rc) $($r.out)"
+  Check 'the FAILED message gives the repair "Run --switch C to repair; details: --status.", names the first backup path, and mentions --clear-install-failed (for someone who restored by hand)' ($r.out -match 'Run --switch C to repair; details: --status\.' -and $r.out.Contains($sj.backup) -and $r.out -match '--clear-install-failed') $r.out
   Check 'after the failed install the live profile is D''s login without its sidebar databases' ((Rdf "$app\config.json") -match 'ud' -and -not (Test-Path "$app\Local Storage") -and -not (Test-Path "$app\IndexedDB"))
   Set-Content "$app\Network\marker.txt" 'live-broken'                      # what a leaving switch would otherwise save over the stash
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1'; STUB_CONFIG = '1' }
@@ -1460,6 +1458,23 @@ Invoke-Switch 'D'"
   # R27-1: ...and a RETRY then succeeds: every login folder (the recreated one included) is renamed into a fresh backup, the seat copy installed, the record cleared, the app reopened
   $r2 = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   Check 'R27-1: after the blocked put-back, a retry switch succeeds: exit 0, the failed-install record is cleared, the live login is seat D''s, and the first backup is still there' ($r2.rc -eq 0 -and -not (Test-Path "$st\.install-failed.json") -and (Rdf "$st\.active") -eq 'D' -and (Test-Path "$($bkd[0].FullName)\Local Storage")) "rc=$($r2.rc) $($r2.out)"
+
+  # R28-3: the rename of Local Storage goes through and the live path is recreated at once: the folder is whole in the backup, the live path is taken, so it is NOT put back: FAILED, the record kept
+  # naming the backup, the app not reopened, the backup holding the original. Never "everything moved so far was put back".
+  $sc = New-Scenario 'r28a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $body = "function Move-DirAtomic([string]`$src, [string]`$dst) { [System.IO.Directory]::Move(`$src, `$dst); if (`$src -like '*\AppData\Claude\Local Storage') { New-Item -ItemType Directory -Path `$src -Force | Out-Null; 'recreated' | Set-Content (Join-Path `$src 'recreated.txt') } }`n" + "Invoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
+  $bkd = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
+  $sja = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  Check 'R28-3: the live path recreated right after its rename: FAILED naming Local Storage, never "put back"; the record is kept and names the backup, which holds the original; the app is not reopened' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not move the current login aside and could not put back: .*Local Storage' -and $r.out -notmatch 'everything moved so far was put back' -and $r.out -notmatch 'LAUNCHED' -and $sja -and $sja.state -eq 'failed' -and $bkd.Count -eq 1 -and $sja.backup -eq $bkd[0].FullName -and (Rdf "$($bkd[0].FullName)\$ls") -eq 'live-C' -and (Test-Path "$app\Local Storage\recreated.txt")) "rc=$($r.rc) $($r.out) bk=$($bkd.Count)"
+  # R28-8: the same, and the FAILED record cannot be written: the output says so and names the backup the folders not put back are whole in
+  $sc = New-Scenario 'r28b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $body = "`$origSet = `${function:Set-InstallSentinel}`nfunction Set-InstallSentinel { if (`$args[0] -eq 'failed') { return `$false }; & `$origSet @args }`n" + "function Move-DirAtomic([string]`$src, [string]`$dst) { [System.IO.Directory]::Move(`$src, `$dst); if (`$src -like '*\AppData\Claude\Local Storage') { New-Item -ItemType Directory -Path `$src -Force | Out-Null } }`n" + "Invoke-Switch 'D'"
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $st = "$sc\.claude-app-seats"
+  $bkd = @(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue)
+  Check 'R28-8: the FAILED record cannot be written: the line says "the failed-install record could not be updated; the folders not put back are whole in <backup>" with the existing backup path, the app is not reopened' ($r.rc -eq 1 -and $bkd.Count -eq 1 -and $r.out.Contains("the failed-install record could not be updated; the folders not put back are whole in $($bkd[0].FullName)") -and $r.out -notmatch 'LAUNCHED') "rc=$($r.rc) $($r.out)"
 
   # 8) same-seat switch stages nothing and swaps nothing (it used to reload the older stash over the live profile)
   $sc = New-Scenario 's8'; $env:STUB_LOG = Join-Path $sc 'stub.log'
