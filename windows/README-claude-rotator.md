@@ -185,6 +185,22 @@ a rotation lands"*. That happened on 2026-09-20 and again on 2026-09-22. Project
 flatly lowering the number was the **agent's** substitution — it lowers the effective bar only when
 burn warrants, instead of giving up headroom on quiet days.
 
+**The bar does not apply once the active seat is already capped** (2026-12-10). The 85 bar is a
+margin for a seat that still works; once sessions are blocked it protects nothing. On 2026-12-10
+01:08–01:21 and 2026-12-09 15:26–16:01 the watcher saw the cap in seconds, then logged
+`NO USABLE TARGET` for 13 and 35 minutes while B/A (85–87%) and D/A (85–88%) sat uncapped but over
+the bar. So when `$capped` is set, `Invoke-CheckRotateCore` calls `Select-RotationTarget -OverBarFallback`:
+one ranking, one pass. Seats under the bar are tried first in the usual order, then every other
+usable seat, least used first. Each seat's Fable probe runs once, so a Fable-rejected seat is never
+retried. Capped, fable-capped, access-refused and desktop-app seats stay excluded. Proactive
+triggers keep the 85 bar, and so does a **Fable** cap: that is today's behaviour, left unchanged,
+so Fable and Gate C sessions wait until another seat is under the bar. Whether a Fable cap should
+relax the bar too is the owner's call, not decided here.
+Downside: a seat taken at 85–99% can cap again within minutes; the 3-per-10-minutes rate cap is
+what stops a loop (it also means a rotation can be delayed by up to 10 minutes). After an over-bar
+rotation, until that seat caps or another frees up, every tick logs the red `TRIGGER` /
+`NO USABLE TARGET ... Owner action needed` pair for it: that is the designed state, not a fault. Agent decision, not an owner ruling. Test: `test-rotate-projection.ps1` §13.
+
 **The bar is 85 as of 2026-09-23 — the owner lowered it after a third cap, and the projection did
 not save that one.** Seat C capped at 100% on 2026-09-23 16:29. ⚠ Be exact about why, because the
 obvious reading is wrong and this note was first written with it: **90 was not too high for that

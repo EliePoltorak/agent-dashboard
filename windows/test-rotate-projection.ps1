@@ -723,7 +723,8 @@ $script:fbRows = @(); $script:fbFable = @{}; $script:fbDefault = @{}; $script:fb
 function Rank-Accounts { param($r, $f) $script:fbRows }
 function Get-AppSeatLabel { $script:fbApp }
 function Read-AccessDisabled { param($l) if ($script:fbDisabled -contains $l) { 'marked' } }
-function Get-UsageCached { param($Label, $Refresh, $Model, $CacheSuffix, $CacheOnly) $script:fbUsageCalls += 1; [pscustomobject]@{ ok = $false } }
+$script:fbFableProbe = @{}; $script:fbProbeLabels = @()
+function Get-UsageCached { param($Label, $Refresh, $Model, $CacheSuffix, $CacheOnly) $script:fbUsageCalls += 1; $script:fbProbeLabels += , $Label; $p = $script:fbFableProbe[$Label]; if ($p) { $p } else { [pscustomobject]@{ ok = $false } } }
 function Test-CapCached { param($Label, $Which) if ($Which -eq 'fable') { $script:fbFableCalls += , $Label; $script:fbFable[$Label] -eq 'rejected' } else { $script:fbDefaultCalls += , $Label; $script:fbDefault[$Label] -eq 'rejected' } }
 function Row([string]$l, [string]$acc = 'unknown', [bool]$net = $true) { [pscustomobject]@{ label = $l; usable = $false; access = $acc; net = $net } }
 $script:fbRows = @((Row 'A'), (Row 'B'), (Row 'C'), (Row 'D'), (Row 'E' 'ok'))
@@ -745,6 +746,33 @@ $w = Select-RotationTarget 85 -UnknownExcept 'A'
 Check 'fallback passes over a seat whose cached session or weekly cap is still in force' ($w.label -eq 'D') "picked '$($w.label)'"
 $script:fbDefault = @{}
 Check 'Invoke-CheckRotate routes the fallback through Select-RotationTarget' ($src -match 'Select-RotationTarget \$sessBar -UnknownExcept \$act') 'the fallback picks a seat itself again'
+
+# 13. a CAPPED active seat takes the least-used usable seat even over the proactive bar (2026-12-10 / 2026-12-09 stalls).
+#     Select-RotationTarget over stub rows shaped like the 12-10 01:08 ranking: B 85, A 87 usable; C, E, F, D excluded.
+$MinHeadroom = 10
+function UsableRow([string]$l, [int]$s5) { [pscustomobject]@{ label = $l; usable = $true; s5 = $s5 / 100.0; w7 = 0.2; w7reset = [int64]1000 } }
+$script:fbRows = @((UsableRow 'A' 87), (UsableRow 'B' 85), [pscustomobject]@{ label = 'D'; usable = $false; s5 = 1.0 })
+$w = Select-RotationTarget 85
+Check 'at the 85 bar B (85) and A (87) are both refused' ($null -eq $w) "picked '$($w.label)'"
+$w = Select-RotationTarget 85 -OverBarFallback
+Check 'over-bar fallback picks the least-used usable seat, B' ($w.label -eq 'B') "picked '$($w.label)'"
+$script:fbRows = @([pscustomobject]@{ label = 'D'; usable = $false; s5 = 1.0 })
+Check 'over-bar fallback still refuses an unusable (capped / app) seat' ($null -eq (Select-RotationTarget 85 -OverBarFallback)) 'picked an excluded seat'
+# A Fable-rejected seat is probed once and never retried by the fallback; an under-bar seat still beats an over-bar one.
+$rej = [pscustomobject]@{ ok = $true; http = 200; oi7_stat = 'rejected'; oi7_util = 1.0 }
+$script:fbRows = @((UsableRow 'B' 50), (UsableRow 'C' 87)); $script:fbFableProbe = @{ B = $rej }; $script:fbProbeLabels = @()
+$w = Select-RotationTarget 85 -OverBarFallback
+Check 'Fable-rejected under-bar B is skipped, over-bar C is taken' ($w.label -eq 'C') "picked '$($w.label)'"
+Check 'the rejected seat is probed exactly once' (@($script:fbProbeLabels | Where-Object { $_ -eq 'B' }).Count -eq 1) "B probed: $(@($script:fbProbeLabels | Where-Object { $_ -eq 'B' }).Count)"
+$script:fbRows = @((UsableRow 'B' 50), (UsableRow 'C' 87)); $script:fbFableProbe = @{}
+$w = Select-RotationTarget 85 -OverBarFallback
+Check 'an under-bar seat still beats an over-bar one' ($w.label -eq 'B') "picked '$($w.label)'"
+$w = Select-RotationTarget 40
+Check 'without the switch nothing over the bar is taken' ($null -eq $w) "picked '$($w.label)'"
+$script:fbRows = @((UsableRow 'B' 100), (UsableRow 'C' 104))
+Check 'over-bar fallback never takes a seat at or past 100%' ($null -eq (Select-RotationTarget 85 -OverBarFallback)) 'picked a seat already at the wall'
+$script:fbFableProbe = @{}
+Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap, never a Fable cap' (($src -match '\$overBar = \[bool\]\$capped -and \$capped -ne ''fable''') -and ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\$overBar')) 'the call site no longer limits the fallback to session, weekly and access caps'
 
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }
