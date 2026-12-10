@@ -31,7 +31,7 @@ USAGE  (run in normal PowerShell, app CLOSED for capture/switch/rotate)
                                              # exit 1 after a late error (a step AFTER the install failed): the switch stands, the app is still reopened on the target
   claude-app-rotator.ps1 --rotate [label]    # cycle to the next profile (or switch to <label>)
   claude-app-rotator.ps1 --capture <label>   # save the CURRENT login as profile <label>
-  claude-app-rotator.ps1 --clear-install-failed  # forget a failed-install record after repairing the profile by hand
+  claude-app-rotator.ps1 --clear-install-failed --yes  # forget a failed-install record after restoring the profile by hand (without --yes it only prints the facts and does not clear)
   claude-app-rotator.ps1 --usage [--refresh]  # per-account usage incl. Fable (app seats = the
                                               # same Anthropic accounts; delegates to the CLI rotator)
   aliases: --toggle/--swap/--next = --rotate ; --use/--to = --switch ; --save/--add = --capture
@@ -722,7 +722,7 @@ function Read-InstallFailed {
   try { if ($j['attempts']) { $o.attempts = @($j['attempts']) } } catch {}
   try { $o.uncaptured = [bool]$j['uncaptured'] } catch {}
   try { $o.backupUnknown = [bool]$j['backupUnknown'] } catch {}
-  try { if ($j['unreadableKept'] -is [string]) { $o.unreadableKept = [string]$j['unreadableKept'] } elseif ($j['unreadableKept']) { $o.unreadableKept = '(a copy was kept)' } } catch {}
+  try { if ($j['unreadableKept'] -is [string]) { $o.unreadableKept = [string]$j['unreadableKept'] } elseif ($j['unreadableKept']) { $o.unreadableKept = (Get-InstallFailedPath) + '.unreadable' } } catch {}          # a record written before the per-gen names has a boolean: its copy had the fixed name
   $o
 }
 function Test-LeavingNeedsRedo($fj) {
@@ -886,20 +886,27 @@ function Get-RepairAdvice($f = $null, [switch]$Status) {
   $det = if ($Status) { '' } else { ' details: --status.' }
   $run = if ($f.leaving) { "Run --switch $($f.leaving) to repair;$det" } else { "Run --switch <seat> to repair;$det" }
   if ($Status) { $run = $run.TrimEnd(';') + '.' }
-  "$(Get-FailedFacts $f) $run If you restored the login by hand instead, run --clear-install-failed."
+  "$(Get-FailedFacts $f) $run If you restored the login by hand instead, run --clear-install-failed --yes."
 }
-function Invoke-ClearInstallFailed {
-  # --clear-install-failed: removes the sentinel for someone who repaired the profile by hand; says what it removes
+function Invoke-ClearInstallFailed([switch]$Yes) {
+  # --clear-install-failed [--yes]: for someone who restored the live profile by hand. WITHOUT --yes nothing is cleared (exit 1): it prints the facts and why (once the record is gone the next switch
+  # saves the live profile over the seat it is logged in as, so a broken profile would overwrite that seat's stash). WITH --yes the record is removed. No record: nothing to clear (with or without --yes).
   if (-not (Test-InstallFailed)) { Write-Host "No failed-install record ($(Get-InstallFailedPath)): nothing to clear." -ForegroundColor DarkGray; return }
   $lk = Try-EnterSeatLock
   if (-not $lk) { Write-Host "BLOCKED: $(Join-Path $SeatRoot '.seat-write.lock') is held (another switch or the seat keep-alive). Re-run in a minute." -ForegroundColor Red; exit 1 }
   try {
     $f = Read-InstallFailed
+    if (-not $Yes) {
+      Write-Host "Failed-install record $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
+      Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
+      Write-Host "Not cleared. Clear this only after restoring the live profile by hand: once it is gone, the next switch saves the live profile over the seat it is logged in as. If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists. To clear: --clear-install-failed --yes" -ForegroundColor Red
+      exit 1
+    }
     Write-Host "Removing $(Get-InstallFailedPath): state $($f.state), seat '$($f.seat)', gen $($f.gen), leaving '$($f.leaving)', backup $($f.backup)." -ForegroundColor Yellow
     Write-Host (Get-FailedFacts $f) -ForegroundColor Yellow
     Clear-InstallFailed
     if (Test-InstallFailed) { exit 1 }
-    Write-Host "Cleared. Only clear this after restoring the live profile by hand: the next switch saves the live profile over the seat it is logged in as. If you have not restored it, run --switch <seat> instead (it does not save a profile while this record exists)." -ForegroundColor Green
+    Write-Host "Cleared. The next switch saves the live profile over the seat it is logged in as." -ForegroundColor Green
   } finally { $lk.Dispose() }
 }
 function Undo-DepartureMarker {
@@ -1238,15 +1245,15 @@ function Install-SidebarPair([string]$from) {
       try { Move-DirAtomic $tmp $final; $placed.Add($final); $script:SidebarCreated.Add($final) }
       catch { $ok = $false; break }          # a rename that throws moved nothing and left nothing at $final: there is no partial copy to remove, and whatever is at $final now is not this switch's to delete
     }
-    if (-not $ok) { foreach ($f in $placed) { if (-not (Remove-DirStrict $f)) { Write-Host "  (could not remove $f)" -ForegroundColor DarkYellow } } }
+    if (-not $ok) { foreach ($f in $placed) { if (Remove-DirStrict $f) { [void]$script:SidebarCreated.Remove($f) } else { Write-Host "  (could not remove $f)" -ForegroundColor DarkYellow } } }
   }
-  foreach ($tmp in $made) { if (-not (Remove-DirStrict $tmp)) { Write-Host "  (could not remove $tmp)" -ForegroundColor DarkYellow } }
+  foreach ($tmp in $made) { if (Remove-DirStrict $tmp) { [void]$script:SidebarCreated.Remove($tmp) } else { Write-Host "  (could not remove $tmp)" -ForegroundColor DarkYellow } }
   $ok
 }
 function Remove-SidebarDirs {
   # last resort after both sidebar installs failed: removes ONLY the folders Install-SidebarPair itself created in this switch (its .new copies and any final folder it placed; tracked in
   # $script:SidebarCreated). A folder at a final path that this switch did not create (something else put it there after the move-aside) is left alone: it is not ours to delete.
-  foreach ($p in @($script:SidebarCreated | Select-Object -Unique)) { [void](Remove-DirStrict $p) }
+  foreach ($p in @($script:SidebarCreated | Select-Object -Unique)) { if (Remove-DirStrict $p) { [void]$script:SidebarCreated.Remove($p) } }
 }
 function Invoke-AppHistorySync([switch]$Quiet) {
   # -Quiet is used while --relaunch holds the seat lock: the sync then skips AT ONCE if another run holds its own lock (an interactive run would
@@ -1598,7 +1605,7 @@ function Invoke-Switch([string]$label) {
       # the backups of the failed-install record this install repairs are named by Get-BackupLine (from $script:SentinelPrev, read before this switch wrote ahead)
       Clear-InstallFailed          # a complete install: the live profile is whole again
       $installed = $true; $step = 'recording the active seat'
-      if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed (or switch again), or the next relaunch is refused." -ForegroundColor Red }
+      if (Test-InstallFailed) { $script:LastWarn = 'Could not remove .install-failed.json: run --clear-install-failed --yes.'; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed --yes (or switch again), or the next relaunch is refused." -ForegroundColor Red }
       # .active moves RIGHT after the install is complete: whatever fails below, the record of which seat the app is on is already true
       $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
       Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
@@ -1816,7 +1823,8 @@ function Invoke-Capture([string]$label) {
     # a failed install left the live profile incomplete or foreign: a capture would save it as this seat's login
     if (Test-InstallFailed) {
       $f = Read-InstallFailed
-      Write-Host "REFUSED: an earlier install failed; capturing the live login could save a broken one. $(Get-RepairNote 'capture' $f)" -ForegroundColor Red
+      $what = if ($f.state -eq 'in-progress') { 'an earlier switch was cut short' } else { 'an earlier install failed' }
+      Write-Host "REFUSED: $what; capturing the live login could save a broken one. $(Get-RepairNote 'capture' $f)" -ForegroundColor Red
       exit 1
     }
     # Duplicate-owner gate: capturing a login already pinned to ANOTHER seat just clones
@@ -1842,7 +1850,7 @@ function Invoke-Capture([string]$label) {
 }
 
 # ---- flag parse ----
-$mode = $null; $label = $null; $Relaunch = $false
+$mode = $null; $label = $null; $Relaunch = $false; $ConfirmYes = $false
 $a = @($Args | Where-Object { $_ })
 for ($i=0; $i -lt $a.Count; $i++) {
   switch -regex ($a[$i]) {
@@ -1851,6 +1859,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
     '^--?refresh$'            { $usageRefresh = $true }
     '^--?relaunch$'           { $Relaunch = $true }
     '^--?clear-install-failed$' { $mode='clear-install-failed' }
+    '^--?yes$'                { $ConfirmYes = $true }
     '^--?(list|ls)$'          { $mode='list' }
     '^--?(help|h|\?)$'        { $mode='help' }
     '^--?(capture|save|add)$' { $mode='capture'; if ($i+1 -lt $a.Count){ $label=$a[$i+1]; $i++ } }
@@ -1858,7 +1867,7 @@ for ($i=0; $i -lt $a.Count; $i++) {
     '^--?(rotate|toggle|swap|next)$' { $mode='rotate'; if (($i+1 -lt $a.Count) -and ($a[$i+1] -notmatch '^-')){ $label=$a[$i+1]; $i++ } }
     default {
       Write-Host "Unknown command: $($a[$i])" -ForegroundColor Red
-      Write-Host "Valid: --status | --list | --switch <label> | --rotate [label] | --capture <label> | --clear-install-failed | --help" -ForegroundColor Yellow
+      Write-Host "Valid: --status | --list | --switch <label> | --rotate [label] | --capture <label> | --clear-install-failed [--yes] | --help" -ForegroundColor Yellow
       exit 2
     }
   }
@@ -1921,7 +1930,7 @@ switch ($mode) {
 
   'capture' { Invoke-Capture $label; break }
 
-  'clear-install-failed' { Invoke-ClearInstallFailed; break }
+  'clear-install-failed' { Invoke-ClearInstallFailed -Yes:$ConfirmYes; break }
 
   'switch' { if ($Relaunch) { Invoke-SwitchRelaunch $label } else { Invoke-Switch $label }; break }
 

@@ -415,7 +415,7 @@ try {
   $fa = Read-InstallFailed; $adv = Get-RepairAdvice
   Check 'R27-3: the record keeps only state, seat, gen, backup, attempts[{gen,seat,backup}], leaving, recaptureFailed, uncaptured, backupUnknown, unreadableKept (no half-move fields)' ($fa.ok -and -not $fa.ContainsKey('halfMoved') -and -not $fa.ContainsKey('notPutBack') -and @($fa.attempts).Count -eq 2 -and $fa.leaving -eq 'C' -and $fa.backup -eq (& $bkp $g1) -and ((Get-Content (Get-InstallFailedPath) -Raw) -notmatch 'halfMoved|notPutBack|movedAside|original|installOf'))
   Check 'R27-3: line 1 of the advice: "Failed attempts'' backups, oldest first: <list>. Each login folder that was live is either still live or whole in one of them."' ($adv.StartsWith("Failed attempts' backups, oldest first: $(& $bkp $g1), $(& $bkp $g2). Each login folder that was live is either still live or whole in one of them.")) $adv
-  Check 'R27-3: line 2 (leaving re-captured): "Seat C was re-captured before the first attempt." and line 3 "Run --switch C to repair; details: --status." plus the by-hand sentence' ($adv -match ' Seat C was re-captured before the first attempt\. Run --switch C to repair; details: --status\. If you restored the login by hand instead, run --clear-install-failed\.$') $adv
+  Check 'R27-3: line 2 (leaving re-captured): "Seat C was re-captured before the first attempt." and line 3 "Run --switch C to repair; details: --status." plus the by-hand sentence' ($adv -match ' Seat C was re-captured before the first attempt\. Run --switch C to repair; details: --status\. If you restored the login by hand instead, run --clear-install-failed --yes\.$') $adv
   Check 'R27-3: the advice never says original, whole copy, intact or part of' ($adv -notmatch $banned) $adv
   & $reset
   [void](Set-InstallSentinel 'failed' 'D' '' $g1 (& $bkp $g1) 'C')
@@ -441,6 +441,10 @@ try {
   $advS = Get-RepairAdvice -Status
   Check 'R28-7: the --status advice does not point at --status ("Run --switch C to repair." and no "details: --status")' ($advS -match ' Run --switch C to repair\. If you restored' -and $advS -notmatch 'details: --status') $advS
   & $reset
+  # R30-2: a record written before the per-gen names (unreadableKept: true) reads as the old fixed name
+  & $reset
+  @{ state = 'failed'; seat = 'D'; leaving = 'C'; gen = $g1; backup = ''; backupUnknown = $true; unreadableKept = $true; attempts = @() } | ConvertTo-Json -Compress | Set-Content (Get-InstallFailedPath)
+  Check 'R30-2: unreadableKept: true (older record) maps to "<record path>.unreadable", and the facts line prints that name' ((Read-InstallFailed).unreadableKept -eq ((Get-InstallFailedPath) + '.unreadable') -and (Get-RepairAdvice) -match [regex]::Escape("kept as $((Get-InstallFailedPath)).unreadable)")) (Get-RepairAdvice)
   # R29-4: each unreadable record is kept under its own name and never overwritten (also for the same gen twice)
   & $reset
   Set-Content -LiteralPath (Get-InstallFailedPath) -Value 'garbage one'
@@ -479,6 +483,10 @@ try {
   $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:SidebarCreated.Add("$AppDir\IndexedDB.new"); $script:SidebarCreated.Add("$AppDir\IndexedDB")
   Remove-SidebarDirs
   Check 'R29-7: Remove-SidebarDirs removes the folders this switch created (a .new copy, a placed final) and leaves a final folder it did not create' (-not (Test-Path "$AppDir\IndexedDB.new") -and -not (Test-Path "$AppDir\IndexedDB") -and (Test-Path "$AppDir\Local Storage\f.txt"))
+  Check 'R30-3: Remove-SidebarDirs drops each removed path from the list, so a folder something else recreates there later is never deleted' ($script:SidebarCreated.Count -eq 0)
+  New-Item -ItemType Directory -Path "$AppDir\IndexedDB" -Force | Out-Null; 'later' | Set-Content "$AppDir\IndexedDB\l.txt"
+  Remove-SidebarDirs
+  Check 'R30-3: ...and a second Remove-SidebarDirs leaves it' (Test-Path "$AppDir\IndexedDB\l.txt")
   $AppDir = $savedApp
   $SeatRoot = $savedSeatRoot; $script:SentinelPrev = $savedPrev; Remove-Item $rsRoot -Recurse -Force -ErrorAction SilentlyContinue
   $script:LostDepartures = @()
@@ -1211,9 +1219,21 @@ Invoke-SwitchRelaunch 'D'
   Check 'a second failed attempt keeps the original backup and leaving seat, adds itself to attempts, and its FAILED line names the ORIGINAL backup' ($r2.rc -eq 1 -and $sj2.backup -eq $sj1.backup -and $sj2.leaving -eq 'C' -and $sj2.gen -ne $sj1.gen -and @($sj2.attempts).Count -eq 2 -and $r2.out.Contains($sj1.backup)) "rc=$($r2.rc) $($r2.out)"
   # --capture refuses while the sentinel exists; --clear-install-failed says what it removes and removes it
   $r = Invoke-Scenario $sc "Invoke-Capture 'E'" @{}
-  Check '--capture is refused while a failed install is on record, and says how to repair' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier install failed' -and $r.out -match 'Run --switch C to repair; details: --status\.') "rc=$($r.rc) $($r.out)"
+  Check '--capture is refused while a failed install is on record, and says how to repair' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier install failed; capturing the live login could save a broken one\.' -and $r.out -match 'Run --switch C to repair; details: --status\.') "rc=$($r.rc) $($r.out)"
+  # R30-1: WITHOUT --yes nothing is cleared (exit 1): the facts and the warning are printed; WITH --yes the record is removed and the text after it does not tell anyone to "run --switch ... instead"
   $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed" @{}
-  Check '--clear-install-failed prints what it removes and removes the sentinel' ($r.rc -eq 0 -and $r.out -match "Removing .*install-failed\.json: state failed, seat 'D'" -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  Check 'R30-1: --clear-install-failed without --yes: exit 1, the record stays, the facts and the "Not cleared. ... To clear: --clear-install-failed --yes" warning are shown' ($r.rc -eq 1 -and (Test-Path "$st\.install-failed.json") -and $r.out -match "Failed-install record .*install-failed\.json: state failed, seat 'D'" -and $r.out -match 'Failed attempts'' backups' -and $r.out -match 'Not cleared\. Clear this only after restoring the live profile by hand: once it is gone, the next switch saves the live profile over the seat it is logged in as\. If you have not restored it, run --switch <seat> instead: it does not save a profile while this record exists\. To clear: --clear-install-failed --yes') "rc=$($r.rc) $($r.out)"
+  $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed -Yes" @{}
+  $post = @($r.out -split "`r?`n" | Where-Object { $_ -match '^Cleared\.' })
+  Check 'R30-1: --clear-install-failed --yes prints what it removes, removes the sentinel, and its post-clear text is only "Cleared. The next switch saves the live profile over the seat it is logged in as." (no "--switch ... instead")' ($r.rc -eq 0 -and $r.out -match "Removing .*install-failed\.json: state failed, seat 'D'" -and -not (Test-Path "$st\.install-failed.json") -and $post.Count -eq 1 -and $post[0].Trim() -eq 'Cleared. The next switch saves the live profile over the seat it is logged in as.' -and $post[0] -notmatch 'instead') "rc=$($r.rc) $($r.out)"
+  $r = Invoke-Scenario $sc "Invoke-ClearInstallFailed" @{}
+  $r3 = Invoke-Scenario $sc "Invoke-ClearInstallFailed -Yes" @{}
+  Check 'R30-1: with no record, --clear-install-failed (with or without --yes) says there is nothing to clear and exits 0' ($r.rc -eq 0 -and $r3.rc -eq 0 -and $r.out -match 'nothing to clear' -and $r3.out -match 'nothing to clear') "$($r.out) | $($r3.out)"
+  # R30-4: the capture refusal is state-aware: an in-progress record (a switch cut short) says so
+  @{ state = 'in-progress'; seat = 'D'; leaving = 'C'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+  $r = Invoke-Scenario $sc "Invoke-Capture 'E'" @{}
+  Check 'R30-4: --capture with an in-progress record: "REFUSED: an earlier switch was cut short; capturing the live login could save a broken one."' ($r.rc -eq 1 -and $r.out -match 'REFUSED: an earlier switch was cut short; capturing the live login could save a broken one\.') "rc=$($r.rc) $($r.out)"
+  Remove-Item "$st\.install-failed.json" -Force -ErrorAction SilentlyContinue
   # --relaunch: an error that ends the switch early used to unwind through Invoke-SwitchRelaunch's try/finally and the script exited 0 ("Done" on the dashboard): it is caught in
   # Invoke-Switch, so the guard runs and exits 1 in both modes (here after the move-aside: the in-progress sentinel is in place and the app is not reopened)
   $sc = New-Scenario 'r9c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
