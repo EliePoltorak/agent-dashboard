@@ -593,7 +593,7 @@ The result is the last line of the switch output, which the dashboard shows: `Si
 `Sidebar: partial (<reason>)` (the pins were installed but the shared config was refused or could not be updated, so no baseline is written for
 this activation and its departure is not read as your edits) or `Sidebar: skipped (<reason>)`. The note is cut at 80 characters (the full reason is in `report.txt`)
 and carries no paths (the dashboard shows only 200 characters of the line): the report path is printed on an
-indented `sidebar report:` line just before it, and a note that needs attention goes FIRST on the last line. When a departure could not be read the line says so (`...; edits on D not synced - see <report>`).
+indented `sidebar report:` line just before it, and a note that needs attention goes FIRST on the last line. When a departure could not be read the line says so first: `Sidebar: edits on D not synced; <rest of the note>` (the notice comes first and has no path; the report path is on the indented `sidebar report:` line above it).
 
 **Where things are** (under `~\.claude-app-seats`): `.sidebar-sync-state.json` (the global intent: version 2, `pins`, and per seat the last departure
 merged or dismissed, `{dep, base, observed}`), per seat `sidebar-baseline.json` (its pins as installed, with the creation time of the databases just installed;
