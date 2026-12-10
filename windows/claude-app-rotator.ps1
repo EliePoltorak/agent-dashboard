@@ -1622,7 +1622,7 @@ function Invoke-Switch([string]$label) {
       # the backups of the failed-install record this install repairs are named by Get-BackupLine (from $script:SentinelPrev, read before this switch wrote ahead)
       Clear-InstallFailed          # a complete install: the live profile is whole again
       $installed = $true; $step = 'recording the active seat'
-      if (Test-InstallFailed) { $script:LastWarn = $script:ClearRecordWarn; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed --yes before the next switch. Until it is gone, the next switch does not save the live profile over its seat, --capture is refused, and a switch that is refused does not reopen the app." -ForegroundColor Red }
+      if (Test-InstallFailed) { $script:LastWarn = $script:ClearRecordWarn; Write-Host "The install is complete but $(Get-InstallFailedPath) could not be removed: run --clear-install-failed --yes before the next switch. Until it is gone, the next switch does not save the live profile over its seat, --capture is refused, and a refused --relaunch does not reopen the app." -ForegroundColor Red }
       # .active moves RIGHT after the install is complete: whatever fails below, the record of which seat the app is on is already true
       $label | Set-Content "$SeatRoot\.active" -Encoding UTF8
       Write-Host "Switched the Claude app login to profile '$label' ($(Get-ProfileEmail $label))." -ForegroundColor Green
