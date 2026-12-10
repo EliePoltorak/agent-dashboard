@@ -963,7 +963,7 @@ def narrow_baseline(a, seats, inst, dropped):
 
     def not_narrowed(why):
         if _marker_already_merged(a, inst):
-            return 'missing after launch: %s (baseline not narrowed: %s; the departure was already merged, the drop may have been read as an unpin)' % (ids, why)
+            return 'missing after launch: %s (baseline not narrowed: %s; the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them))' % (ids, why)
         return 'missing after launch: %s (baseline not narrowed: %s%s)' % (ids, why, rec)
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):

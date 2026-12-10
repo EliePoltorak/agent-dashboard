@@ -1088,8 +1088,8 @@ def test_logic(tmp):
         json.dump(b4, open(os.path.join(w4.seats, 'D', SS.BASELINE), 'w'))
         w4.state({'cli1': True}, seats={'D': {'dep': 'dm'}} if merged_ else None)
         line4 = SS.narrow_baseline(ns4, SS.list_seats(w4.seats), {'created': {'ls': 111, 'idb': 222}}, {'local_d1'})
-        check('R16-2: no longer live, departure %s: the line %s' % ('already merged' if merged_ else 'not merged', 'says the drop may have been read as an unpin and does not say recorded' if merged_ else 'says recorded for the next departure'),
-              ('already merged' in line4 and 'may have been read as an unpin' in line4 and 'recorded in' not in line4) if merged_ else ('recorded in dropped-pending.json for the next departure' in line4 and 'already merged' not in line4), line4)
+        check('R16-2: no longer live, departure %s: the line %s' % ('already merged' if merged_ else 'not merged', 'says it was merged and does not say recorded' if merged_ else 'says recorded for the next departure'),
+              ('the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)' in line4 and 'recorded in' not in line4) if merged_ else ('recorded in dropped-pending.json for the next departure' in line4 and 'the departure was merged' not in line4), line4)
     # R17 P3-3 / P3-4: the "already merged" wording on EVERY "baseline not narrowed" return, and never from a marker without a usable `dep`
     def merged_world(dep='dm', merged=True, mode='live-lock'):
         wm, nsm = vworld([])
@@ -1113,7 +1113,7 @@ def test_logic(tmp):
             if lkm is not None:
                 os.close(lkm)
                 os.unlink(os.path.join(wm.seats, '.seat-write.lock'))
-        check('R17 P3-3: %s and the departure already merged: the line says so and never "recorded"' % mode_, 'already merged' in linem and 'recorded in' not in linem and 'baseline not narrowed' in linem, linem)
+        check('R17 P3-3: %s and the departure already merged: the line says so and never "recorded"' % mode_, 'the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)' in linem and 'recorded in' not in linem and 'baseline not narrowed' in linem, linem)
     wm, nsm = merged_world(dep=None)                         # a marker with no `dep`, and a state record with no `dep`: None == None must not match
     SS.NARROW_WAIT = 0
     lkm = os.open(os.path.join(wm.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -1123,7 +1123,7 @@ def test_logic(tmp):
         SS.NARROW_WAIT = 90
         os.close(lkm)
         os.unlink(os.path.join(wm.seats, '.seat-write.lock'))
-    check('R17 P3-4: a marker without a usable `dep` is never "already merged" (no None == None match): the line says recorded', 'already merged' not in linem and 'recorded in dropped-pending.json' in linem, linem)
+    check('R17 P3-4: a marker without a usable `dep` is never "already merged" (no None == None match): the line says recorded', 'the departure was merged' not in linem and 'recorded in dropped-pending.json' in linem, linem)
     # item 1 (R16): the pending record is written atomically (no .tmp left behind) and the loader never reads a stray .tmp
     check('R16-1: dropped-pending.json is written through a .tmp that is gone afterwards', os.path.exists(pend) and not os.path.exists(pend + '.tmp'))
     json.dump({'target': 'D', 'baseline_gen': 'bTMP', 'created': {'ls': 1, 'idb': 1}, 'dropped': ['stray']}, open(os.path.join(w.seats, SS.WORK, 'v2', SS.PENDING_DROPPED + '.tmp'), 'w'))
