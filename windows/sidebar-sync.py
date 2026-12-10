@@ -46,7 +46,7 @@ import sidebar_ldb as L  # noqa: E402
 
 STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
-DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed seats, written right after the state commit (before the databases are staged)
+DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed seats, written just BEFORE the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
@@ -646,14 +646,15 @@ def run_stage(a):
             markers = load_markers(seats_root, seats)
             views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp})
             plan = compute(seats, views, state, markers, stash, a.target, gen)
-            write_state(spath, plan.state)          # THE COMMIT: the merged departures and what was read from the target; nothing here depends on the install
-            # the state now holds the dismissals: say so at once (decision.json), so that a stage killed at the rotator's timeout or crashing in what follows still leaves the warning
+            # the decision is complete: write decision.json BEFORE the commit (atomic, like verify.txt), so a stage killed at the rotator's timeout or crashing anywhere from the commit on
+            # still leaves the not-synced seats the commit is about to record as dismissed. A write that fails is said on stderr, never swallowed.
             try:
                 dj = os.path.join(gdir, DECISION)
                 write_text(dj + '.tmp', jdump({'target': a.target, 'gen': gen, 'not_synced': sorted(set(plan.not_synced_seats)), 'dismissed': sorted(set(plan.dismissed_seats))}))
-                os.replace(dj + '.tmp', dj)         # atomic, like verify.txt
-            except OSError:
-                pass
+                os.replace(dj + '.tmp', dj)
+            except OSError as e:
+                sys.stderr.write('sidebar-sync: could not write %s (%s); the not-synced seats are in result.json only\n' % (DECISION, e))
+            write_state(spath, plan.state)          # THE COMMIT: the merged departures and what was read from the target; nothing here depends on the install
             n = len(plan.adds) + len(plan.removes)
             if plan.new_list is not None:
                 changed = set(plan.new_list) != set(plan.old_list)
@@ -719,6 +720,13 @@ def snapshot_live(app_dir, dest):
     return out[0], out[1]
 
 
+def snapshot_live_locked(seats_root, app_dir, dest):
+    """snapshot_live under the SEAT lock (.seat-write.lock, RECOPY_WAIT): the copy holds handles on the live leveldb files without FILE_SHARE_DELETE, which could make a switch's
+    move-aside of those folders fail. Skip when the lock stays busy; the lock is released as soon as the copy is done."""
+    with Lock(os.path.join(seats_root, '.seat-write.lock'), wait=RECOPY_WAIT, why='a seat switch, capture or keep-alive holds the seat lock; try again'):
+        return snapshot_live(app_dir, dest)
+
+
 def read_live_account(app_dir):
     """The account uuid in the live config.json ('' when it names none: logged out). Raises OSError / ValueError / AttributeError when the file cannot be read."""
     return jread(os.path.join(app_dir, 'config.json')).get('lastKnownAccountUuid') or ''
@@ -758,7 +766,10 @@ def run_dry(a):
         snap_failed = False
         if leaving and not a.leaving_stash:
             try:
-                extra[leaving] = snapshot_live(a.app, tmp)
+                extra[leaving] = snapshot_live_locked(a.seats, a.app, tmp)
+            except Skip as e:
+                print('dry run: %s' % e)
+                return 1
             except (OSError, shutil.Error) as e:
                 snap_failed = True
                 print('dry run: the live databases could not be copied (%s): the departure is not read' % e)
@@ -933,7 +944,9 @@ def _still_installed(a, seats, inst):
     return _supersession(a, seats, inst, lambda s_: None) is None          # called under the seat lock: never sleeps there
 
 
-RECOPY_WAIT = 5            # s: the seat lock around each copy of the live databases (see _verify.recopy)
+RECOPY_WAIT = 5            # s: one attempt at the seat lock around a copy of the live databases (see _verify.recopy)
+COPY_BUDGET = 90           # s: how long the verify keeps retrying that lock in all (the PowerShell side waits 90 s too) before it ends the check as not made
+RECOPY_PAUSE = 0           # s between two attempts (the lock wait itself is the pause; tests set a small value)
 NARROW_WAIT = 90          # the PowerShell side waits 90 s for the seat lock (a switch can hold it through the copies)
 
 
@@ -1011,7 +1024,7 @@ def save_pending_dropped(a, seats, inst, dropped):
 
 
 class Superseded(Exception):
-    '''the install is no longer the live one (raised while a store is being re-copied)'''
+    '''the check ends here with this line (raised while a store is being re-copied): the install is no longer the live one, or the check could not be made (its text says which)'''
 
 
 class Unread(Exception):
@@ -1082,18 +1095,33 @@ def _verify(a, pids, sleep, done):
         def recopy():
             """A fresh copy of both live databases; a copy that fails is remembered (the store then reads as not readable) rather than ending the check."""
             cur['n'] += 1
-            try:
-                # The copy holds handles on the live leveldb files without FILE_SHARE_DELETE, which could make a switch's move-aside of those folders fail (the switch refused): so each copy
-                # is taken under the SEAT lock, a short wait only. A busy lock means a switch (or capture or keep-alive) is under way: the install this check speaks of is being replaced,
-                # the same outcome as a supersession. The lock is released as soon as the copy is done: never held across a settle sleep or narrow_baseline's own wait (no self-deadlock).
-                with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=RECOPY_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
-                    cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'copy%d' % cur['n']))
-                copy_err[:] = []
-            except Skip as e:
-                raise Superseded('superseded: a switch is under way (%s); the live databases were not copied' % e)
-            except (OSError, shutil.Error) as e:
-                cur['ls'] = cur['idb'] = None
-                copy_err[:] = [str(e)]
+            # The copy holds handles on the live leveldb files without FILE_SHARE_DELETE, which could make a switch's move-aside of those folders fail (the switch refused): so each copy
+            # is taken under the SEAT lock. The lock is released as soon as the copy is done: never held across a settle sleep or narrow_baseline's own wait (no self-deadlock).
+            # A busy lock proves nothing: a keep-alive, a capture or a --relaunch that aborted all hold it without replacing the install. So it is retried (RECOPY_WAIT at a time) up to
+            # COPY_BUDGET in all; after each miss the ordinary supersession check runs (no lock held) and ends the check with ITS reason when it reports one. Only when the budget is spent
+            # does the check end, visibly: superseded when a later switch took the seat over (_overtaken_or), else "could not check", which the next switch shows as "last check failed".
+            t_end = time.time() + COPY_BUDGET
+            while True:
+                try:
+                    with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=RECOPY_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
+                        cur['ls'], cur['idb'] = snapshot_live(a.app, os.path.join(tmp, 'copy%d' % cur['n']))
+                    copy_err[:] = []
+                    return
+                except Skip as e:
+                    gone = _supersession(a, seats, inst, sleep)
+                    if gone:
+                        raise Superseded(gone[1])
+                    if 'cannot take the sidebar sync lock' in str(e) or time.time() >= t_end:
+                        # a lock that cannot be taken for another reason will not free up by waiting; and the budget is spent
+                        what = ('the seat lock stayed busy for %d s when the live databases were to be copied' % COPY_BUDGET) if 'cannot take' not in str(e) else \
+                               ('the seat lock could not be taken when the live databases were to be copied (%s)' % str(e).replace('cannot take the sidebar sync lock ', ''))
+                        raise Superseded(_overtaken_or(a, 'could not check: %s' % what)[1])
+                    if RECOPY_PAUSE:
+                        time.sleep(RECOPY_PAUSE)
+                except (OSError, shutil.Error) as e:
+                    cur['ls'] = cur['idb'] = None
+                    copy_err[:] = [str(e)]
+                    return
         try:
             recopy()
         except Superseded as e:
@@ -1243,7 +1271,7 @@ def run_journey(a):
         if a.journey == 'pick':
             def seat_view(s, live):
                 v = read_view(a.app, seats[s])
-                ls, idb = snapshot_live(a.app, tmp) if live else seat_dirs(os.path.join(a.seats, s))
+                ls, idb = snapshot_live_locked(a.seats, a.app, tmp) if live else seat_dirs(os.path.join(a.seats, s))
                 return v, read_pins(ls, idb)
             lv, lp = seat_view(a.leaving, True)
             tv, tp = seat_view(a.target, False)
@@ -1260,7 +1288,7 @@ def run_journey(a):
             return 0
         seat = next((s for s, u in seats.items() if u == live_account(a.app)), '')
         v = read_view(a.app, seats[seat]) if seat else View({})
-        ls, idb = snapshot_live(a.app, tmp)
+        ls, idb = snapshot_live_locked(a.seats, a.app, tmp)
         sids = v.sids(a.cli)
         res = {'seat': seat}
         for name, fn in (('Local Storage', lambda: read_ls_pins(ls)[0]['value']), ('IndexedDB', lambda: read_idb_pins(idb)[0]['state']['starredIds']),
@@ -1271,6 +1299,9 @@ def run_journey(a):
                 res[name] = None
         print(json.dumps(res))
         return 0
+    except Skip as e:
+        print(e)
+        return 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

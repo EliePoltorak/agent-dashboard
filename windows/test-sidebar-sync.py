@@ -590,6 +590,28 @@ def test_logic(tmp):
     dj2 = os.path.join(wk.seats, SS.WORK, 'k2', SS.DECISION)
     d2 = json.load(open(dj2)) if os.path.exists(dj2) else None
     check('R17-P2-1: a killed stage still leaves the not-synced seat in decision.json', d2 and d2['not_synced'] == ['C'] and d2['gen'] == 'k2', str(d2))
+    # R18 P3-2: decision.json is written BEFORE the state commit, and a failed write is said on stderr (the stage still goes on)
+    wf = two(fresh())
+    wf.state({'cli1': False})
+    wf.set_pins('C', ['local_c1'])
+    open(os.path.join(wf.seats, 'C', SS.DEPARTURE), 'w').write('{"dep"')
+    real_wt = SS.write_text
+    order = []
+
+    def wt_spy(path, text):
+        if path.endswith(SS.DECISION + '.tmp'):
+            order.append('decision-written-while-state-is-%s' % ('committed' if os.path.exists(os.path.join(wf.seats, SS.STATE)) and json.load(open(os.path.join(wf.seats, SS.STATE)))['seats'].get('C') else 'not-yet'))
+            raise OSError('disk full')
+        return real_wt(path, text)
+    SS.write_text = wt_spy
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc_f = SS.main(['--stage', '--seats', wf.seats, '--app', wf.app, '--leaving', 'C', '--target', 'D', '--gen', 'f1'])
+    finally:
+        SS.write_text = real_wt
+    check('R18 P3-2: decision.json is attempted BEFORE the state commit; a failed write prints a line on stderr and the stage still finishes',
+          order == ['decision-written-while-state-is-not-yet'] and 'could not write decision.json' in err.getvalue() and rc_f == 0 and wf.committed()['seats'].get('C'), str((order, err.getvalue(), rc_f)))
     st1 = w.committed()
     check('killed after the commit: the departure is already merged; no result.json exists for that gen (the rotator installs the stash pair)', st1['pins'] == {'cli1': True} and st1['seats']['C']['dep'] == 'dK'
           and not os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'result.json')) and os.path.exists(os.path.join(w.seats, SS.WORK, 'k1', 'baseline-stash.json')))
@@ -894,6 +916,20 @@ def test_logic(tmp):
     g2 = w.stage('C', 'D', 'gen-b')
     check('a stage with nothing to stage says pair stash', g2.result['pair'] == 'stash' and g2.result['gen'] == 'gen-b' and not g2.staged)
 
+    # R18 P3-3: --dry-run and --journey copy the live databases under the seat lock too; a busy lock -> a plain message and a non-zero exit (no retry: both are run by hand)
+    for what_, argv_ in (('dry-run', ['--dry-run', '--target', 'D', '--leaving', 'C']), ('journey stores', ['--journey', 'stores', '--target', 'D', '--cli', 'cli1'])):
+        wb = dry_world()
+        SS.RECOPY_WAIT = 0
+        lkb = os.open(os.path.join(wb.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        out_ = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out_):
+                rc_b = SS.main(argv_ + ['--seats', wb.seats, '--app', wb.app])
+        finally:
+            SS.RECOPY_WAIT = 5
+            os.close(lkb)
+            os.unlink(os.path.join(wb.seats, '.seat-write.lock'))
+        check('R18 P3-3: %s with the seat lock held: non-zero exit and "holds the seat lock; try again"' % what_, rc_b != 0 and 'holds the seat lock; try again' in out_.getvalue(), '%s %r' % (rc_b, out_.getvalue()))
     # ---- dry run: its whole write contract. Pin state, baselines, markers, the state file, the work dir and the app profile are untouched; the only thing it may
     # leave behind is an empty .sync-history.lock at the top of the seat root (the history lock it opens with OPEN_ALWAYS on Windows). Its snapshot copies live in a
     # temp directory that is removed.
@@ -1138,21 +1174,7 @@ def test_logic(tmp):
         SS.live_created = real_lc
     check('item 4: --dry-run applies a pending drop to the synthesized marker (the preview differs from the one without the record)', outs[0] != outs[1], outs[0] + '||' + outs[1])
     SS.Lock = real_Lock
-    # R17 P3-2: the verify copies the live databases under the seat lock; a busy lock (a switch under way) stops it with a superseded line, nothing narrowed, no pending record
-    wl, nsl = vworld([])
-    before_l = open(os.path.join(wl.seats, 'D', SS.BASELINE), 'rb').read()
-    SS.RECOPY_WAIT = 0
-    lk = os.open(os.path.join(wl.seats, '.seat-write.lock'), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    try:
-        SS.run_verify(nsl, pids=lambda: [1], sleep=lambda s_: None)
-    finally:
-        os.close(lk)
-        os.unlink(os.path.join(wl.seats, '.seat-write.lock'))
-        SS.RECOPY_WAIT = 5
-    vt = open(os.path.join(wl.seats, SS.WORK, 'v2', 'verify.txt')).read()
-    check('R17 P3-2: the seat lock is held (a switch is under way): the verify stops with a "superseded: a switch is under way" line (silent at the next switch), copies nothing, narrows nothing',
-          'differences=-' in vt and 'superseded: a switch is under way' in vt and open(os.path.join(wl.seats, 'D', SS.BASELINE), 'rb').read() == before_l
-          and not os.path.exists(os.path.join(wl.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    # R17 P3-2 / R18 P2-1: the verify copies the live databases under the seat lock (tests of a busy lock follow gen_world below)
     # and with the lock free the same world is checked normally; the lock is free again afterwards (no self-deadlock with the narrowing)
     wl2, nsl2 = vworld([])
     SS.run_verify(nsl2, pids=lambda: [1], sleep=lambda s_: None)
@@ -1413,6 +1435,42 @@ def test_logic(tmp):
             elif later == 'departure':
                 json.dump({'dep': '20261101-100500-bbbb2222'}, open(os.path.join(w.seats, 'D', SS.DEPARTURE), 'w'))
         return w, ns, wd
+
+    # R18 P2-1: a busy seat lock around the copy is RETRIED (a keep-alive, a capture, an aborted --relaunch hold it without replacing the install); only a spent budget ends the check,
+    # visibly: "could not check" (last check failed), or the real superseded reason when a later switch exists
+    import threading
+
+    def busy_verify(later, hold_for, budget=1.0):
+        w, ns, wd = gen_world(later)
+        saved = (SS.RECOPY_WAIT, SS.COPY_BUDGET, SS.RECOPY_PAUSE)
+        SS.RECOPY_WAIT, SS.COPY_BUDGET, SS.RECOPY_PAUSE = 0, budget, 0.05
+        lkp = os.path.join(w.seats, '.seat-write.lock')
+        lk = os.open(lkp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        state_ = {'lk': lk}
+
+        def release():
+            if state_['lk'] is not None:
+                os.close(state_['lk'])
+                os.unlink(lkp)
+                state_['lk'] = None
+        timer = threading.Timer(hold_for, release) if hold_for is not None else None
+        if timer:
+            timer.start()
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            SS.RECOPY_WAIT, SS.COPY_BUDGET, SS.RECOPY_PAUSE = saved
+            if timer:
+                timer.cancel()
+            release()
+        return w, ns, open(os.path.join(wd, ns.gen, 'verify.txt')).read()
+    w_, ns_, vt = busy_verify(None, 0.6, budget=10.0)
+    check('R18 P2-1: the lock is freed after ~0.6 s: the copy is retried and the check runs (nothing superseded, no "could not check")', 'superseded' not in vt and 'could not check' not in vt and 'differences=' in vt, vt)
+    w_, ns_, vt = busy_verify(None, None, budget=1.0)
+    check('R18 P2-1: the lock stays held and no later switch exists: a VISIBLE failure line (differences=-, "could not check: the seat lock stayed busy for 1 s ..."), not superseded',
+          'differences=-' in vt and 'could not check: the seat lock stayed busy for 1 s when the live databases were to be copied' in vt and 'superseded' not in vt, vt)
+    w_, ns_, vt = busy_verify('install-D', None, budget=1.0)
+    check('R18 P2-1: the lock stays held and a later switch into this seat exists: superseded, with its real reason', 'superseded: a later switch took this seat over' in vt, vt)
 
     def run_gen(w, ns, wd, **kw):
         SS.run_verify(ns, pids=lambda: [1], sleep=kw.get('sleep', lambda s_: None))
