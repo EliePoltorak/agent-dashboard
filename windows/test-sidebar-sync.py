@@ -1475,8 +1475,8 @@ def test_logic(tmp):
 
     # R19 P1 / P3: the seat lock goes busy at a RE-copy of one store after another store was already read cleanly: the drop that was seen is recorded, not discarded;
     # a lock that cannot be taken for another reason ends the check as "could not check (<why>)" with ONE pair of parentheses
-    def lock_fail_verify(fail_on, msg, torn_idb):
-        w, ns = vworld([])
+    def lock_fail_verify(fail_on, msg, torn_idb, live=()):
+        w, ns = vworld(list(live))
         saved = (SS.Lock, SS.read_idb_pins, SS.COPY_BUDGET, SS.RECOPY_WAIT, SS.RECOPY_PAUSE)
         real_lock, real_idb = SS.Lock, SS.read_idb_pins
         calls = {'n': 0}
@@ -1503,10 +1503,60 @@ def test_logic(tmp):
     pj = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
     check('R19-1: Local Storage read with a drop, IndexedDB torn, then the seat lock busy past the budget at the re-copy: dropped-pending.json is written and the line says so',
           os.path.exists(pj) and json.load(open(pj))['dropped'] == ['local_d1'] and 'could not check: the seat lock stayed busy' in vt and
-          'dropped set from Local Storage recorded in dropped-pending.json' in vt and 'differences=-' in vt, vt)
+          'dropped local_d1 from Local Storage recorded in dropped-pending.json' in vt and 'differences=-' in vt, vt)
     w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock (WinError 5: denied)', False)
     check('R19-3: a seat lock that cannot be taken for another reason: "could not check ..." with ONE pair of parentheses, differences=-',
           'could not check: the seat lock could not be taken when the live databases were to be copied (WinError 5: denied)' in vt and '((' not in vt and '))' not in vt and 'differences=-' in vt, vt)
+
+    # R20: the early ending names the ids; (a) a REAL supersession after Local Storage was read (a later activation appears while IndexedDB is re-copied): the file is written and the
+    # body still starts with "superseded"; (b) nothing read as dropped: no clause, no file; (c) a marker with another `created` does not pick the record up; (d) the marker already
+    # merged: the caveat, not "recorded"; (e) databases recreated: "not recorded"; (f) the Skip's own parentheses: exactly one pair is taken off
+    def mid_verify(hook, live=()):
+        w, ns = vworld(list(live))
+        real_idb, real_lc, real_mm = SS.read_idb_pins, SS.live_created, SS._marker_already_merged
+        st_ = {'fired': False}
+
+        def torn(path):
+            r = real_idb(path)
+            if not st_['fired']:
+                st_['fired'] = True
+                hook(w, ns, st_)
+            return (r[0], r[1], r[2], types.SimpleNamespace(clean=False))
+        SS.read_idb_pins = torn
+        SS.live_created = lambda app: ({'ls': 9, 'idb': 9} if st_.get('recreated') else real_lc(app))
+        SS._marker_already_merged = lambda a_, i_: bool(st_.get('merged'))
+        try:
+            SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+        finally:
+            SS.read_idb_pins, SS.live_created, SS._marker_already_merged = real_idb, real_lc, real_mm
+        return w, verify_text(w)
+
+    def later_install(w, ns, st_):
+        """a later switch into D rewrote D's baseline (its `created` is no longer this install's): the real supersession (1 of 3) while IndexedDB is being re-copied"""
+        bp_ = os.path.join(w.seats, 'D', SS.BASELINE)
+        b_ = json.load(open(bp_))
+        b_['created'] = {'ls': 5, 'idb': 6}
+        json.dump(b_, open(bp_, 'w'))
+    w_, vt = mid_verify(later_install)
+    body1 = [l_ for l_ in vt.splitlines() if l_ and not l_.startswith(('seat ', 'gen ', 'differences='))][0]
+    check('R20-2a: a real supersession after Local Storage was read: dropped-pending.json is written, the first body line still starts with "superseded" and names the id',
+          os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)) and body1.startswith('superseded') and 'dropped local_d1 from Local Storage recorded in dropped-pending.json' in body1, vt)
+    pj_ = os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)
+    mk_ = {'baseline': {'gen': 'b1'}, 'created': {'ls': 111, 'idb': 222}}
+    check('R20-2c: the record is picked up by a marker with the same baseline gen and `created`', SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', mk_) == ['local_d1'])
+    check('R20-2c: a marker with a different `created` does not pick the record up (nor a different baseline gen, nor another seat)',
+          SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', dict(mk_, created={'ls': 1, 'idb': 2})) == [] and
+          SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'D', dict(mk_, baseline={'gen': 'other'})) == [] and
+          SS.pending_dropped_for(SS.load_pending_dropped(w_.seats), 'C', mk_) == [])
+    w_, vt = mid_verify(later_install, live=['local_d1'])
+    check('R20-2b: nothing was read as dropped: no clause and no dropped-pending.json', 'dropped ' not in vt.replace('dropped-pending', '') and not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    w_, vt = mid_verify(lambda w, ns, st_: (later_install(w, ns, st_), st_.update(merged=True)))
+    check('R20-1: the marker of this activation already merged: the caveat ("re-pin them"), not a bare "recorded"', 'the departure was merged' in vt and 're-pin them' in vt and 'recorded in dropped-pending.json' not in vt, vt)
+    w_, vt = mid_verify(lambda w, ns, st_: st_.update(recreated=True))
+    check('R20-1: the databases were recreated: "not recorded: the databases were recreated", no file', 'dropped local_d1 from Local Storage not recorded: the databases were recreated' in vt and
+          not os.path.exists(os.path.join(w_.seats, SS.WORK, 'v2', SS.PENDING_DROPPED)), vt)
+    w_, vt = lock_fail_verify(1, 'cannot take the sidebar sync lock ((5) denied (x))', False)
+    check('R20-5: exactly one pair of parentheses is taken off the lock failure text (the inner ones stay)', 'copied ((5) denied (x))' in vt, vt)
 
     def run_gen(w, ns, wd, **kw):
         SS.run_verify(ns, pids=lambda: [1], sleep=kw.get('sleep', lambda s_: None))

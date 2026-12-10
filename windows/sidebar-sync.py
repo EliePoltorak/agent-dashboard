@@ -1113,8 +1113,11 @@ def _verify(a, pids, sleep, done):
                         raise Superseded(gone[1])
                     if 'cannot take the sidebar sync lock' in str(e) or time.time() >= t_end:
                         # a lock that cannot be taken for another reason will not free up by waiting; and the budget is spent
+                        why_ = str(e).replace('cannot take the sidebar sync lock', '', 1).strip()
+                        if why_.startswith('(') and why_.endswith(')'):          # exactly one pair off (Skip wraps the OS error in one), never a run of them
+                            why_ = why_[1:-1]
                         what = ('the seat lock stayed busy for %d s when the live databases were to be copied' % COPY_BUDGET) if 'cannot take' not in str(e) else \
-                               ('the seat lock could not be taken when the live databases were to be copied (%s)' % str(e).replace('cannot take the sidebar sync lock', '').strip().strip('()'))
+                               ('the seat lock could not be taken when the live databases were to be copied (%s)' % why_)
                         raise Superseded(_overtaken_or(a, 'could not check: %s' % what)[1])
                     if RECOPY_PAUSE:
                         time.sleep(RECOPY_PAUSE)
@@ -1132,14 +1135,26 @@ def _verify(a, pids, sleep, done):
 
         def seen_drops_note():
             '''The check is ending early (superseded, or the seat lock stayed busy at a re-copy) AFTER some store was already read cleanly: a pin missing from a store that was read
-            is still a drop, so it is recorded in dropped-pending.json (no lock needed; same keying) rather than discarded. -> the text to add to the ending line, or ''.'''
+            is still a drop, so it is recorded in dropped-pending.json (no lock needed; same keying) rather than discarded. -> the text to add to the ending line, or ''.
+            Honest about what the record can do: not saved when the live databases were recreated (their creation times can never match the record's key); and when the
+            marker of this very activation is already merged, the record cannot help (the same caveat as narrow_baseline's "baseline not narrowed" lines).'''
             stores = [n for n in ('Local Storage', 'IndexedDB') if reads.get(n) is not None and (base - reads[n])]
             if not stores:
                 return ''
             gone_ = set()
             for n in stores:
                 gone_ |= base - reads[n]
-            return '; dropped set from %s recorded in %s' % (' and '.join(stores), PENDING_DROPPED) if save_pending_dropped(a, seats, inst, gone_) else ''
+            what = '; dropped %s from %s' % (', '.join(sorted(gone_)), ' and '.join(stores))
+            try:
+                if live_created(a.app) != inst.get('created'):
+                    return what + ' not recorded: the databases were recreated'
+            except OSError:
+                pass
+            if not save_pending_dropped(a, seats, inst, gone_):
+                return ''
+            if _marker_already_merged(a, inst):
+                return what + ': the departure was merged (the dropped set was recorded beforehand only if this check reached it first; if pins are missing, re-pin them)'
+            return what + ' recorded in %s' % PENDING_DROPPED
 
         def read_store(kind):
             """The store's pins from a CLEAN snapshot. A torn one (the app was mid-write when it was copied), a store that does not read (missing table, bad block)
