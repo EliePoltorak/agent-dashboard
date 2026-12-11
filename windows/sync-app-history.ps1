@@ -76,7 +76,10 @@
   issue #31). Every copy gets a new session id, as before: the same id on two
   seats would share state the app keys by session id for the whole machine (git-worktrees.json leases a worktree to one,
   side-session-notes\<id>, claude_desktop_config.json). A carried child's spawnedFrom names the parent id, and its startChain the
-  chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise copied as is.
+  chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise copied as is,
+  unless this run skipped that session's own copy (its source unreadable, or changed since the scan chose it): then the child
+  waits for the next run too, as the skipped one does (when the skipped one comes first in the clone order, which follows
+  spawnedFrom only: a chain root that comes later is not waited on, #59).
   A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the
   session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and
   one whose own link is dead keeps it. startChain comes from the same record; when that record has none, the source's own
@@ -99,7 +102,7 @@
 
   USAGE
     pwsh -File sync-app-history.ps1                 # sync the workspace in ~/.claude/history-sync-workspace.txt
-    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive)
+    pwsh -File sync-app-history.ps1 -DryRun         # report what WOULD change (incl., with the app closed, how many sessions it would archive); it still writes the classify cache, the run lock file and the timing line
     pwsh -File sync-app-history.ps1 -MaxAgeDays 14  # widen/narrow the window (0 = copy all ages, never auto-archive); it is also the archive age:
                                                     # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
     pwsh -File sync-app-history.ps1 -KeepResumable  # also keep interrupted / died-pre-merge runs
@@ -109,6 +112,16 @@
     pwsh -File sync-app-history.ps1 -Quiet          # for the launcher hook / scheduled task
     pwsh -File sync-app-history.ps1 -AssumeAppRunning   # testing: act as if the app were open (flags not synced)
     pwsh -File sync-app-history.ps1 -AssumeAppClosed    # testing only: skip the app-running check (a sandbox index)
+    pwsh -File sync-app-history.ps1 -Foreground     # run at Normal priority, not Idle (the rotator's seat switch, which waits on it)
+
+  TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (elapsed wall/CPU seconds when each stage started, how many record
+  reads the slim reader handed to the whole parse -- a few per run is normal: unreadable records, a lone surrogate --, the
+  process's peak memory, and how many records came from the record cache and how many were read from disk). Past 2000 lines
+  it is cut back to the newest 1000.
+
+  RECORD CACHE: ~/.claude-app-seats\.sync-record-cache.bin keeps each record's slim copy keyed on its size and write time, so
+  a run opens only the records that changed (a cold open costs ~18 ms; there are ~15,000). Delete it freely: the next run
+  reads every record and writes it again.
 
   SCHEDULED: Windows task 'Claude app-history sync' runs this every 30 min when enabled (hidden, via
   sync-app-history-hidden.vbs), so the app history stays fresh without a seat switch.
@@ -139,14 +152,22 @@ param(
   [switch]$NoPrune,           # no-op, kept so old invocations still work (records are never removed)
   [switch]$Quiet,
   [switch]$AssumeAppRunning,  # for the test: behave as if the desktop app were running
-  [switch]$AssumeAppClosed    # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
+  [switch]$AssumeAppClosed,   # for the test: skip the app-running check (the test's sandbox index); -AssumeAppRunning wins if both are given
+  [switch]$Foreground         # a seat switch waits on this run with the app closed: run at Normal, not Idle (at Idle a busy machine stretched 80 CPU-s to 20 min)
 )
 $ErrorActionPreference = 'Stop'
-# Keep configuration and lock setup at Idle too, even when invoked in the caller's shell.
+# Keep configuration and lock setup at Idle too (Normal under -Foreground), even when invoked in the caller's shell.
 $selfProc = Get-Process -Id $PID
 $prevPriority = $selfProc.PriorityClass
 $runLock = $null
-try { $selfProc.PriorityClass = 'Idle' } catch { }
+try { $selfProc.PriorityClass = $(if ($Foreground) { 'Normal' } else { 'Idle' }) } catch { }
+# One line per run in ~/.claude-app-seats\.sync-timing.log: when each stage started (elapsed wall s/CPU s since the run began: a stage
+# took the next stage's figure minus its own), the slim reader's fallbacks and the process's peak memory, so a slow
+# seat switch can be traced to its stage (judge by CPU: at Idle on a busy machine wall time says little).
+$runWatch = [Diagnostics.Stopwatch]::StartNew(); $cpu0 = $selfProc.TotalProcessorTime.TotalSeconds
+$stageLog = New-Object System.Collections.Generic.List[string]
+$slimFallbacks = 0   # record reads the slim reader handed to the whole parse: in the timing line, so a reader that stops working shows (a few per run is normal)
+function Add-Stage([string]$name) { $selfProc.Refresh(); $stageLog.Add([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0} {1:0}/{2:0}', $name, $runWatch.Elapsed.TotalSeconds, ($selfProc.TotalProcessorTime.TotalSeconds - $cpu0))) }
 try {
 
 if (-not $PSBoundParameters.ContainsKey('Cwd')) {
@@ -466,6 +487,7 @@ function Test-Fabricated($j) {
   return $n -eq $FabKeys.Count
 }
 
+Add-Stage 'classify'
 # ---- classify every transcript once ------------------------------------------
 $nowUtc = [DateTime]::UtcNow   # age checks compare UTC, so a DST change can't skew them
 $allT = New-Object System.Collections.Generic.HashSet[string]
@@ -533,11 +555,135 @@ function Test-AppUp {
 }
 $appUp = Test-AppUp
 
+# Session records are ~150 KB, ~99% of it two fields this script never reads (remoteMcpServersConfig, promptAppendSnapshot);
+# holding every record parsed whole took 13 GB and kept a seat switch at 19 min. The helper reads and parses the file itself
+# (handing it the text from PowerShell costs as much as parsing it) and nulls those two fields' values when longer than 256
+# characters of JSON, keeping every key (Test-Fabricated counts the keys and reads remoteMcpServersConfig = []). A record is written back
+# only from the whole file, re-read at the write (Read-FullRecord), never from this copy.
+# The type's name carries a hash of its source: a .NET type can't be unloaded, so a shell that ran an older copy of this script
+# (the rotator runs it in-process) would otherwise keep that copy's reader after an update.
+Add-Stage 'reader'
+$slimCs = @'
+using System; using System.IO; using System.Text; using System.Text.Json; using System.Text.Encodings.Web; using System.Collections.Generic;
+public static class SYNC_SLIM_TYPE {
+  // a value nulled here is never seen by ConvertFrom-Json, so refuse (throw -> whole parse) what it is known to reject: an
+  // empty key, two keys of one object equal ignoring case, a key PowerShell reserves (psobject, psbase, psadapted,
+  // psextended, pstypenames, any case), an integer literal of more than 380 digits. Exact duplicate keys (which pwsh 7.7
+  // accepts, last wins) and any number over 300 characters are refused too: the safe direction, only slower
+  static readonly HashSet<string> Reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "psobject", "psbase", "psadapted", "psextended", "pstypenames" };
+  static void Check(JsonElement e) {
+    if (e.ValueKind == JsonValueKind.Object) {
+      var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var p in e.EnumerateObject()) {
+        if (p.Name.Length == 0 || Reserved.Contains(p.Name) || !seen.Add(p.Name)) throw new InvalidDataException("a key the whole parse rejects");
+        Check(p.Value);
+      }
+    } else if (e.ValueKind == JsonValueKind.Array) { foreach (var x in e.EnumerateArray()) Check(x); }
+    else if (e.ValueKind == JsonValueKind.Number && e.GetRawText().Length > 300) throw new InvalidDataException("a number the whole parse may reject");
+  }
+  // an empty list or object stays as it is, however much whitespace it holds (Test-Fabricated reads remoteMcpServersConfig = [])
+  static bool Empty(JsonElement e) {
+    if (e.ValueKind == JsonValueKind.Array) return e.GetArrayLength() == 0;
+    if (e.ValueKind == JsonValueKind.Object) { foreach (var p in e.EnumerateObject()) return false; return true; }
+    return false;
+  }
+  // The slim copy of each record by path, kept between runs in a cache file and keyed on the file's size and last-write time:
+  // opening a record cold costs ~18 ms (14,800 records: ~4.5 min a run, even at Normal priority), a stat almost nothing, so a
+  // run opens only the records that changed. The stat is taken BEFORE the read, so a write landing mid-read leaves a key the
+  // next run no longer matches. The file is tagged with this type's name, which carries a hash of this source: a changed
+  // reader never answers from an older reader's copies.
+  static Dictionary<string, KeyValuePair<string, string>> cache = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
+  static Dictionary<string, KeyValuePair<string, string>> used = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
+  public static int Hits, Misses;
+  static bool stored;
+  // true when a save would change the file: an entry was added or replaced, or one the run never read (a deleted record) drops out
+  public static bool Changed { get { return stored || used.Count != cache.Count; } }
+  public static void LoadCache(string file) {
+    cache.Clear(); used.Clear(); Hits = 0; Misses = 0; stored = false;
+    try {
+      using (var r = new BinaryReader(File.OpenRead(file), Encoding.UTF8)) {
+        if (r.ReadString() != typeof(SYNC_SLIM_TYPE).Name) return;
+        int n = r.ReadInt32();
+        for (int i = 0; i < n; i++) { string p = r.ReadString(), k = r.ReadString(), v = r.ReadString(); cache[p] = new KeyValuePair<string, string>(k, v); }
+      }
+    } catch { cache.Clear(); }   // missing, damaged or another reader's: every record is read from disk, as without a cache
+  }
+  // only the records this run read, so a deleted record's entry goes with it; written whole to a temp file, then moved over
+  public static void SaveCache(string file) {
+    string tmp = file + ".tmp";
+    using (var w = new BinaryWriter(File.Create(tmp), Encoding.UTF8)) {
+      w.Write(typeof(SYNC_SLIM_TYPE).Name); w.Write(used.Count);
+      foreach (var e in used) { w.Write(e.Key); w.Write(e.Value.Key); w.Write(e.Value.Value); }
+    }
+    File.Move(tmp, file, true);
+  }
+  public static string Read(string path) {
+    var fi = new FileInfo(path);
+    string key = fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+    KeyValuePair<string, string> e;
+    if (cache.TryGetValue(path, out e) && e.Key == key) { Hits++; used[path] = e; return e.Value; }
+    Misses++;
+    string slim = ReadFile(path);   // a record it refuses (throws) is never cached: read, and refused, every run
+    // not kept when written in the last 2 s: two same-size writes in one clock tick share a key (NTFS: 177 of 2,000 back-to-back
+    // rewrites kept their ticks), so a copy read between them could outlive the second; such a record is read again next run
+    if ((DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds < 2) { cache.Remove(path); return slim; }
+    used[path] = cache[path] = new KeyValuePair<string, string>(key, slim); stored = true;
+    return slim;
+  }
+  static string ReadFile(string path) {
+    byte[] b;
+    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+    using (var ms = new MemoryStream()) { fs.CopyTo(ms); b = ms.ToArray(); }
+    int start = (b.Length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
+    using (var doc = JsonDocument.Parse(new ReadOnlyMemory<byte>(b, start, b.Length - start), new JsonDocumentOptions { MaxDepth = 1024 })) {
+      if (doc.RootElement.ValueKind != JsonValueKind.Object) throw new InvalidDataException("not a JSON object");
+      var o = new MemoryStream();
+      using (var w = new Utf8JsonWriter(o, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping, MaxDepth = 1024 })) {
+        w.WriteStartObject();
+        foreach (var p in doc.RootElement.EnumerateObject()) {
+          if ((p.NameEquals("remoteMcpServersConfig") || p.NameEquals("promptAppendSnapshot")) && p.Value.GetRawText().Length > 256 && !Empty(p.Value)) { Check(p.Value); w.WritePropertyName(p.Name); w.WriteNullValue(); }
+          else p.WriteTo(w);
+        }
+        w.WriteEndObject();
+      }
+      return Encoding.UTF8.GetString(o.GetBuffer(), 0, (int)o.Length);
+    }
+  }
+}
+'@
+$slimName = 'SyncSlimRecord_' + [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($slimCs))).Substring(0, 12)
+# a test's reference run defines SyncSlimRecordWholeParseOnly (its Read always throws): every record then takes the whole parse
+$slimType = if ('SyncSlimRecordWholeParseOnly' -as [type]) { [type]'SyncSlimRecordWholeParseOnly' } else { $slimName -as [type] }
+if (-not $slimType) {
+  try { Add-Type -TypeDefinition $slimCs.Replace('SYNC_SLIM_TYPE', $slimName); $slimType = $slimName -as [type] }
+  catch { Write-Warning "the slim record reader could not be compiled ($($_.Exception.Message)); every record is read whole (slower, more memory)" }
+}
+$slimCachePath = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-record-cache.bin'
+$slimCached = $false
+if ($slimType -and $slimType.GetMethod('LoadCache')) { try { $slimType::LoadCache($slimCachePath); $slimCached = $true } catch { } }
+# -> the record as the whole-file parse below gives it, those two fields nulled when large. A record the helper or the slim parse
+# can't handle (bad JSON, not an object, a lone surrogate, a big value holding something the whole parse rejects: see Check) goes
+# through that whole-file parse, so it reads, or fails, as before.
+function Read-Record([string]$path) {
+  $slim = $null; try { $slim = $slimType::Read($path) | ConvertFrom-Json -DateKind String } catch { }   # no $slimType: throws, whole parse
+  if ($slim -is [System.Management.Automation.PSCustomObject]) { return $slim }
+  $script:slimFallbacks++
+  Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -DateKind String
+}
+# the whole record, for a write, re-read now: called after Test-ChangedSinceRead, but the app can still write the file in between,
+# so anything that is no longer a JSON object (emptied, truncated, "null") throws and the caller skips the write (retried next run)
+function Read-FullRecord($r) {
+  $o = Get-Content -LiteralPath $r.file.FullName -Raw | ConvertFrom-Json -DateKind String
+  if ($o -isnot [System.Management.Automation.PSCustomObject]) { throw "$($r.file.FullName) is no longer a JSON object" }
+  $o
+}
+
+Add-Stage 'pass1'
 # ---- pass 1: scan all account buckets once ------------------------------------
 $accts = @(Get-ChildItem -LiteralPath $ccs -Directory)
 $subCounts = @{}   # acct -> (sub -> this-cwd record count)
 $guidVotes = @{}   # sub  -> total count across accounts (workspace guid vote)
-$recIndex  = @{}   # cliSessionId -> @{ raw = record json; good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId (read in pass 1 only); fab = in Write-Record's shape (Test-Fabricated) }
+$recIndex  = @{}   # cliSessionId -> @{ path = the record file (pass 1, or the tip record pass 1.5 chose); good = has a real title (non-blank, not a date); rank = 2 real title, 1 blank, 0 date; sf = carries spawnedFrom.sessionId; fab = in Write-Record's shape (Test-Fabricated) }
 $linkOf    = @{}   # cliSessionId -> list of @{ to = parent id; sf; sc } from every record of this repo that carries spawnedFrom (grafted onto a source that has no link, or whose link names a parent id no seat holds)
 # A record of this repo: made in -Cwd itself, or in one of its app worktrees (their cwd differs, originCwd stays the repo).
 # A clone source: a session whose transcript is in the repo folder clones only from cwd = -Cwd records, as before; a
@@ -556,8 +702,8 @@ foreach ($acct in $accts) {
     $cnt = 0
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
-      $rawRec = $null; $j = $null
-      try { $rawRec = Get-Content -LiteralPath $f.FullName -Raw; $j = $rawRec | ConvertFrom-Json -DateKind String } catch { $unreadableRecs++; continue }
+      $j = $null
+      try { $j = Read-Record $f.FullName } catch { $unreadableRecs++; continue }
       if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
       $isFab = [bool](Test-Fabricated $j)   # once per record; reused below and by the parent loop (FAMILIES)
       $list.Add(@{ file = $f; j = $j; fab = $isFab })
@@ -582,7 +728,7 @@ foreach ($acct in $accts) {
           $sf = [bool]$j.spawnedFrom.sessionId   # prefer a record that carries its family link (a fabricated one never does)
           $fab = $isFab                          # at equal rank, prefer the app's own record over one an earlier run fabricated (issue #53)
           $cur = $recIndex[$cli]
-          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and (($sf -and -not $cur.sf) -or ($cur.fab -and -not $fab)))) { $recIndex[$cli] = @{ raw = $rawRec; good = $good; rank = $rank; sf = $sf; fab = $fab } }
+          if (-not $cur -or $rank -gt $cur.rank -or ($rank -eq $cur.rank -and (($sf -and -not $cur.sf) -or ($cur.fab -and -not $fab)))) { $recIndex[$cli] = @{ path = $f.FullName; good = $good; rank = $rank; sf = $sf; fab = $fab } }
         }
       }
     }
@@ -607,6 +753,7 @@ if (-not $wsGuid -and -not $Quiet) {
   }
 }
 
+Add-Stage 'pass1.4'
 # ---- pass 1.4: archive and pin flags follow you across seats -------------------
 # isArchived and isStarred (the record's pin flag) live in each seat's own record, with no time of change.
 # So we remember every record's flags from the last run (.flag-state.json): a record whose flag
@@ -674,11 +821,11 @@ function Get-AutoArchDate($v) {
   return $null
 }
 $autoDone = 0; $autoFlipped = 0; $autoRevived = 0; $autoKept = 0   # $autoKept: due, but the user had it un-archived: remembered, not archived
-# Pass 1 reads every record once; pass 1.4, pass 1.5 and the pass 2 retitle each write a record back from that
-# copy. Each checks first that the file is unchanged since pass 1 read it, so none writes an older copy over a
-# newer one (the app writing as it starts or quits). A record found changed, or one pass 1.5 could not write, is skipped by the later
-# steps. A failed flag write (pass 1.4) is instead rolled back in memory, so a later step that writes the record puts
-# back the value on disk, which matches the held baseline.
+# Pass 1 reads every record once (two large fields nulled: Read-Record); pass 1.4, pass 1.5 and the pass 2 retitle each
+# write a record back from the whole file, re-read at the write (Read-FullRecord), with their changes applied to it. Each
+# checks first that the file is unchanged since pass 1 read it, so none writes over a newer copy (the app writing as it
+# starts or quits). A record found changed, or one pass 1.5 could not write, is skipped by the later steps. A failed flag
+# write (pass 1.4) is rolled back in memory, so the in-memory copy the later steps decide from matches the value on disk.
 $changedOnDisk = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 # Write a record through a temp file and an atomic replace, so a killed run can't leave it truncated.
 function Write-RecordFile([string]$path, [string]$text) {
@@ -802,15 +949,17 @@ if (-not $flagSkip) {
           }
           $oldProp = @{ had = ($null -ne $r.j.PSObject.Properties[$flag]); v = $r.j.$flag }
           $r.j | Add-Member -NotePropertyName $flag -NotePropertyValue $want -Force
+          $full = Read-FullRecord $r
+          $full | Add-Member -NotePropertyName $flag -NotePropertyValue $want -Force
           # temp file + replace: a run killed mid-write must not leave a truncated (unreadable) record
-          ($r.j | ConvertTo-Json -Compress -Depth 100) | Set-Content -LiteralPath "$($r.file.FullName).sync-tmp" -Encoding UTF8 -NoNewline
+          ($full | ConvertTo-Json -Compress -Depth 100) | Set-Content -LiteralPath "$($r.file.FullName).sync-tmp" -Encoding UTF8 -NoNewline
           [System.IO.File]::Move("$($r.file.FullName).sync-tmp", $r.file.FullName, $true)
           $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the next flag compares with this, not with pass 1
           $flipped++; $sessFlips++; $next[$r.key] = $want
         } catch {
           Remove-Item -LiteralPath "$($r.file.FullName).sync-tmp" -Force -ErrorAction SilentlyContinue   # don't leave it in the app's index
-          # undo the in-memory change too: a later write of this record (its other flag, pass 1.5, the retitle) must
-          # not put the value that failed here on disk, or the held baseline no longer matches the file
+          # undo the in-memory change too: the later steps decide from this copy (writes re-read the file), so it must
+          # keep matching the value on disk, which matches the held baseline
           if ($oldProp) { if ($oldProp.had) { $r.j | Add-Member -NotePropertyName $flag -NotePropertyValue $oldProp.v -Force } else { $r.j.PSObject.Properties.Remove($flag) } }
           Write-Warning "could not set $flag on $($r.file.FullName): $($_.Exception.Message) (the session's other records still get the change; its saved state is held back and this record is retried next run)"
           [void]$flagFailCli.Add("$flag|$cli")
@@ -852,6 +1001,7 @@ if (-not $flagSkip) {
 $madeRecs = New-Object System.Collections.Generic.List[object]   # records pass 2 creates, for the saved baseline
 
 try {   # the archive list and flag state below are saved even if pass 1.5 or pass 2 stops the run
+Add-Stage 'pass1.5'
 # ---- pass 1.5: reconcile stale records of the SAME session across buckets -----
 # Each account bucket holds its own record per session, cloned/created ONCE and never refreshed.
 # The app resumes a session from record.lastAssistantUuid, so a bucket whose record froze at an
@@ -901,15 +1051,17 @@ foreach ($cli in @($byCli.Keys)) {
         $dest = Join-Path (Join-Path $env:USERPROFILE ".claude-app-seats\.reconcile-backups\$stamp") $rel
         New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
         Copy-Item -LiteralPath $r.file.FullName -Destination $dest -Force
-        $upd = $r.j | ConvertTo-Json -Depth 100 | ConvertFrom-Json -DateKind String   # copy: a failed write leaves $r.j as on disk
+        $upd = Read-FullRecord $r   # a separate copy: a failed write leaves $r.j as on disk
+        $set = [ordered]@{}
         foreach ($f in $StateFields) {
           if ($null -eq $srcRec.j.PSObject.Properties[$f]) { continue }
           $v = $srcRec.j.$f
           if ($f -eq 'lastActivityAt' -or $f -eq 'lastFocusedAt') { $v = [Math]::Max([double]$v, [double]$r.j.$f) }
-          $upd | Add-Member -NotePropertyName $f -NotePropertyValue $v -Force
+          $set[$f] = $v
         }
+        foreach ($f in $set.Keys) { $upd | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
         Write-RecordFile $r.file.FullName ($upd | ConvertTo-Json -Compress -Depth 100)
-        $r.j = $upd
+        foreach ($f in $set.Keys) { $r.j | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
         $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the retitle compares with this
       } catch {
         Write-Warning "could not reconcile $($r.file.FullName) ($($_.Exception.Message)); retried next run"
@@ -927,13 +1079,14 @@ foreach ($cli in @($byCli.Keys)) {
   $cRank = if ($cloneSrc -and ([string]$cloneSrc.j.title).Trim()) { 2 } else { 1 }
   # (a linkless tip record is fine: pass 2 grafts the link another record of the session carries)
   if (-not $DryRun -and $cloneSrc -and $recIndex.ContainsKey($cli) -and $recIndex[$cli].rank -ge 1 -and $cRank -ge $recIndex[$cli].rank) {
-    try { $recIndex[$cli] = @{ raw = (Get-Content -LiteralPath $cloneSrc.file.FullName -Raw); good = ($cRank -eq 2); rank = $cRank } }
-    catch { Write-Warning "could not re-read $($cloneSrc.file.FullName) for new copies ($($_.Exception.Message)); they start from the older copy" }
+    # the path, as pass 1 keeps it: pass 2 reads it again and copies it only if it still is what this pass chose it for
+    $recIndex[$cli] = @{ path = $cloneSrc.file.FullName; good = ($cRank -eq 2); rank = $cRank; sf = [bool]$cloneSrc.j.spawnedFrom.sessionId; fab = (Test-Fabricated $cloneSrc.j) }
   }
  } catch { Write-Warning "could not reconcile session $cli ($($_.Exception.Message)); retried next run" }
 }
 if (-not $Quiet -and $reconciled -gt 0) { "$(if ($DryRun) { 'WOULD reconcile' } else { 'reconciled' }) $reconciled stale record(s) to their transcript tip (originals backed up under ~\.claude-app-seats\.reconcile-backups\$stamp)" }
 
+Add-Stage 'pass2'
 # ---- pass 2: per account -- seed, retitle, add (no record is ever removed) -----
 $made = 0; $cloned = 0; $retitled = 0
 $wtSkip = New-Object 'System.Collections.Generic.HashSet[string]'   # worktree sessions due on a seat, recorded somewhere, with no titled worktree record to copy
@@ -1030,7 +1183,7 @@ foreach ($acct in $accts) {
       if ($bt -and -not (Test-ChangedSinceRead $r)) {
         if (-not $DryRun) {
           $old = $j.title; $j.title = $bt
-          try { Write-RecordFile $f.FullName ($j | ConvertTo-Json -Compress -Depth 100) }
+          try { $full = Read-FullRecord $r; $full.title = $bt; Write-RecordFile $f.FullName ($full | ConvertTo-Json -Compress -Depth 100) }
           catch { $j.title = $old; Write-Warning "could not retitle $($f.FullName) ($($_.Exception.Message)); retried next run"; continue }
         }
         $retitled++
@@ -1040,6 +1193,9 @@ foreach ($acct in $accts) {
 
   # cli -> the session id this seat holds for it (first seen), plus what this pass adds: a carried child's links name these.
   $seatSid = @{}
+  # sessions whose clone this run skipped because its source was unreadable or had changed: a clone whose parent chain or chain
+  # root is one of them waits too, so the new skip never leaves a copy linked to an id this seat lacks (a copy is never refreshed)
+  $deferred = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   # a record Write-Record just fabricated: its id (the file name it wrote) and presence, so a child cloned later links to it
   function Add-Made([string]$c) { $mr = $madeRecs[$madeRecs.Count - 1]; $seatSid[$c] = [IO.Path]::GetFileNameWithoutExtension($mr.path); [void]$present.Add($c) }
   foreach ($r in $recs) { $sc = [string]$r.j.cliSessionId; if ($sc -and $r.j.sessionId -and -not $seatSid.ContainsKey($sc)) { $seatSid[$sc] = [string]$r.j.sessionId } }
@@ -1058,8 +1214,21 @@ foreach ($acct in $accts) {
     if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
       else {
+        if ($deferred.Count) {   # an ancestor's clone was skipped above (clones run parents first): wait for it
+          $x = $m.BaseName; $seenA = @{}; $wait = $false
+          while ($cliParent.ContainsKey($x) -and -not $seenA.ContainsKey($x) -and $seenA.Count -lt 50) { $seenA[$x] = $true; $x = $cliParent[$x]; if ($deferred.Contains($x)) { $wait = $true; break } }
+          if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
+        }
+        # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
+        try { $cj = Get-Content -LiteralPath $src.path -Raw | ConvertFrom-Json -DateKind String }   # the record pass 1 or pass 1.5 chose, read now
+        catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; [void]$deferred.Add($m.BaseName); continue }
+        if ($cj -isnot [System.Management.Automation.PSCustomObject]) { Write-Warning "the record to clone for $($m.BaseName) is no longer a JSON object; retried next run"; [void]$deferred.Add($m.BaseName); continue }   # emptied or truncated since pass 1: never a stub
+        # read again since pass 1 or 1.5 chose it (the app may have rewritten it): copy it only if it still is what it was chosen for
+        $cTitle = [string]$cj.title; $cGood = [bool]($cTitle.Trim() -and -not ($cTitle -match $DateTitleRx))
+        $cRank2 = if ($cGood) { 2 } elseif (-not ($cTitle -match $DateTitleRx)) { 1 } else { 0 }
+        if (-not (Test-CloneSrc $cj) -or [string]$cj.cliSessionId -ne $m.BaseName -or $cRank2 -lt $src.rank -or ($src.sf -and -not $cj.spawnedFrom.sessionId) -or (-not $src.fab -and (Test-Fabricated $cj))) {
+          Write-Warning "the record to clone for $($m.BaseName) changed since it was chosen; retried next run"; [void]$deferred.Add($m.BaseName); continue }
         try {
-          $cj = $src.raw | ConvertFrom-Json -DateKind String
           # The source was chosen for its title; a linkless one, or one whose link names a parent id no seat holds, takes the
           # family link another record of the session carries (a link whose parent id some seat holds, so the remap below can
           # resolve it; a linkless source takes any link when none resolves; startChain from the same record, or, when it has
@@ -1073,6 +1242,10 @@ foreach ($acct in $accts) {
               elseif (-not ($cj.startChain.firstSessionId -and $sidCli.ContainsKey([string]$cj.startChain.firstSessionId) -and $seatSid.ContainsKey($sidCli[[string]$cj.startChain.firstSessionId]))) { $cj.PSObject.Properties.Remove('startChain') }   # keep the source's own chain root only if this seat holds it (ancestors are written first)
             }
           }
+          # the links as they will be written (after the graft): one naming a session whose clone was skipped above (a chain root
+          # off the parent chain, #59, or a grafted parent) waits for it, rather than keep another seat's id for good
+          $lkWait = $false; if ($deferred.Count) { foreach ($ls in @([string]$cj.spawnedFrom.sessionId, [string]$cj.startChain.firstSessionId)) { if ($ls -and $sidCli.ContainsKey($ls) -and $deferred.Contains([string]$sidCli[$ls])) { $lkWait = $true } } }
+          if ($lkWait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for a linked session's copy on $bestSub; retried next run"; continue }
           $cj.sessionId = "local_$([guid]::NewGuid().ToString())"   # always a new id (see the header: ids the app shares per machine)
           $seatSid[$m.BaseName] = [string]$cj.sessionId
           # The parent sits on this seat under its own id (an older copy, or one cloned or fabricated this run): point the links at it.
@@ -1090,7 +1263,7 @@ foreach ($acct in $accts) {
             elseif ($cj.cwd -is [string] -and $cj.cwd.StartsWith(($Cwd.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {   # a worktree folder: the repo part in the same spelling
               $cj.cwd = $cloneSpelling.TrimEnd('\') + '\' + $cj.cwd.Substring(($Cwd.TrimEnd('\') + '\').Length) }
           }
-          # the resolved flags, not the source's: pass 1.5 may have re-read a source whose flag write failed
+          # the resolved flags, not the source's: pass 2 reads each source from disk, where a flag write may have failed or the seat may differ
           if ($flagWant.ContainsKey($m.BaseName)) { foreach ($fk in 'isArchived', 'isStarred') { $cj | Add-Member -NotePropertyName $fk -NotePropertyValue ([bool]$flagWant[$m.BaseName][$fk]) -Force } }
           else {   # flags not resolved, or not saved, this run: write a neutral (off) record, which the next run
             $cj | Add-Member -NotePropertyName isArchived -NotePropertyValue $false -Force   # doesn't count as a change
@@ -1120,6 +1293,7 @@ foreach ($acct in $accts) {
   }
 }
 } finally {
+try { Add-Stage 'idx' } catch { }   # the archived-list rebuild (it re-reads every record) and the flag-state save: their own stage, not pass 2's; a timing failure never skips them
 # The app also lists each folder's archived records in archived-sessions.idx. Keep it in step with the records'
 # isArchived (which pass 1.4 set). The app treats the file as a load-order hint (archived sessions load later)
 # and rebuilds it from the records, so the records are the truth; this only keeps a seat's first load right. Entries for records
@@ -1139,7 +1313,7 @@ if (-not $DryRun -and -not $flagSkip) {
       if ($idx) { foreach ($sid in @($idx.archived)) { if ($sid) { $have.Add([string]$sid) } } }
       $seen = @{}; $on = New-Object System.Collections.Generic.List[string]
       foreach ($f in Get-ChildItem -LiteralPath $dir.FullName -File -Filter 'local_*.json') {
-        try { $j = Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json } catch { continue }
+        try { $j = Read-Record $f.FullName } catch { continue }
         if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject] -or -not $j.sessionId) { continue }
         $seen[[string]$j.sessionId] = $true
         if ([bool]$j.isArchived) { $on.Add([string]$j.sessionId) }
@@ -1213,9 +1387,20 @@ if (-not $Quiet) {
   "${verb}added $made, cloned $cloned, retitled $retitled record(s) for $Cwd"
   if ($wtSkip.Count) { "$($wtSkip.Count) worktree session(s) not carried: no well-titled worktree record on any seat to copy from" }
   if ($cliOnly.Count) { "$($cliOnly.Count) session(s) with no app record not copied to the seats that lack them: no seat has a record of them the sync did not write (terminal-only sessions, or ones only this sync wrote records of)$(if ($flagSkip -and @($cliOnly | Where-Object { $pinnedCli.Contains($_) }).Count) { '; the pinned ones among them wait for a run that syncs flags' })$(if ($unreadableRecs) { " ($unreadableRecs record(s) could not be read$(if ($appUp) { ': retry after the desktop app closes' }))" })" }
-  if ($DryRun) { "(dry run -- nothing changed. Re-run without -DryRun to apply.)" }
+  if ($DryRun) { "(dry run -- no session record changed. Re-run without -DryRun to apply.)" }
 }
 } finally {
+  try {
+    Add-Stage 'end'
+    $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
+    $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
+    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB{5}', (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB), $(if ($slimCached) { '; records from cache ' + $slimType::Hits + ', read ' + $slimType::Misses } else { '' })))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
+    if ($runLock -and $slimCached -and ($slimType::Hits + $slimType::Misses) -and $slimType::Changed) { try { $slimType::SaveCache($slimCachePath) } catch { } }   # only under the run lock, like the trim below, and never from a run that read no record (it would empty the cache)
+    if ($runLock) {   # trimmed only under the run lock (a run that skipped for the lock only appends), through a temp file
+      $tl = @(Get-Content -LiteralPath $tlog)
+      if ($tl.Count -gt 2000) { Set-Content -LiteralPath "$tlog.tmp" -Encoding UTF8 -Value $tl[-1000..-1]; [IO.File]::Move("$tlog.tmp", $tlog, $true) }   # back to the newest 1000
+    }
+  } catch { }
   try { if ($runLock) { $runLock.Dispose() } }
   finally { try { $selfProc.PriorityClass = $prevPriority } catch { } }
 }

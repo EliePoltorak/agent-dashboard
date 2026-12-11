@@ -619,7 +619,7 @@ more (the exclusions above still apply), un-archived ones included. Rolling back
 sessions again, kept ones included, and forgets `autoArchived`; redeploying this version does not bring them back:
 restore them from `.pruned-history-backups`. Opening the app while the sync is writing can undo an auto-archive; the next
 run then reads that as your un-archive and records the session as `kept`.
-The sync runs at Idle CPU priority and puts the caller's priority back when it ends, including when it stops on an error (the rotator runs it in-process after a switch).
+The sync runs at Idle CPU priority, or at Normal with `-Foreground`, which the rotator passes on a seat switch (it waits on the sync with the app closed; at Idle a busy machine stretched about 80 CPU-seconds to 20 minutes). It puts the caller's priority back when it ends, including when it stops on an error (the rotator runs it in-process after a switch). Each run appends one line to `~/.claude-app-seats/.sync-timing.log` (elapsed wall and CPU seconds when each stage started, so a stage took the next one's figure minus its own; record reads the slim reader handed to the whole parse, the process's peak memory; past 2000 lines it is cut back to the newest 1000).
 
 1. **Substantive** (the only category kept by default) — not an automated dispatch (merge-pr /
    address-pr, review agents, ping tests, bare slash commands) and ≥ `-MinAssistant` assistant
@@ -741,7 +741,7 @@ restarted (or the workspace reopened), not in an already-open window.
 
 ```
 claude-sync-history                      # sync the configured workspace (copy recent 7d + substantive; archive older)
-claude-sync-history -DryRun              # preview what would be added/archived, change nothing
+claude-sync-history -DryRun              # preview what would be added/archived, change nothing (it still writes the classify cache, the record cache, the run lock file and a timing-log line; no session record or flag state changes)
 claude-sync-history -MaxAgeDays 14       # widen/narrow the window (0 = copy all ages, no auto-archive); also the archive age:
                                          # a smaller value archives the sessions older than it on every seat; later runs with the default do not un-archive them (unless its transcript is written again: then it is revived)
 claude-sync-history -KeepResumable       # also keep interrupted / died-pre-merge runs
@@ -769,7 +769,7 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   records only; issue #31).
   Every copy gets a new session id, as before: the same id on two seats would share state the app keys by session id for
   the whole machine (`git-worktrees.json` leases a worktree to one, `side-session-notes\<id>`, `claude_desktop_config.json`).
-  A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is. A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
+  A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is, unless this run skipped that session's own copy (its source could not be read, or changed since the scan chose it): then the child waits for the next run too, as the skipped one does (when the skipped one comes first in the clone order, which follows `spawnedFrom` only: a chain root that comes later is not waited on, #59). A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
   each seat. A family member deleted on one seat comes back on the next run while its family is kept and another seat has an
   app record of it, as a kept session always has.
 - **No record is moved or deleted.** Runs before 2026-11-16 moved pruned records to
