@@ -212,6 +212,17 @@ if ($a -ge 0 -and $b -gt $a) {
   [IO.File]::AppendAllText($xc, ' ')
   $null = $slimType::Read($xc)
   check 'a record whose size changed is read from disk again' ($slimType::Misses -eq 2)
+  # same size, new content and a later write time (the common case: lastAssistantUuid, lastActivityAt): read again, the new text
+  (Get-Item -LiteralPath $xc).LastWriteTimeUtc = [datetime]::UtcNow.AddMinutes(-2)
+  $slimType::LoadCache($junk); $null = $slimType::Read($xc); $slimType::SaveCache($junk); $slimType::LoadCache($junk); $null = $slimType::Read($xc)
+  check 'a run that read every record from the cache leaves the cache file as it is' ($slimType::Hits -eq 1 -and -not $slimType::Changed)
+  $xt = [IO.File]::ReadAllText($xc); $pos = $xt.IndexOf('Session 2026-12-01 10:00'); $len = (Get-Item -LiteralPath $xc).Length
+  [IO.File]::WriteAllText($xc, $xt.Remove($pos, 24).Insert($pos, 'Session 2026-12-01 11:00')); (Get-Item -LiteralPath $xc).LastWriteTimeUtc = [datetime]::UtcNow.AddMinutes(-1)
+  $t2 = $slimType::Read($xc) | ConvertFrom-Json
+  check 'a record rewritten at the same size with a later write time is read again, with its new text' ($pos -ge 0 -and $len -eq (Get-Item -LiteralPath $xc).Length -and $slimType::Hits -eq 1 -and $slimType::Misses -eq 1 -and $t2.title -ceq 'Session 2026-12-01 11:00')
+  # a record written in the last 2 s is not kept (a second write in the same clock tick would share its key)
+  [IO.File]::AppendAllText($xc, ' '); $slimType::SaveCache($junk); $slimType::LoadCache($junk); $null = $slimType::Read($xc); $null = $slimType::Read($xc)
+  check 'a record written in the last 2 seconds is read from disk every time, never kept' ($slimType::Hits -eq 0 -and $slimType::Misses -eq 2)
   $slimType::SaveCache($junk)
   $tagged = [IO.File]::ReadAllBytes($junk); $tagged[1] = $tagged[1] -bxor 1; [IO.File]::WriteAllBytes($junk, $tagged); $slimType::LoadCache($junk); $null = $slimType::Read($xf)
   check 'a cache saved by another reader (its tag differs) is ignored' ($slimType::Hits -eq 0 -and $slimType::Misses -eq 1)

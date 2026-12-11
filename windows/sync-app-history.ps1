@@ -116,7 +116,12 @@
 
   TIMING: each run appends one line to ~/.claude-app-seats\.sync-timing.log (elapsed wall/CPU seconds when each stage started, how many record
   reads the slim reader handed to the whole parse -- a few per run is normal: unreadable records, a lone surrogate --, the
-  process's peak memory). Past 2000 lines it is cut back to the newest 1000.
+  process's peak memory, and how many records came from the record cache and how many were read from disk). Past 2000 lines
+  it is cut back to the newest 1000.
+
+  RECORD CACHE: ~/.claude-app-seats\.sync-record-cache.bin keeps each record's slim copy keyed on its size and write time, so
+  a run opens only the records that changed (a cold open costs ~18 ms; there are ~15,000). Delete it freely: the next run
+  reads every record and writes it again.
 
   SCHEDULED: Windows task 'Claude app-history sync' runs this every 30 min when enabled (hidden, via
   sync-app-history-hidden.vbs), so the app history stays fresh without a seat switch.
@@ -590,8 +595,11 @@ public static class SYNC_SLIM_TYPE {
   static Dictionary<string, KeyValuePair<string, string>> cache = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
   static Dictionary<string, KeyValuePair<string, string>> used = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
   public static int Hits, Misses;
+  static bool stored;
+  // true when a save would change the file: an entry was added or replaced, or one the run never read (a deleted record) drops out
+  public static bool Changed { get { return stored || used.Count != cache.Count; } }
   public static void LoadCache(string file) {
-    cache.Clear(); used.Clear(); Hits = 0; Misses = 0;
+    cache.Clear(); used.Clear(); Hits = 0; Misses = 0; stored = false;
     try {
       using (var r = new BinaryReader(File.OpenRead(file), Encoding.UTF8)) {
         if (r.ReadString() != typeof(SYNC_SLIM_TYPE).Name) return;
@@ -616,7 +624,10 @@ public static class SYNC_SLIM_TYPE {
     if (cache.TryGetValue(path, out e) && e.Key == key) { Hits++; used[path] = e; return e.Value; }
     Misses++;
     string slim = ReadFile(path);   // a record it refuses (throws) is never cached: read, and refused, every run
-    used[path] = cache[path] = new KeyValuePair<string, string>(key, slim);
+    // not kept when written in the last 2 s: two same-size writes in one clock tick share a key (NTFS: 177 of 2,000 back-to-back
+    // rewrites kept their ticks), so a copy read between them could outlive the second; such a record is read again next run
+    if ((DateTime.UtcNow - fi.LastWriteTimeUtc).TotalSeconds < 2) { cache.Remove(path); return slim; }
+    used[path] = cache[path] = new KeyValuePair<string, string>(key, slim); stored = true;
     return slim;
   }
   static string ReadFile(string path) {
@@ -1384,7 +1395,7 @@ if (-not $Quiet) {
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
     $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
     Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB{5}', (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB), $(if ($slimCached) { '; records from cache ' + $slimType::Hits + ', read ' + $slimType::Misses } else { '' })))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
-    if ($runLock -and $slimCached -and ($slimType::Hits + $slimType::Misses)) { try { $slimType::SaveCache($slimCachePath) } catch { } }   # only under the run lock, like the trim below, and never from a run that read no record (it would empty the cache)
+    if ($runLock -and $slimCached -and ($slimType::Hits + $slimType::Misses) -and $slimType::Changed) { try { $slimType::SaveCache($slimCachePath) } catch { } }   # only under the run lock, like the trim below, and never from a run that read no record (it would empty the cache)
     if ($runLock) {   # trimmed only under the run lock (a run that skipped for the lock only appends), through a temp file
       $tl = @(Get-Content -LiteralPath $tlog)
       if ($tl.Count -gt 2000) { Set-Content -LiteralPath "$tlog.tmp" -Encoding UTF8 -Value $tl[-1000..-1]; [IO.File]::Move("$tlog.tmp", $tlog, $true) }   # back to the newest 1000
