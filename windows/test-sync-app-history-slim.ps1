@@ -127,7 +127,7 @@ function tree($dir) {
   $t = [ordered]@{}
   foreach ($f in Get-ChildItem -LiteralPath $dir -Recurse -File | Sort-Object FullName) {
     $rel = $f.FullName.Substring($dir.Length)
-    if ($rel -like '*\.sync-timing.log') { continue }   # timings differ from run to run
+    if ($rel -like '*\.sync-timing.log' -or $rel -like '*\.sync-record-cache.bin') { continue }   # timings differ from run to run; only the run under test keeps a cache
     $text = [IO.File]::ReadAllText($f.FullName)
     $text = $text.Replace($dir.Replace('\', '\\'), 'ROOT').Replace($dir, 'ROOT')   # the classify cache keys by full path
     foreach ($k in $ids.Keys) { $rel = $rel.Replace($k, $ids[$k]); $text = $text.Replace($k, $ids[$k]) }
@@ -157,6 +157,18 @@ $cfgJson = ($bigCfg | ConvertTo-Json -Compress -Depth 100)
 $lost = @($recsNew | Where-Object { $_.j.cliSessionId -in $X, $W -and -not ($_.raw.Contains('"promptAppendSnapshot":"Prompt snapshot') -and ($_.j.remoteMcpServersConfig | ConvertTo-Json -Compress -Depth 100) -ceq $cfgJson) })
 check 'written and cloned records keep both big values' ($lost.Count -eq 0)
 $lost | ForEach-Object { "    lost a big value: $($_.rel)" }
+
+# a second run of each on its own output: the run under test now reads its records from the cache it saved, so a cache entry
+# answered for a record that changed would show as a write the reference does not make, or a different file
+$ref2 = @(pwsh -NoProfile -CommandWithArgs $runSync "$root\ref\app" "$root\ref\home" $(if ($Ref) { $Ref } else { $Script }) $(if ($Ref) { '0' } else { '1' }) 2>&1 | ForEach-Object { "$_" })
+$new2 = @(pwsh -NoProfile -CommandWithArgs $runSync "$root\new\app" "$root\new\home" $Script '0' 2>&1 | ForEach-Object { "$_" })
+check 'second run: same output' ((($ref2 -join "`n") -replace '\d{8}-\d{6}', 'STAMP') -ceq (($new2 -join "`n") -replace '\d{8}-\d{6}', 'STAMP'))
+$tr2 = tree "$root\ref"; $tn2 = tree "$root\new"
+$differ2 = @($tr2.Keys | Where-Object { -not $tn2.Contains($_) -or $tr2[$_] -cne $tn2[$_] }) + @($tn2.Keys | Where-Object { -not $tr2.Contains($_) })
+check 'second run: every file byte-identical' ($differ2.Count -eq 0)
+$differ2 | ForEach-Object { "    differs: $_" }
+$tl = "$(Get-Content -LiteralPath "$root\new\home\.claude-app-seats\.sync-timing.log" | Select-Object -Last 1)"
+check "second run answered most records from the cache ($($tl -replace '^.*MB; ', ''))" ($tl -match 'records from cache (\d+), read (\d+)' -and [int]$Matches[1] -gt [int]$Matches[2])
 
 # the slim reader itself is in use (a helper that always fell back to the whole parse would pass every check above)
 $src = Get-Content -LiteralPath $Script -Raw
@@ -190,6 +202,19 @@ if ($a -ge 0 -and $b -gt $a) {
     $wholeFails = $false; try { $null = $cases[$k] | ConvertFrom-Json -DateKind String } catch { $wholeFails = $true }
     check "the helper refuses a big value with $k (the whole parse rejects it: $wholeFails)" ($thrown -and $wholeFails)
   }
+  # the record cache: a damaged file is ignored, a saved one answers from memory with the same text, a changed record is read again
+  $junk = Join-Path $ud 'junk-cache.bin'; [IO.File]::WriteAllText($junk, 'not a cache')
+  $ok = $true; try { $slimType::LoadCache($junk); $first = $slimType::Read($xf) } catch { $ok = $false }
+  check 'a damaged cache file is ignored, the record read from disk' ($ok -and $slimType::Misses -eq 1 -and $slimType::Hits -eq 0)
+  $slimType::SaveCache($junk); $slimType::LoadCache($junk); $again = $slimType::Read($xf)
+  check 'a saved cache answers the same record from memory, the same text' ($slimType::Hits -eq 1 -and $slimType::Misses -eq 0 -and $again -ceq $first)
+  $xc = Join-Path $ud 'x-copy.json'; Copy-Item -LiteralPath $xf -Destination $xc; $null = $slimType::Read($xc)
+  [IO.File]::AppendAllText($xc, ' ')
+  $null = $slimType::Read($xc)
+  check 'a record whose size changed is read from disk again' ($slimType::Misses -eq 2)
+  $slimType::SaveCache($junk)
+  $tagged = [IO.File]::ReadAllBytes($junk); $tagged[1] = $tagged[1] -bxor 1; [IO.File]::WriteAllBytes($junk, $tagged); $slimType::LoadCache($junk); $null = $slimType::Read($xf)
+  check 'a cache saved by another reader (its tag differs) is ignored' ($slimType::Hits -eq 0 -and $slimType::Misses -eq 1)
   $up = Join-Path $ud 'padded.json'; [IO.File]::WriteAllText($up, '{"a":1,"remoteMcpServersConfig":[' + (' ' * 400) + ']}')
   $pj = $slimType::Read($up) | ConvertFrom-Json
   check 'the helper keeps an empty list padded past 256 characters' ($pj.remoteMcpServersConfig -is [array] -and $pj.remoteMcpServersConfig.Count -eq 0)

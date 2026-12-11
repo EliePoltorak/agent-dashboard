@@ -582,7 +582,44 @@ public static class SYNC_SLIM_TYPE {
     if (e.ValueKind == JsonValueKind.Object) { foreach (var p in e.EnumerateObject()) return false; return true; }
     return false;
   }
+  // The slim copy of each record by path, kept between runs in a cache file and keyed on the file's size and last-write time:
+  // opening a record cold costs ~18 ms (14,800 records: ~4.5 min a run, even at Normal priority), a stat almost nothing, so a
+  // run opens only the records that changed. The stat is taken BEFORE the read, so a write landing mid-read leaves a key the
+  // next run no longer matches. The file is tagged with this type's name, which carries a hash of this source: a changed
+  // reader never answers from an older reader's copies.
+  static Dictionary<string, KeyValuePair<string, string>> cache = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
+  static Dictionary<string, KeyValuePair<string, string>> used = new Dictionary<string, KeyValuePair<string, string>>(StringComparer.OrdinalIgnoreCase);
+  public static int Hits, Misses;
+  public static void LoadCache(string file) {
+    cache.Clear(); used.Clear(); Hits = 0; Misses = 0;
+    try {
+      using (var r = new BinaryReader(File.OpenRead(file), Encoding.UTF8)) {
+        if (r.ReadString() != typeof(SYNC_SLIM_TYPE).Name) return;
+        int n = r.ReadInt32();
+        for (int i = 0; i < n; i++) { string p = r.ReadString(), k = r.ReadString(), v = r.ReadString(); cache[p] = new KeyValuePair<string, string>(k, v); }
+      }
+    } catch { cache.Clear(); }   // missing, damaged or another reader's: every record is read from disk, as without a cache
+  }
+  // only the records this run read, so a deleted record's entry goes with it; written whole to a temp file, then moved over
+  public static void SaveCache(string file) {
+    string tmp = file + ".tmp";
+    using (var w = new BinaryWriter(File.Create(tmp), Encoding.UTF8)) {
+      w.Write(typeof(SYNC_SLIM_TYPE).Name); w.Write(used.Count);
+      foreach (var e in used) { w.Write(e.Key); w.Write(e.Value.Key); w.Write(e.Value.Value); }
+    }
+    File.Move(tmp, file, true);
+  }
   public static string Read(string path) {
+    var fi = new FileInfo(path);
+    string key = fi.Length + "|" + fi.LastWriteTimeUtc.Ticks;
+    KeyValuePair<string, string> e;
+    if (cache.TryGetValue(path, out e) && e.Key == key) { Hits++; used[path] = e; return e.Value; }
+    Misses++;
+    string slim = ReadFile(path);   // a record it refuses (throws) is never cached: read, and refused, every run
+    used[path] = cache[path] = new KeyValuePair<string, string>(key, slim);
+    return slim;
+  }
+  static string ReadFile(string path) {
     byte[] b;
     using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
     using (var ms = new MemoryStream()) { fs.CopyTo(ms); b = ms.ToArray(); }
@@ -610,6 +647,9 @@ if (-not $slimType) {
   try { Add-Type -TypeDefinition $slimCs.Replace('SYNC_SLIM_TYPE', $slimName); $slimType = $slimName -as [type] }
   catch { Write-Warning "the slim record reader could not be compiled ($($_.Exception.Message)); every record is read whole (slower, more memory)" }
 }
+$slimCachePath = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-record-cache.bin'
+$slimCached = $false
+if ($slimType -and $slimType.GetMethod('LoadCache')) { try { $slimType::LoadCache($slimCachePath); $slimCached = $true } catch { } }
 # -> the record as the whole-file parse below gives it, those two fields nulled when large. A record the helper or the slim parse
 # can't handle (bad JSON, not an object, a lone surrogate, a big value holding something the whole parse rejects: see Check) goes
 # through that whole-file parse, so it reads, or fails, as before.
@@ -1343,7 +1383,8 @@ if (-not $Quiet) {
     Add-Stage 'end'
     $null = New-Item -ItemType Directory -Path (Join-Path $env:USERPROFILE '.claude-app-seats') -Force
     $tlog = Join-Path $env:USERPROFILE '.claude-app-seats\.sync-timing.log'
-    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB', (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB)))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
+    Add-Content -LiteralPath $tlog -Encoding UTF8 -Value ([string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}{1} stage wall/cpu s: {2}; slim fallbacks {3}; process peak {4:0} MB{5}', (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture), ($(if ($DryRun) { ' dry-run' } else { '' }) + $(if ($Foreground) { ' foreground' } else { '' })), ($stageLog -join ', '), $slimFallbacks, ($selfProc.PeakWorkingSet64 / 1MB), $(if ($slimCached) { '; records from cache ' + $slimType::Hits + ', read ' + $slimType::Misses } else { '' })))   # invariant culture, like the stages; process peak: the whole process's, the rotator's too when it runs this in its own shell
+    if ($runLock -and $slimCached -and ($slimType::Hits + $slimType::Misses)) { try { $slimType::SaveCache($slimCachePath) } catch { } }   # only under the run lock, like the trim below, and never from a run that read no record (it would empty the cache)
     if ($runLock) {   # trimmed only under the run lock (a run that skipped for the lock only appends), through a temp file
       $tl = @(Get-Content -LiteralPath $tlog)
       if ($tl.Count -gt 2000) { Set-Content -LiteralPath "$tlog.tmp" -Encoding UTF8 -Value $tl[-1000..-1]; [IO.File]::Move("$tlog.tmp", $tlog, $true) }   # back to the newest 1000
