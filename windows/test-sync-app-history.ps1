@@ -791,14 +791,18 @@ $seedId = "local_$([guid]::NewGuid())"
   ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$seedId.json") -NoNewline
 $uncSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $uncProj "$uncSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test a share root"}}') + $asst)
-# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records (terminal-only sessions are never added)
+# Only a pin on a fabricated placeholder supports this transcript. A real date-titled record is cloned (#55).
 $uncRec = "local_$([guid]::NewGuid())"
-@{ sessionId = $uncRec; cliSessionId = $uncSession; cwd = $uncWorkspace; originCwd = $uncWorkspace; title = 'Session 2026-01-01 00:00' } |
-  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$uncRec.json") -NoNewline
+fabRec $uncRec $uncSession @{ cwd = $uncWorkspace; originCwd = $uncWorkspace; title = 'Session 2026-01-01 00:00'; isStarred = $true } |
+  Set-Content -LiteralPath (Join-Path $uncBucket "$uncRec.json") -NoNewline
 run @{ Cwd = $uncWorkspace }
 $newUncRecords = @(ofSession $uncSession | Where-Object { (Split-Path -Leaf $_.f) -ne "$uncRec.json" } | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })   # not the planted one
 check 'a trailing UNC share-root separator is preserved in new app pointers' ($rc -eq 0 -and $newUncRecords.Count -eq 2 -and -not ($newUncRecords | Where-Object { $_.cwd -ne $uncWorkspace -or $_.originCwd -ne $uncWorkspace }))
-# What Write-Record just wrote on B and C is recognised as fabricated: with seat A's app record gone, A is not given one back
+# Resolve an unpin before dropping A. The records Write-Record made on B and C
+# must not count as app evidence once the pin is gone (#61).
+setRec (Join-Path $uncBucket "$uncRec.json") 'isStarred' $false
+run @{ Cwd = $uncWorkspace }
+check 'an unpin removes the only app evidence on all seats' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 3 -and @(ofSession $uncSession | Where-Object star).Count -eq 0)
 Remove-Item -LiteralPath (Join-Path $uncBucket "$uncRec.json")
 run @{ Cwd = $uncWorkspace }
 check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
@@ -821,7 +825,7 @@ foreach ($pair in @(@('A', $spellA), @('B', $spellB))) {
 }
 $spellSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $spellProj "$spellSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test per-seat workspace spelling"}}') + $asst)
-# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records in their own spelling
+# The app knows it from seat A, under a placeholder title only, so seats B and C get copies in their own spelling
 $spellRec = "local_$([guid]::NewGuid())"
 @{ sessionId = $spellRec; cliSessionId = $spellSession; cwd = $spellA; originCwd = $spellA; title = 'Session 2026-01-01 00:00' } |
   ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'spelling-fixture') "$spellRec.json") -NoNewline
