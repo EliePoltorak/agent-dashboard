@@ -8,7 +8,8 @@
   does not stop the save; with the app running (-AssumeAppRunning) nothing is changed or saved and a record
   it creates is neutral; a state file without the record->session map stops the whole save on an unreadable
   record; a held session's new record is neutral and set by the next good run; a record truncated to 0
-  bytes counts as unreadable; a leftover .sync-tmp is removed; a flag write in the same run as pass 1.5's reconcile reconciles the records it just wrote, and a record pass 1.5 can't write is skipped without stopping the run;
+  bytes counts as unreadable; with the run lock held by another process, -NoWait skips at once and keeps the
+  "another history sync is still running" warning; a leftover .sync-tmp is removed; a flag write in the same run as pass 1.5's reconcile reconciles the records it just wrote, and a record pass 1.5 can't write is skipped without stopping the run;
   archived-sessions.idx follows archive and
   un-archive; idle run changes nothing; pin / unpin and archive / un-archive on one seat reach
   every seat; opposite changes in one run -> "on" wins; a corrupt state file -> warning, nothing changed, file
@@ -171,6 +172,12 @@ check 'the unreadable-record notice stays silent under -Quiet' ($rc -eq 0 -and -
 Remove-Item -LiteralPath $brokenRec -Force
 Remove-Item -LiteralPath $unrecordedProj -Recurse -Force
 Set-Content -LiteralPath $workspaceFile "$workspace\"
+
+# -NoWait: another run holds the lock -> this one skips at once (no 3-minute wait, as -Quiet) and still says so, with nothing written
+$null = New-Item -ItemType Directory -Path (Split-Path -LiteralPath $lockPath) -Force
+$held = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+try { $sw = [Diagnostics.Stopwatch]::StartNew(); run @{ NoWait = $true }; $sw.Stop() } finally { $held.Dispose() }
+check '-NoWait with the lock held skips at once and keeps the warning' ($rc -eq 0 -and $sw.Elapsed.TotalSeconds -lt 60 -and ($out -match 'another history sync is still running; this one is skipped') -and -not ($out -match 'waiting for it') -and (recHash) -eq $initialIndex)
 
 # The sandbox index agrees across seats, so plant a disagreement for the first run to resolve.
 $U = recs | Where-Object { $_.cli -ne $X } | Group-Object cli | Where-Object { $_.Count -ge 2 -and -not ($_.Group.star -contains $true) -and -not ($_.Group.arch -contains $true) } | Select-Object -First 1

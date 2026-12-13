@@ -658,6 +658,7 @@ assert.strictEqual(quotaShare(600, 600), 100);
   assert.strictEqual(tabShown(codex, { providers: [{ id: 'codex', signedOut: true }] }), true);
   assert.strictEqual(tabShown({ id: 'kimi', kind: 'later', seats: [{ label: 'x' }] }, { providers: [] }), true);      // one with seats keeps its tab
   assert.strictEqual(tabShown(kimi, null), true);                                              // no page data at all: nothing known, show
+}
 // the page's time formatter (the template's `loc`) keeps the words after a time's last digit on its line: `td small` reset lines may wrap,
 // and a lone "PM" (or "p. m.", or "ص" after Arabic-Indic digits) on the next line was the defect. Plain and narrow spaces both become no-break.
 {
