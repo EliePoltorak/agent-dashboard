@@ -208,17 +208,17 @@ class TestClaudeActions(Base):
         self.assertEqual(glob.glob(os.path.join(self.apps, ".removed", "A-*")), [])
         self.claude_seat("A", "a@x.example", app=True)
         self.clock[0] += 60                                                                       # a new stamp: the second move is not into the first one's folder
-        real = ds.shutil.move
+        real = ds.move_seat
 
         def locked(src, dst):                                                                     # the old login cannot be moved back (something holds it)
             if os.path.basename(os.path.dirname(src)) == ".removed":
                 raise OSError("locked")
             return real(src, dst)
-        ds.shutil.move = locked
+        ds.move_seat = locked
         try:
             r = self.wait(self.do(action="claude.app.capture", label="A", replace=True))
         finally:
-            ds.shutil.move = real
+            ds.move_seat = real
         self.assertIn("The old login of seat A is in Removed seats; restore it there.", r["text"])
         self.pop.reply = lambda argv: (0, b"Done.")
         self.claude_seat("B", "b@x.example", app=True)
@@ -354,17 +354,17 @@ class TestRemoveRestore(Base):
         lock = os.path.join(self.apps, ".seat-write.lock")
         self.pop.seen = lambda argv: self.assertFalse(os.path.exists(lock))
         self.pop.reply = lambda argv: (1, b"failed")
-        real, held = ds.shutil.move, []
+        real, held = ds.move_seat, []
 
         def move(src, dst):
             held.append(os.path.exists(lock))
             return real(src, dst)
 
-        ds.shutil.move = move
+        ds.move_seat = move
         try:
             r = self.wait(self.do(action="claude.app.capture", label="B", replace=True))
         finally:
-            ds.shutil.move = real
+            ds.move_seat = real
         self.assertIn("was put back", r["text"])
         self.assertEqual(held, [True, True])
         self.assertFalse(os.path.exists(lock))
@@ -373,6 +373,17 @@ class TestRemoveRestore(Base):
         self.assertIn("restore it there", r["text"])
         self.assertTrue(os.path.exists(lock))
         self.assertFalse(os.path.isdir(os.path.join(self.apps, "B")))
+
+    def test_remove_does_not_nest_a_second_login_under_an_existing_backup(self):
+        self.claude_seat("B", "b@x.example", app=True)
+        rid = "B-" + ds.stamp(self.clock[0])
+        backup = os.path.join(self.root, ".removed", rid)
+        put(os.path.join(backup, "token.txt"), "previous")
+        self.assertEqual(self.do(action="remove", provider="claude", label="B")[0], 409)
+        self.assertEqual(os.listdir(backup), ["token.txt"])
+        self.assertEqual(open(os.path.join(backup, "token.txt")).read(), "previous")
+        self.assertTrue(os.path.isfile(os.path.join(self.apps, "B", "config.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.root, "B", "token.txt")))
 
     def test_claude_remove_moves_both_stores_and_restore_brings_them_back(self):
         self.claude_seat("A", "a@x.example", app=True)
@@ -413,7 +424,7 @@ class TestRemoveRestore(Base):
 
     def test_a_failed_move_changes_nothing(self):
         self.claude_seat("B", "b@x.example", app=True)
-        real, calls = ds.shutil.move, []
+        real, calls = ds.move_seat, []
 
         def flaky(a, b):
             self.assertTrue(os.path.exists(os.path.join(self.apps, ".seat-write.lock")))
@@ -421,11 +432,11 @@ class TestRemoveRestore(Base):
             if len(calls) == 2:
                 raise OSError("locked")
             return real(a, b)
-        ds.shutil.move = flaky
+        ds.move_seat = flaky
         try:
             code, r = self.do(action="remove", provider="claude", label="B")
         finally:
-            ds.shutil.move = real
+            ds.move_seat = real
         self.assertEqual(code, 500)
         self.assertTrue(os.path.isfile(os.path.join(self.root, "B", "token.txt")) and os.path.isfile(os.path.join(self.apps, "B", "config.json")))
 
@@ -515,18 +526,18 @@ class TestRemoveRestore(Base):
 
     def test_a_rollback_that_fails_says_which_folder_is_where(self):
         self.claude_seat("B", "b@x.example", app=True)
-        real, calls = ds.shutil.move, []
+        real, calls = ds.move_seat, []
 
         def broken(a, b):                                                                         # the first move works, the second fails, and so does the move back
             calls.append(a)
             if len(calls) >= 2:
                 raise OSError("locked")
             return real(a, b)
-        ds.shutil.move = broken
+        ds.move_seat = broken
         try:
             code, r = self.do(action="remove", provider="claude", label="B")
         finally:
-            ds.shutil.move = real
+            ds.move_seat = real
         self.assertEqual(code, 500)
         self.assertIn("Seat B's folder in %s was moved to Removed seats (B-" % self.apps, r["text"])
         self.assertIn("could not be moved back", r["text"])
@@ -535,11 +546,11 @@ class TestRemoveRestore(Base):
         put(os.path.join(self.root, ".removed", rid, "token.txt"), SECRET)                       # the same removal in both stores, to restore
         os.rename(os.path.join(self.root, "B"), os.path.join(self.root, "B.keep"))
         calls.clear()
-        ds.shutil.move = broken
+        ds.move_seat = broken
         try:
             code, r = self.do(action="restore", provider="claude", id=rid)
         finally:
-            ds.shutil.move = real
+            ds.move_seat = real
         self.assertEqual(code, 500)
         self.assertIn("could not be moved back to Removed seats", r["text"])
 
@@ -630,17 +641,17 @@ class TestRemoveRestore(Base):
         self.assertFalse(os.path.exists(os.path.join(self.apps, "B")))
         shutil.rmtree(os.path.join(self.root, "B"))
         # a folder appearing in ONE store between the per-store moves: the first move is put back
-        orig_move, calls = ds.shutil.move, []
+        orig_move, calls = ds.move_seat, []
         def racing_move(src, dst, *a, **k):
             calls.append(dst)
             if len(calls) == 1:
                 os.makedirs(os.path.join(self.apps, "B"))
             return orig_move(src, dst, *a, **k)
-        ds.shutil.move = racing_move
+        ds.move_seat = racing_move
         try:
             code, r = self.do(action="restore", provider="claude", id=rid)
         finally:
-            ds.shutil.move = orig_move
+            ds.move_seat = orig_move
         self.assertEqual((code, len(calls)), (409, 2), r)                                           # the second store's dst existed right before its move: refused, the first move undone
         self.assertTrue(os.path.isdir(os.path.join(self.root, ".removed", rid)) and not os.path.exists(os.path.join(self.root, "B")))
         self.assertFalse(os.path.exists(os.path.join(self.apps, "B", rid)) or os.path.exists(os.path.join(self.apps, "B", ".removed")))

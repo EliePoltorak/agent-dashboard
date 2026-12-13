@@ -70,6 +70,14 @@ def scrub(text, keep_emails=False):
     return t if keep_emails else EMAIL_ANY.sub("[email]", t)
 
 
+def move_seat(src, dst):
+    # Both paths are in one store. A locked rename must fail without copying
+    # part of the login or nesting it under an earlier backup.
+    if os.path.lexists(dst):
+        raise FileExistsError(dst)
+    os.rename(src, dst)
+
+
 def stamp(now):
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
 
@@ -629,7 +637,7 @@ class Settings:
         try:
             with self.seat_write("claude", l):
                 if not os.path.exists(dst):
-                    shutil.move(src, dst)
+                    move_seat(src, dst)
                     return "The old login of seat %s was put back." % l
                 return "Seat %s has a partial app login folder now; remove it, then restore the old login from Removed seats." % l
         except (OSError, Bad):
@@ -681,7 +689,7 @@ class Settings:
             if os.path.exists(live):
                 raise Bad("Codex seat %s already exists. Pick a new name." % l, 409)
             try:
-                shutil.move(pend, live)
+                move_seat(pend, live)
             except OSError as e:
                 raise Bad("Could not save the login (%s); is the sign-in window still using it? Nothing was changed." % type(e).__name__, 500)
             return {"outcome": "ok", "text": "Codex seat %s is ready." % l}
@@ -798,19 +806,23 @@ class Settings:
     def move_out(self, pairs, sub=""):
         """[(store folder, label)] -> moved to <store>\\.removed\\<label>-<stamp>; undone if one move fails. Never deletes. `sub`: the seat's folder is <store>/<sub>/<label> (a sign-in not saved as a seat yet)."""
         done, ts = [], stamp(self.now())
+        # Restore groups the app and CLI folders by label and second. Refuse
+        # collisions in either store even when only one side exists today.
+        if any(os.path.lexists(os.path.join(store, ".removed", "%s-%s" % (l, ts))) for store, l in pairs):
+            raise Bad("A backup already exists for this timestamp. Try again in a second.", 409)
         try:
             for store, l in pairs:
                 src = os.path.join(store, sub, l)
                 if os.path.isdir(src):
                     dst = os.path.join(store, ".removed", "%s-%s" % (l, ts))
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    shutil.move(src, dst)
+                    move_seat(src, dst)
                     done.append((src, dst))
         except OSError as e:
             stuck = []
             for src, dst in reversed(done):
                 try:
-                    shutil.move(dst, src)
+                    move_seat(dst, src)
                 except OSError:
                     stuck.append("Seat %s's folder in %s was moved to Removed seats (%s) but could not be moved back; restore it there." % (os.path.basename(src), os.path.dirname(src), os.path.basename(dst)))
             if stuck:
@@ -879,13 +891,13 @@ class Settings:
                     dst = os.path.join(s, l)
                     if os.path.exists(dst):                         # and right before each move
                         raise FileExistsError(dst)
-                    shutil.move(os.path.join(s, ".removed", rid), dst)
+                    move_seat(os.path.join(s, ".removed", rid), dst)
                     done.append(s)
             except OSError as e:
                 stuck = []
                 for s in reversed(done):
                     try:
-                        shutil.move(os.path.join(s, l), os.path.join(s, ".removed", rid))
+                        move_seat(os.path.join(s, l), os.path.join(s, ".removed", rid))
                     except OSError:
                         stuck.append("Seat %s's folder in %s was restored but could not be moved back to Removed seats (%s); check both places." % (l, s, rid))
                 if stuck:
