@@ -15,6 +15,20 @@ permissions:
   contents: read
 
 jobs:
+  # The desktop relaunch suite alone takes about seven minutes. Isolate its app fixtures
+  # and keep both jobs comfortably below the Windows runner timeout.
+  relaunch:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.x'
+      - name: Test app relaunch and sidebar recovery
+        shell: pwsh
+        run: pwsh -NoProfile -File windows/test-app-relaunch.ps1
+
   test:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -31,12 +45,13 @@ jobs:
       # handles --selftest or --self-test, and of the PowerShell scripts listed below. They are self-contained: fakes,
       # temp dirs, no secrets, no live accounts, no outside network. A block that needs the owner's ~/.claude
       # skips itself when that file is absent, as it is on a runner.
-      - name: Run every test under windows/
+      - name: Run remaining Windows tests and all offline self-tests
         run: |
           $fail = @()
           $tests = Get-ChildItem windows -File | Where-Object { $_.Name -match '^test-.*\.(ps1|py)$|-test\.py$|\.test\.js$' } | Sort-Object Name
           if (-not $tests) { throw 'no tests found under windows/' }
           foreach ($t in $tests) {
+            if ($t.Name -eq 'test-app-relaunch.ps1') { continue }  # separate relaunch job
             Write-Host "::group::$($t.Name)"
             switch -Regex ($t.Name) {
               '\.ps1$' { pwsh -NoProfile -File $t.FullName }
