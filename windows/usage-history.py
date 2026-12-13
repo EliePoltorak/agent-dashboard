@@ -476,23 +476,23 @@ MUSE_RELATIVE = re.compile(r"\b(?:in|after|within)\s|\b(?:today|tonight|tomorrow
 
 
 def muse_seat(j, now):
-    """muse_usage_for_dashboard.py's JSON -> seat dict. A field the script could not find is left out, never guessed. A relative reset ("in 46m", its
-    *_resets_in_s, at most 6 h away for the 5-hour window) becomes the window's reset time; any other absolute reset text it found ("Monday 2 PM") is free text, so it goes in the note rather than into a timestamp.
-    Reset text with anything relative in it ("in "/"after "/"within ", today/tonight/tomorrow, soon/now/momentarily, "a few minutes"/"an hour"/"less than a minute", or a number and a duration unit: "2d 3h", "4h12m", "11:40 PM (in 46m)"; a clock-style "00:46:12" cannot be told from a time and stays) is never put in the note, whether or not its window has a value: relative text goes stale, and a parsed one is already sr/wr.
-    (So an unparsed relative reset -- day-only, "ago"/"later", unknown units, over 8 days -- is dropped, not shown as text.)
-    The whole note (reset text, parse notes, the script's error) goes through muse_redact."""
+    """Convert a Muse reading to a seat. Structured resets are epoch milliseconds."""
     if not isinstance(j, dict):
         return {"ok": False, "note": "Muse usage unavailable (no readable result)"}
     if not j.get("ok"):
         return {"ok": False, "note": muse_redact(str(j.get("error") or "Muse usage unavailable"))[:300]}
     seat = {"ts": int(now)}
-    for key, field in (("s", "five_hour_used_percent"), ("w", "weekly_used_percent")):
-        v = _f(j.get(field))
-        if v is not None and not isinstance(j.get(field), bool) and 0 <= v <= 100:
+    for key, prefix in (("s", "five_hour"), ("w", "weekly")):
+        used = j.get(prefix + "_used_percent")
+        v = _f(used)
+        if v is not None and not isinstance(used, bool) and 0 <= v <= 100:
             seat[key] = v / 100
-            secs = j.get(field.replace("used_percent", "resets_in_s"))
-            if isinstance(secs, int) and not isinstance(secs, bool) and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):     # a 5-hour reset days away is another window's: unknown
-                seat[key + "r"] = int(now) + secs      # the CLI gives "in 46m": an absolute time lets the reading roll off at its reset, like every other provider
+            reset = j.get(prefix + "_resets_at_ms")
+            secs = j.get(prefix + "_resets_in_s")
+            if type(reset) is int and reset > 0:
+                seat[key + "r"] = reset // 1000
+            elif type(secs) is int and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):
+                seat[key + "r"] = int(now) + secs
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
         return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or []))[:300] + (" | " + first if first else "")}
@@ -508,29 +508,19 @@ def muse_seat(j, now):
 
 
 def fetch_muse(now):
-    """-> (seat, None): runs muse_usage_for_dashboard.py (plain `muse usage` text; the wrapper makes no network call and reads no credentials itself, `muse usage`
-    queries the Muse account with its own login) and reads its JSON from stdout.
-    PY (`py -3`), not pythonw: the child needs working std streams, and CHILD_FLAGS keeps its console hidden. The script's own --timeout (10 s) is under
-    run_bounded's 25 s: its worst case (10 + kill 5 + wait 2 + one shared 2 s reader grace) is ~19 s, so the script kills the `muse` tree itself and still prints
-    its JSON; run_bounded's limit is only the backstop. The reading is stamped with the time the script returned, not the sample's `now` (a slow run would otherwise
-    back-date it and its reset)."""
-    if not shutil.which("muse"):
-        return None, None       # Muse Code is not installed: no account, so no tab and no count (the script's own "not found" error is for a run that was meant to work)
+    """Read Muse allowance with the dashboard's process timeout and child priority."""
+    exe = shutil.which("muse")
+    if not exe:
+        return None, None       # Muse Code is not installed: no account, so no tab and no count
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
-    r = None
-    try:
-        r = run_bounded(PY + [MUSE_SCRIPT, "--timeout", "10"], timeout=25, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)     # its JSON on stdout: no shared file for two overlapping runs to swap
-        t = time.time()     # the reading is as of now, when the script returned: ts and the relative reset (sr/wr) are anchored to the read, not to the sample's start
-        j = json.loads(r.stdout.decode("utf-8", "replace"))
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "note": "Muse usage unavailable (timed out)"}, None
-    except ValueError:
-        applog("muse: the script's output was not JSON; stderr: %s" % ((r.stderr if r else b"") or b"").decode("utf-8", "replace")[:300].strip())     # the note stays generic; the reason goes to the log
-        return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
-    except (OSError, subprocess.SubprocessError):
-        return {"ok": False, "note": "Muse usage unavailable (could not run the script)"}, None
-    return muse_seat(j, t), None
+    from muse_usage_for_dashboard import collect_usage
+
+    def run_muse(argv, **kwargs):
+        return run_bounded(argv, creationflags=CHILD_FLAGS, **kwargs)
+
+    _, reading = collect_usage(exe, timeout=30, run=run_muse)
+    return muse_seat(reading, now), None
 
 
 LS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
@@ -3317,6 +3307,103 @@ def make_icons():
 
 # ---------------------------------------------------------------- selftest
 
+def muse_selftest():
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from pathlib import Path
+    from unittest.mock import patch
+    from muse_usage_for_dashboard import parse_usage
+
+    # Sanitized Muse Code 1.4.14 reading from Orca PR 38907.
+    fixture = json.dumps({"schemaVersion": 1, "allowance": {
+        "tier": "Muse Code Everyday Usage",
+        "window": {"usedPercent": 9, "resetsAtMs": 1793961242000},
+        "weekly": {"usedPercent": 3, "resetsAtMs": 1794182400000},
+        "asOfMs": 1793948472512, "source": "mint",
+    }, "reason": None, "hint": None})
+    now = 1793948473
+    calls = []
+    version = "Muse launcher notice\nMuse Code 1.4.14 (1.4.14-R7309.1)\n"
+    version_code = 0
+    reading = "Muse launcher notice\n" + fixture + "\nWeekly: 95% used"
+    usage_code = 0
+    guards = {"MUSE_NO_AUTO_UPDATE": "1", "MUSE_LOGIN": "0", "MUSE_LAUNCHER_INSTALL": "0",
+              "MUSE_INTERNAL_UPDATE": "0"}
+
+    def run(argv, *, env, text, stdin, timeout, creationflags):
+        assert {key: env.get(key) for key in guards} == guards, env.keys()
+        assert text and stdin == subprocess.DEVNULL and creationflags == CHILD_FLAGS
+        assert argv[0] == str(exe), argv
+        calls.append(argv[1:])
+        if argv[1:] == ["--version"]:
+            assert timeout == 20
+            return subprocess.CompletedProcess(argv, version_code, version, "")
+        assert argv[1:] == ["usage", "--json"] and timeout == 30, argv
+        return subprocess.CompletedProcess(argv, usage_code, reading, "Weekly: 95% used")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "muse.cmd"
+        exe.touch()
+        marker = exe.with_name(".muse-version")
+        marker.write_text(version, encoding="utf-8")
+        with patch.object(shutil, "which", return_value=str(exe)), patch.dict(globals(), run_bounded=run):
+            seat, email = fetch_muse(now)
+            assert email is None and seat == {
+                "ts": now, "s": 0.09, "sr": 1793961242, "w": 0.03, "wr": 1794182400,
+                "plan": "Muse Code Everyday Usage",
+            }, seat
+            panel = build([{"t": now, "muse": {"muse": seat}}], now)["providers"][0]
+            bars = [(lim["label"], lim["seats"][0]["used"], lim["seats"][0]["reset"]) for lim in panel["limits"]]
+            assert bars == [("5-hour", 0.09, 1793961242), ("Weekly", 0.03, 1794182400)], bars
+
+            usage_code = 1  # even a parseable stdout reading from a failed run is unavailable
+            failed, _ = fetch_muse(now + 1)
+            assert not failed["ok"] and "exited with code 1" in failed["note"], failed
+            assert calls == [["--version"], ["usage", "--json"], ["usage", "--json"]], calls
+
+            calls.clear()
+            version = "Muse Code 1.4.12"
+            marker.write_text(version, encoding="utf-8")
+            old, _ = fetch_muse(now + 2)
+            assert not old["ok"] and "Update Muse to see its usage" in old["note"], old
+            assert fetch_muse(now + 3) == (old, None) and calls == [["--version"]], calls
+
+            calls.clear()
+            version = "Muse Code 1.4.13"
+            marker.write_text(version, encoding="utf-8")
+            reading, usage_code = "Window: 40% used, resets in 46m", 0
+            text_seat, _ = fetch_muse(now + 4)
+            assert text_seat["s"] == 0.4 and text_seat["sr"] == now + 4 + 2760 and "w" not in text_seat, text_seat
+            assert calls == [["--version"], ["usage", "--json"]], calls
+
+            calls.clear()
+            marker.unlink()  # an untracked shim must probe again and fail closed
+            for version, version_code in (
+                ("Other tool 9.9.9", 0),
+                ("Muse Code 1.4.25", 1),
+                ("Muse Code 1.4.12\nMuse Code 1.4.25", 0),
+            ):
+                unavailable, _ = fetch_muse(now + 5)
+                assert not unavailable["ok"] and "verify" in unavailable["note"], unavailable
+            assert calls == [["--version"]] * 3, calls
+
+    for raw in ('null', fixture + "\n" + fixture,
+                '{"schemaVersion": 2, "allowance": {"weekly": {"usedPercent": 99}}}'):
+        result = parse_usage(raw)
+        assert result["source"] == "muse usage --json" and result["raw"] == raw, result
+        assert muse_seat(result, now)["ok"] is False, result
+    hint = "Weekly: 99% used\n" + "x" * 160
+    diagnostic = parse_usage(json.dumps({"allowance": None, "reason": "not_logged_in", "hint": hint}))
+    unavailable = muse_seat(diagnostic, now)
+    expected_note = "Muse usage unavailable. not_logged_in " + hint.replace("\n", " ")[:150]
+    assert unavailable == {"ok": False, "note": expected_note}, unavailable
+    partial = parse_usage('{"allowance": {"tier": false, "window": {"usedPercent": 0, "resetsAtMs": true}, '
+                          '"weekly": {"usedPercent": "95", "resetsAtMs": 1794182400000}}}')
+    assert partial["weekly_used_percent"] is None and partial["weekly_resets_at_ms"] == 1794182400000, partial
+    seat = muse_seat(partial, now)
+    assert seat["s"] == 0 and all(k not in seat for k in ("w", "wr", "sr", "plan")), seat
+
+
 def selftest():
     globals()["APP_SEATS"] = os.path.join(__import__("tempfile").gettempdir(), "no-such-app-seats-%d" % os.getpid())     # never a real saved app login
     T, R = 1_800_000_000, 1_800_000_000 + 3 * 86400
@@ -3442,6 +3529,7 @@ def selftest():
     assert parse_grok({"error": 1}) is None and parse_grok(None) is None
     assert "cursor" not in PROVIDERS and not any(n in globals() for n in ("fetch_cursor", "parse_cursor"))     # A: Cursor is gone
     # Muse Code: unknown fields stay unknown, a failed read is a note, never a zero
+    muse_selftest()
     ms = muse_seat({"ok": True, "tier": "Power Usage", "five_hour_used_percent": 12.0, "five_hour_resets_at": "11 PM", "weekly_used_percent": None, "weekly_resets_at": None, "parse_notes": ["Weekly usage % not found in text."]}, 50)
     assert ms["s"] == 0.12 and "w" not in ms and ms["ts"] == 50 and ms["plan"] == "Power Usage" and "5-hour resets 11 PM" in ms["note"], ms
     assert muse_seat({"ok": False, "error": "`muse` was not found on PATH."}, 1) == {"ok": False, "note": "`muse` was not found on PATH."}
