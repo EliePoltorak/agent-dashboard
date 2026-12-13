@@ -110,7 +110,7 @@ def maybe_fetch(repo, ref, state, force=False):
     st = load_json(state)
     if not force and st.get("fetchFailed") is not True and time.time() - float(st.get("fetched", 0)) < FETCH_EVERY:
         return
-    p = git(repo, "fetch", check=False)
+    p = git(repo, "fetch", "origin", check=False)
     if p.returncode:  # offline etc.: compare against what the clone already has
         err = p.stderr.decode("utf-8", "replace").strip()
         sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % err)
@@ -979,6 +979,15 @@ def selftest():
         check("an overlapping --check neither loses the other run's write nor its own result", st["fetched"] == 12345 and st["checked"] > 0 and st["ref"].startswith("HEAD "))
         # --check normally skips a fetch made less than FETCH_EVERY ago; --fetch (the dashboard's Check now) fetches regardless
         import types
+        # Exercise the real origin gate against the temporary repository before mocking fetch.
+        git(repo, "remote", "add", "origin", "https://github.com/example/agent-dashboard.git")
+        try:
+            main(["--pull", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", os.path.join(root, "origin-check.json")])
+        except SystemExit as exc:
+            check("an unrelated origin is refused before pull", "expected origin" in str(exc))
+        else:
+            check("an unrelated origin is refused before pull", False)
+        git(repo, "remote", "set-url", "origin", "https://github.com/EliePoltorak/agent-dashboard.git")
         fetches, real_git, real_remote = [], git, is_remote_ref
         globals().update(is_remote_ref=lambda r, ref: True,
                          git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
@@ -988,7 +997,7 @@ def selftest():
             cmd_check(repo, live, "HEAD", st_f, True)
             check("an unforced --check skips the fetch made a moment ago", fetches == [])
             cmd_check(repo, live, "HEAD", st_f, True, fetch=True)
-            check("a forced --check fetches even so", fetches == [("fetch",)])
+            check("a forced --check fetches even so", fetches == [("fetch", "origin")])
             main(["--check", "--quiet", "--fetch", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
             check("--check --fetch on the command line forces it", len(fetches) == 2)
             main(["--check", "--quiet", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", st_f])
@@ -1032,12 +1041,12 @@ def selftest():
             globals().update(git=lambda r, *a, **k: (tried_.append(a), fail_)[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
             with contextlib.redirect_stderr(io.StringIO()):
                 cmd_check(repo, live, "HEAD", st_x, True)
-            check("fetchFailed makes the next unforced check retry the fetch although `fetched` is recent (and a failed retry leaves it recorded)", tried_ == [("fetch",)] and load_json(st_x).get("fetchFailed") is True)
+            check("fetchFailed makes the next unforced check retry the fetch although `fetched` is recent (and a failed retry leaves it recorded)", tried_ == [("fetch", "origin")] and load_json(st_x).get("fetchFailed") is True)
             retried_ = []
             globals().update(git=lambda r, *a, **k: (retried_.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
             cmd_check(repo, live, "HEAD", st_x, True)
             st3_ = load_json(st_x)
-            check("... and its success clears fetchFailed, fetchError and fetchFailedAt", retried_ == [("fetch",)] and not ({"fetchFailed", "fetchError", "fetchFailedAt"} & set(st3_)))
+            check("... and its success clears fetchFailed, fetchError and fetchFailedAt", retried_ == [("fetch", "origin")] and not ({"fetchFailed", "fetchError", "fetchFailedAt"} & set(st3_)))
             write_state(st_x, {"fetched": 777, "fetchFailed": True, "fetchError": "x", "fetchFailedAt": 5})
             globals().update(git=lambda r, *a, **k: fail_ if a[:1] == ("fetch",) else real_git(r, *a, **k))
             globals().update(git=lambda r, *a, **k: (fetches.append(a), types.SimpleNamespace(returncode=0, stderr=b""))[1] if a[:1] == ("fetch",) else real_git(r, *a, **k))
