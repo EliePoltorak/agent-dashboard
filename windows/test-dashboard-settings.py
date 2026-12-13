@@ -8,6 +8,7 @@ import base64
 import glob
 import http.client
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -42,6 +43,12 @@ class FakeProc:
     def __init__(self, rc, out, gate=None):
         self.returncode, self.out, self.gate = rc, out, gate
         self.pid = 4242
+        self.stdout = io.BytesIO(out)
+
+    def wait(self):
+        if self.gate:
+            self.gate.wait(5)
+        return self.returncode
 
     def communicate(self, timeout=None):
         if self.gate:
@@ -755,8 +762,45 @@ class TestAutomation(Base):
         self.assertEqual(self.pop.argvs()[-1], ["schtasks", "/Change", "/TN", "Claude app-history sync", "/ENABLE"])
         self.assertEqual(self.do(action="task.set", task="Claude usage dashboard", enabled=False)[0], 404)       # only the listed tasks
         self.assertEqual(self.do(action="task.set", task="proxy", enabled="no")[0], 404)
-        self.do(action="proxy.restart")
+        self.do(action="proxy.restart", confirmed=True)
         self.assertEqual(self.pop.argvs()[-2:], [["schtasks", "/End", "/TN", "Claude rotate proxy"], ["schtasks", "/Run", "/TN", "Claude rotate proxy"]])
+
+    def test_proxy_rejects_disabled_restart_and_needs_confirmation(self):
+        self.assertEqual(self.do(action="task.set", task="proxy", enabled=False)[0], 400)
+        self.assertEqual(self.do(action="proxy.restart")[0], 400)
+        self.assertEqual(self.pop.calls, [])
+        for state in ("Disabled", "Unknown"):
+            self.pop.reply = lambda argv: (0, ('"proxy","N/A","%s"' % state).encode())
+            self.assertEqual(self.do(action="proxy.restart", confirmed=True)[1]["outcome"], "error")
+        self.assertEqual([a[1] for a in self.pop.argvs()], ["/Query", "/Query"])
+
+    def test_proxy_off_stops_only_after_disable_and_reports_partial_failure(self):
+        def off():
+            return self.do(action="task.set", task="proxy", enabled=False, confirmed=True)[1]["outcome"]
+        self.s.proxy_health = lambda: {"up": False}
+        self.pop.reply = lambda argv: (1, b"refused")
+        self.assertEqual(off(), "error")
+        self.assertEqual([a[1] for a in self.pop.argvs()], ["/Change"])
+        self.pop.reply = lambda argv: (int(argv[1] == "/End"), b"refused")
+        self.assertEqual(off(), "error")
+        self.pop.reply = lambda argv: (0, b"")
+        self.assertEqual(off(), "ok")
+        self.assertEqual(self.pop.argvs()[-2:], [["schtasks", "/Change", "/TN", "Claude rotate proxy", "/DISABLE"],
+                                                ["schtasks", "/End", "/TN", "Claude rotate proxy"]])
+        self.s.proxy_health = lambda: {"up": True}
+        self.assertEqual(off(), "error")
+
+    def test_inherited_stdout_does_not_hold_job_lock(self):
+        # A descendant holds the write end while the direct child has already exited.
+        read_fd, writer = os.pipe()
+        with os.fdopen(writer, "wb", buffering=0) as w:
+            proc = FakeProc(0, b"")
+            proc.stdout = os.fdopen(read_fd, "rb")
+            proc.communicate = lambda: (proc.stdout.read(), None)
+            self.s.popen = lambda *a, **kw: proc
+            w.write(b"Switched.")
+            result = self.wait(self.do(action="claude.cli.best"))
+            self.assertEqual(result["text"], "Done: Switched.")
 
     def test_a_refused_change_says_so(self):
         self.pop.reply = lambda argv: (1, b"ERROR: Access is denied.")

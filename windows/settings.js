@@ -318,6 +318,11 @@
       const v = t.value === '' ? null : Number(t.value);
       return act({ action: 'set.weight', provider: S.tab, label: t.dataset.w, weight: v });
     }
+    if (t.dataset.t === 'proxy' && !t.checked) {
+      t.checked = true;
+      return confirmDlg('Turn off the rotate proxy?', ['Proxied terminals will lose their API connection until the proxy runs again.'],
+        () => act({ action: 'task.set', task: 'proxy', enabled: false, confirmed: true }, () => { S.auto = null; }), 'Turn off');
+    }
     if (t.dataset.t) return act({ action: 'task.set', task: t.dataset.t, enabled: t.checked }, () => { S.auto = null; });
     if (t.dataset.resume) return act({ action: 'auto.resume', enabled: t.checked }, () => { S.auto = null; });
     if (t.dataset.upAuto) return act({ action: 'update.auto', enabled: t.checked });
@@ -354,7 +359,8 @@
     if (a === 'muse-login') return act({ action: 'muse.login' });
     if (a === 'upd-check') return act({ action: 'update.check' }, () => { S.upd = null; });
     if (a === 'upd-now') return updateNow();
-    if (a === 'proxy-restart') return act({ action: 'proxy.restart' }, () => { S.auto = null; });
+    if (a === 'proxy-restart') return confirmDlg('Restart the rotate proxy?', ['Proxied terminals may briefly lose their API connection.'],
+      () => act({ action: 'proxy.restart', confirmed: true }, () => { S.auto = null; }), 'Restart');
     if (a === 'keepalive-status') return act({ action: 'keepalive.status' });
   });
   // Escape closes the drawer (the dialog's own behaviour; a confirmation open on top closes first), and focus goes back to the gear, found again because the page rebuilds it.

@@ -453,8 +453,26 @@ class Settings:
                     self.log("settings: %s -> started (pid %s)" % (title, p.pid))
                 except Exception:
                     pass
-                o, _ = p.communicate()
-                rc, out = p.returncode, (o or b"").decode("utf-8", "replace")
+                # The relaunched app can inherit stdout. Wait for the rotator itself, never
+                # for a descendant to close the pipe. Keep draining without retaining its output.
+                chunks, done = [], threading.Event()
+
+                def drain():
+                    try:
+                        with p.stdout as pipe:
+                            while chunk := pipe.read1(65536):
+                                if not done.is_set():
+                                    chunks.append(chunk)
+                    except (OSError, ValueError):
+                        pass
+
+                reader = threading.Thread(target=drain, daemon=True)
+                reader.start()
+                rc = p.wait()
+                reader.join(1)
+                done.set()
+                out = b"".join(chunks).decode("utf-8", "replace")
+                chunks.clear()
             except (OSError, subprocess.SubprocessError) as e:
                 out = "could not run: %s" % type(e).__name__
             finally:
@@ -856,7 +874,18 @@ class Settings:
         t, en = TASKS.get(b.get("task")), b.get("enabled")
         if t is None or not isinstance(en, bool):
             raise Bad("Unknown task.", 404)
-        rc, out = self.sync(lambda: self.quick(["schtasks", "/Change", "/TN", t[0], "/ENABLE" if en else "/DISABLE"]))
+        def change():
+            stop_proxy = b["task"] == "proxy" and not en
+            if stop_proxy and b.get("confirmed") is not True:
+                raise Bad("Confirm that proxied terminals will lose their API connection.")
+            rc, out = self.quick(["schtasks", "/Change", "/TN", t[0], "/ENABLE" if en else "/DISABLE"])
+            if rc == 0 and stop_proxy:
+                end_rc, detail = self.quick(["schtasks", "/End", "/TN", t[0]])
+                if end_rc or self.proxy_health()["up"]:
+                    raise Bad("The task is disabled, but the proxy may still be running. " + (detail.strip()[:160] if end_rc else "The proxy still responds."), 409)
+            return rc, out
+
+        rc, out = self.sync(change)
         return {"outcome": "ok" if rc == 0 else "error", "text": ("%s is now %s." % (t[1], "on" if en else "off")) if rc == 0 else "Windows refused (exit %s): %s" % (rc, out.strip()[:160])}
 
     def do_update_auto(self, b):
@@ -893,8 +922,17 @@ class Settings:
 
     def do_proxy_restart(self, b):
         def go():
-            self.quick(["schtasks", "/End", "/TN", TASKS["proxy"][0]])
-            return self.quick(["schtasks", "/Run", "/TN", TASKS["proxy"][0]])
+            if b.get("confirmed") is not True:
+                raise Bad("Confirm the interruption to proxied terminals.")
+            name = TASKS["proxy"][0]
+            state = self.task_state(name)
+            if state not in ("ready", "running"):
+                raise Bad("The proxy task must be enabled and ready or running before restart.", 409)
+            if state == "running":
+                rc, out = self.quick(["schtasks", "/End", "/TN", name])
+                if rc:
+                    raise Bad("Could not stop the proxy. " + out.strip()[:160], 409)
+            return self.quick(["schtasks", "/Run", "/TN", name])
         rc, out = self.sync(go)
         return {"outcome": "ok" if rc == 0 else "error", "text": "Restarted the rotate proxy." if rc == 0 else "Could not start it (exit %s): %s" % (rc, out.strip()[:160])}
 
