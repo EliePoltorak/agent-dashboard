@@ -112,9 +112,10 @@ def maybe_fetch(repo, ref, state, force=False):
         return
     p = git(repo, "fetch", "origin", check=False)
     if p.returncode:  # offline etc.: compare against what the clone already has
-        err = p.stderr.decode("utf-8", "replace").strip()
+        err = re.sub(r"(?:[a-z]+://|git@)\S+", "[remote]", p.stderr.decode("utf-8", "replace").strip(), flags=re.I)
+        err = short_error(err)
         sys.stderr.write("rotator-sync: fetch failed, using the clone as it is: %s\n" % err)
-        update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": short_error(err), "fetchFailedAt": int(time.time())}))
+        update_state(state, lambda st: st.update({"fetchFailed": True, "fetchError": err, "fetchFailedAt": int(time.time())}))
         return
 
     def ok(st):
@@ -981,12 +982,11 @@ def selftest():
         import types
         # Exercise the real origin gate against the temporary repository before mocking fetch.
         git(repo, "remote", "add", "origin", "https://github.com/example/agent-dashboard.git")
-        try:
-            main(["--pull", "--repo", repo, "--live", live, "--ref", "HEAD", "--state", os.path.join(root, "origin-check.json")])
-        except SystemExit as exc:
-            check("an unrelated origin is refused before pull", "expected origin" in str(exc))
-        else:
-            check("an unrelated origin is refused before pull", False)
+        for mode in ("--pull", "--check"):
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                rc = main([mode, "--repo", repo, "--live", live, "--ref", "HEAD", "--state", os.path.join(root, "origin-check.json")])
+            check("an unrelated origin is refused before " + mode, rc == 3 and "expected origin" in error.getvalue() and "example/" not in error.getvalue())
         git(repo, "remote", "set-url", "origin", "https://github.com/EliePoltorak/agent-dashboard.git")
         fetches, real_git, real_remote = [], git, is_remote_ref
         globals().update(is_remote_ref=lambda r, ref: True,
@@ -1344,7 +1344,8 @@ def main(argv=None):
         return 0 if a.check else 1
     origin = git(repo, "remote", "get-url", "origin", check=False)
     if origin.returncode or not trusted_origin(origin.stdout.decode("utf-8", "replace").strip()):
-        raise SystemExit("rotator-sync: expected origin to be github.com/EliePoltorak/agent-dashboard")
+        print("rotator-sync: expected origin to be github.com/EliePoltorak/agent-dashboard", file=sys.stderr)
+        return 3  # 1 is drift, 2 triggers the older CLI fallback
     if a.check:
         return cmd_check(repo, live, a.ref, a.state, a.quiet, a.fetch, a.no_fetch)
     return cmd_pull(repo, live, a.ref, a.state)
