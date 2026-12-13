@@ -1293,6 +1293,10 @@ def inside_repo(live, repo):
 IN_REPO = "rotator-sync: %s is inside the clone %s, so there is nothing to sync: update it with `git pull` in the clone"
 
 
+def trusted_origin(url):
+    return bool(re.fullmatch(r"(?:https://github[.]com/|git@github[.]com:|ssh://git@github[.]com/)EliePoltorak/agent-dashboard(?:[.]git)?/?", url, re.I))
+
+
 def main(argv=None):
     lower_priority()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1310,6 +1314,10 @@ def main(argv=None):
     ap.add_argument("--state", default=DEFAULT_STATE, help="drift state file")
     a = ap.parse_args(argv)
     if a.selftest:
+        assert trusted_origin("git@github.com:EliePoltorak/agent-dashboard.git")
+        assert trusted_origin("https://github.com/EliePoltorak/agent-dashboard")
+        assert not trusted_origin("https://github.com/EliePoltorak/agent-dashboard-fork")
+        assert not trusted_origin("https://github.com@example.com/EliePoltorak/agent-dashboard")
         return selftest()
     cfg = load_json(os.path.join(HERE, "rotator.local.json"))
     repo = a.repo or cfg.get("repoClone")
@@ -1325,6 +1333,9 @@ def main(argv=None):
         if not a.quiet or a.pull:
             (sys.stdout if a.check else sys.stderr).write((IN_REPO % (live, repo)) + "\n")
         return 0 if a.check else 1
+    origin = git(repo, "remote", "get-url", "origin", check=False)
+    if origin.returncode or not trusted_origin(origin.stdout.decode("utf-8", "replace").strip()):
+        raise SystemExit("rotator-sync: expected origin to be github.com/EliePoltorak/agent-dashboard")
     if a.check:
         return cmd_check(repo, live, a.ref, a.state, a.quiet, a.fetch, a.no_fetch)
     return cmd_pull(repo, live, a.ref, a.state)

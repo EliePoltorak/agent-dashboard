@@ -1,7 +1,7 @@
 # claude-rotator
 
 Account-seat rotation for Claude Code across several subscription seats, plus the **Agent Dashboard**: one local
-page showing the usage left on every Claude, Codex, xAI and Gemini seat you have.
+page showing the usage left on every Claude, Codex, xAI, Gemini, Kimi and Muse (Meta) seat you have.
 
 - **windows/**: the PowerShell rotators. `claude-cli-account.ps1` watches each seat's usage and
   switches the CLI before a seat caps; `claude-rotate-proxy.py` is an optional local proxy that reads usage off every response and

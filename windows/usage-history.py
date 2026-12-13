@@ -5110,7 +5110,7 @@ def selftest():
             assert time.time() - t0 >= 0.25 and [h["t"] for h in got] == [1, 2]
             assert [json.loads(x)["t"] for x in open(HIST, encoding="utf-8")] == [1, 2]
             # the OS releases the lock when its owner dies: a killed holder (our own child, by its pid) frees it at once, no stale-lock wait
-            kid = subprocess.Popen([sys.executable, "-c", "import importlib.util, sys, time; s = importlib.util.spec_from_file_location('uh', sys.argv[1]); "
+            kid = subprocess.Popen([sys.executable, "-B", "-c", "import importlib.util, sys, time; s = importlib.util.spec_from_file_location('uh', sys.argv[1]); "
                                     "m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\nwith m.file_lock(sys.argv[2]):\n print('held', flush=True); time.sleep(60)",
                                     os.path.abspath(__file__), HIST + ".lock"], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
             try:
@@ -5626,7 +5626,7 @@ def selftest():
         own_src = fh.read()
     flags = re.findall("creation" + r"flags=([^,)\n]+)", own_src)
     assert len(flags) >= 6 and set(flags) <= {"CHILD_FLAGS", "DETACH_FLAGS", "DETACH_FLAGS | BREAKAWAY_FLAG"} and sum(x.startswith("DETACH_FLAGS") for x in flags) == 3 and DETACH_FLAGS & CHILD_FLAGS == CHILD_FLAGS, flags
-    assert re.search(r'def serve\(port, wait=0, ready_file=None\):\n    """[^\n]*\n[^\n]*"""\n    note = raise_priority\(\)\n', own_src)      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
+    assert re.search(r'def serve\(port, wait=0, ready_file=None\):\n    """[^\n]*\n[^\n]*"""\n    note = raise_priority\(\)\n    if note:\n        applog\(note\)\n', own_src)      # --serve raises itself first and logs where it ended up; raise_priority is asserted below
     # popen_detached: the replacement server asks to leave the task's job object; a job that forbids breakaway refuses, and it is started again without the flag
     bf_, calls_ = BREAKAWAY_FLAG, []
 
@@ -8513,7 +8513,7 @@ def selftest():
                   "s = importlib.util.spec_from_file_location('uh', %r); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); "
                   "print(m.STATE + '|' + m.HIST + '|' + m.PCACHE + '|' + os.environ['QUOTA_STATE_DIR'])") % os.path.abspath(__file__)
         env_ = dict(os.environ, QUOTA_STATE_DIR=os.path.join(sd_, "from-env"))
-        out_ = subprocess.run([sys.executable, "-c", probe_, "unused", sd_], capture_output=True, text=True, env=env_, timeout=60)
+        out_ = subprocess.run([sys.executable, "-B", "-c", probe_, "unused", sd_], capture_output=True, text=True, env=env_, timeout=60)
         assert out_.stdout.strip().split("|") == [sd_, os.path.join(sd_, ".usage-history.jsonl"), os.path.join(sd_, ".usage-providers.json"), sd_], (out_.stdout, out_.stderr[-400:])
     finally:
         shutil.rmtree(sd_, ignore_errors=True)
