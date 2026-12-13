@@ -1208,6 +1208,11 @@ foreach ($acct in $accts) {
     $cli = [string]$j.cliSessionId
     if (-not $cli) { continue }
     [void]$present.Add($cli)
+    if ($j.priorCliSessionIds -is [array]) {
+      foreach ($oldId in $j.priorCliSessionIds) {
+        if ($oldId -is [string] -and $oldId) { [void]$present.Add($oldId) }
+      }
+    }
     if (([string]$j.title -match $DateTitleRx) -and $keep.Contains($cli) -and $allT.Contains($cli) -and -not $changedOnDisk.Contains($f.FullName)) {
       $bt = Get-TitleFor $cli
       # checked right before the write, after the (slow) transcript read
@@ -1241,8 +1246,8 @@ foreach ($acct in $accts) {
     $src = $recIndex[$m.BaseName]
     # A worktree session with no good record to clone is never fabricated: Write-Record would point it at the repo root.
     if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { [void]$wtSkip.Add($m.BaseName); continue }
-    # A repo session's blank-titled record is still cloned, as before, rather than fabricated (it keeps its link and resume point)
-    if ($src -and ($src.good -or ($src.rank -eq 1 -and -not $wtCli.Contains($m.BaseName)))) {
+    # Even a date-titled app record carries resume metadata a fabricated stub would lose.
+    if ($src -and ($src.good -or (($src.rank -eq 1 -or -not $src.fab) -and -not $wtCli.Contains($m.BaseName)))) {
       if ($DryRun) { $cloned++ }
       else {
         if ($deferred.Count) {   # an ancestor's clone was skipped above (clones run parents first): wait for it
@@ -1285,6 +1290,9 @@ foreach ($acct in $accts) {
             $lv = [string]$lo.$lpn; $lc2 = if ($lv) { $sidCli[$lv] } else { $null }
             if ($lc2 -and $seatSid.ContainsKey($lc2) -and $seatSid[$lc2] -ne $lv) { $lo.$lpn = $seatSid[$lc2] }
           }
+          # A chain root that was not carried must not point back into the source seat.
+          $rootId = [string]$cj.startChain.firstSessionId
+          if ($rootId -and $rootId -notin $seatSid.Values) { $cj.PSObject.Properties.Remove('startChain') }
           # the destination folder's spelling of the workspace (else the shared one), not the source seat's: cwd in full when it is the
           # workspace, only its repo part when it is a worktree folder (the copy keeps its worktree folder, where its transcript is), originCwd whenever it names the workspace
           $cloneSpelling = if ($destSpelling) { $destSpelling } else { $cwdSpelling[$wsGuid] }

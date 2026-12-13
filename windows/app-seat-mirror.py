@@ -172,6 +172,10 @@ def load(root, acct, unreadable=None, blind=None):
                 if r.get("cliSessionId") is not None and not isinstance(r.get("cliSessionId"), str):
                     print("  (skipped %s: cliSessionId is not a string)" % p)
                     continue
+                if dst and isinstance(r.get("priorCliSessionIds"), list):
+                    for old in r["priorCliSessionIds"]:
+                        if isinstance(old, str) and old:
+                            out.setdefault(key(old), []).append((p, r))
                 for k in BIG:
                     if k in r and len(json.dumps(r[k])) > 256:
                         r[k] = None
