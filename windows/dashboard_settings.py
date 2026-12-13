@@ -615,7 +615,7 @@ class Settings:
             if replace:
                 # Release before launching the rotator. Its capture takes this same lock.
                 with self.seat_write("claude", l):
-                    rid = self.move_out([(self.app_seats, l)])
+                    rid = self.move_out([(self.app_seats, l)], check_only=[(self.root, l)])
             r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release, on_fail=(lambda: self.put_back_app(l, rid)) if replace else None)
         except BaseException as e:
             said = ""
@@ -803,12 +803,12 @@ class Settings:
                 return fn()
         return self.sync(guarded)
 
-    def move_out(self, pairs, sub=""):
+    def move_out(self, pairs, sub="", *, check_only=()):
         """[(store folder, label)] -> moved to <store>\\.removed\\<label>-<stamp>; undone if one move fails. Never deletes. `sub`: the seat's folder is <store>/<sub>/<label> (a sign-in not saved as a seat yet)."""
         done, ts = [], stamp(self.now())
         # Restore groups the app and CLI folders by label and second. Refuse
         # collisions in either store even when only one side exists today.
-        if any(os.path.lexists(os.path.join(store, ".removed", "%s-%s" % (l, ts))) for store, l in pairs):
+        if any(os.path.lexists(os.path.join(store, ".removed", "%s-%s" % (l, ts))) for store, l in (*pairs, *check_only)):
             raise Bad("A backup already exists for this timestamp. Try again in a second.", 409)
         try:
             for store, l in pairs:

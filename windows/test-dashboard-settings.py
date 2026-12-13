@@ -198,6 +198,15 @@ class TestClaudeActions(Base):
         self.assertFalse(os.path.exists(os.path.join(self.apps, "A")))                          # the (fake) rotator ran and captured nothing; the old login is aside
         self.assertEqual(len(glob.glob(os.path.join(self.apps, ".removed", "A-*", "owner-uuid.txt"))), 1)
 
+    def test_app_replace_cannot_share_a_restore_id_with_a_cli_backup(self):
+        self.claude_seat("A", "a@x.example", app=True)
+        rid = "A-" + ds.stamp(self.clock[0])
+        os.makedirs(os.path.join(self.root, ".removed", rid))
+        code, _ = self.do(action="claude.app.capture", label="A", replace=True)
+        self.assertEqual(code, 409)
+        self.assertEqual(self.pop.calls, [])
+        self.assertTrue(os.path.isfile(os.path.join(self.apps, "A", "owner-uuid.txt")))
+
     def test_failed_replace_capture_puts_the_old_app_login_back(self):
         self.claude_seat("A", "a@x.example", app=True)
         self.pop.reply = lambda argv: (1, b"capture failed")
