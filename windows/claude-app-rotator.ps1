@@ -1966,7 +1966,7 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 New-Item -ItemType Directory -Path $SeatRoot -Force | Out-Null
 
 switch ($mode) {
-  'help' { $hl = @(Get-Content $PSCommandPath); $he = [array]::IndexOf($hl, '#>'); if ($he -lt 1) { $he = 50 }; $hl[1..($he - 1)]; break }
+  'help' { $hl = @(Get-Content $PSCommandPath); $he = [array]::IndexOf($hl, '#>'); if ($he -lt 1) { $he = 50 }; $hl[1..$he]; break }
 
   'status' {
     $procs = @(Get-AppProcs)

@@ -841,9 +841,22 @@ $autoDone = 0; $autoFlipped = 0; $autoRevived = 0; $autoKept = 0   # $autoKept: 
 # write (pass 1.4) is rolled back in memory, so the in-memory copy the later steps decide from matches the value on disk.
 $changedOnDisk = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 # Write a record through a temp file and an atomic replace, so a killed run can't leave it truncated.
-function Write-RecordFile([string]$path, [string]$text) {
+function Write-RecordFile([string]$path, [string]$text, $original = $null) {
   $tmp = "$path.sync-tmp"
-  try { Set-Content -LiteralPath $tmp -Value $text -Encoding UTF8 -NoNewline; [IO.File]::Move($tmp, $path, $true) }
+  try {
+    Set-Content -LiteralPath $tmp -Value $text -Encoding UTF8 -NoNewline -ErrorAction Stop
+    # A scanner can briefly hold the destination. Retry existing records only, rechecking
+    # the original before each replacement so an app edit during the wait wins.
+    for ($attempt = 0; ; $attempt++) {
+      if ($original -and (Test-ChangedSinceRead $original)) { throw 'it changed since it was read' }
+      try { [IO.File]::Move($tmp, $path, $true); break }
+      catch {
+        $cause = $_.Exception.GetBaseException()
+        if (-not $original -or $attempt -ge 3 -or ($cause.HResult -band 0xffff) -notin 5, 32, 33) { throw }
+        Start-Sleep -Milliseconds 150
+      }
+    }
+  }
   catch { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue; throw }
 }
 function Test-ChangedSinceRead($rec) {
@@ -965,8 +978,7 @@ if (-not $flagSkip) {
           $full = Read-FullRecord $r
           $full | Add-Member -NotePropertyName $flag -NotePropertyValue $want -Force
           # temp file + replace: a run killed mid-write must not leave a truncated (unreadable) record
-          ($full | ConvertTo-Json -Compress -Depth 100) | Set-Content -LiteralPath "$($r.file.FullName).sync-tmp" -Encoding UTF8 -NoNewline
-          [System.IO.File]::Move("$($r.file.FullName).sync-tmp", $r.file.FullName, $true)
+          Write-RecordFile $r.file.FullName ($full | ConvertTo-Json -Compress -Depth 100) $r
           $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the next flag compares with this, not with pass 1
           $flipped++; $sessFlips++; $next[$r.key] = $want
         } catch {
@@ -1073,7 +1085,7 @@ foreach ($cli in @($byCli.Keys)) {
           $set[$f] = $v
         }
         foreach ($f in $set.Keys) { $upd | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
-        Write-RecordFile $r.file.FullName ($upd | ConvertTo-Json -Compress -Depth 100)
+        Write-RecordFile $r.file.FullName ($upd | ConvertTo-Json -Compress -Depth 100) $r
         foreach ($f in $set.Keys) { $r.j | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
         $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the retitle compares with this
       } catch {
@@ -1219,7 +1231,7 @@ foreach ($acct in $accts) {
       if ($bt -and -not (Test-ChangedSinceRead $r)) {
         if (-not $DryRun) {
           $old = $j.title; $j.title = $bt
-          try { $full = Read-FullRecord $r; $full.title = $bt; Write-RecordFile $f.FullName ($full | ConvertTo-Json -Compress -Depth 100) }
+          try { $full = Read-FullRecord $r; $full.title = $bt; Write-RecordFile $f.FullName ($full | ConvertTo-Json -Compress -Depth 100) $r }
           catch { $j.title = $old; Write-Warning "could not retitle $($f.FullName) ($($_.Exception.Message)); retried next run"; continue }
         }
         $retitled++

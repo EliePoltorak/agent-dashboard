@@ -1625,6 +1625,7 @@ NOTE_SCOPE = "Reset credits need a full Claude login (not a setup-token)"
 NOTE_APP_EXPIRED = "app login expired; open the app on this seat to refresh"
 NOTE_PENDING = "waiting for this seat's first usage probe"
 NOTE_APP_ORG = "app login is for another organization; open the app on this seat to refresh"
+NOTE_LOGIN_BUSY = "The saved app login could not be read on repeated attempts. Credits may be out of date."
 NOTE_APP_UNREADABLE = "the app login on this seat could not be read; open the app on this seat to sign in again"
 CREDITS_PENDING_RETRY = 15 * 60      # an app login whose organization is not recorded yet is asked again in 15 min, not after the 6 h read interval
 CREDITS_PENDING_TRIES = 4            # ... for this many consecutive pending reads; after that (a seat that never gets probed) it is the 6 h read interval again, unless credits_tick sees its organization recorded
@@ -3446,6 +3447,7 @@ class Store:
     # while it runs, else None; when that switch started (epoch s); the last switch's {"outcome", "text", "since"}, since = its own start, which is how a
     # page tells its switch from another's). Only the one switch holding `refreshing` writes it, in turn: start, done, end.
     switch_state = (None, None, None)
+    codex_refresh_error = None
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -3471,6 +3473,8 @@ class Store:
         if pid == "codex":
             cmd = codex_usage_argv()
             err, p = run_codex_usage(cmd) if cmd else (None, None)     # first, so this refresh's sample reads its caches
+            if cmd and p is None:
+                self.codex_refresh_error = err
             if err:
                 applog("refresh: %s" % err)
             return "still running" if p else err or ("updated" if cmd else "not set up"), p
@@ -3779,11 +3783,28 @@ class Store:
                 return None
             e["next"] = int(now + CREDITS_EVERY)
             e["gen"] = gen = (e.get("gen") or 0) + 1        # a later read of this seat (say a forced one after a reset) makes this one stale
-        state, rd = read_credits(label, now, fetch, ver or claude_version(now), login)
+        # A failed HTTP request is not evidence that a saved login is unreadable.
+        login_failed = False
+
+        def tracked_login(seat):
+            nonlocal login_failed
+            result = login(seat)
+            login_failed = result[0] == "fail"
+            return result
+
+        state, rd = read_credits(label, now, fetch, ver or claude_version(now), tracked_login)
         with self.lock, pcache_txn() as cache:
             e = cache.setdefault("credits", {}).setdefault(label, {})
             if e.get("gen") != gen:
                 return "stale"                          # a read started after this one owns the seat's entry: this answer is older, dropped; the entry (its notes too) is left to that read
+            if login_failed:
+                e["loginFailures"] = (e.get("loginFailures") if type(e.get("loginFailures")) is int else 0) + 1
+                if e["loginFailures"] >= 3 and e.get("note") in (None, NOTE_PENDING, NOTE_APP_ORG):
+                    e["note"] = NOTE_LOGIN_BUSY
+            else:
+                e.pop("loginFailures", None)
+                if e.get("note") == NOTE_LOGIN_BUSY:
+                    e.pop("note")
             if state != "pending":
                 e.pop("pend", None)                     # the run of pending reads is over
             if state == "ok":
@@ -3838,7 +3859,13 @@ class Store:
         return label, self.credits_read(label, now, fetch, force=early)
 
     def rebuild(self, now):
-        self.blob = build(self.hist, now, load_emails(), True, load_extra())
+        blob = build(self.hist, now, load_emails(), True, load_extra())
+        error = self.codex_refresh_error
+        if error:
+            for provider in blob["providers"]:
+                if provider["id"] == "codex":
+                    provider["note"] = " ".join(filter(None, (provider.get("note"), error)))
+        self.blob = blob
         render(dict(self.blob, app=False))
         return self.blob
 
@@ -4010,6 +4037,7 @@ class Store:
                 applog("refresh: lost track of the Codex usage command: %s" % type(e).__name__)
             if handler is not None:
                 handler.wait()
+            self.codex_refresh_error = None if p.returncode == 0 else "The Codex usage command failed (exit %s). Codex was not updated." % p.returncode
             self.take(force=True)
             applog("refresh: Codex usage command finished (exit %s)" % p.returncode)
         except Exception as e:   # shortcut: same broad catch as the handlers
@@ -4633,6 +4661,14 @@ def muse_selftest():
             assert not failed["ok"] and "exited with code 1" in failed["note"], failed
             assert calls == [["--version"], ["usage", "--json"], ["usage", "--json"]], calls
 
+            with patch.dict(globals(), MUSE_SCRIPT=str(exe) + ".missing"):
+                assert "missing" in fetch_muse(now)[0]["note"]
+            with patch.dict(globals(), run_bounded=lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("muse", 30))):
+                assert "timed out" in fetch_muse(now)[0]["note"]
+            reading, usage_code = "{bad json", 0
+            assert fetch_muse(now)[0]["ok"] is False
+            reading = '{"allowance":null,"reason":"not_logged_in"}'
+            assert fetch_muse(now)[0]["note"] == MUSE_SIGNED_OUT
             calls.clear()
             version = "Muse Code 1.4.12"
             marker.write_text(version, encoding="utf-8")
@@ -5886,6 +5922,9 @@ def selftest():
         wst.refreshing.acquire()
         wst.codex_usage_wait(p_)
         assert p_.returncode == 0 and took == [True] and not wst.refreshing.locked() and seen_[-1] is None     # waited with no limit, sampled, lock back
+        wst.refreshing.acquire()
+        wst.codex_usage_wait(type("Failed", (), {"wait": lambda self: 3, "returncode": 3})())
+        assert "exit 3" in wst.codex_refresh_error and not wst.refreshing.locked()
         # /api/refresh with a Codex command still running: even when the request's own sample fails, the Codex lock is held until the command ends (the other providers' are not)
         gate_ = threading.Event()
 
@@ -6862,7 +6901,7 @@ def selftest():
             # Muse: a good read's plan is cached for the page; a later good read naming no plan removes it; a failed read keeps it
             keep_muse_ = fetch_muse
             try:
-                globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=lambda now_: (None, None), read_gemini=lambda now_: (None, "x"))
+                globals().update(read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}), fetch_grok=NOAPI_, read_gemini_api=NOAPI_, fetch_kimi=NOAPI_, read_gemini=lambda now_: (None, "x"))
                 globals()["fetch_muse"] = lambda now_: ({"ts": int(now_), "s": 0.1, "plan": "Pro"}, None)
                 rm_ = sample(time.time(), True)
                 assert rm_["muse"]["muse"]["plan"] == "Pro" and load_pcache()["pnote"]["muse"] == "Plan: Pro", (rm_, load_pcache().get("pnote"))
@@ -7639,6 +7678,11 @@ def selftest():
         assert st.credits_read("E", t4_, fx, force=True, login=fail_) == "fail" and len(calls) == n_
         ee_ = load_pcache()["credits"]["E"]
         assert "hold" not in ee_ and "pend" not in ee_ and "note" not in ee_ and ee_["next"] == t4_ + CREDITS_EVERY, ee_
+        for attempt in (2, 3):
+            st.credits_read("E", t4_ + attempt, fx, force=True, login=fail_)
+            assert (load_pcache()["credits"]["E"].get("note") == NOTE_LOGIN_BUSY) == (attempt == 3)
+        st.credits_read("E", t4_ + 4, bad_, force=True, login=lambda l: ("ok", "t"))
+        assert "note" not in load_pcache()["credits"]["E"]
         # an app login the helper reported as read but not decryptable: its own note (not silent), nothing sent, no hold, no setup-token fallback; a later transient "fail" keeps the
         # note, an ok read clears it; a claim is refused naming it
         unr_ = lambda l: ("unreadable", None)
