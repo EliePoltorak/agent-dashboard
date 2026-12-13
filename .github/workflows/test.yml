@@ -22,12 +22,13 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.x'
       # Every test under windows/ is found by filename, so a new test file is run without editing this list:
-      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node), plus every script's own --self-test/--selftest mode. They are self-contained: fakes,
+      # test-*.ps1 (pwsh), test-*.py and *-test.py (python), *.test.js (node), plus the self-test mode of every windows/*.py that
+      # handles --selftest or --self-test, and of the PowerShell scripts listed below. They are self-contained: fakes,
       # temp dirs, no secrets, no live accounts, no outside network. A block that needs the owner's ~/.claude
       # skips itself when that file is absent, as it is on a runner.
       - name: Run every test under windows/
@@ -46,16 +47,37 @@ jobs:
             Write-Host '::endgroup::'
           }
           $selftests = 0
-          # scripts that carry their own offline checks: any windows/*.py that handles --selftest or --self-test
+          # scripts that carry their own offline checks: any windows/*.py with a line in one of these handler shapes for
+          # --selftest or --self-test (`"--x" in sys.argv`, `== ["--x"]`, `add_argument("--x"`), matched case-sensitively in
+          # either quote style. It is a line match, so a commented-out handler still counts (#76)
+          $selfTestPattern = '(["''](?<f>--self-?test)["'']\s+in\s+sys\.argv)|(==\s*\[\s*["''](?<f>--self-?test)["''])|(add_argument\(\s*["''](?<f>--self-?test)["''])'
+          # a file that has the flag as a quoted string (in any case) but no line in those shapes fails the step, so a handler
+          # in another shape that quotes the flag fails instead of dropping out. List a file in $mentionOnly ONLY if it never handles the flag
+          $mentionOnly = @()
           foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
-            $m = Select-String -LiteralPath $f.FullName -Pattern '"(--self-?test)"' | Select-Object -First 1
-            if (-not $m) { continue }
-            $flag = $m.Matches[0].Groups[1].Value
+            $m = Select-String -LiteralPath $f.FullName -Pattern $selfTestPattern -CaseSensitive | Select-Object -First 1
+            if (-not $m) {
+              if ((Select-String -LiteralPath $f.FullName -Pattern '["''](--self-?test)["'']' -Quiet) -and $f.Name -notin $mentionOnly) {
+                $fail += "$($f.Name): has the quoted flag --selftest/--self-test but discovery matched no handler: if it handles the flag, widen `$selfTestPattern or reshape the handler so it runs; list it in `$mentionOnly only if it never handles the flag"
+              }
+              continue
+            }
+            $flag = $m.Matches[0].Groups['f'].Value
             $selftests++
             Write-Host "::group::$($f.Name) $flag"
             python -I $f.FullName $flag
             if ($LASTEXITCODE -ne 0) { $fail += "$($f.Name) $flag" }
             Write-Host '::endgroup::'
           }
-          if (-not $selftests) { throw 'no --selftest scripts found under windows/' }
+          if (-not $selftests) { $fail += 'no --selftest scripts found under windows/' }
+          # PowerShell scripts with an offline -SelfTest, listed by name. claude-app-seat-keepalive.ps1 is left out on
+          # purpose: its -SelfTest reads the real %APPDATA%\Claude, which a runner does not have.
+          foreach ($ps in @('app-login-token.ps1')) {
+            Write-Host "::group::$ps -SelfTest"
+            # a pass needs the script's own "<name> selftest: ok" line, not only exit 0: a script without the switch would
+            # run its real mode and exit 0
+            $out = pwsh -NoProfile -NonInteractive -File (Join-Path windows $ps) -SelfTest | ForEach-Object { Write-Host $_; "$_" }
+            if ($LASTEXITCODE -ne 0 -or @($out) -notcontains "$([IO.Path]::GetFileNameWithoutExtension($ps)) selftest: ok") { $fail += "$ps -SelfTest" }
+            Write-Host '::endgroup::'
+          }
           if ($fail) { throw "failed: $($fail -join ', ')" }
