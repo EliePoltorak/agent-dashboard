@@ -15,11 +15,20 @@ copy into the server copy and uploads it (read from the claude.ai bundle of 2026
   --remove             second probe, after the seat ran with the first: under the same locks and checks, stages F's stash WITHOUT the probe group
                        (group, its assignments and order, its manual section) and the PLAIN marker `<acct>/<org>` (no `|migrate`): does the
                        app push a deletion? (`|migrate` merges by union, so it cannot.) Updates the record (phase, backup, staged_sha).
+  --setup3             probe 3, step 1 (needs probe 2 staged and the seat not launched since): adds groups `zz3 A` (s1, s2), `zz3 B` (s3),
+                       `zz3 C`, `zz3 D` to the staged store, keeping probe 2's plain marker, so the launch makes the server hold exactly
+                       that store (OLD, kept in the record). The owner then, in the app on that visit: creates `zz3 N`, deletes `zz3 B`,
+                       renames `zz3 C` to `zz3 C2` (newer server edits), and leaves the seat.
+  --stage3             probe 3, step 2 (the seat ran since --setup3, holds no pending marker): stages OLD + the tool's edits (create `zz3 T`
+                       with s2, rename `zz3 A` -> `zz3 A2`, delete `zz3 D`) with the PLAIN marker and the app's three-way base
+                       `ccd-sync-pending-base:ccd/dframe-store` = {stamp, replaced: [], base: wire(OLD)}. Pass after a launch: A2(s1),
+                       T(s2), C2, N present; B and D absent; s3 ungrouped; marker and base gone.
   --restore            only before the seat was ever launched (its stash still holds the copy this probe made): puts the backup back.
 
 Stdlib only. Run as `py -3 -I sidebar-group-probe.py ...`. `--root <dir>` = sandbox (seats in <dir>\\seats, app in <dir>\\app).
 """
 import argparse
+import copy
 import glob
 import hashlib
 import importlib.util
@@ -44,6 +53,38 @@ GROUP_NAME = 'zz probe (delete me)'
 STORE = 'dframe-store'
 MARKER = 'ccd-sync-pending:ccd/' + STORE
 PIN_KEY = 'LSS-persisted.starred-local-code-sessions'
+BASE_KEY = 'ccd-sync-pending-base:ccd/' + STORE
+Z3 = 'zz3 '
+# the app's wire names for a scope's group fields and the top-level prefs it syncs (from $F / Lj, 2026-12-13 bundle)
+WIRE_GROUP = {'groups': 'customGroups', 'assignments': 'customGroupAssignments', 'order': 'customGroupOrder', 'orderedGroups': 'customGroupOrderedIds',
+              'filedApart': 'customGroupFiledApart', 'recentsShow': 'customGroupRecentsShow', 'filingStars': 'customGroupFilingStars'}
+WIRE_PREFS = ('pinnedOrder', 'homeProjectsPinnedOrder', 'groupByByMode', 'sortByByMode', 'recentsTypeFilter', 'recentsStatusFilter', 'coworkActivityDays',
+              'recentsOwnerPick', 'recentsScheduledFilter', 'routinesSidebarPlacement', 'navPinnedIds', 'navPinV')
+
+
+def wire_base(state, scope):
+    """The app's wire form of `state` for `scope` (no sidebarSections: the tool has no exact copy of it), as the three-way merge's ancestor."""
+    sc = (state.get('customGroupsByScope') or {}).get(scope) or {}
+    out = {w: sc[k] for k, w in WIRE_GROUP.items() if k in sc}
+    out.update({k: state[k] for k in WIRE_PREFS if k in state})
+    return out
+
+
+def pick_sessions(app_dir, acct, org, n):
+    """The n newest unarchived session records of the account in that org: ['code:local_<sid>']."""
+    recs = []
+    for p in glob.glob(os.path.join(app_dir, 'claude-code-sessions', acct, org, 'local_*.json')):
+        try:
+            j = S.jread(p)
+        except (OSError, ValueError):
+            continue
+        sid = j.get('sessionId')
+        if isinstance(sid, str) and sid.startswith('local_') and not j.get('isArchived'):
+            recs.append((j.get('lastActivityAt') if isinstance(j.get('lastActivityAt'), (int, float)) else 0, sid))
+    recs.sort(reverse=True)
+    if len(recs) < n:
+        raise SystemExit('probe: the seat has fewer than %d unarchived sessions in %s' % (n, org))
+    return ['code:' + sid for _, sid in recs[:n]]
 
 
 def ls_get(entries, name):
@@ -135,7 +176,9 @@ def read_state(ls_dir, scope):
     st = json.loads(L.ls_decode(v))['state'] if v else {}
     out['groups'] = (st.get('customGroupsByScope') or {}).get(scope)
     m = ls_get(snap.entries, MARKER)
-    out['marker'] = L.ls_decode(m) if m else None
+    out['marker'] = (L.ls_decode(m) or None) if m else None
+    b = ls_get(snap.entries, BASE_KEY)
+    out['base'] = (L.ls_decode(b) or None) if b else None
     p = ls_get(snap.entries, PIN_KEY)
     out['pins'] = sorted(json.loads(L.ls_decode(p))['value']) if p else None
     return out
@@ -235,6 +278,86 @@ def run_remove(a):
     return 0
 
 
+def store_of(entries):
+    old = ls_get(entries, STORE)
+    if old is None:
+        raise SystemExit('probe: the seat has no %s' % STORE)
+    return old, json.loads(L.ls_decode(old))
+
+
+def run_setup3(a):
+    r = load_record(a)
+    if r.get('phase') != 'remove':
+        raise SystemExit('probe: --setup3 needs probe 2 staged (phase remove), not %r' % r.get('phase'))
+    pf, seat_ls = os.path.join(a.seats, PROBE_FILE), os.path.join(a.seats, r['seat'], 'Local Storage')
+    lk1, lk2 = locks(a.seats)
+    with lk1, lk2:
+        if live_is(a.app, r['account']):
+            raise SystemExit('probe: the app is on seat %s; switch away first' % r['seat'])
+        if tree_sha(seat_ls) != r['staged_sha']:
+            raise SystemExit('probe: seat %s was launched since probe 2 was staged; --setup3 must ride on the unlaunched probe 2' % r['seat'])
+        snap = L.read_snapshot(os.path.join(seat_ls, 'leveldb'))
+        old, j = store_of(snap.entries)
+        scope = r['scope']
+        sc = j['state']['customGroupsByScope'][scope]
+        if any(g.get('name', '').startswith(Z3) for g in sc.get('groups', [])):
+            raise SystemExit('probe: the seat already has zz3 groups')
+        s1, s2, s3 = pick_sessions(a.app, r['account'], scope.split('/', 1)[1], 3)
+        ids = {k: 'cg-' + str(uuid.uuid4()) for k in 'ABCD'}
+        sc = {**sc, 'groups': list(sc.get('groups', [])) + [{'id': ids[k], 'name': Z3 + k, 'mode': 'code'} for k in 'ABCD'],
+              'assignments': {**sc.get('assignments', {}), s1: ids['A'], s2: ids['A'], s3: ids['B']},
+              'order': {**sc.get('order', {}), ids['A']: [s1, s2], ids['B']: [s3]}}
+        j['state']['customGroupsByScope'][scope] = sc
+        text = json.dumps(j, separators=(',', ':'), ensure_ascii=False)
+        record = {**r, 'phase': 'setup3', 'z3': {'ids': ids, 's': [s1, s2, s3], 'old_state': j['state']}}
+        backup = stage_and_swap(a, seat_ls, [(L.ls_key(STORE), encode_like(old, text))],
+                                lambda got: got['marker'] == scope and sum(g['name'].startswith(Z3) for g in (got['groups'] or {}).get('groups', [])) == 4,
+                                record, pf)
+    print('probe 3 set up on seat %s: zz3 A-D added beside probe 2 (plain marker kept); backup %s' % (r['seat'], backup))
+    return 0
+
+
+def run_stage3(a):
+    r = load_record(a)
+    if r.get('phase') != 'setup3':
+        raise SystemExit('probe: --stage3 needs phase setup3, not %r' % r.get('phase'))
+    pf, seat_ls = os.path.join(a.seats, PROBE_FILE), os.path.join(a.seats, r['seat'], 'Local Storage')
+    lk1, lk2 = locks(a.seats)
+    with lk1, lk2:
+        if live_is(a.app, r['account']):
+            raise SystemExit('probe: the app is on seat %s; switch away first' % r['seat'])
+        if tree_sha(seat_ls) == r['staged_sha']:
+            raise SystemExit('probe: seat %s was not launched since --setup3' % r['seat'])
+        snap = L.read_snapshot(os.path.join(seat_ls, 'leveldb'))
+        if snap.damaged_mid:
+            raise SystemExit('probe: Local Storage is damaged mid-log; try again')
+        if ls_get(snap.entries, MARKER) not in (None, L.ls_encode('')) and L.ls_decode(ls_get(snap.entries, MARKER)):
+            raise SystemExit('probe: the seat still has a pending upload; launch it online once more first')
+        old, cur = store_of(snap.entries)
+        scope, z = r['scope'], r['z3']
+        ids, (s1, s2, s3) = z['ids'], z['s']
+        base_state = z['old_state']
+        sc = copy.deepcopy(base_state['customGroupsByScope'][scope])
+        tid = 'cg-' + str(uuid.uuid4())
+        sc['groups'] = [({**g, 'name': Z3 + 'A2'} if g['id'] == ids['A'] else g) for g in sc['groups'] if g['id'] != ids['D']] + [{'id': tid, 'name': Z3 + 'T', 'mode': 'code'}]
+        sc['assignments'] = {**{k: v for k, v in sc['assignments'].items() if v != ids['D']}, s2: tid}
+        sc['order'] = {**{k: [m for m in v if m != s2] for k, v in sc.get('order', {}).items() if k != ids['D']}, tid: [s2]}
+        st = cur['state']
+        st['customGroupsByScope'][scope] = sc
+        cs = (st.get('codeSidebarByScope') or {}).get(scope)
+        if cs and isinstance(cs.get('sections'), list):
+            st['codeSidebarByScope'][scope] = {**cs, 'sections': [x for x in cs['sections'] if x.get('id') != ids['D']]}
+        text = json.dumps(cur, separators=(',', ':'), ensure_ascii=False)
+        base = json.dumps({'stamp': scope, 'replaced': [], 'base': wire_base(base_state, scope)}, separators=(',', ':'), ensure_ascii=False)
+        if len(base) > 100000:
+            raise SystemExit('probe: the base is over the app\'s 100,000-character limit')
+        record = {**r, 'phase': 'stage3', 'z3': {**z, 'T': tid}, 'pins_before': read_state(os.path.join(seat_ls, 'leveldb'), None)['pins']}
+        backup = stage_and_swap(a, seat_ls, [(L.ls_key(STORE), encode_like(old, text)), (L.ls_key(MARKER), L.ls_encode(scope)), (L.ls_key(BASE_KEY), L.ls_encode(base))],
+                                lambda got: got['marker'] == scope and any(g['id'] == tid for g in (got['groups'] or {}).get('groups', [])), record, pf)
+    print('probe 3 staged on seat %s: OLD + (T, A->A2, -D), plain marker and three-way base; backup %s' % (r['seat'], backup))
+    return 0
+
+
 def load_record(a):
     try:
         return S.jread(os.path.join(a.seats, PROBE_FILE))
@@ -260,9 +383,15 @@ def run_check(a):
     by_name = [x for x in groups if x.get('name', '').casefold() == GROUP_NAME.casefold()]
     member_ok = (got['groups'] or {}).get('assignments', {}).get(r['member']) == r['group_id']
     pins_b, pins_n = set(r['pins_before'] or []), set(got['pins'] or [])
+    z3 = None
+    if 'z3' in r:
+        asg = (got['groups'] or {}).get('assignments', {})
+        name = {x['id']: x.get('name') for x in groups}
+        z3 = {'groups': sorted(x.get('name') for x in groups if x.get('name', '').startswith(Z3)),
+              'members': {m: name.get(asg.get(m)) for m in r['z3']['s']}, 'base_key_present': got.get('base') is not None}
     print(json.dumps({'phase': r.get('phase', 'add'), 'read_from': where, 'group_present': g is not None, 'same_name_groups': len(by_name), 'member_assigned': member_ok,
                       'marker': got['marker'], 'groups_total': len(groups), 'pins_lost': sorted(pins_b - pins_n),
-                      'pins_added': sorted(pins_n - pins_b), 'snapshot_clean': got['clean']}, indent=1))
+                      'pins_added': sorted(pins_n - pins_b), 'snapshot_clean': got['clean'], 'zz3': z3}, indent=1, ensure_ascii=False))
     return 0
 
 
@@ -290,6 +419,8 @@ def main(argv=None):
     g.add_argument('--prepare', action='store_true')
     g.add_argument('--check', action='store_true')
     g.add_argument('--remove', action='store_true')
+    g.add_argument('--setup3', action='store_true')
+    g.add_argument('--stage3', action='store_true')
     g.add_argument('--restore', action='store_true')
     p.add_argument('--seat', default='')
     p.add_argument('--root')
@@ -300,7 +431,7 @@ def main(argv=None):
     if a.prepare and not a.seat:
         p.error('--prepare needs --seat')
     try:
-        return run_prepare(a) if a.prepare else run_check(a) if a.check else run_remove(a) if a.remove else run_restore(a)
+        return run_prepare(a) if a.prepare else run_check(a) if a.check else run_remove(a) if a.remove else run_setup3(a) if a.setup3 else run_stage3(a) if a.stage3 else run_restore(a)
     except (S.Skip, L.LdbError) as e:
         print('probe refused: %s' % e)
         return 1

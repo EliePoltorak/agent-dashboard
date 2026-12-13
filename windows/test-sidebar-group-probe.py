@@ -29,7 +29,7 @@ def build(root, live=OTHER):
     app = os.path.join(root, 'app')
     os.makedirs(os.path.join(app, 'claude-code-sessions', ACCT, ORG))
     json.dump({'lastKnownAccountUuid': live}, open(os.path.join(app, 'config.json'), 'w'))
-    for sid, last, arch in (('local_old', 1, False), ('local_new', 9, False), ('local_arch', 99, True)):
+    for sid, last, arch in (('local_old', 1, False), ('local_mid', 5, False), ('local_new', 9, False), ('local_arch', 99, True)):
         json.dump({'sessionId': sid, 'cliSessionId': 'c-' + sid, 'lastActivityAt': last, 'isArchived': arch, 'title': sid},
                   open(os.path.join(app, 'claude-code-sessions', ACCT, ORG, sid + '.json'), 'w'))
     return seat
@@ -89,6 +89,38 @@ def main():
         assert j['phase'] == 'remove' and not j['group_present'] and j['pins_lost'] == [], out
         rc, out = run(root, '--remove')
         assert rc != 0 and 'phase' in out, out
+        # probe 3: setup rides on the unlaunched probe 2; a launch (marker consumed + the owner's server edits) then stage3
+        rc, out = run(root, '--setup3')
+        assert rc == 0, out
+        st = json.loads(L.ls_decode(L.read_db(ls)[L.ls_key('dframe-store')]))['state']
+        sc = st['customGroupsByScope'][SCOPE]
+        ids = {g['name']: g['id'] for g in sc['groups']}
+        assert sorted(ids) == ['Zmanim', 'zz3 A', 'zz3 B', 'zz3 C', 'zz3 D'], ids
+        assert sc['assignments'] == {'code:local_new': ids['zz3 A'], 'code:local_mid': ids['zz3 A'], 'code:local_old': ids['zz3 B']}, sc
+        assert L.ls_decode(L.read_db(ls)[L.ls_key('ccd-sync-pending:ccd/dframe-store')]) == SCOPE
+        rc, out = run(root, '--stage3')
+        assert rc != 0 and 'not launched' in out, out
+        st['customGroupsByScope'][SCOPE] = {**sc, 'groups': [g for g in sc['groups'] if g['name'] != 'zz3 B'] + [{'id': 'cg-n', 'name': 'zz3 N', 'mode': 'code'}],
+                                            'assignments': {k: v for k, v in sc['assignments'].items() if v != ids['zz3 B']}}
+        st['codeSidebarByScope'] = {SCOPE: {'sections': [{'id': 'pinned', 'kind': 'pinned'}, {'id': ids['zz3 D'], 'kind': 'manual', 'members': []}]}}
+        L.append_batch(ls, [(L.ls_key('dframe-store'), L.ls_encode(json.dumps({'state': st, 'version': 1}))), (L.ls_key('ccd-sync-pending:ccd/dframe-store'), L.ls_encode(''))])
+        rc, out = run(root, '--stage3')
+        assert rc == 0, out
+        db = L.read_db(ls)
+        st3 = json.loads(L.ls_decode(db[L.ls_key('dframe-store')]))['state']
+        sc3 = st3['customGroupsByScope'][SCOPE]
+        n3 = {g['id']: g['name'] for g in sc3['groups']}
+        assert sorted(n3.values()) == ['Zmanim', 'zz3 A2', 'zz3 B', 'zz3 C', 'zz3 T'], n3                 # OLD + the tool's edits (the server's are not in local)
+        assert n3[sc3['assignments']['code:local_mid']] == 'zz3 T' and n3[sc3['assignments']['code:local_new']] == 'zz3 A2', sc3
+        assert [x['id'] for x in st3['codeSidebarByScope'][SCOPE]['sections']] == ['pinned']            # D's section gone
+        assert L.ls_decode(db[L.ls_key('ccd-sync-pending:ccd/dframe-store')]) == SCOPE                 # plain marker
+        b = json.loads(L.ls_decode(db[L.ls_key('ccd-sync-pending-base:ccd/dframe-store')]))
+        assert b['stamp'] == SCOPE and b['replaced'] == [] and 'loadTime' not in b, b
+        assert sorted(g['name'] for g in b['base']['customGroups']) == ['Zmanim', 'zz3 A', 'zz3 B', 'zz3 C', 'zz3 D'], b   # the base is OLD
+        assert 'sidebarSections' not in b['base']
+        rc, out = run(root, '--check')
+        j = json.loads(out)
+        assert j['phase'] == 'stage3' and j['zz3']['members']['code:local_mid'] == 'zz3 T' and j['zz3']['base_key_present'], out
         shutil.rmtree(root)
         build(root, live=ACCT)                                                                          # the app is on seat F: refused, nothing written
         before = L.read_db(os.path.join(root, 'seats', 'F', 'Local Storage', 'leveldb'))
