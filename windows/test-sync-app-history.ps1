@@ -1,14 +1,15 @@
 (Get-Process -Id $PID).PriorityClass = 'Idle'   # first statement: a long test must not freeze the desktop (children inherit it)
 <#
   test-sync-app-history.ps1 -- scenario test for sync-app-history.ps1's pass 1.4: the isArchived / isStarred
-  flags follow you across seats. (The sidebar pin LIST and groups are not synced -- see the script header.)
+  flags follow you across seats. (Sidebar groups are not synced; the sidebar pin LIST is synced at the seat switch by sidebar-sync.py -- see the script header.)
   Covers: first-run union (a planted disagreement, and again after the state folder is deleted); a record
   not seen last run spreads only when it is on; a record whose write fails, or that can't be read, keeps its
   session's last baseline (the rest is saved), so its stale value does not spread next run; a deleted record
   does not stop the save; with the app running (-AssumeAppRunning) nothing is changed or saved and a record
   it creates is neutral; a state file without the record->session map stops the whole save on an unreadable
   record; a held session's new record is neutral and set by the next good run; a record truncated to 0
-  bytes counts as unreadable; a leftover .sync-tmp is removed; a flag write in the same run as pass 1.5's reconcile reconciles the records it just wrote, and a record pass 1.5 can't write is skipped without stopping the run;
+  bytes counts as unreadable; with the run lock held by another process, -NoWait skips at once and keeps the
+  "another history sync is still running" warning; a leftover .sync-tmp is removed; a flag write in the same run as pass 1.5's reconcile reconciles the records it just wrote, and a record pass 1.5 can't write is skipped without stopping the run;
   archived-sessions.idx follows archive and
   un-archive; idle run changes nothing; pin / unpin and archive / un-archive on one seat reach
   every seat; opposite changes in one run -> "on" wins; a corrupt state file -> warning, nothing changed, file
@@ -171,6 +172,12 @@ check 'the unreadable-record notice stays silent under -Quiet' ($rc -eq 0 -and -
 Remove-Item -LiteralPath $brokenRec -Force
 Remove-Item -LiteralPath $unrecordedProj -Recurse -Force
 Set-Content -LiteralPath $workspaceFile "$workspace\"
+
+# -NoWait: another run holds the lock -> this one skips at once (no 3-minute wait, as -Quiet) and still says so, with nothing written
+$null = New-Item -ItemType Directory -Path (Split-Path -LiteralPath $lockPath) -Force
+$held = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+try { $sw = [Diagnostics.Stopwatch]::StartNew(); run @{ NoWait = $true }; $sw.Stop() } finally { $held.Dispose() }
+check '-NoWait with the lock held skips at once and keeps the warning' ($rc -eq 0 -and $sw.Elapsed.TotalSeconds -lt 60 -and ($out -match 'another history sync is still running; this one is skipped') -and -not ($out -match 'waiting for it') -and (recHash) -eq $initialIndex)
 
 # The sandbox index agrees across seats, so plant a disagreement for the first run to resolve.
 $U = recs | Where-Object { $_.cli -ne $X } | Group-Object cli | Where-Object { $_.Count -ge 2 -and -not ($_.Group.star -contains $true) -and -not ($_.Group.arch -contains $true) } | Select-Object -First 1
@@ -784,14 +791,18 @@ $seedId = "local_$([guid]::NewGuid())"
   ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$seedId.json") -NoNewline
 $uncSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $uncProj "$uncSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test a share root"}}') + $asst)
-# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records (terminal-only sessions are never added)
+# Only a pin on a fabricated placeholder supports this transcript. A real date-titled record is cloned (#55).
 $uncRec = "local_$([guid]::NewGuid())"
-@{ sessionId = $uncRec; cliSessionId = $uncSession; cwd = $uncWorkspace; originCwd = $uncWorkspace; title = 'Session 2026-01-01 00:00' } |
-  ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $uncBucket "$uncRec.json") -NoNewline
+fabRec $uncRec $uncSession @{ cwd = $uncWorkspace; originCwd = $uncWorkspace; title = 'Session 2026-01-01 00:00'; isStarred = $true } |
+  Set-Content -LiteralPath (Join-Path $uncBucket "$uncRec.json") -NoNewline
 run @{ Cwd = $uncWorkspace }
 $newUncRecords = @(ofSession $uncSession | Where-Object { (Split-Path -Leaf $_.f) -ne "$uncRec.json" } | ForEach-Object { Get-Content -LiteralPath $_.f -Raw | ConvertFrom-Json })   # not the planted one
 check 'a trailing UNC share-root separator is preserved in new app pointers' ($rc -eq 0 -and $newUncRecords.Count -eq 2 -and -not ($newUncRecords | Where-Object { $_.cwd -ne $uncWorkspace -or $_.originCwd -ne $uncWorkspace }))
-# What Write-Record just wrote on B and C is recognised as fabricated: with seat A's app record gone, A is not given one back
+# Resolve an unpin before dropping A. The records Write-Record made on B and C
+# must not count as app evidence once the pin is gone (#61).
+setRec (Join-Path $uncBucket "$uncRec.json") 'isStarred' $false
+run @{ Cwd = $uncWorkspace }
+check 'an unpin removes the only app evidence on all seats' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 3 -and @(ofSession $uncSession | Where-Object star).Count -eq 0)
 Remove-Item -LiteralPath (Join-Path $uncBucket "$uncRec.json")
 run @{ Cwd = $uncWorkspace }
 check 'records the script fabricated do not make a session the app''s (Write-Record and Test-Fabricated agree)' ($rc -eq 0 -and (ofSession $uncSession).Count -eq 2 -and ($out -match '^1 session\(s\) with no app record not copied to the seats that lack them'))
@@ -814,7 +825,7 @@ foreach ($pair in @(@('A', $spellA), @('B', $spellB))) {
 }
 $spellSession = [guid]::NewGuid().ToString()
 Set-Content -LiteralPath (Join-Path $spellProj "$spellSession.jsonl") (@('{"type":"user","message":{"role":"user","content":"test per-seat workspace spelling"}}') + $asst)
-# The app knows it from seat A, under a placeholder title only, so seats B and C get fabricated records in their own spelling
+# The app knows it from seat A, under a placeholder title only, so seats B and C get copies in their own spelling
 $spellRec = "local_$([guid]::NewGuid())"
 @{ sessionId = $spellRec; cliSessionId = $spellSession; cwd = $spellA; originCwd = $spellA; title = 'Session 2026-01-01 00:00' } |
   ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path (Join-Path (Join-Path $ccs 'A') 'spelling-fixture') "$spellRec.json") -NoNewline

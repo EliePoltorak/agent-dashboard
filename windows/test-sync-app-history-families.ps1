@@ -14,14 +14,14 @@
   The parent record seat B holds, deleted after the first run, comes back once under another new id.
   A worktree transcript no record names creates no record anywhere (it would point at the repo root).
   Second sandbox: a session with transcripts in the repo and a worktree folder (one record, not archived by its old
-  copy; X, Q), a date-titled parent fabricated on the other seat (the child links to it; P2), a repo session copied from
+  copy; X, Q), a date-titled parent cloned on the other seat (the child links to it; P2), a repo session copied from
   its repo-cwd record, never a linked worktree one (R), a worktree-cwd record with a repo-folder transcript (fabricated,
   new id; Y), a worktree-only session not auto-archived (W) nor copied from a repo-cwd record (U, H), a source carrying its
   link preferred (K), content never taken from a fabricated copy a child links to (G-P-C), a parent new to a seat that already
   holds a child gets a new id (J; that existing child is not relinked), a stale linked record and a linkless tip record, the copy at the tip with the link (L, L2, L3), a blank title (T), a blank-titled repo record cloned with its link
   (BT), blank-titled records only, the tip one used for new copies (BL), a titled linkless source taking the link a
   blank-titled record carries (GL), the link that resolves preferred over one naming a parent no seat holds (GR), a titled source's own dead link replaced by one that
-  resolves (GD), and its own startChain dropped when the grafted link brings none and its root is not held (GC), kept when it is (GC2), dropped when only another seat holds it (GC3), a
+  resolves (GD), and its own startChain dropped when the grafted link brings none and its root is not held (GC), kept when it is (GC2), dropped when only another seat holds it (GC3), a session linked to a worktree root only by startChain linking to the root copied first on that seat (#59), a
   malformed id (M), the
   not-carried count (Z), a worktree session carried with no repo project folder at all, and a drive-root workspace's
   worktree session carried, its folder in the destination seat's spelling (QR).
@@ -125,7 +125,7 @@ check 'a deleted family member comes back once, under a new id' ($bp2.Count -eq 
 if ($fail) { "FAILED: $fail (sandbox kept: $sb)"; exit 1 }
 Remove-Item -LiteralPath $sb -Recurse -Force
 
-# ---- second sandbox: one session id in two folders, a date-titled (fabricated) parent, worktree-only transcripts -----
+# ---- second sandbox: one session id in two folders, a date-titled parent, worktree-only transcripts -----
 $sb = "C:\Dev\Temp\sync-app-history-families-test\$(Get-Date -Format 'yyyyMMdd-HHmmss')-$PID-2"
 $projRoot = "$sb\home\.claude\projects"; $ccs = "$sb\app\Claude\claude-code-sessions"; $ws = [guid]::NewGuid().ToString()
 $A = "$ccs\aaaaaaaa-0000-0000-0000-000000000001\$ws"; $B = "$ccs\bbbbbbbb-0000-0000-0000-000000000002\$ws"; $C = "$ccs\cccccccc-0000-0000-0000-000000000003\$ws"
@@ -148,11 +148,15 @@ Set-Content "$wDir\$qCli.jsonl" @($qUser, (asst $q3 $q2))
 $qSidA = "local_$([guid]::NewGuid())"; $qSidB = "local_$([guid]::NewGuid())"
 record $A $qSidA $qCli $repo 'Resumed in a worktree' $null; record $B $qSidB $qCli $repo 'Resumed in a worktree' $null
 foreach ($pr in @(@($A, $qSidA, $q2), @($B, $qSidB, $q1))) { $f = "$($pr[0])\$($pr[1]).json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $j | Add-Member lastAssistantUuid $pr[2] -Force; Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline }
-# P2 only has a date-titled record (cloned from nowhere: fabricated on B); its worktree child must link to B's fabricated id
+# P2 only has a date-titled record (cloned on B); its worktree child must link to B's fabricated id
 $p2Cli = [guid]::NewGuid().ToString(); $c2Cli = [guid]::NewGuid().ToString(); $p2Sid = "local_$([guid]::NewGuid())"
 transcript $pDir $p2Cli 7 'parent with only a date title'
 transcript $wDir $c2Cli 2 'child of a date-titled parent'
 record $A $p2Sid $p2Cli $repo 'Session 2026-11-01 10:00' $null
+$p2File = "$A\$p2Sid.json"
+$p2 = Get-Content $p2File -Raw | ConvertFrom-Json
+$p2 | Add-Member appMetadata 'preserve-me'
+Set-Content $p2File ($p2 | ConvertTo-Json -Compress) -NoNewline
 record $A "local_$([guid]::NewGuid())" $c2Cli $wt 'Child of a date-titled parent' $p2Sid
 # R: transcript in the repo folder, a titled worktree-cwd record (named by a child's link) on A and a repo-cwd record on B:
 # seat C copies the repo-cwd record, as before worktrees were listed, never the worktree record's cwd
@@ -288,6 +292,16 @@ $g3A = "local_$([guid]::NewGuid())"; record $A $g3A $g3Cli $repo 'Titled child G
 $f = "$A\$g3A.json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $j.startChain.firstSessionId = $g3GSid; $j.startChain.depth = 2; Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline
 $g3B = "local_$([guid]::NewGuid())"; record $B $g3B $g3Cli $repo '' $g3PSid
 $f = "$B\$g3B.json"; $j = Get-Content $f -Raw | ConvertFrom-Json; $j.PSObject.Properties.Remove('startChain'); Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline
+# The repo transcript is listed before the worktree transcript, and only startChain links the two.
+$chainCli = [guid]::NewGuid().ToString(); $chainSid = "local_$([guid]::NewGuid())"
+$chainRootCli = [guid]::NewGuid().ToString(); $chainRootSid = "local_$([guid]::NewGuid())"
+transcript $pDir $chainCli 7 'session with only a chain root link'
+transcript $wDir $chainRootCli 7 'chain root in a worktree'
+record $A $chainRootSid $chainRootCli $wt 'Chain root' $null
+record $A $chainSid $chainCli $repo 'Chain-only session' $chainRootSid
+$f = "$A\$chainSid.json"; $j = Get-Content $f -Raw | ConvertFrom-Json
+$j.PSObject.Properties.Remove('spawnedFrom')
+Set-Content $f ($j | ConvertTo-Json -Compress -Depth 10) -NoNewline
 # Z: a substantive worktree transcript with no record anywhere (a CLI session): not counted as not carried
 transcript $wDir ([guid]::NewGuid().ToString()) 7 'cli session with no app record'
 # N: a repo session with a side-session-notes folder: its copy gets a new id (deleting it must never take the notes)
@@ -295,6 +309,14 @@ $nCli = [guid]::NewGuid().ToString(); $nSid = "local_$([guid]::NewGuid())"
 transcript $pDir $nCli 7 'session with side-session notes'
 record $A $nSid $nCli $repo 'Session with notes' $null
 New-Item -ItemType Directory "$sb\app\Claude\side-session-notes\$nSid" -Force | Out-Null
+# B has already re-keyed a session still present under its old id on A.
+$oldCli = [guid]::NewGuid().ToString(); $newSid = "local_$([guid]::NewGuid())"
+transcript $pDir $oldCli 7 're-keyed session'
+record $A "local_$([guid]::NewGuid())" $oldCli $repo 'Re-keyed on B' $null
+record $B $newSid ([guid]::NewGuid().ToString()) $repo 'New id' $null
+$f = "$B\$newSid.json"; $j = Get-Content $f -Raw | ConvertFrom-Json
+$j | Add-Member priorCliSessionIds @($oldCli)
+Set-Content $f ($j | ConvertTo-Json -Compress) -NoNewline
 # M: a repo session whose record carries a malformed session id: its copy gets a fresh one
 $mCli = [guid]::NewGuid().ToString()
 transcript $pDir $mCli 7 'record with a malformed session id'
@@ -303,9 +325,10 @@ run
 $rA = recsIn $A; $rB = recsIn $B
 check 'a session in two folders gets one record on seat B' (@($rB | Where-Object { $_.cliSessionId -eq $xCli }).Count -eq 1)
 check 'a session in two folders is not auto-archived by its old worktree copy' (@(($rA + $rB) | Where-Object { $_.cliSessionId -eq $xCli -and $_.isArchived }).Count -eq 0)
+check 'a re-keyed session is not duplicated under its old CLI id' (@($rB | Where-Object { $_.cliSessionId -eq $oldCli }).Count -eq 0)
 $bp2 = @($rB | Where-Object { $_.cliSessionId -eq $p2Cli }); $bc2 = @($rB | Where-Object { $_.cliSessionId -eq $c2Cli })
-check 'a date-titled parent is fabricated on seat B and its worktree child carried' ($bp2.Count -eq 1 -and $bc2.Count -eq 1)
-check "the child links to seat B's fabricated parent id" ($bp2.Count -eq 1 -and $bc2.Count -eq 1 -and $bc2[0].spawnedFrom.sessionId -eq $bp2[0].sessionId)
+check 'a date-titled parent is cloned on seat B and its worktree child carried' ($bp2.Count -eq 1 -and $bp2[0].appMetadata -eq 'preserve-me' -and $bc2.Count -eq 1)
+check "the child links to seat B's cloned parent id" ($bp2.Count -eq 1 -and $bc2.Count -eq 1 -and $bc2[0].spawnedFrom.sessionId -eq $bp2[0].sessionId)
 $rC = recsIn $C; $cr = @($rC | Where-Object { $_.cliSessionId -eq $rCli })
 check 'a repo-transcript session is copied from its repo-cwd record, not the worktree one' ($cr.Count -eq 1 -and $cr[0].cwd -eq $repo -and $cr[0].sessionId -ne $rwSid)
 check 'a worktree-cwd record with a repo-folder transcript is not cloned: seat B gets a repo record with a new id' (@($rB | Where-Object { $_.cliSessionId -eq $yCli -and $_.sessionId -ne $ySid -and $_.cwd -eq $repo }).Count -eq 1)
@@ -336,6 +359,9 @@ $g2P = @($rC | Where-Object { $_.cliSessionId -eq $g2PCli }); $g2G = @($rC | Whe
 check "a grafted link whose record has no startChain keeps the source's own startChain when its root is held (GC2)" ($g2.Count -eq 1 -and $g2P.Count -eq 1 -and $g2G.Count -eq 1 -and $g2[0].spawnedFrom.sessionId -eq $g2P[0].sessionId -and $g2[0].startChain.firstSessionId -eq $g2G[0].sessionId)
 $g3P = @($rC | Where-Object { $_.cliSessionId -eq $g3PCli }); $g3 = @($rC | Where-Object { $_.cliSessionId -eq $g3Cli })
 check "a kept startChain whose root seat C never gets is dropped, not left dangling (GC3)" ($g3.Count -eq 1 -and $g3P.Count -eq 1 -and @($rC | Where-Object { $_.cliSessionId -eq $g3GCli }).Count -eq 0 -and $g3[0].spawnedFrom.sessionId -eq $g3P[0].sessionId -and $null -eq $g3[0].startChain)
+$chain = @($rC | Where-Object { $_.cliSessionId -eq $chainCli })
+$chainRoot = @($rC | Where-Object { $_.cliSessionId -eq $chainRootCli })
+check "a startChain-only copy links to seat C's newly cloned root" ($chain.Count -eq 1 -and $chainRoot.Count -eq 1 -and $chainRoot[0].sessionId -ne $chainRootSid -and $chain[0].startChain.firstSessionId -eq $chainRoot[0].sessionId)
 $gdP = @($rC | Where-Object { $_.cliSessionId -eq $gdPCli }); $gd = @($rC | Where-Object { $_.cliSessionId -eq $gdCli })
 check "a titled source whose own link names a parent no seat holds takes a link that resolves, remapped to seat C's parent" ($gd.Count -eq 1 -and $gdP.Count -eq 1 -and $gd[0].title -eq 'Titled child GD' -and $gd[0].spawnedFrom.sessionId -eq $gdP[0].sessionId -and $gd[0].startChain.firstSessionId -eq $gdP[0].sessionId)
 check 'a blank-titled worktree record is not copied' (@($rB | Where-Object { $_.cliSessionId -eq $tCli }).Count -eq 0)

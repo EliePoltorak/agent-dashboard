@@ -3,15 +3,14 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="300">
 <title>Agent Dashboard</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="/icon.svg" type="image/svg+xml">
 <meta name="theme-color" content="#0c0a09">
 <style>
-:root{color-scheme:dark;--ok:#4ade80;--caution:#facc15;--bad:#f87171;--bg:#0b0b0c;--panel:#141415;--ink:#f4f4f5;--ink2:#d4d4d8;--muted:#8b8b94;--grid:#26262a;--btn:#1c1c1f;--btnon:#f4f4f5;--btnonink:#0b0b0c;--warn:#fbbf24;--c-claude:#f4906b;--c-codex:#6ea8ff;--c-grok:#a1a1aa;--c-gemini:#a78bfa;--bdg-cli:#60a5fa;--bdg-cli-ink:#0b1220;--bdg-app:#a78bfa;--bdg-app-ink:#120a26}
-@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){color-scheme:light;--ok:#15803d;--caution:#a16207;--bad:#b91c1c;--bg:#f7f7f5;--panel:#fff;--ink:#18181b;--ink2:#3f3f46;--muted:#71717a;--grid:#e4e4e7;--btn:#efeff0;--btnon:#18181b;--btnonink:#fff;--warn:#b45309;--c-claude:#c2410c;--c-codex:#2563eb;--c-grok:#52525b;--c-gemini:#7c3aed;--bdg-cli:#1d4ed8;--bdg-cli-ink:#fff;--bdg-app:#6d28d9;--bdg-app-ink:#fff}}
-:root[data-theme="light"]{color-scheme:light;--ok:#15803d;--caution:#a16207;--bad:#b91c1c;--bg:#f7f7f5;--panel:#fff;--ink:#18181b;--ink2:#3f3f46;--muted:#71717a;--grid:#e4e4e7;--btn:#efeff0;--btnon:#18181b;--btnonink:#fff;--warn:#b45309;--c-claude:#c2410c;--c-codex:#2563eb;--c-grok:#52525b;--c-gemini:#7c3aed;--bdg-cli:#1d4ed8;--bdg-cli-ink:#fff;--bdg-app:#6d28d9;--bdg-app-ink:#fff}
+:root{color-scheme:dark;--ok:#4ade80;--caution:#facc15;--bad:#f87171;--bg:#0b0b0c;--panel:#141415;--ink:#f4f4f5;--ink2:#d4d4d8;--muted:#8b8b94;--grid:#26262a;--btn:#1c1c1f;--btnon:#f4f4f5;--btnonink:#0b0b0c;--warn:#fbbf24;--c-claude:#f4906b;--c-codex:#6ea8ff;--c-grok:#a1a1aa;--c-gemini:#a78bfa;--c-muse:#34d399;--c-kimi:#f472b6;--bdg-cli:#60a5fa;--bdg-cli-ink:#0b1220;--bdg-app:#a78bfa;--bdg-app-ink:#120a26}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){color-scheme:light;--ok:#15803d;--caution:#a16207;--bad:#b91c1c;--bg:#f7f7f5;--panel:#fff;--ink:#18181b;--ink2:#3f3f46;--muted:#71717a;--grid:#e4e4e7;--btn:#efeff0;--btnon:#18181b;--btnonink:#fff;--warn:#b45309;--c-claude:#c2410c;--c-codex:#2563eb;--c-grok:#52525b;--c-gemini:#7c3aed;--c-muse:#047857;--c-kimi:#be185d;--bdg-cli:#1d4ed8;--bdg-cli-ink:#fff;--bdg-app:#6d28d9;--bdg-app-ink:#fff}}
+:root[data-theme="light"]{color-scheme:light;--ok:#15803d;--caution:#a16207;--bad:#b91c1c;--bg:#f7f7f5;--panel:#fff;--ink:#18181b;--ink2:#3f3f46;--muted:#71717a;--grid:#e4e4e7;--btn:#efeff0;--btnon:#18181b;--btnonink:#fff;--warn:#b45309;--c-claude:#c2410c;--c-codex:#2563eb;--c-grok:#52525b;--c-gemini:#7c3aed;--c-muse:#047857;--c-kimi:#be185d;--bdg-cli:#1d4ed8;--bdg-cli-ink:#fff;--bdg-app:#6d28d9;--bdg-app-ink:#fff}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif}
 main{max-width:1100px;margin:0 auto;padding:16px}
@@ -42,6 +41,13 @@ select{background:var(--panel);color:var(--ink);padding:9px 12px}
 .range{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .range button{background:var(--panel);padding:8px 14px}
 .range button.i{padding:8px 10px;background:none}
+.tabw{display:inline-flex;align-items:center}
+.tabs .ri{background:none;padding:0;width:28px;height:28px;justify-content:center;border-radius:8px;color:var(--muted)}
+.tabs .ri svg{width:15px;height:15px}
+.tabs .ri:hover:not(:disabled){color:var(--ink)}
+.ri.spin svg{animation:spin 1s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.ri.spin svg{animation:none}}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--acc);display:inline-block;flex:none}
 #pcerr{box-sizing:border-box;max-width:1068px;margin:16px auto 0}@media(max-width:1100px){#pcerr{margin:16px 16px 0}}
 .pcerr{margin-top:12px;background:var(--panel);border-radius:12px;border-left:4px solid var(--warn);padding:10px 14px;font-size:14px;color:var(--ink2)}
@@ -52,6 +58,10 @@ select{background:var(--panel);color:var(--ink);padding:9px 12px}
 .drift .dl{margin-left:auto;display:inline-flex;gap:10px;align-items:center;color:var(--muted)}
 .drift .dl b{font-weight:500;color:var(--ink2);text-decoration:underline;text-underline-offset:3px}
 .drift .dd{padding:2px 0 10px;color:var(--ink2)}
+.drift.upd{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;color:var(--ink2);padding:8px 14px}
+.drift.upd svg{width:18px;height:18px;fill:none;stroke:var(--warn);stroke-width:2;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.drift .ub{margin-left:auto;padding:4px 12px;font-size:13px;color:var(--ink)}
+.drift summary .ub{margin-left:0}
 .drift .dd p{margin:8px 0}
 .drift ul{list-style:none;margin:8px 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
 .drift li{background:var(--btn);border-radius:6px;padding:2px 8px;font-size:13px}
@@ -79,10 +89,14 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif}
 details{margin-top:12px}
 summary{cursor:pointer;color:var(--muted);padding:4px 0}
 .wrap{overflow-x:auto;max-width:100%}
+.wrap .switch-col{position:sticky;right:0;background:var(--panel);z-index:1}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--grid);white-space:nowrap}
 th{color:var(--muted);font-weight:500}
-td.lv-ok{--lvc:var(--ok)}td.lv-warn{--lvc:var(--caution)}td.lv-bad{--lvc:var(--bad)}
+td.lv-ok,.gw.lv-ok{--lvc:var(--ok)}td.lv-warn,.gw.lv-warn{--lvc:var(--caution)}td.lv-bad,.gw.lv-bad{--lvc:var(--bad)}
+tr.gr td{vertical-align:top}
+.gw+.gw{margin-top:8px;padding-top:8px;border-top:1px solid var(--grid)}
+.gw .gl{display:block;color:var(--muted);font-size:12px}
 .pv{color:var(--lvc,var(--ink))}
 .lv-bad .pv{font-weight:600}
 .bar{display:block;height:4px;min-width:72px;margin-top:4px;border-radius:2px;background:var(--grid);overflow:hidden}
@@ -94,18 +108,18 @@ td small.ms.warn{color:var(--warn)}
 .bdg.wt{background:var(--btn);color:var(--ink2);box-shadow:inset 0 0 0 1px var(--muted);font-weight:600;letter-spacing:0}
 .ph .bdg{margin-left:0;vertical-align:0}
 .inuse{display:inline-flex;flex-wrap:wrap;gap:6px}
-td small{display:block;color:var(--muted);font-size:12px}
+td small{display:block;color:var(--muted);font-size:12px;white-space:normal}
 li small{color:var(--muted);font-size:12px;margin-left:6px}
 td.w3{color:color-mix(in srgb,var(--warn) 45%,var(--muted))}
 td.w{color:var(--warn);font-weight:600}
 td small.rw{color:var(--warn);font-weight:600}td small.rw3{color:color-mix(in srgb,var(--warn) 45%,var(--muted))}
 td.nt{color:var(--warn);white-space:normal;min-width:220px}
-td.bk{white-space:normal;min-width:12em;max-width:17em}td:first-child{white-space:normal;min-width:9em}td:first-child small{white-space:normal}
+td.bk{white-space:normal;min-width:12em;max-width:17em}td:first-child{white-space:normal;min-width:9em}
 .empty{margin-top:12px;padding:14px 16px;border-radius:12px;background:var(--bg);color:var(--ink2)}
 .empty p{margin:0}.empty p+p{margin-top:6px}
 .rs{display:block;margin-top:6px;padding:4px 10px;font-size:13px;color:var(--ink)}
 .sw{padding:4px 10px;font-size:13px;color:var(--ink)}
-td .sw{display:block;margin-top:6px}td .sw:first-child{margin-top:0}
+td .sw{display:block;margin-top:6px;padding:5px 14px}td .sw:first-child{margin-top:0}td:has(> .sw){padding-right:18px}
 .ph .sw{white-space:nowrap}
 dialog{background:var(--panel);color:var(--ink);border:1px solid var(--grid);border-radius:16px;padding:20px;width:min(460px,calc(100vw - 32px));font:inherit}
 dialog::backdrop{background:rgba(0,0,0,.6)}
@@ -117,7 +131,7 @@ dialog .dact{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 dialog .dact .primary{background:var(--btnon);color:var(--btnonink)}
 .toast{position:fixed;left:50%;bottom:20px;transform:translateX(-50%);max-width:min(560px,calc(100vw - 32px));background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:10px;z-index:5;box-shadow:0 2px 12px rgba(0,0,0,.35)}
 .toast[hidden]{display:none}
-@media (max-width:600px){.panel{padding:14px}.big{font-size:42px}h1{font-size:24px}.stat{text-align:left}th,td{padding:8px 6px}.bar{min-width:60px}td:first-child{min-width:10em}td small.pl,td small.ms,td small.sg{white-space:normal}}
+@media (max-width:600px){.panel{padding:14px}.big{font-size:42px}h1{font-size:24px}.stat{text-align:left}th,td{padding:8px 6px}.bar{min-width:60px}td:first-child{min-width:10em}td:has(> .sw){padding-right:6px}}
 </style>
 </head>
 <body>
@@ -147,17 +161,22 @@ const ui = {
   lim: (() => { try { return JSON.parse(store.get('lim', '{}')) || {}; } catch (e) { return {}; } })()
 };
 let off = 0, busy = false, msg = '', charts = {};
+const BUILD = D.build;       // the build this page came from: a different one in the data means the dashboard was updated, and the page reloads itself (unless the server still runs old code: see loadData)
+const SB_LOAD = D.serverBuild;   // the server code this page was served by
+const prb = {};              // provider id -> a refresh of just that provider is running
+let updating = false, lastText = '';
 let sw = null;   // the switch in progress or awaiting confirmation: {pid, role, seat, busy}
 const swBusy = () => busy || !!(sw && sw.busy);
 const closed = {}; // provider id -> accounts <details> was collapsed by the viewer
 
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const loc = (t, o) => new Date(t * 1000).toLocaleString([], o);
+const loc = (t, o) => new Date(t * 1000).toLocaleString([], o).replace(/(\p{Nd})([ \u202f]\P{Nd}*)$/u, (m, d, tail) => d + tail.replace(/[ \u202f]/g, '\u00a0'));   // td small may wrap: words AFTER the last digit (AM/PM, 'p. m.', a day-month's month) stay on its line; a meridiem written before the time (ko '오후 3:05') is not joined
 const fmtDT = t => loc(t, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const fmtWT = t => loc(t, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 const fmtD = t => loc(t, { month: 'short', day: 'numeric' });
-const ago = t => { const s = D.now - t; return s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + ' min ago' : s < 172800 ? +(s / 3600).toFixed(1) + ' h ago' : Math.round(s / 86400) + ' d ago'; };
+const ago = t => { const s = D.now - t; return s < 90 ? 'just now' : s < 5400 ? Math.round(s / 60) + '\u00a0min\u00a0ago' : s < 172800 ? +(s / 3600).toFixed(1) + '\u00a0h\u00a0ago' : Math.round(s / 86400) + '\u00a0d\u00a0ago'; };   // no-break: a wrapped td small ('Read 23 min ago') keeps the age in one piece
 const nm = a => quotaSeat(a, ui.emails, esc);
+const nacc = p => p.signed == null ? p.total : p.signed;      // signed-in accounts: a signed-out program (Kimi, Muse) counts 0, not its placeholder row
 const fr = v => v >= 10 ? Math.round(v) : v >= 1 ? +v.toFixed(1) : +v.toFixed(2);     // a rate in % of the whole pool per hour: finer when small, as it is divided by the seats
 const seatsOf = lim => (lim.seats || []).length || Math.round((lim.cap || 100) / 100);      // seats counted in the pool; the cap is in weighted seats
 const sh = (v, lim) => quotaShare(v, lim.cap);
@@ -191,12 +210,24 @@ function pcacheShow(el, m) {
   if (!el || el.dataset.m === m) return;
   el.dataset.m = m; el.textContent = m; el.hidden = !m;                              // textContent: the message is never parsed as markup
 }
-function driftRow(d) {
-  return `<details class="drift" data-p="drift"${closed.drift === false ? ' open' : ''}><summary>${ico('warn')}<span>Update available from GitHub (${d.n} file${d.n === 1 ? '' : 's'} differ${d.n === 1 ? 's' : ''})</span>` +
-    `<span class="dl">${d.checked ? `<span>Checked ${esc(ago(d.checked))}</span>` : ''}<b>Details</b></span></summary><div class="dd">` +
-    `<p>The rotator files on this PC differ from the latest version on GitHub:</p>` +
-    `<ul>${d.names.map(n => `<li>${esc(n)}</li>`).join('')}</ul>` +
-    `<p>To update, open a terminal in the rotator folder and run <code>rotator-sync --pull</code>. It downloads the new versions and keeps a backup of every file it replaces (<code>&lt;name&gt;.bak-sync-&lt;date&gt;</code>). Your own settings (<code>rotator.local.json</code>) are never touched.</p></div></details>`;
+function driftRow(d, up, ctx) {
+  up = up || {}; ctx = ctx || {};
+  const act = (a, t) => ctx.app && !(a === 'update' && up.checkout) ? `<button class="ub" data-a="${a}"${ctx.updating ? ' disabled' : ''}>${t}</button>` : '';
+  const held = up.held && !up.checkout && up.auto !== false ? `Automatic updates skip this version: its new dashboard code did not start${up.held.at ? ' on ' + new Date(up.held.at * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' }) : ''}. Update now installs it anyway. ` : '';      // the hold is on the server files' content (update_decision "hold"): say so, not "installs by itself"
+  if (ctx.updating || up.state === 'running' || up.restart) return `<div class="drift upd" role="status">${ico('reload')}<span>Updating… the dashboard restarts and reloads by itself.</span></div>`;
+  if (d || up.state === 'failed' || up.state === 'restart_failed') {
+    const n = d ? d.n : 0, sum = up.state === 'restart_failed' ? esc(up.text)      // installed, but the restart could not happen: the server's own sentence says so
+      : up.state === 'failed' ? `The last update did not install: ${esc(up.text)}`
+      : `Update available from GitHub (${n} file${n === 1 ? '' : 's'} differ${n === 1 ? 's' : ''})${held ? ' — automatic updates skip this version' : ''}`;      // the closed banner says it too, not only the details
+    return `<details class="drift" data-p="drift"${closed.drift === false ? ' open' : ''}><summary>${ico('warn')}<span>${sum}</span>` +
+      `<span class="dl">${d && d.checked ? `<span>Checked ${esc(ago(d.checked))}</span>` : ''}${act('update', 'Update now')}<b>Details</b></span></summary><div class="dd">` +
+      (d ? `<p>The rotator files on this PC differ from the latest version on GitHub:</p><ul>${d.names.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : '') +
+      `<p>${up.checkout ? 'This copy of the dashboard is a git checkout: update it with git pull there. ' : up.auto === false ? 'Automatic updates are off. ' : held || 'It installs by itself when nothing else is running. '}An update keeps a backup of every file it replaces (<code>&lt;name&gt;.bak-sync-&lt;date&gt;</code>) and never touches your own settings (<code>rotator.local.json</code>).</p></div></details>`;
+  }
+  const dn = up.done;
+  const notes = dn && Array.isArray(dn.notes) ? dn.notes : [];                       // rotator-sync's follow-up steps: the banner stays until dismissed or the next update replaces the record
+  if (dn && (ctx.now - dn.at < 600 || notes.length) && ctx.dismissed !== String(dn.at)) return `<div class="drift upd" role="status">${ico('reload')}<span>Updated${dn.sha ? ' to ' + esc(dn.sha) : ''}.${notes.map(x => ' ' + esc(x)).join('')}</span>${act('updone', 'Dismiss')}</div>`;
+  return '';
 }
 
 function applyTheme() {
@@ -222,7 +253,7 @@ function chart(p, lim, W) {
   const hist = drain ? [] : sc(lim.hist.filter(q => q[0] >= x0 && q[0] <= x1));
   const dr = drain ? sc(((lim.drain || {})[wk] || []).filter(q => q[0] >= x0 && q[0] <= x1)) : [];
   let pr = null;
-  if (!drain && rate != null && x1 > D.now && lim.seats && lim.seats.length) {
+  if (!drain && rate != null && x1 > D.now && lim.seats && lim.seats.length && !lim.noProj) {      // noProj: a seat's reset is unknown, so no run-out is guessed
     pr = quotaProject(lim.seats, Array.isArray(rate) ? rate.map(r => r * mult) : rate * mult, D.now, x1 - D.now);
     pr.pts = sc(pr.pts.filter(q => q[0] >= x0 && q[0] <= x1));
   }
@@ -265,7 +296,7 @@ function chart(p, lim, W) {
     emptyTxt = 'Empty ' + fmtWT(pr.empty);
     s.push(`<circle cx="${ex}" cy="${Y(0)}" r="5" fill="var(--panel)" stroke="var(--ink)" stroke-width="2"/><text x="${tx}" y="${Y(0) - 12}" text-anchor="middle" fill="var(--ink)" stroke="var(--panel)" stroke-width="4" paint-order="stroke">${emptyTxt}</text>`);
   }
-  if (drain && !dr.length) s.push(`<text x="${L + pw / 2}" y="${(T + H - B) / 2}" text-anchor="middle" fill="var(--muted)">not enough history in this range</text>`);
+  if (drain && !dr.length) s.push(`<text x="${L + pw / 2}" y="${(T + H - B) / 2}" text-anchor="middle" fill="var(--muted)">Not enough history in this range</text>`);
   s.push(`<line class="cx" y1="${T}" y2="${H - B}" stroke="var(--ink2)" visibility="hidden"/><circle class="cd" r="5" fill="var(--acc)" stroke="var(--panel)" stroke-width="2" visibility="hidden"/><rect class="hit" x="${L}" y="0" width="${pw}" height="${H}" fill="transparent"/>`);
   const cand = drain ? dr.map(q => [q[0], q[1], 'd']) : hist.map(q => [q[0], q[1], q[2] ? 'b' : 'r']).concat(pr ? pr.pts.map(q => [q[0], q[1], 'p']) : []);
   charts[p.id] = { W, H, L, R, x0, x1, X, Y, cand };
@@ -275,6 +306,7 @@ function chart(p, lim, W) {
     notes.push('Solid: recorded');
     if (anyB) notes.push('dotted: rebuilt from the rotation log');
     if (pr) notes.push('dashed: projected at ' + (mult === 0 ? 'no further usage' : rf.proj + ' ×' + ui.mult));
+    else if (lim.noProj) notes.push('no projection: a reset time is unknown');
   } else notes.push('Usage rate over ' + wk + 'h, evaluated hourly');
   const young = !drain && hist.length < 2 ? `<p class="note">History starts ${lim.hist.length ? esc(fmtDT(lim.hist[0][0])) : 'now'}; the line fills in as readings arrive every 5 minutes.</p>` : '';
   return `<div class="chart" data-p="${esc(p.id)}"><svg class="c" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(label)}"><defs><linearGradient id="g-${esc(p.id)}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--acc)" stop-opacity=".32"/><stop offset="1" stop-color="var(--acc)" stop-opacity=".02"/></linearGradient></defs>${s.join('')}</svg><div class="tip"></div></div><p class="note">${notes.join(' · ')}</p>${young}`;
@@ -297,28 +329,35 @@ const resetBtn = (p, a) => !D.app || !p.canReset || D.pcacheError ? '' : p.id ==
 function accounts(p) {
   const wl = {}, ids = [];
   for (const a of p.accounts) for (const w of a.windows) if (!wl[w.id]) { wl[w.id] = w.label; ids.push(w.id); }
-  ids.sort((a, b) => 'swfm'.indexOf(a) - 'swfm'.indexOf(b));
+  ids.sort((a, b) => 'swfmc'.indexOf(a) - 'swfmc'.indexOf(b));
+  const grouped = ids.some(id => wl[id].includes(' · ')), cols = [];
+  for (const id of ids) {
+    const k = grouped ? wl[id].indexOf(' · ') : -1, head = k > 0 ? wl[id].slice(0, k) : wl[id], c = grouped && cols.find(x => x.head === head);
+    if (c) { c.ids.push(id); c.subs.push(wl[id].slice(k + 3)); } else cols.push({ head, ids: [id], subs: [k > 0 ? wl[id].slice(k + 3) : ''] });
+  }
   const anyNote = p.limits.length && p.accounts.some(a => a.note), anyBank = quotaBankedTotal(p) != null || p.accounts.some(a => (a.resets || []).length || a.resetPending || a.bankedNote), anySw = D.app && p.accounts.some(a => (a.switch || []).length);
   const rows = p.accounts.map(a => {
-    const cells = ids.map(id => {
-      const w = a.windows.find(x => x.id === id);
-      if (!w) return '<td>–</td>';
-      const lv = quotaLevel(p.id, w), pct = w.used == null ? null : Math.round(w.used * 100);
-      return `<td class="lv-${lv || 'na'}"${lv ? ` title="${{ ok: 'Allowed', warn: 'Close to the limit', bad: 'Capped' }[lv]}"` : ''}>${pct == null ? '–' : `<span class="pv">${pct}%${lv === 'bad' ? ' · capped' : ''}</span><span class="bar" aria-hidden="true"><i style="width:${Math.min(pct, 100)}%"></i></span>`}${w.assumed ? '<small>assumed after reset</small>' : ''}${winAge(w)}${w.reset ? `<small>resets ${esc(fmtRS(w.reset))}</small>` : ''}</td>`;
+    const lvT = lv => lv ? ` title="${{ ok: 'Allowed', warn: 'Close to the limit', bad: 'Capped' }[lv]}"` : '';
+    const body = (w, lv) => { const pct = w.used == null ? null : Math.round(w.used * 100); return `${pct == null ? '–' : `<span class="pv">${pct}% used${lv === 'bad' ? ' · capped' : ''}</span><span class="bar" aria-hidden="true"><i style="width:${Math.min(pct, 100)}%"></i></span>`}${w.assumed ? '<small>Assumed after reset</small>' : ''}${winAge(w)}${w.reset ? `<small>Resets ${esc(fmtRS(w.reset))}</small>` : ''}`; };
+    const cells = cols.map(c => {
+      const ws = c.ids.map(id => a.windows.find(x => x.id === id));
+      if (!grouped) { const w = ws[0]; if (!w) return '<td>–</td>'; const lv = quotaLevel(p.id, w); return `<td class="lv-${lv || 'na'}"${lvT(lv)}>${body(w, lv)}</td>`; }
+      const parts = ws.map((w, i) => { if (!w) return ''; const lv = quotaLevel(p.id, w); return `<div class="gw lv-${lv || 'na'}"${lvT(lv)}><span class="gl">${esc(c.subs[i])}</span>${body(w, lv)}</div>`; }).join('');
+      return `<td>${parts || '–'}</td>`;
     }).join('');
-    return `<tr><td>${nm(a)}</td>${cells}${anyBank ? `<td class="bk"${bkTitle(a)}>${quotaBankedCell(a, D.now, fmtDT, esc)}${resetBtn(p, a)}</td>` : ''}<td${readAge(a)}>${a.readAt ? 'Read ' + esc(ago(a.readAt)) : '–'}</td>${anySw ? `<td>${quotaSwitchBtns(p, a, swBusy(), esc)}</td>` : ''}${anyNote ? `<td class="nt">${esc(a.note)}</td>` : ''}</tr>`;
+    return `<tr${grouped ? ' class="gr"' : ''}><td>${nm(a)}</td>${cells}${anyBank ? `<td class="bk"${bkTitle(a)}>${quotaBankedCell(a, D.now, fmtDT, esc)}${resetBtn(p, a)}</td>` : ''}<td${readAge(a)}>${a.readAt ? 'Read ' + esc(ago(a.readAt)) : '–'}</td>${anyNote ? `<td class="nt">${esc(a.note)}</td>` : ''}${anySw ? `<td class="switch-col">${quotaSwitchBtns(p, a, swBusy(), esc)}</td>` : ''}</tr>`;
   }).join('');
-  return `<details data-p="${esc(p.id)}"${closed[p.id] ? '' : ' open'}><summary>Accounts</summary><div class="wrap"><table><thead><tr><th>Account</th>${ids.map(id => `<th>${esc(wl[id])}</th>`).join('')}${anyBank ? '<th>Banked resets</th>' : ''}<th>Read</th>${anySw ? '<th>Switch</th>' : ''}${anyNote ? '<th>Note</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  return `<details data-p="${esc(p.id)}"${closed[p.id] ? '' : ' open'}><summary>Accounts</summary><div class="wrap"><table><thead><tr><th>Account</th>${cols.map(c => `<th>${esc(c.head)}</th>`).join('')}${anyBank ? '<th>Banked resets</th>' : ''}<th>Read</th>${anyNote ? '<th>Note</th>' : ''}${anySw ? '<th class="switch-col">Switch</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
 }
 
 function panel(p, W) {
-  const lim = p.limits.find(l => l.id === ui.lim[p.id]) || p.limits[0], bk = quotaBankedTotal(p);
-  let h = `<section class="panel" style="--acc:var(--c-${esc(p.id)})"><div class="ph"><div class="nm"><span class="dot"></span><b>${esc(p.name)}</b><span class="muted">${p.total} account${p.total === 1 ? '' : 's'}</span>${quotaInUse(p, esc) ? `<span class="inuse">${quotaInUse(p, esc)}</span>` : ''}${D.app ? quotaBestBtn(p, swBusy(), esc) : ''}</div>`;
-  h += `<div class="chips">${p.limits.map(l => `<button data-a="lim" data-p="${esc(p.id)}" data-v="${esc(l.id)}" aria-pressed="${l === lim}">${esc(l.label)}<em>${Math.round(sh(l.now, l))}%</em></button>`).join('')}${bk != null ? `<span class="chip">${bk} banked reset${bk === 1 ? '' : 's'}</span>` : ''}</div></div>`;
+  const lim = p.limits.find(l => l.id === ui.lim[p.id]) || p.limits[0], bk = quotaBankedChip(p);
+  let h = `<section class="panel" style="--acc:var(--c-${esc(p.id)})"><div class="ph"><div class="nm"><span class="dot"></span><b>${esc(p.name)}</b><span class="muted">${nacc(p)} account${nacc(p) === 1 ? '' : 's'}</span>${quotaInUse(p, esc) ? `<span class="inuse">${quotaInUse(p, esc)}</span>` : ''}${D.app ? quotaBestBtn(p, swBusy(), esc) : ''}</div>`;
+  h += `<div class="chips">${p.limits.map(l => `<button data-a="lim" data-p="${esc(p.id)}" data-v="${esc(l.id)}" aria-pressed="${l === lim}">${esc(l.label)}<em>${Math.round(sh(l.now, l))}%</em></button>`).join('')}${bk ? `<span class="chip" title="Banked resets across the seats">${esc(bk)}</span>` : ''}</div></div>`;
   if (p.note) h += `<p class="note">${esc(p.note)}</p>`;
   if (lim) {
     const rf = rateFor(lim);
-    h += `<div class="hd"><div><span class="big">${Math.round(sh(lim.now, lim))}%</span><span class="of">left across ${seatsTxt(lim)}</span></div><div class="stat"><span class="muted">Usage rate</span><b>${rf.avg == null ? 'not enough history yet' : fr(sh(rf.avg, lim)) + '%/h'}</b><span class="muted why">${esc(rf.why)}</span></div></div>`;
+    h += `<div class="hd"><div><span class="big">${Math.round(sh(lim.now, lim))}%</span><span class="of">left across ${seatsTxt(lim)}</span></div><div class="stat"><span class="muted">Usage rate</span><b>${rf.avg == null ? 'Not enough history yet' : fr(sh(rf.avg, lim)) + '%/h'}</b><span class="muted why">${esc(rf.why)}</span></div></div>`;
     h += chart(p, lim, W);
   } else {        // no pooled chart; the accounts table below still carries the readings and the reset/switch buttons
     const ps = (quotaNoPool(p) ? [`<p>${esc(quotaNoPool(p))}</p>`] : []).concat(p.accounts.filter(a => a.note).map(a => `<p>${p.accounts.length > 1 ? nm(a) + ': ' : ''}${esc(a.note)}</p>`));
@@ -330,32 +369,37 @@ function panel(p, W) {
 function render() {
   charts = {};
   applyTheme();
-  const ps = D.providers || [];
+  const ps = quotaTabs(D.providers);      // no tab or panel for a provider with no account
   if (ui.tab !== 'all' && !ps.some(p => p.id === ui.tab)) ui.tab = 'all';
-  const tot = ps.reduce((a, p) => a + p.total, 0), ld = ps.reduce((a, p) => a + p.loaded, 0);
+  const tot = ps.reduce((a, p) => a + nacc(p), 0), ld = ps.reduce((a, p) => a + p.loaded, 0);
   const app = $('app'), narrow = innerWidth < 600;
-  const W = Math.max(280, Math.min(1100, app.clientWidth || 1068) - 32 - (narrow ? 28 : 40));
+  let W = Math.max(280, Math.min(1100, app.clientWidth || 1068) - 32 - (narrow ? 28 : 40));
   const d0 = new Date((D.now - 7 * 86400 + off) * 1000); d0.setHours(0, 0, 0, 0);
   const d1 = new Date(d0); d1.setDate(d1.getDate() + 14);
   const themeIco = { system: 'auto', light: 'sun', dark: 'moon' }[ui.theme];
   const nextTheme = { system: 'light', light: 'dark', dark: 'system' }[ui.theme];
   const seg = (a, items, cur, dis) => items.map(([v, l]) => `<button data-a="${a}" data-v="${v}" aria-pressed="${v === cur}"${v === dis ? ' disabled title="Typical is a projection input; it has no line over time"' : ''}>${l}</button>`).join('');
   const show = ps.filter(p => ui.tab === 'all' || p.id === ui.tab);
-  app.innerHTML =
-    `<div class="top"><button data-a="reload" aria-label="Reload data" title="Reload data (updated ${esc(fmtDT(D.now))})">${ico('reload')}</button>` +
-    `<button data-a="theme" aria-label="Theme: ${ui.theme}, switch to ${nextTheme}" title="Theme: ${ui.theme}">${ico(themeIco)}</button></div>` +
+  const draw = () => { app.innerHTML =
+    `<div class="top"><button data-a="theme" aria-label="Theme: ${ui.theme}, switch to ${nextTheme}" title="Theme: ${ui.theme}">${ico(themeIco)}</button></div>` +
     `<div class="row t"><h1>Agent Dashboard</h1><span class="sub">${tot} credential${tot === 1 ? '' : 's'} · ${ld} loaded</span><div class="btns grow">` +
     `<button data-a="emails">${ico('eye')}${ui.emails ? 'Hide emails' : 'Show emails'}</button>` +
     (D.app ? `<button class="primary" data-a="refresh"${busy ? ' disabled' : ''}>${ico('reload')}${busy ? 'Refreshing…' : 'Refresh'}</button>` : '') +
-    `</div></div>` + (D.drift ? driftRow(D.drift) : '') +
+    `</div></div>` + driftRow(D.drift, D.update, { app: D.app, now: D.now, updating, dismissed: store.get('updone', '') }) +
     `<div class="msg" role="status">${esc(msg)}</div>` +
     `<div class="row tabs" role="group" aria-label="Provider"><button data-a="tab" data-v="all" aria-pressed="${ui.tab === 'all'}">${ico('grid')}All <span class="n">${tot}</span></button>` +
-    ps.map(p => `<button data-a="tab" data-v="${esc(p.id)}" aria-pressed="${ui.tab === p.id}" style="--acc:var(--c-${esc(p.id)})"><span class="dot"></span>${esc(p.name)} <span class="n">${p.total}</span></button>`).join('') + `</div>` +
+    ps.map(p => `<span class="tabw"><button data-a="tab" data-v="${esc(p.id)}" aria-pressed="${ui.tab === p.id}" style="--acc:var(--c-${esc(p.id)})"><span class="dot"></span>${esc(p.name)} <span class="n">${nacc(p)}</span></button>` +
+      (D.app ? `<button class="ri${prb[p.id] ? ' spin' : ''}" data-a="prefresh" data-v="${esc(p.id)}" aria-label="Refresh ${esc(p.name)}" title="${prb[p.id] ? 'Refreshing ' + esc(p.name) + '…' : 'Refresh ' + esc(p.name) + ' only'}"${busy || prb[p.id] ? ' disabled' : ''}>${ico('reload')}</button>` : '') + `</span>`).join('') + `</div>` +
     `<div class="row"><div class="seg" role="group" aria-label="View">${seg('view', [['rem', 'Remaining'], ['drain', 'Usage rate']], ui.view)}</div>` +
     `<div class="seg" role="group" aria-label="Rate over"><span class="lbl" style="padding:6px 10px">Rate over</span>${seg('win', [['typ', 'Typical'], ['1', '1h'], ['3', '3h'], ['6', '6h'], ['24', '24h']], winKey(), ui.view === 'drain' ? 'typ' : '')}</div>` +
     `<label class="lbl">Future usage <select data-a="mult">${MULTS.map(([v, l]) => `<option value="${v}"${v === ui.mult ? ' selected' : ''}>${l}</option>`).join('')}</select></label>` +
     `<div class="range grow"><span class="muted">${esc(fmtD(d0 / 1000))} to ${esc(fmtD(d1 / 1000 - 43200))}</span><button class="i" data-a="shift" data-v="-7" aria-label="Earlier">${ico('left')}</button><button data-a="today">Today</button><button class="i" data-a="shift" data-v="7" aria-label="Later">${ico('right')}</button></div></div>` +
-    (show.length ? show.map(p => panel(p, W)).join('') : '<section class="panel"><p class="muted">No credentials found.</p></section>');
+    (show.length ? show.map(p => panel(p, W)).join('') : '<section class="panel"><p class="muted">No credentials found.</p></section>'); };
+  draw();
+  // The chart is drawn at 1:1 so its text keeps one size: W is only an estimate of the panel's width (a scrollbar appearing, a media query), so measure the real
+  // chart box and, when it differs, draw once more at that width. A viewBox wider or narrower than the box would scale every label with it.
+  const box = app.querySelector('.chart');
+  if (box && Math.abs(box.clientWidth - W) > 1) { W = Math.max(200, box.clientWidth); charts = {}; draw(); }
   pcacheShow(document.getElementById('pcerr'), D.pcacheError);
   for (const el of app.querySelectorAll('.chart')) hover(el);
 }
@@ -382,14 +426,62 @@ function hover(el) {
   hit.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') hide(); });
 }
 
-async function loadData() {
+async function loadData(silent) {
   if (!D.app) { location.reload(); return; }
   try {
     const r = await fetch('/api/data', { cache: 'no-store' });
     if (!r.ok) throw new Error(r.status);
-    D = await r.json(); msg = '';
-  } catch (e) { msg = 'Could not reload data.'; }
+    const text = await r.text(), nd = JSON.parse(text);
+    // `build` moves the moment an update replaces a page file, while the old server may still be answering (waiting to restart, or the restart failed): reloading then would run the new page against the old server. serverStale says the files on disk differ from what the server loaded; reload anyway if the server itself has already changed (serverBuild). An old server sends neither field: build is all there is.
+    if (BUILD && nd.build && nd.build !== BUILD && (!nd.serverStale || (nd.serverBuild && SB_LOAD && nd.serverBuild !== SB_LOAD))) { location.reload(); return; }
+    if (silent && text === lastText) return;               // the poll: nothing new, nothing redrawn
+    lastText = text; D = nd; if (!silent) msg = '';
+  } catch (e) { if (silent) return; msg = 'Could not reload data.'; }
   render();
+}
+
+async function refreshOne(pid) {
+  if (prb[pid] || busy) return;
+  prb[pid] = true; msg = ''; render();
+  try {
+    const r = await fetch('/api/refresh', { method: 'POST', headers: { 'X-Quota-App': '1', 'Content-Type': 'application/json' }, body: JSON.stringify({ provider: pid }) });
+    if (r.status === 409) msg = 'That one is already refreshing.';
+    else if (!r.ok) msg = 'Refresh failed (' + r.status + ').';
+    else { D = await r.json(); if (D.refreshNote) msg = D.refreshNote; }
+  } catch (e) { msg = 'Refresh failed: could not reach the app.'; }
+  delete prb[pid]; render();
+}
+
+// Update now: the server installs the update and, when its own code changed, restarts. Ask again until the new build answers, then reload the page.
+async function updateNow() {
+  if (updating) return;
+  updating = true; msg = ''; render();
+  const sb0 = D.serverBuild;      // the server this page is talking to now
+  try {
+    const r = await fetch('/api/update', { method: 'POST', headers: { 'X-Quota-App': '1' } });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || j.outcome !== 'ok') msg = j.text || 'Update failed (' + r.status + ').';
+    else if (!j.restart) toast(j.text, 'ok');
+    else {
+      // How long the server may take to come back: it says so itself (waitS, from usage-history.py); 145 s when an older server does not.
+      const WAIT_S = j.waitS > 0 ? j.waitS : 145, att = j.attempt || 0;
+      let why = '';
+      for (let i = 0; i * 1.5 < WAIT_S && !why; i++) {
+        await new Promise(s => setTimeout(s, 1500));
+        try {
+          const d = await (await fetch('/api/data', { cache: 'no-store' })).json();
+          // Reload only when the SERVER changed (serverBuild covers the server's code alone): `build` also moves the moment a page file is replaced, while the old server is still answering. Without a serverBuild on either side (an old server) `build` is all there is.
+          if (sb0 && d.serverBuild ? d.serverBuild !== sb0 : (d.build && BUILD && d.build !== BUILD)) { location.reload(); return; }
+          const u = d.update;      // the old server is still answering: when its restart fails it puts that in /api/data at once, and waiting longer will not help. A failure from an EARLIER attempt (attempt older than the one this click started) is not this one's
+          if (u && (u.state === 'failed' || u.state === 'restart_failed') && !(att && (u.attempt || 0) < att)) why = u.text || 'The update could not restart the dashboard.';
+        } catch (e) {}
+      }
+      msg = why || 'The update installed, but the dashboard has not come back. Reload this page, or re-run usage-app-install.ps1 (it stops the running dashboard and starts it again).';
+    }
+  } catch (e) { msg = 'Update failed: could not reach the app.'; }
+  updating = false;
+  if (msg) render();  // Show the failure even if the data request hangs or returns unchanged data.
+  await loadData(Boolean(msg));  // A silent reload preserves the reason the update failed.
 }
 
 async function refreshAll() {
@@ -448,9 +540,13 @@ function openClear(label, pid, kind) {
     `<div class="dact"><button data-a="rscancel" autofocus>Cancel</button><button class="primary" data-a="rsgo">Clear</button></div>`;
   d.showModal();
 }
-function toast(text, outcome) {
+// sticky (only waitSwitch): stays up until replaced. Another toast meanwhile (the copy button) shows 9 s, then the sticky one is restored; a final
+// result (4th param: doSwitch, the reload path) ends it.
+function toast(text, outcome, sticky, final) {
   const t = $('toast'); t.textContent = text; t.dataset.outcome = outcome; t.hidden = false;
-  clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 9000);
+  if (sticky) toast.sticky = { text, outcome }; else if (final) toast.sticky = null;
+  clearTimeout(toast.t);
+  if (!sticky) toast.t = setTimeout(() => { const s = toast.sticky; if (s) { t.textContent = s.text; t.dataset.outcome = s.outcome; } else t.hidden = true; }, 9000);
 }
 async function copyText(text) {
   let ok = false;
@@ -506,19 +602,45 @@ function openSwitch(pid, role, seat) {
 async function doSwitch() {
   if (!sw || sw.busy) return;
   sw.busy = true;
-  const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]');
+  const d = $('swdlg'), go = d.open && d.querySelector('[data-a="swgo"]'), t0 = Date.now();
   if (d.open) { for (const b of d.querySelectorAll('button')) b.disabled = true; go.textContent = 'Switching…'; }
   render();
-  let text = 'Switch failed: could not reach the app.', outcome = 'error';
+  let text = 'Switch failed: could not reach the app.', outcome = 'error', mine;
   try {
     const r = await fetch('/api/switch', { method: 'POST', headers: { 'X-Quota-App': '1', 'Content-Type': 'application/json' },
       body: JSON.stringify(sw.seat ? { provider: sw.pid, role: sw.role, seat: sw.seat } : { provider: sw.pid, role: sw.role }) });
     const j = await r.json().catch(() => ({}));
     text = j.text || 'Switch failed (' + r.status + ').'; outcome = j.outcome || 'error';
-  } catch (e) {}
-  sw = null;
+    if (j.since != null) mine = j.since;      // the POST names its own switch
+  } catch (e) {
+    text = 'Switch status unknown. Check the active seat before trying again.';
+  }
   if (d.open) d.close();
-  toast(text, outcome); loadData();
+  if (outcome === 'running' && mine != null) [text, outcome] = await waitSwitch(sw.seat ? 'to seat ' + sw.seat : '', t0, mine);     // a 202 without since (an older server) has nothing to poll: its own text is the final message
+  sw = null;
+  toast(text, outcome, false, true); loadData();
+}
+// A rotator that outlives the POST keeps running on the server: poll GET /api/switch until it ends -> [text, outcome]. t0: when it started (ms).
+// mine: that switch's `since` (the server's id for it), always given: by the POST reply, or by the reload path's poll. A poll
+// showing a different since, or a result carrying one, is another switch, never reported as this one's.
+async function waitSwitch(what, t0, mine) {
+  const at = new Date(t0).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  toast(`Still switching${what ? ' (' + what + ')' : ''}, since ${at}. This stays up until it finishes.`, 'running', true);    // announced again when it is restored after another toast
+  let fails = 0;
+  for (;;) {
+    await new Promise(r => setTimeout(r, 3000));
+    try {
+      const r = await fetch('/api/switch', { cache: 'no-store' });
+      if (r.status === 404) return ['Still switching; the dashboard will update when it finishes.', 'running'];     // an older server has no GET /api/switch: nothing to poll (the caller clears the sticky toast with this final message)
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      fails = 0;
+      const other = ['Another switch ran meanwhile; check which seat is in use.', 'error'];
+      if (j.running) { if (j.since !== mine) return other; }
+      else if (j.result && j.result.since != null && j.result.since !== mine) return other;
+      if (!j.running) return j.result ? [j.result.text, j.result.outcome] : ['The dashboard restarted and lost track of the switch; it may still be running. Check which seat is in use before switching again.', 'error'];
+    } catch (e) { if (++fails >= 5) return ['Lost contact with the dashboard server; the switch may still be running.', 'error']; }
+  }
 }
 
 function act(a, v, el) {
@@ -529,7 +651,9 @@ function act(a, v, el) {
   if (a === 'rsclear') return openClear(v, el.dataset.p, el.dataset.k);
   if (a === 'rscancel') return $('rsdlg').close();
   if (a === 'rsgo') return doReset();
-  if (a === 'reload') return loadData();
+  if (a === 'prefresh') return refreshOne(v);
+  if (a === 'update') return updateNow();
+  if (a === 'updone') { store.set('updone', String(D.update && D.update.done ? D.update.done.at : '')); return render(); }
   if (a === 'copyw') return copyText(v);
   if (a === 'refresh') return refreshAll();
   if (a === 'theme') { ui.theme = { system: 'light', light: 'dark', dark: 'system' }[ui.theme]; store.set('theme', ui.theme); }
@@ -554,14 +678,22 @@ $('swdlg').addEventListener('close', e => { if (sw && !sw.busy && !e.currentTarg
 $('swdlg').addEventListener('click', e => { if (e.target === e.currentTarget && sw && !sw.busy) e.currentTarget.close(); });
 document.addEventListener('change', e => { if (e.target.dataset && e.target.dataset.a === 'mult') act('mult', e.target.value, e.target); });
 document.addEventListener('toggle', e => { const d = e.target; if (d.tagName === 'DETAILS' && d.dataset.p) closed[d.dataset.p] = !d.open; }, true);
-let rt, lastW = innerWidth;
-addEventListener('resize', () => { if (innerWidth === lastW) return; lastW = innerWidth; clearTimeout(rt); rt = setTimeout(render, 120); });
+let rt, lastW = $('app').clientWidth;
+// Watch the page's own width rather than the window's: the emulated and the docked panes change it without a window resize event, and a chart drawn for another width scales its text.
+new ResizeObserver(() => { const w = $('app').clientWidth; if (w === lastW) return; lastW = w; clearTimeout(rt); rt = setTimeout(render, 120); }).observe($('app'));
 
 if (D.app) {
-  const m = document.querySelector('meta[http-equiv="refresh"]'); if (m) m.remove();
-  setInterval(() => { if (!busy) loadData(); }, 60000);
-}
+  // a page opened or reloaded mid-switch picks the running switch up again
+  fetch('/api/switch', { cache: 'no-store' }).then(r => r.json()).then(async j => {
+    if (!j.running || sw) return;
+    sw = { busy: true }; render();
+    const [text, outcome] = await waitSwitch(j.what, j.since ? j.since * 1000 : Date.now(), j.since);
+    sw = null; toast(text, outcome, false, true); loadData();
+  }).catch(() => {});
+  setInterval(() => { if (!busy && !updating) loadData(true); }, 60000);
+} else setInterval(() => location.reload(), 300000);
 render();
 </script>
+<script src="/settings.js"></script>
 </body>
 </html>

@@ -51,10 +51,10 @@ function claude {
     $__cred = @($args).Count -gt 0 -and ("$(@($args)[0])" -in 'setup-token', 'login', '/login' -or (@($args).Count -gt 1 -and "$(@($args)[0])" -eq 'auth' -and "$(@($args)[1])" -eq 'login'))
     if ($__cred) { Remove-Item Env:\CLAUDE_CODE_OAUTH_TOKEN -ErrorAction SilentlyContinue }
     if (Test-Path $__act) {
-        $__label = (Get-Content $__act -Raw).Trim()
+        $__label = ([string](Get-Content $__act -Raw)).Trim()
         if (-not $__cred -and $__label -and (Test-AccessCooldownActive $__label)) {
             & pwsh -NoProfile -File (Join-Path $RotatorDir 'claude-cli-account.ps1') --ensure-cli-seat
-            $__label = if (Test-Path $__act) { (Get-Content $__act -Raw).Trim() } else { '' }
+            $__label = if (Test-Path $__act) { ([string](Get-Content $__act -Raw)).Trim() } else { '' }
             if ($__label -and (Test-AccessCooldownActive $__label)) {
                 Write-Host "Active seat '$__label' is subscription-disabled and no other eligible seat is available. Not starting Claude Code." -ForegroundColor Red
                 $global:LASTEXITCODE = 1      # a refusal is a failed start: callers that test $LASTEXITCODE must not see the 0 of the --ensure-cli-seat probe above
@@ -63,7 +63,7 @@ function claude {
         }
         if ($__label -and -not $__cred) {
             $__tf = Join-Path (Join-Path $__root $__label) 'token.txt'
-            if (Test-Path $__tf) { $env:CLAUDE_CODE_OAUTH_TOKEN = (Get-Content $__tf -Raw).Trim() }
+            if (Test-Path $__tf) { $env:CLAUDE_CODE_OAUTH_TOKEN = ([string](Get-Content $__tf -Raw)).Trim() }
         }
     }
     # Route through the local rotate proxy (claude-rotate-proxy.py) when it is up: it follows
