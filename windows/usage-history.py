@@ -518,7 +518,8 @@ def muse_seat(j, now):
             elif type(secs) is int and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):
                 seat[key + "r"] = int(now) + secs
     if "s" not in seat and "w" not in seat and j.get("allowance_reason") == "server_sent_no_usage":
-        seat["note"] = "Idle: no usage reported yet (server_sent_no_usage)"      # an idle account, not a failure: the cards show no value
+        seat["note"] = "Idle: no usage reported yet (server_sent_no_usage)"      # an idle account, not a failure: the page shows its 5-hour card as "—"
+        seat["idle"] = True
         return seat
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
@@ -2386,6 +2387,8 @@ def build_provider(hist, pid, emails, now, extra):
     dflt = {w: p for w, _, p in wins}
     ch = carry_good(hist, pid)                 # a failed read keeps the seat in the pool, as the headline (latest_of) already has it
     limits = [x for x in (build_limit(ch, latest, pid, wid, lbl, now, dflt) for wid, lbl in lims) if x]
+    if pid == "muse" and not limits and any(s.get("idle") for s in seats_of(latest, pid).values()):
+        limits = [{"id": "s", "label": "5-hour", "idle": True, "cap": 100, "now": 0, "hist": [], "burn": {}, "drain": {}, "seats": []}]      # idle Muse: a card with no value, never a made-up 0%
     out = {"id": pid, "name": name, "total": len(accounts), "loaded": sum(a["ok"] for a in accounts),
            "signed": sum(1 for a in accounts if a["ok"] or a["windows"] or a["email"]),        # what the tabs count: a placeholder row for a signed-out program (no reading, no address) is not an account
            "accounts": accounts, "limits": limits}
@@ -4643,6 +4646,11 @@ def make_icons():
 
 # ---------------------------------------------------------------- selftest
 
+def tpl_idle():
+    """The page template's idle-card text (the chip and the panel)."""
+    return "".join(re.findall(r"l\.idle \? '—'|<span class=\"big\">—</span>", open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()))
+
+
 def muse_selftest():
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
@@ -4956,6 +4964,8 @@ def selftest():
     assert all(x.get("noProj") for x in mb["limits"]), "a Muse limit whose reset is unknown is not projected (no made-up Empty time)"
     assert "sr" not in muse_seat({"ok": True, "five_hour_used_percent": 12.0, "five_hour_resets_in_s": 183600}, 1000) and muse_seat({"ok": True, "weekly_used_percent": 12.0, "weekly_resets_in_s": 183600}, 1000)["wr"] == 184600, "a 5-hour reset days away belongs to another window: unknown"
     assert muse_seat({"ok": True, "weekly_used_percent": 1.0, "tier": "Pro · renews in 3 days"}, 1)["plan"] == "Pro", "a relative renewal in the plan text would go stale in the kept plan note"
+    mi_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000)}}], 1100)["providers"][0]
+    assert [(x["label"], x.get("idle")) for x in mi_["limits"]] == [("5-hour", True)] and tpl_idle().count("—") == 2, "an idle Muse shows its 5-hour card as an em dash, never 0%"
     mr_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "five_hour_resets_in_s": 7200, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert [bool(x.get("noProj")) for x in mr_["limits"]] == [False, True], "a known reset is projected; only the unknown one is not"
     tpl_ = open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()
