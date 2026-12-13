@@ -87,7 +87,10 @@ function Get-AppProcs {
   # passed and a switch would have swapped Local Storage / Network / IndexedDB out
   # from under a RUNNING app. Keep both patterns so either install is detected.
   # Both executables are named claude(.exe): filter by name first, so the path (slow to read on a loaded machine) is read only for those.
-  Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object { Test-AppProc $_ }
+  Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object {
+    if (-not $_.Path -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
+    Test-AppProc $_
+  }
 }
 function Get-LiveAccountEmail {
   if (Test-Path $HomeState) {
@@ -1468,15 +1471,13 @@ function Invoke-Switch([string]$label) {
         if (-not (Test-Path -LiteralPath $mpath)) { $script:MarkerUndo = @{ seat = $prev; raw = $null } }
         else { $mraw = try { [IO.File]::ReadAllText($mpath) } catch { $null }; $script:MarkerUndo = if ($null -ne $mraw) { @{ seat = $prev; raw = $mraw } } else { $null } }
         $leavingBad = $prev          # until its re-capture has succeeded
-        $markerOk = $true
         # a seat with no owner-uuid.txt is not read by the sync (list_seats): no marker is written for it, and its edits are reported as not synced
         $legacyPrev = -not (Get-SeatOwnerUuid $prev)
         $ownerWhat = if (Test-Path -LiteralPath (Join-Path $pdst 'owner-uuid.txt')) { 'an empty owner-uuid.txt' } else { 'no owner-uuid.txt' }
         if ($legacyPrev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: the seat has $ownerWhat"; Write-Host "  (sidebar: seat '$prev' has ${ownerWhat}: no departure recorded, its pin edits are not synced)" -ForegroundColor DarkYellow }
         try { if (-not $legacyPrev) { Write-DepartureMarker $prev @{ dep = $gen } } }
-        catch { $markerOk = $false; $script:LostDepartures += $prev; Write-Host "  (sidebar: departure of '$prev' not recorded, its stash is left as it was: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+        catch { throw "Departure marker failed for $prev. Stopping before replacing the live login: $($_.Exception.Message)" }
         $twoVisitCand = $false; $fullWritten = $false
-        if ($markerOk) {
           # a FULL marker the state has not merged yet is replaced: the two visits become one delta (per-visit records were ruled out). Said ("from two visits merged") only once the
           # re-capture succeeded AND the new FULL marker was written; when the old marker was replaced and the new one was not, those edits are reported as lost instead (below)
           if ($oldM -and $oldM['baseline']) {
@@ -1535,7 +1536,6 @@ function Invoke-Switch([string]$label) {
             if ($fullWritten) { $script:TwoVisits += $prev }
             elseif ($script:LostDepartures -notcontains $prev) { $script:LostDepartures += $prev; $script:LostWhy += "edits on $prev not synced: its earlier departure was replaced by a record that was not completed" }
           }
-        }
       } else {
         if (-not $brokenLive) {
           Write-Host "Live login (uuid $liveUuid) doesn't match any captured seat -- NOT re-capturing." -ForegroundColor DarkYellow
@@ -2007,7 +2007,7 @@ switch ($mode) {
     # "(NO TOKEN)". A staged seat gets its email from the synced .claude-cli-accounts entry, so
     # without this marker it looks identical to a real one -- which is the whole failure it exists
     # to prevent: knowing the seat is there AND that you still have to log into it.
-    Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch '^\.' } | ForEach-Object {
+    Get-ChildItem $SeatRoot -Directory -ErrorAction SilentlyContinue | Where-Object { Test-SeatName $_.Name } | ForEach-Object {
       $staged = -not (Test-Path (Join-Path $_.FullName 'config.json'))
       "{0,-20} {1}{2}" -f $_.Name, (Get-ProfileEmail $_.Name), $(if ($staged) { '   (NOT CAPTURED -- run: --switch ' + $_.Name + '  to log in)' } else { '' })
     }

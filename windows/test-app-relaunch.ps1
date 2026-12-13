@@ -2000,7 +2000,7 @@ Invoke-Switch 'D'
   '{"dep":"old1","at":1,"baseline":{"gen":"b","pins":["p"],"created":{"ls":1,"idb":2}},"created":{"ls":3,"idb":4}}' | Set-Content "$sc\.claude-app-seats\C\sidebar-departure.json"
   $before = Rdf "$sc\.claude-app-seats\C\sidebar-departure.json"
   $r = Invoke-Scenario $sc "function Write-DepartureMarker(`$seat, `$m) { throw 'disk full' }`nInvoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
-  Check 'a departure marker that cannot be written: the seat is NOT mirrored (stash and old marker untouched), the switch still stands, the line says the edits are not synced' ($r.rc -eq 0 -and (Rdf "$sc\.claude-app-seats\C\$ls") -eq 'C-stash' -and (Rdf "$sc\.claude-app-seats\C\sidebar-departure.json") -eq $before -and $r.out -match 'Sidebar: edits on C not synced' -and (Rdf "$sc\AppData\Claude\$ls") -eq 'D-stash') "rc=$($r.rc) $($r.out)"
+  Check 'a failed departure marker preserves the live login and stash' ($r.rc -eq 1 -and (Rdf "$sc\.claude-app-seats\C\$ls") -eq 'C-stash' -and (Rdf "$sc\.claude-app-seats\C\sidebar-departure.json") -eq $before -and $r.out -match 'Departure marker failed' -and (Rdf "$sc\AppData\Claude\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
 
   # r6 (1b): replacing a FULL marker the state has not merged folds two visits into one delta: the line warns
   $sc = New-Scenario 'r6b'; $env:STUB_LOG = Join-Path $sc 'stub.log'

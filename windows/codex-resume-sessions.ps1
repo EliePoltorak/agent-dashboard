@@ -4,10 +4,7 @@ new account. The Codex mirror of claude-resume-sessions.ps1; shares the same inp
 
   * Codex CLI interactive TUI sessions:
       - in a VS Code integrated terminal (ConPTY): pinned to the CODEX_HOME/auth.json they
-        launched with, so they must RESTART to pick up the newly-rotated account. Each is
-        killed, then a fresh terminal is opened (focus VS Code + Ctrl+Shift+`), relaunched
-        with `codex resume --last -C <cwd>`, and given the resume prompt (real keystrokes —
-        ConPTY can't take WriteConsoleInput).
+        launched with, so they must RESTART to pick up the newly-rotated account. Save and resume these manually. The script leaves them running.
       - own-window (e.g. a merge-pr codex review console): merge-pr already points these at a
         spendable account, so they just get the prompt in place via WriteConsoleInput.
 
@@ -74,13 +71,6 @@ function Ancestors([int]$pid_) {
   $out
 }
 function Is-InVSCode([int]$pid_) { foreach ($a in (Ancestors $pid_)) { if ($a.Name -eq 'Code.exe') { return $true } } return $false }
-function VSCodeWindowHwnd([int]$pid_) {
-  foreach ($a in (Ancestors $pid_)) {
-    if ($a.Name -eq 'Code.exe') { $wp=Get-Process -Id $a.ProcessId -EA SilentlyContinue; if ($wp -and $wp.MainWindowHandle -ne 0) { return $wp.MainWindowHandle } }
-  }
-  $c = Get-Process Code -EA SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
-  if ($c) { return $c.MainWindowHandle } else { return [IntPtr]::Zero }
-}
 $selfAncestorPids = (Ancestors ([int]$PID) | ForEach-Object { [int]$_.ProcessId })
 
 # interactive Codex CLI TUI = the standalone codex.exe (…\Programs\OpenAI\Codex\bin), NOT the
@@ -118,21 +108,7 @@ if ($DryRun) { Write-Host "`n-DryRun: nothing changed." -ForegroundColor Yellow;
 # ---- Codex CLI sessions ----
 if (-not $AppOnly) {
   foreach ($r in $vscode) {
-    Write-Host "`nVS Code Codex session pid $($r.Pid): exit + resume" -ForegroundColor Green
-    $hwnd = VSCodeWindowHwnd $r.Pid
-    if ($hwnd -eq [IntPtr]::Zero) { Write-Host "  no VS Code window; skipping" -ForegroundColor Red; continue }
-    Stop-Process -Id $r.Pid -Force -EA SilentlyContinue
-    Start-Sleep -Milliseconds 500
-    if (-not [SessionInput]::Focus($hwnd)) { Write-Host "  couldn't focus VS Code; skipping" -ForegroundColor Red; continue }
-    Start-Sleep -Milliseconds 400
-    [SessionInput]::CtrlShift(0xC0)
-    Start-Sleep -Milliseconds 2500
-    $launch = if ($r.Cwd) { "codex resume --last -C '$($r.Cwd.Replace("'","''"))'" } else { "codex resume --last" }
-    [SessionInput]::TypeText($launch); [SessionInput]::Enter()
-    Write-Host "  launched: $launch" -ForegroundColor DarkGray
-    Start-Sleep -Milliseconds $CodexStartupMs
-    [SessionInput]::TypeText($Prompt); [SessionInput]::Enter()
-    Write-Host "  typed prompt: '$Prompt'" -ForegroundColor DarkGray
+    Write-Warning "VS Code Codex session pid $($r.Pid) left running. Save your work, exit and use codex resume in its terminal."
   }
   $injector = Join-Path $here 'Inject-ConsoleInput.ps1'
   foreach ($r in $own) {

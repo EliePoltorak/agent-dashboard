@@ -16,6 +16,7 @@ deleted; token and credential values are never returned, logged or put in an err
 processes, the clock) is a constructor argument, so test-dashboard-settings.py drives it all with fakes.
 """
 import base64
+from contextlib import contextmanager
 import glob
 import json
 import math
@@ -603,7 +604,10 @@ class Settings:
         release = self.enter()
         rid = None
         try:
-            rid = self.move_out([(self.app_seats, l)]) if replace else None
+            if replace:
+                # Release before launching the rotator. Its capture takes this same lock.
+                with self.seat_write("claude", l):
+                    rid = self.move_out([(self.app_seats, l)])
             r = self.job("Save the Claude app login as seat %s" % l, self.ps("claude-app-rotator.ps1", "--capture", l), release, on_fail=(lambda: self.put_back_app(l, rid)) if replace else None)
         except BaseException as e:
             said = ""
@@ -623,11 +627,12 @@ class Settings:
         """A Replace capture that failed: the old app login (moved to Removed seats before the capture) goes back to its seat, unless something is there now -> the sentence for the job's text."""
         src, dst = os.path.join(self.app_seats, ".removed", rid), os.path.join(self.app_seats, l)
         try:
-            if not os.path.exists(dst):
-                shutil.move(src, dst)
-                return "The old login of seat %s was put back." % l
-            return "Seat %s has a partial app login folder now; remove it, then restore the old login from Removed seats." % l       # what the rotator left behind
-        except OSError:
+            with self.seat_write("claude", l):
+                if not os.path.exists(dst):
+                    shutil.move(src, dst)
+                    return "The old login of seat %s was put back." % l
+                return "Seat %s has a partial app login folder now; remove it, then restore the old login from Removed seats." % l
+        except (OSError, Bad):
             pass
         return "The old login of seat %s is in Removed seats; restore it there." % l
 
@@ -680,7 +685,7 @@ class Settings:
             except OSError as e:
                 raise Bad("Could not save the login (%s); is the sign-in window still using it? Nothing was changed." % type(e).__name__, 500)
             return {"outcome": "ok", "text": "Codex seat %s is ready." % l}
-        return self.sync(go)
+        return self.sync_seat("codex", l, go)
 
     def do_codex_switch(self, b):
         l = self.label(b)
@@ -764,6 +769,32 @@ class Settings:
             return {"outcome": "ok", "text": "Seat %s now counts as %s regular seat(s). The dashboard picks it up on its next update." % (l, "1" if w is None else "%g" % w)}
         return self.sync(go)
 
+    @contextmanager
+    def seat_write(self, pid, label):
+        """Match the app rotator's Enter-SeatLock and the Codex keepalive's account_lock.
+        Settings is already locked. Never wait for a second lock or steal a stale one."""
+        path = (os.path.join(self.app_seats, ".seat-write.lock") if pid == "claude" else
+                os.path.join(self.codex, ".rotator-locks", label + ".lock"))
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_TEMPORARY", 0))
+        except OSError as e:
+            raise Bad("Could not lock seat %s. A switch or keepalive may be running. Try again shortly." % label, 409) from e
+        try:
+            if pid == "codex":
+                os.write(fd, ("%d %.0f\n" % (os.getpid(), time.time())).encode())
+            yield
+        finally:
+            os.close(fd)
+            if not hasattr(os, "O_TEMPORARY"):
+                os.unlink(path)
+
+    def sync_seat(self, pid, label, fn):
+        def guarded():
+            with self.seat_write(pid, label):
+                return fn()
+        return self.sync(guarded)
+
     def move_out(self, pairs, sub=""):
         """[(store folder, label)] -> moved to <store>\\.removed\\<label>-<stamp>; undone if one move fails. Never deletes. `sub`: the seat's folder is <store>/<sub>/<label> (a sign-in not saved as a seat yet)."""
         done, ts = [], stamp(self.now())
@@ -811,7 +842,7 @@ class Settings:
             if l.lower() in self.in_use(pid):
                 raise Bad(in_use_msg)
             return {"outcome": "ok", "text": "Moved seat %s to Removed seats (nothing was deleted). You can restore it there." % l, "id": self.move_out(pairs)}
-        return self.sync(go)
+        return self.sync_seat(pid, l, go)
 
     def stores_of(self, pid):
         return {"claude": [self.root, self.app_seats], "codex": [self.homes]}.get(pid)
@@ -863,7 +894,7 @@ class Settings:
                     raise Bad(taken, 409)
                 raise Bad("Could not restore it (%s). Nothing was changed." % type(e).__name__, 500)
             return {"outcome": "ok", "text": "Restored seat %s." % l}
-        return self.sync(go)
+        return self.sync_seat(pid, l, go)
 
     # --- automation
     def do_keepalive_status(self, b):

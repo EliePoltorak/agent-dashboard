@@ -332,6 +332,9 @@ function Invoke-Switch([string]$label, [bool]$AllowShared = $false) {
     exit 1
   }
   if ($why) { Write-Host "WARNING: switching to a VM-shared seat on your say-so (--allow-vm-shared): $why." -ForegroundColor Yellow }
+  if (Get-Process -Name codex -ErrorAction SilentlyContinue) {
+    Write-Warning "A running Codex CLI may share auth.json and undo this switch when it refreshes. Exit shared sessions before switching."
+  }
   # 1) re-save the leaving account into its own home (keep a refreshed token), if it maps to one.
   # Never write an older token over a newer one: if the home is newer, something else (a review)
   # refreshed it and the active copy is already dead; overwriting would destroy the live token.

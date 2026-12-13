@@ -329,6 +329,51 @@ class TestClaudeActions(Base):
 
 
 class TestRemoveRestore(Base):
+    def test_busy_keepalive_refuses_seat_moves_and_keeps_its_lock(self):
+        self.claude_seat("B", "b@x.example", app=True)
+        self.codex_seat("B", "b@x.example")
+        for pid, lock in (("claude", os.path.join(self.apps, ".seat-write.lock")),
+                          ("codex", os.path.join(self.s.codex, ".rotator-locks", "B.lock"))):
+            put(lock, "keepalive")
+            self.assertEqual(self.do(action="remove", provider=pid, label="B")[0], 409)
+            if pid == "claude":
+                self.assertEqual(self.do(action="claude.app.capture", label="B", replace=True)[0], 409)
+                self.assertEqual(self.pop.calls, [])
+            os.unlink(lock)
+            code, r = self.do(action="remove", provider=pid, label="B")
+            self.assertEqual(code, 200, r)
+            self.assertFalse(os.path.exists(lock))
+            put(lock, "keepalive")
+            self.assertEqual(self.do(action="restore", provider=pid, id=r["id"])[0], 409)
+            os.unlink(lock)
+            self.assertEqual(self.do(action="restore", provider=pid, id=r["id"])[0], 200)
+            self.assertFalse(os.path.exists(lock))
+
+    def test_replace_releases_for_rotator_and_relocks_for_put_back(self):
+        self.claude_seat("B", "b@x.example", app=True)
+        lock = os.path.join(self.apps, ".seat-write.lock")
+        self.pop.seen = lambda argv: self.assertFalse(os.path.exists(lock))
+        self.pop.reply = lambda argv: (1, b"failed")
+        real, held = ds.shutil.move, []
+
+        def move(src, dst):
+            held.append(os.path.exists(lock))
+            return real(src, dst)
+
+        ds.shutil.move = move
+        try:
+            r = self.wait(self.do(action="claude.app.capture", label="B", replace=True))
+        finally:
+            ds.shutil.move = real
+        self.assertIn("was put back", r["text"])
+        self.assertEqual(held, [True, True])
+        self.assertFalse(os.path.exists(lock))
+        self.pop.seen = lambda argv: put(lock, "keepalive")
+        r = self.wait(self.do(action="claude.app.capture", label="B", replace=True))
+        self.assertIn("restore it there", r["text"])
+        self.assertTrue(os.path.exists(lock))
+        self.assertFalse(os.path.isdir(os.path.join(self.apps, "B")))
+
     def test_claude_remove_moves_both_stores_and_restore_brings_them_back(self):
         self.claude_seat("A", "a@x.example", app=True)
         self.claude_seat("B", "b@x.example", app=True)
@@ -371,6 +416,7 @@ class TestRemoveRestore(Base):
         real, calls = ds.shutil.move, []
 
         def flaky(a, b):
+            self.assertTrue(os.path.exists(os.path.join(self.apps, ".seat-write.lock")))
             calls.append(a)
             if len(calls) == 2:
                 raise OSError("locked")
