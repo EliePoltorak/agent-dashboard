@@ -63,10 +63,32 @@ def main():
         rc, out = run(root, '--check')
         j = json.loads(out)
         assert rc == 0 and j['read_from'] == 'stash' and j['group_present'] and j['member_assigned'] and j['pins_lost'] == [], out
+        rc, out = run(root, '--remove')
+        assert rc != 0 and 'never launched' in out, out                                                 # removal needs a launched seat
         rc, out = run(root, '--restore')
         assert rc == 0, out
         assert L.read_db(ls) == orig                                                                   # the original, byte for byte in content
         assert not os.path.exists(os.path.join(root, 'seats', '.sidebar-group-probe.json'))
+        # removal probe: prepare, then simulate the app's launch (marker consumed, a manual section added for the group), then --remove
+        rc, out = run(root, '--prepare', '--seat', 'F')
+        assert rc == 0, out
+        st = json.loads(L.ls_decode(L.read_db(ls)[L.ls_key('dframe-store')]))
+        gid = st['state']['customGroupsByScope'][SCOPE]['groups'][-1]['id']
+        st['state']['codeSidebarByScope'] = {SCOPE: {'sections': [{'id': 'pinned', 'kind': 'pinned'}, {'id': gid, 'kind': 'manual', 'members': ['code:local_new']}]}}
+        L.append_batch(ls, [(L.ls_key('dframe-store'), L.ls_encode(json.dumps(st))), (L.ls_key('ccd-sync-pending:ccd/dframe-store'), L.ls_encode(''))])   # stands in for the app consuming the marker (the writer has no delete)
+        rc, out = run(root, '--remove')
+        assert rc == 0, out
+        st = json.loads(L.ls_decode(L.read_db(ls)[L.ls_key('dframe-store')]))['state']
+        assert [g['name'] for g in st['customGroupsByScope'][SCOPE]['groups']] == ['Zmanim'], st
+        assert st['customGroupsByScope'][SCOPE]['assignments'] == {} and st['customGroupsByScope'][SCOPE]['order'] == {}, st
+        assert [x['id'] for x in st['codeSidebarByScope'][SCOPE]['sections']] == ['pinned'], st
+        assert st['sidebarWidth'] == 300
+        assert L.ls_decode(L.read_db(ls)[L.ls_key('ccd-sync-pending:ccd/dframe-store')]) == SCOPE       # the PLAIN marker
+        rc, out = run(root, '--check')
+        j = json.loads(out)
+        assert j['phase'] == 'remove' and not j['group_present'] and j['pins_lost'] == [], out
+        rc, out = run(root, '--remove')
+        assert rc != 0 and 'phase' in out, out
         shutil.rmtree(root)
         build(root, live=ACCT)                                                                          # the app is on seat F: refused, nothing written
         before = L.read_db(os.path.join(root, 'seats', 'F', 'Local Storage', 'leveldb'))

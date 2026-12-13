@@ -12,6 +12,9 @@ copy into the server copy and uploads it (read from the claude.ai bundle of 2026
                        Writes <seats>\\.sidebar-group-probe.json (what was done). Refuses when that file already exists.
   --check              reads the live profile (when the app is on the probe seat; a copy taken under the seat lock) or the seat's stash, and
                        reports: probe group present, its member, the marker, the pin list compared with before.
+  --remove             second probe, after the seat ran with the first: under the same locks and checks, stages F's stash WITHOUT the probe group
+                       (group, its assignments and order, its manual section) and the PLAIN marker `<acct>/<org>` (no `|migrate`): does the
+                       app push a deletion? (`|migrate` merges by union, so it cannot.) Updates the record (phase, backup, staged_sha).
   --restore            only before the seat was ever launched (its stash still holds the copy this probe made): puts the backup back.
 
 Stdlib only. Run as `py -3 -I sidebar-group-probe.py ...`. `--root <dir>` = sandbox (seats in <dir>\\seats, app in <dir>\\app).
@@ -103,6 +106,26 @@ def probe_puts(entries, scope, gid, member):
     return [(L.ls_key(STORE), encode_like(old, text)), (L.ls_key(MARKER), L.ls_encode(scope + '|migrate'))]
 
 
+def remove_puts(entries, scope, gid):
+    """-> [(key, value)]: dframe-store without group `gid` in `scope` (group, assignments, order, manual section) and the plain pending marker."""
+    old = ls_get(entries, STORE)
+    if old is None:
+        raise SystemExit('probe: the seat has no %s' % STORE)
+    j = json.loads(L.ls_decode(old))
+    st = j['state']
+    sc = (st.get('customGroupsByScope') or {}).get(scope)
+    if not sc or not any(g.get('id') == gid for g in sc.get('groups', [])):
+        raise SystemExit('probe: the seat\'s stash does not hold the probe group %s' % gid)
+    st['customGroupsByScope'][scope] = {**sc, 'groups': [g for g in sc['groups'] if g.get('id') != gid],
+                                        'assignments': {k: v for k, v in sc.get('assignments', {}).items() if v != gid},
+                                        'order': {k: v for k, v in sc.get('order', {}).items() if k != gid}}
+    cs = (st.get('codeSidebarByScope') or {}).get(scope)
+    if cs and isinstance(cs.get('sections'), list):
+        st['codeSidebarByScope'][scope] = {**cs, 'sections': [x for x in cs['sections'] if x.get('id') != gid]}
+    text = json.dumps(j, separators=(',', ':'), ensure_ascii=False)
+    return [(L.ls_key(STORE), encode_like(old, text)), (L.ls_key(MARKER), L.ls_encode(scope))]
+
+
 def read_state(ls_dir, scope):
     snap = L.read_snapshot(ls_dir)
     if snap.damaged_mid:
@@ -127,6 +150,39 @@ def locks(seats):
             S.Lock(os.path.join(seats, S.SYNC_LOCK), wait=20))
 
 
+def stage_and_swap(a, seat_ls, puts, check, record, pf):
+    """Copy the seat's Local Storage, append `puts` to the copy, verify it with `check(state)`, back up the original, record, then swap. -> backup path."""
+    stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6]   # two probes in one second must not share a backup dir
+    work = tempfile.mkdtemp(prefix='probe-', dir=a.seats)
+    try:
+        staged = os.path.join(work, 'Local Storage')
+        shutil.copytree(seat_ls, staged, ignore=shutil.ignore_patterns('LOCK'))
+        L.append_batch(os.path.join(staged, 'leveldb'), puts)
+        got = read_state(os.path.join(staged, 'leveldb'), record['scope'])
+        if not got['clean'] or not check(got):
+            raise SystemExit('probe: the staged copy does not read back as written; nothing changed')
+        bdir = os.path.join(a.seats, '.sidebar-sync-backups', 'probe-' + stamp)
+        os.makedirs(bdir)
+        backup = os.path.join(bdir, 'Local Storage')
+        record = {**record, 'backup': backup, 'staged_sha': tree_sha(staged), 'at': stamp}
+        S.write_text(pf + '.tmp', S.jdump(record))
+        os.replace(pf + '.tmp', pf)                   # recorded BEFORE the swap: --restore can always find the backup
+        try:
+            os.rename(seat_ls, backup)
+        except OSError:
+            os.unlink(pf)
+            raise
+        try:
+            os.rename(staged, seat_ls)
+        except OSError:
+            os.rename(backup, seat_ls)                # put the original back; the probe did not happen
+            os.unlink(pf)
+            raise
+        return backup
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def run_prepare(a):
     seats = S.list_seats(a.seats)
     if a.seat not in seats:
@@ -146,37 +202,36 @@ def run_prepare(a):
         if not isinstance(scope, str) or not scope.startswith(acct + '/'):
             raise SystemExit('probe: the seat\'s last sidebar scope %r is not its own account\'s' % scope)
         sid, title = pick_session(a.app, acct, scope.split('/', 1)[1])
-        gid, member, stamp = 'cg-' + str(uuid.uuid4()), 'code:' + sid, time.strftime('%Y%m%d-%H%M%S')
-        work = tempfile.mkdtemp(prefix='probe-', dir=a.seats)
-        try:
-            staged = os.path.join(work, 'Local Storage')
-            shutil.copytree(seat_ls, staged, ignore=shutil.ignore_patterns('LOCK'))
-            puts = probe_puts(snap.entries, scope, gid, member)
-            L.append_batch(os.path.join(staged, 'leveldb'), puts)
-            got = read_state(os.path.join(staged, 'leveldb'), scope)
-            if not got['clean'] or got['marker'] != scope + '|migrate' or not any(g['id'] == gid for g in (got['groups'] or {}).get('groups', [])):
-                raise SystemExit('probe: the staged copy does not read back as written; nothing changed')
-            bdir = os.path.join(a.seats, '.sidebar-sync-backups', 'probe-' + stamp)
-            os.makedirs(bdir)
-            backup = os.path.join(bdir, 'Local Storage')
-            record = {'seat': a.seat, 'account': acct, 'scope': scope, 'group_id': gid, 'group_name': GROUP_NAME, 'member': member,
-                      'member_title': title, 'pins_before': before['pins'], 'backup': backup, 'staged_sha': tree_sha(staged), 'at': stamp}
-            S.write_text(pf + '.tmp', S.jdump(record))
-            os.replace(pf + '.tmp', pf)                   # recorded BEFORE the swap: --restore can always find the backup
-            try:
-                os.rename(seat_ls, backup)
-            except OSError:
-                os.unlink(pf)
-                raise
-            try:
-                os.rename(staged, seat_ls)
-            except OSError:
-                os.rename(backup, seat_ls)                # put the original back; the probe did not happen
-                os.unlink(pf)
-                raise
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
+        gid, member = 'cg-' + str(uuid.uuid4()), 'code:' + sid
+        record = {'seat': a.seat, 'account': acct, 'scope': scope, 'group_id': gid, 'group_name': GROUP_NAME, 'member': member,
+                  'member_title': title, 'pins_before': before['pins'], 'phase': 'add'}
+        backup = stage_and_swap(a, seat_ls, probe_puts(snap.entries, scope, gid, member),
+                                lambda got: got['marker'] == scope + '|migrate' and any(g['id'] == gid for g in (got['groups'] or {}).get('groups', [])),
+                                record, pf)
     print('probe prepared on seat %s: group %r (%s) holding %r; marker set; backup %s' % (a.seat, GROUP_NAME, gid, title, backup))
+    return 0
+
+
+def run_remove(a):
+    r = load_record(a)
+    if r.get('phase', 'add') != 'add':
+        raise SystemExit('probe: the record is already at phase %r' % r.get('phase'))
+    pf, seat_ls = os.path.join(a.seats, PROBE_FILE), os.path.join(a.seats, r['seat'], 'Local Storage')
+    lk1, lk2 = locks(a.seats)
+    with lk1, lk2:
+        if live_is(a.app, r['account']):
+            raise SystemExit('probe: the app is on seat %s; switch away first' % r['seat'])
+        if tree_sha(seat_ls) == r['staged_sha']:
+            raise SystemExit('probe: seat %s was never launched with the first probe; --restore instead' % r['seat'])
+        snap = L.read_snapshot(os.path.join(seat_ls, 'leveldb'))
+        if snap.damaged_mid:
+            raise SystemExit('probe: Local Storage is damaged mid-log; try again')
+        gid = r['group_id']
+        record = {**r, 'phase': 'remove', 'pins_before': read_state(os.path.join(seat_ls, 'leveldb'), None)['pins'], 'first_backup': r['backup']}
+        backup = stage_and_swap(a, seat_ls, remove_puts(snap.entries, r['scope'], gid),
+                                lambda got: got['marker'] == r['scope'] and not any(g['id'] == gid for g in (got['groups'] or {}).get('groups', [])),
+                                record, pf)
+    print('removal probe prepared on seat %s: group %r removed locally; plain marker set; backup %s' % (r['seat'], GROUP_NAME, backup))
     return 0
 
 
@@ -205,7 +260,7 @@ def run_check(a):
     by_name = [x for x in groups if x.get('name', '').casefold() == GROUP_NAME.casefold()]
     member_ok = (got['groups'] or {}).get('assignments', {}).get(r['member']) == r['group_id']
     pins_b, pins_n = set(r['pins_before'] or []), set(got['pins'] or [])
-    print(json.dumps({'read_from': where, 'group_present': g is not None, 'same_name_groups': len(by_name), 'member_assigned': member_ok,
+    print(json.dumps({'phase': r.get('phase', 'add'), 'read_from': where, 'group_present': g is not None, 'same_name_groups': len(by_name), 'member_assigned': member_ok,
                       'marker': got['marker'], 'groups_total': len(groups), 'pins_lost': sorted(pins_b - pins_n),
                       'pins_added': sorted(pins_n - pins_b), 'snapshot_clean': got['clean']}, indent=1))
     return 0
@@ -234,6 +289,7 @@ def main(argv=None):
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument('--prepare', action='store_true')
     g.add_argument('--check', action='store_true')
+    g.add_argument('--remove', action='store_true')
     g.add_argument('--restore', action='store_true')
     p.add_argument('--seat', default='')
     p.add_argument('--root')
@@ -244,7 +300,7 @@ def main(argv=None):
     if a.prepare and not a.seat:
         p.error('--prepare needs --seat')
     try:
-        return run_prepare(a) if a.prepare else run_check(a) if a.check else run_restore(a)
+        return run_prepare(a) if a.prepare else run_check(a) if a.check else run_remove(a) if a.remove else run_restore(a)
     except (S.Skip, L.LdbError) as e:
         print('probe refused: %s' % e)
         return 1
