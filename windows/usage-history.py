@@ -251,7 +251,7 @@ def read_seat(label):
                 if isinstance(data, dict) and data.get("ok") and data.get("oi7_stat"):
                     at = _f(observation.get("observed_ms")) or 1000 * (_f(observation.get("ts")) or 0)
                     if at <= time.time() * 1000:
-                        statuses.append((at, data["oi7_stat"]))
+                        statuses.append((at, data["oi7_stat"], _f(data.get("oi7_reset"))))
     if not rows:
         return None
     rows.sort(key=lambda r: r[0])
@@ -261,11 +261,11 @@ def read_seat(label):
     ts, d = next((r for r in reversed(rows) if _f(r[1].get("s5_util")) is not None or _f(r[1].get("w7_util")) is not None), rows[-1])
     fts, fab = next((r for r in reversed(rows) if _f(r[1].get("oi7_util")) is not None), (None, {}))      # Fable has its own row, which can be much older than the Haiku one (the watcher stops probing it below its arming threshold)
     # A newer status-only response supersedes the status, never the measured value or age.
-    ft = max(statuses, key=lambda row: row[0])[1] if statuses else fab.get("oi7_stat")
+    _, ft, status_reset = max(statuses, key=lambda row: row[0]) if statuses else (0, fab.get("oi7_stat"), _f(fab.get("oi7_reset")))
     return {"ts": ts, "s": _f(d.get("s5_util")), "sr": _f(d.get("s5_reset")),
             "w": _f(d.get("w7_util")), "wr": _f(d.get("w7_reset")),
             "f": _f(fab.get("oi7_util")), "fr": _f(fab.get("oi7_reset")),
-            "st": d.get("s5_stat"), "wt": d.get("w7_stat"), "ft": ft, **({"fts": fts} if fts else {})}      # the API's own status per window: allowed, allowed_warning, rejected; fts is the time of the read Fable came from
+            "st": d.get("s5_stat"), "wt": d.get("w7_stat"), "ft": ft, "fStatusReset": status_reset, **({"fts": fts} if fts else {})}      # the API's own status per window: allowed, allowed_warning, rejected; fts is the time of the read Fable came from
 
 
 def _read(path):
@@ -2316,13 +2316,20 @@ def build_provider(hist, pid, emails, now, extra):
         a = {"label": label, "email": (emails.get(pid) or {}).get(label), "ok": s.get("ok") is not False,
              "note": cap_note(s.get("note") or ((extra.get("notes") or {}).get(pid) or {}).get(label) or ""), "readAt": int(s["ts"]) if s.get("ts") else None, "windows": []}
         for wid, wlabel, dp in wins:
+            status_reset = s.get("fStatusReset", s.get("fr")) if wid == "f" else s.get(wid + "r")
+            current_status = not status_reset or now < status_reset
+            if pid == "claude" and s.get(wid + "t") == "rejected" and current_status:
+                # Settings must see status-only refusals without inventing a chart measurement.
+                a.setdefault("statusCaps", []).append({"stat": "rejected", "reset": status_reset})
             u = util_at(s, wid, now)
             if u is None:
                 continue
             period = s.get(wid + "p") or dp
             w = {"id": wid, "label": wlabel, "used": u, "reset": None if s.get(wid + "r") is None else int(_roll(s[wid + "r"], period, now))}
-            if isinstance(s.get(wid + "t"), str) and not (s.get(wid + "r") and now >= s[wid + "r"]):
+            if isinstance(s.get(wid + "t"), str) and current_status:
                 w["stat"] = s[wid + "t"]            # a status read before the window reset says nothing about the new one
+                if status_reset != s.get(wid + "r"):
+                    w["statusReset"] = status_reset
             if s.get(wid + "r") and now >= s[wid + "r"] > ((s.get("fts") if wid == "f" else None) or s.get("ts") or 0):
                 w["assumed"] = True         # the reset passed and nothing has been read since (Fable: since its own read, fts): 0 is rolled forward, not measured
             if wid == "f" and s.get("fts"):
@@ -7258,6 +7265,12 @@ def selftest():
             json.dump(fable_cap, fh)
         rs_ = read_seat("A")
         assert (rs_["ts"], rs_["s"], rs_["w"]) == (100, .1, .5), rs_
+        def check_cap(seat):
+            def account(at):
+                return build([{"t": 110, "s": {"A": seat}}], at, {}, False)["providers"][0]["accounts"][0]
+            assert account(110)["statusCaps"] == [{"stat": "rejected", "reset": 120}], account(110)
+            assert "statusCaps" not in account(120)
+        check_cap(rs_)
         assert rs_["f"] is None and "fts" not in rs_, rs_                 # status alone supplies no Fable utilization sample
         with open(fable_path, "w", encoding="utf-8") as fh:
             json.dump({"ts": 90, "data": {"ok": True, "oi7_util": .2, "oi7_reset": 105, "oi7_stat": "allowed"},
@@ -7265,6 +7278,7 @@ def selftest():
         rs_ = read_seat("A")
         assert (rs_["f"], rs_["fts"], rs_["fr"]) == (.2, 90, 105), rs_
         assert rs_["ft"] == "rejected", rs_
+        check_cap(rs_)
     finally:
         globals()["ROOT"] = keep_root
         __import__("shutil").rmtree(rd, ignore_errors=True)

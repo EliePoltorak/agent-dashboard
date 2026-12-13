@@ -287,9 +287,12 @@ class Settings:
         """Some window is used up and has not renewed: headroom() says None for that as well as for no reading, and the page tells the two apart."""
         now = now or self.now()
         for w in windows or ():
+            expires = w.get("statusReset", w.get("reset"))
+            if w.get("stat") == "rejected" and not (isinstance(expires, (int, float)) and expires <= now):
+                return True
             if isinstance(w.get("reset"), (int, float)) and w["reset"] <= now:
                 continue
-            if w.get("stat") == "rejected" or (isinstance(w.get("used"), (int, float)) and w["used"] >= 1.0):
+            if isinstance(w.get("used"), (int, float)) and w["used"] >= 1.0:
                 return True
         return False
 
@@ -336,10 +339,11 @@ class Settings:
         act, seats = self.active_of("claude"), []
         for l in labels:
             a = self.bacct("claude", l)
+            windows = (a.get("windows") or []) + (a.get("statusCaps") or [])
             em = read_text(os.path.join(self.root, l, "email.txt")) or read_text(os.path.join(self.app_seats, l, "email.txt")) or a.get("email") or ""
             seats.append({"label": l, "email": em, "plan": "", "weight": self.weight_of("claude", l, a),
                           "roles": {"cli": l in cli, "app": l in app}, "active": {"cli": act.get("cli") == l, "app": act.get("app") == l},
-                          "headroom": self.headroom(a.get("windows")), "capped": self.capped(a.get("windows")), "health": {"ok": a.get("ok", True), "note": a.get("note", "")}})
+                          "headroom": self.headroom(windows), "capped": self.capped(windows), "health": {"ok": a.get("ok", True), "note": a.get("note", "")}})
         can = ["cli.add", "app.capture", "email", "weight", "remove", "best"]
         for n, f in (("cli.switch", "claude-cli-account.ps1"), ("app.switch", "claude-app-rotator.ps1")):
             if os.path.isfile(os.path.join(self.here, f)):

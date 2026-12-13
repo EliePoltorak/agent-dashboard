@@ -927,6 +927,10 @@ class TestHeadroom(Base):
         self.assertIsNone(self.s.pick_best("claude", "app"))
         accounts[0]["windows"], accounts[1]["windows"] = [rejected], [normal]
         self.assertEqual(self.s.pick_best("claude", "app"), ("B", 0.4))
+        accounts[1]["statusCaps"] = [{"stat": "rejected", "reset": self.clock[0] + 1}]
+        self.assertIsNone(self.s.pick_best("claude", "app"))
+        self.clock[0] += 1
+        self.assertEqual(self.s.pick_best("claude", "app"), ("B", 0.4))
         rejected.pop("used")
         self.assertTrue(self.s.capped([rejected]))
         self.assertIsNone(self.s.headroom([normal, rejected]))
