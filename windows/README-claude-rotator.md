@@ -12,7 +12,7 @@ the auth token changes.
 
 **You need:** Windows 10 or 11; [PowerShell 7.5 or later](https://aka.ms/powershell) (`pwsh`); Python 3.10+ with the `py` launcher;
 the Claude Code CLI (`claude`); Git, only for updates. Optional, each for its own tab or feature: the Claude desktop app,
-the Codex CLI, the Grok CLI, the Antigravity app (Gemini).
+the Codex CLI, the Grok CLI, the Antigravity app (Gemini), the Muse Code CLI (`muse`).
 
 1. **Get the files.** Clone this repo. The folder you run from (the **rotator folder**) is the repo's `windows/` folder,
    or a copy of it anywhere you like. Run from the clone itself, updates come from `git pull`: `rotator-sync` is for a
@@ -46,6 +46,7 @@ the Codex CLI, the Grok CLI, the Antigravity app (Gemini).
 | Codex | the Codex CLI; one saved login per seat in `%USERPROFILE%\.codex\homes\<label>\`; readings come from each seat's usage cache there and from the Codex session logs | `codexUsageScript` lets Refresh update Codex; `codexRedeemScript` adds Apply reset; a `codex-app-rotator.ps1` next to the dashboard adds switch buttons. All are off until set. |
 | xAI | the Grok CLI, signed in (`grok`) | none |
 | Gemini | the Antigravity app running (not as administrator) | none |
+| Muse (Meta) | Muse Code, the `muse` terminal CLI (not the muse.ai agent), on PATH and logged in; `muse_usage_for_dashboard.py` next to the dashboard runs plain `muse usage` and parses its text (the wrapper makes no network call and reads no credentials itself; `muse usage` queries the Muse account using its own login); parser tested by `python muse_usage_for_dashboard.py --self-test`, the seat mapping (`muse_seat`) by `usage-history.py --selftest`. Without `muse` on PATH the tab does not appear; after installing `muse`, restart the dashboard (or log on to Windows again) to see the tab, since the running server keeps the PATH it started with | none |
 
 > Supersedes the old seat-based design. There are **no** separate `CLAUDE_CONFIG_DIR`
 > seat directories anymore (`~/.claude-seat2`, `~/.claude-seat3`). An empty/missing seat
@@ -899,7 +900,7 @@ seat's `usage-cache[-fable].json` (it never probes), appends a line to
 `.usage-history.jsonl` (35 days kept) in its state folder (`~/.claude-cli-accounts`, or `QUOTA_STATE_DIR` / `--state-dir`), and rewrites
 `usage-dashboard.html` there from `usage-dashboard.template.html`. The page shows
 the weekly quota left (all models or Fable) as a share of the whole pool (100 % = every seat full; the headline says how many seats), the usage rate in % of the whole pool per hour, and a projection of
-when the pool runs out, with each seat refilled at its weekly reset. It reloads itself every 5 min.
+when the pool runs out, with each seat refilled at its weekly reset (a Muse limit whose reset time is unknown shows no projection). It reloads itself every 5 min.
 **Refresh** (app only) probes every Claude seat (`claude-cli-account.ps1 --status`) and samples again. It updates Codex too when
 `codexUsageScript` (and `codexUsageArgs`) in `rotator.local.json` name your Codex usage command (a `.ps1` runs under pwsh, a `.py`
 under `py -3`; see `rotator.local.example.json`): Refresh runs it first, at Below Normal and never killed; still running after 120 s, the page
@@ -921,7 +922,7 @@ history, projecting 24 h ahead from every 6 h point with each method (the profil
 point), and prints each method's mean absolute error; run it again once more history has accumulated.
 Account tables badge the seat each tool is on with a blue `CLI` or violet `App` pill (Codex's app and CLI share one login, so `App`; the provider header repeats them with the seat letter) and colour
 each cell: for Claude from the API's own status for that window (`allowed`, `allowed_warning`, `rejected`), for Codex,
-xAI and Gemini green below 85 %, yellow from 85 %, red and `capped` at 100 %. A Codex seat with a banked reset gets an
+xAI, Gemini and Muse green below 85 %, yellow from 85 %, red and `capped` at 100 %. A Codex seat with a banked reset gets an
 `Apply reset` button (app only; it asks first) that runs `codexRedeemScript` (`rotator.local.json`; there is no default)
 with `--account X --confirm`; unset, or with no such file, the button is not shown. The script is never killed (it copies refreshed credentials back as it ends): one still running after 90 s
 gets the answer "still applying", and every other action waits (409) until it exits (`Store.codex_reset`, selftest).
@@ -941,7 +942,7 @@ A reading over 1 h old is shown in a muted warning colour in the `Read` column, 
 Limit: a seat used elsewhere (the app, the VM) only updates when something probes it, so its line moves in steps.
 
 Seats are not all the same size (a Codex Pro seat holds several times a Plus seat's allowance), so each seat has a **weight**: how many regular seats it
-counts as. Set it in `rotator.local.json` (see `rotator.local.example.json`), per provider and seat letter, first match wins: `seatWeights`
+counts as. Set it in `rotator.local.json` (see `rotator.local.example.json`), per provider and seat label (a letter for claude and codex; grok's seat is `grok`, gemini's is `antigravity`, muse's is `muse`), first match wins: `seatWeights`
 (`{"claude": {"A": 1}, "codex": {"B": 5}}`), then `planWeights` by the plan the provider reports for the seat (`{"codex": {"plus": 1, "pro": 5}}`; the plan name is
 matched without regard to case), then 1. There is no built-in plan table: the providers do not publish exact multipliers, so you state them. Only Codex
 reports a plan, as `plan_type` in its rollout logs (`~/.codex/**/sessions/**/rollout-*.jsonl`, read locally, nothing is sent anywhere; `auth.json` is never read);
@@ -957,7 +958,7 @@ tokens a seat spends per 1 % of its weekly allowance (input minus cached input p
 the same figure for the seats of weight 1. It reads `measured ≈ ×4.6 (12 samples)` under the seat, needs at least 5 samples (`not enough data` otherwise), and turns
 amber when it is more than 30 % away from the configured weight (a ratio of the two, either way). It never feeds the pooled numbers. A sample is the tokens
 between two consecutive whole-percent ticks of one log, so a seat used by several sessions at once reads cheaper per percent than it is, and a seat nobody ran
-in the last 21 days has no samples. A log of the active login is credited to the seat whose known weekly reset matches. Claude, xAI and Gemini show nothing:
+in the last 21 days has no samples. A log of the active login is credited to the seat whose known weekly reset matches. Claude, xAI, Gemini and Muse show nothing:
 the rotator never sees their tokens.
 
 **Suggested weight (Codex only).** When the measurement is both steady and far from the weight, the table adds `Suggested weight ×3 (24 samples)` under the
