@@ -1284,7 +1284,12 @@ function Invoke-AppHistorySync([switch]$Quiet) {
   $sync = "$env:USERPROFILE\.grok\bin\sync-app-history.ps1"   # stays in .grok\bin (scheduled task points there)
   if (Test-Path $sync) {
     Write-Host "Syncing session history into the app index..." -ForegroundColor DarkGray
-    try { if ($Quiet) { & $sync -Quiet } else { & $sync } } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
+    try {
+      $opts = @{}
+      if ($Quiet) { $opts.Quiet = $true }
+      if ((Get-Command $sync).Parameters.ContainsKey('Foreground')) { $opts.Foreground = $true }
+      & $sync @opts
+    } catch { Write-Host "  (history sync skipped: $($_.Exception.Message))" -ForegroundColor DarkYellow }
   }
 }
 function Invoke-AppSeatPublish {
