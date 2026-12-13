@@ -868,6 +868,10 @@ function Get-AppSeatLabel {
   return ''
 }
 
+function Test-MissingWindow($u) {
+  (-not ([int]$u.http -ge 200 -and [int]$u.http -lt 300) -and -not $u.status -and -not $u.s5_stat -and -not $u.w7_stat -and $null -eq $u.s5_util)
+}
+
 function Rank-Accounts {
   param([bool]$Refresh = $true, [bool]$WithFable = $true)
   $cands = Get-Candidates
@@ -889,7 +893,7 @@ function Rank-Accounts {
     # $u itself may be the cached reading: Get-UsageCached serves a fresh-enough file).
     $capLive = ($u.s5_stat -eq 'rejected') -or ($u.w7_stat -eq 'rejected') -or
                ($u.status -eq 'rejected' -and $u.oi7_stat -ne 'rejected')
-    $noWin   = (-not ([int]$u.http -ge 200 -and [int]$u.http -lt 300) -and -not $u.status -and -not $u.s5_stat -and -not $u.w7_stat -and $null -eq $u.s5_util)
+    $noWin   = Test-MissingWindow $u
     $capped  = $capLive -or ($noWin -and (Test-CapCached $l 'default'))
     # A fable-capped account is NOT a rotation target (owner, 2026-08-16): Fable is what runs
     # merge-pr's Gate C, so landing on a seat that cannot run Fable trades one blocked pipeline
@@ -1223,6 +1227,10 @@ function Invoke-CheckRotateCore {
       Write-SeatHealth $true $act 'probe_transient'
       return 0
     }
+    }
+    if (-not $trigger -and (Test-MissingWindow $u) -and (Test-CapCached $act 'default')) {
+      $trigger = "cached limit still in force after a headerless probe"
+      $capped = 'session or weekly'
     }
     if ($trigger) { } else {
     $s5 = [int][math]::Round([double]$u.s5_util * 100); $w7 = [int][math]::Round([double]$u.w7_util * 100)

@@ -1028,6 +1028,11 @@ foreach ($case in @(
       Check "a headerless 500 over a cached $($case.word) cap in force: not selected" ($pickL -eq '(none)') $pickL
       if (-not $case.fable) {
         Check "a headerless 500 over a cached $($case.word) cap in force: its unread usage is reported as unknown, not 0%" ($null -eq $rowA.s5 -and $null -eq $rowA.w7) "s5=$($rowA.s5) w7=$($rowA.w7)"
+        Set-Active 'A'
+        $script:plan['B'] = 'ok'
+        $script:UnknownProbeMemo = @{}
+        $null = Invoke-CheckRotate 0 $false $true 'test'
+        Check "active seat rotates on a cached $($case.word) cap after a headerless 500" ((Get-Content (Join-Path $Root '.active') -Raw).Trim() -eq 'B')
         Check "a headerless 500 over a cached $($case.word) cap in force: labelled as a cached cap" ($rowA.why -eq 'capped (cached cap in force)') $rowA.why
       } else {
         Check "a headerless 500 over a cached Fable cap in force: labelled as a cached Fable cap" ($rowA.why -eq 'fable capped (cached cap in force, needed for Gate C)') $rowA.why
@@ -1484,7 +1489,8 @@ $al_ = & $gate 'auth login'
 Check "auth login is never gated, and is handed no token at all$noStandIn" ($al_ -notmatch 'Not starting Claude Code' -and (-not $pyl -or $al_ -match 'TOKEN=-')) $al_
 Check 'auth status is still gated' ((& $gate 'auth status') -match 'Not starting Claude Code')
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600; tok = (Get-TokenFingerprint 'sk-ant-oat01-SEATB-REPLACED') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
-Check 'a marker for a replaced token does not stop a start' ((& $gate '--version') -notmatch 'Not starting Claude Code')
+$replaced = & $gate 'run'
+Check 'a marker for a replaced token does not stop a start' ($replaced -notmatch 'Not starting Claude Code' -and (-not $pyl -or $replaced -match 'TOKEN=sk-ant-oat01-SEATB-TOKENVALUE')) $replaced
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600; tok = (Get-TokenFingerprint 'sk-ant-oat01-SEATB-TOKENVALUE') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
 Check 'a marker for the token the seat holds still stops a start' ((& $gate '--version') -match 'Not starting Claude Code')
 Remove-Item -LiteralPath (Join-Path $ga 'B\access-disabled.json')
@@ -1504,5 +1510,6 @@ Check 'HKCU:\Environment is untouched' ($hkcuAfter -eq $hkcuBefore)
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "`n$fail FAILED" -ForegroundColor Red; exit 1 }
-Write-Host "`nALL PASSED" -ForegroundColor Green
+$skips = $(if ($fpUse) { 0 } else { 1 }) + $(if ($pyl) { 0 } else { 3 })
+Write-Host "`nALL PASSED ($skips skipped)" -ForegroundColor Green
 exit 0

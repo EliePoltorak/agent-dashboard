@@ -54,6 +54,15 @@ jobs:
           # a file that has the flag as a quoted string (in any case) but no line in those shapes fails the step, so a handler
           # in another shape that quotes the flag fails instead of dropping out. List a file in $mentionOnly ONLY if it never handles the flag
           $mentionOnly = @()
+          # A renamed or missing handler must not silently remove an offline suite.
+          $expected = @{
+            'app-seat-mirror.py' = '--selftest'
+            'app-subagent-guard.py' = '--selftest'
+            'claude-rotate-proxy.py' = '--self-test'
+            'muse_usage_for_dashboard.py' = '--self-test'
+            'rotator-sync.py' = '--selftest'
+            'usage-history.py' = '--selftest'
+          }
           foreach ($f in Get-ChildItem windows -Filter *.py -File | Sort-Object Name) {
             $m = Select-String -LiteralPath $f.FullName -Pattern $selfTestPattern -CaseSensitive | Select-Object -First 1
             if (-not $m) {
@@ -63,12 +72,18 @@ jobs:
               continue
             }
             $flag = $m.Matches[0].Groups['f'].Value
+            if ($expected[$f.Name] -cne $flag) {
+              $fail += "$($f.Name) $flag is not an expected offline self-test"
+              continue
+            }
+            $expected.Remove($f.Name)
             $selftests++
             Write-Host "::group::$($f.Name) $flag"
             python -I $f.FullName $flag
             if ($LASTEXITCODE -ne 0) { $fail += "$($f.Name) $flag" }
             Write-Host '::endgroup::'
           }
+          foreach ($missing in $expected.Keys) { $fail += "Missing self-test for $missing" }
           if (-not $selftests) { $fail += 'no --selftest scripts found under windows/' }
           # PowerShell scripts with an offline -SelfTest, listed by name. claude-app-seat-keepalive.ps1 is left out on
           # purpose: its -SelfTest reads the real %APPDATA%\Claude, which a runner does not have.

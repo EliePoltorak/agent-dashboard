@@ -236,6 +236,7 @@ def seats_of(rec, pid):
 def read_seat(label):
     """Latest usage for one seat from its cache files, or None when it has no good reading."""
     rows = []
+    statuses = []
     for suf in ("", "-fable"):
         try:
             with open(os.path.join(ROOT, label, "usage-cache%s.json" % suf), encoding="utf-8-sig") as fh:
@@ -245,6 +246,12 @@ def read_seat(label):
         d = c.get("data") or {}
         if d.get("ok") and d.get("access", "ok") == "ok":
             rows.append((c.get("ts") or 0, d))
+            for observation in (c, c.get("fable_cap")):
+                data = observation.get("data") if isinstance(observation, dict) else None
+                if isinstance(data, dict) and data.get("ok") and data.get("oi7_stat"):
+                    at = _f(observation.get("observed_ms")) or 1000 * (_f(observation.get("ts")) or 0)
+                    if at <= time.time() * 1000:
+                        statuses.append((at, data["oi7_stat"]))
     if not rows:
         return None
     rows.sort(key=lambda r: r[0])
@@ -253,10 +260,12 @@ def read_seat(label):
     # the newest read still supplies its statuses, as before.
     ts, d = next((r for r in reversed(rows) if _f(r[1].get("s5_util")) is not None or _f(r[1].get("w7_util")) is not None), rows[-1])
     fts, fab = next((r for r in reversed(rows) if _f(r[1].get("oi7_util")) is not None), (None, {}))      # Fable has its own row, which can be much older than the Haiku one (the watcher stops probing it below its arming threshold)
+    # A newer status-only response supersedes the status, never the measured value or age.
+    ft = max(statuses, key=lambda row: row[0])[1] if statuses else fab.get("oi7_stat")
     return {"ts": ts, "s": _f(d.get("s5_util")), "sr": _f(d.get("s5_reset")),
             "w": _f(d.get("w7_util")), "wr": _f(d.get("w7_reset")),
             "f": _f(fab.get("oi7_util")), "fr": _f(fab.get("oi7_reset")),
-            "st": d.get("s5_stat"), "wt": d.get("w7_stat"), "ft": fab.get("oi7_stat"), **({"fts": fts} if fts else {})}      # the API's own status per window: allowed, allowed_warning, rejected; fts is the time of the read Fable came from
+            "st": d.get("s5_stat"), "wt": d.get("w7_stat"), "ft": ft, **({"fts": fts} if fts else {})}      # the API's own status per window: allowed, allowed_warning, rejected; fts is the time of the read Fable came from
 
 
 def _read(path):
@@ -7177,7 +7186,8 @@ def selftest():
             json.dump({"ts": 90, "data": {"ok": True, "oi7_util": .2, "oi7_reset": 105, "oi7_stat": "allowed"},
                        "fable_cap": fable_cap}, fh)
         rs_ = read_seat("A")
-        assert (rs_["f"], rs_["fts"], rs_["fr"]) == (.2, 90, 105), rs_   # the measurement survives nesting (its status: #24 item 1)
+        assert (rs_["f"], rs_["fts"], rs_["fr"]) == (.2, 90, 105), rs_
+        assert rs_["ft"] == "rejected", rs_
     finally:
         globals()["ROOT"] = keep_root
         __import__("shutil").rmtree(rd, ignore_errors=True)

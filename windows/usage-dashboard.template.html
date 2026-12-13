@@ -89,6 +89,7 @@ svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif}
 details{margin-top:12px}
 summary{cursor:pointer;color:var(--muted);padding:4px 0}
 .wrap{overflow-x:auto;max-width:100%}
+.wrap .switch-col{position:sticky;right:0;background:var(--panel);z-index:1}
 table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--grid);white-space:nowrap}
 th{color:var(--muted);font-weight:500}
@@ -344,9 +345,9 @@ function accounts(p) {
       const parts = ws.map((w, i) => { if (!w) return ''; const lv = quotaLevel(p.id, w); return `<div class="gw lv-${lv || 'na'}"${lvT(lv)}><span class="gl">${esc(c.subs[i])}</span>${body(w, lv)}</div>`; }).join('');
       return `<td>${parts || '–'}</td>`;
     }).join('');
-    return `<tr${grouped ? ' class="gr"' : ''}><td>${nm(a)}</td>${cells}${anyBank ? `<td class="bk"${bkTitle(a)}>${quotaBankedCell(a, D.now, fmtDT, esc)}${resetBtn(p, a)}</td>` : ''}<td${readAge(a)}>${a.readAt ? 'Read ' + esc(ago(a.readAt)) : '–'}</td>${anySw ? `<td>${quotaSwitchBtns(p, a, swBusy(), esc)}</td>` : ''}${anyNote ? `<td class="nt">${esc(a.note)}</td>` : ''}</tr>`;
+    return `<tr${grouped ? ' class="gr"' : ''}><td>${nm(a)}</td>${cells}${anyBank ? `<td class="bk"${bkTitle(a)}>${quotaBankedCell(a, D.now, fmtDT, esc)}${resetBtn(p, a)}</td>` : ''}<td${readAge(a)}>${a.readAt ? 'Read ' + esc(ago(a.readAt)) : '–'}</td>${anyNote ? `<td class="nt">${esc(a.note)}</td>` : ''}${anySw ? `<td class="switch-col">${quotaSwitchBtns(p, a, swBusy(), esc)}</td>` : ''}</tr>`;
   }).join('');
-  return `<details data-p="${esc(p.id)}"${closed[p.id] ? '' : ' open'}><summary>Accounts</summary><div class="wrap"><table><thead><tr><th>Account</th>${cols.map(c => `<th>${esc(c.head)}</th>`).join('')}${anyBank ? '<th>Banked resets</th>' : ''}<th>Read</th>${anySw ? '<th>Switch</th>' : ''}${anyNote ? '<th>Note</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  return `<details data-p="${esc(p.id)}"${closed[p.id] ? '' : ' open'}><summary>Accounts</summary><div class="wrap"><table><thead><tr><th>Account</th>${cols.map(c => `<th>${esc(c.head)}</th>`).join('')}${anyBank ? '<th>Banked resets</th>' : ''}<th>Read</th>${anyNote ? '<th>Note</th>' : ''}${anySw ? '<th class="switch-col">Switch</th>' : ''}</tr></thead><tbody>${rows}</tbody></table></div></details>`;
 }
 
 function panel(p, W) {
