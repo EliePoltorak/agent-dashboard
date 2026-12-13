@@ -201,6 +201,11 @@ def test_ldb(tmp):
     d = os.path.join(tmp, 'db8')
     make_db(d, logs={3: []}, log_number=9)                                # no recovery log at all
     check('writer refuses with no recovery log', raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError))
+    d = os.path.join(tmp, 'torn-manifest')
+    make_db(d, logs={3: [batch(1, [(b'a', b'1')])]}, log_number=3)
+    with open(os.path.join(d, open(os.path.join(d, 'CURRENT')).read().strip()), 'ab') as f:
+        f.write(b'broken-tail')
+    check('torn manifest prevents verification and writes', not L.read_snapshot(d).clean and raises(lambda: L.append_batch(d, [(b'k', b'v')]), L.LdbError))
     d = os.path.join(tmp, 'db9')
     make_db(d, logs={3: [batch(1, [(b'a', b'1')])]}, log_number=3)
     raw = bytearray(open(os.path.join(d, '000003.log'), 'rb').read())

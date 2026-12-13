@@ -300,6 +300,7 @@ def decode_batch(rec):
 
 class Manifest:
     def __init__(self):
+        self.clean = True
         self.number = 0
         self.comparator = ''
         self.log_number = 0
@@ -320,7 +321,9 @@ def read_manifest(d):
     mf = Manifest()
     mf.number = int(m.group(1))
     try:
-        recs, clean = log_records(os.path.join(d, cur))
+        recs, mf.clean, _, damaged_mid = _scan_log_ex(os.path.join(d, cur))
+        if damaged_mid:
+            raise LdbError('manifest damaged before its end')
     except OSError as e:
         raise LdbError('manifest unreadable: %s' % e)
     if not recs:
@@ -402,6 +405,7 @@ def read_snapshot(d):
     mf = read_manifest(d)
     snap = Snapshot()
     snap.manifest = mf
+    snap.clean = mf.clean
     best = {}
 
     def take(k, seq, t, v):
