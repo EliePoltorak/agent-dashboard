@@ -681,7 +681,6 @@ let rt, lastW = $('app').clientWidth;
 new ResizeObserver(() => { const w = $('app').clientWidth; if (w === lastW) return; lastW = w; clearTimeout(rt); rt = setTimeout(render, 120); }).observe($('app'));
 
 if (D.app) {
-  const m = document.querySelector('meta[http-equiv="refresh"]'); if (m) m.remove();
   // a page opened or reloaded mid-switch picks the running switch up again
   fetch('/api/switch', { cache: 'no-store' }).then(r => r.json()).then(async j => {
     if (!j.running || sw) return;

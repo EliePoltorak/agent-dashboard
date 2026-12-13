@@ -722,6 +722,7 @@ $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.Functi
 $script:fbRows = @(); $script:fbFable = @{}; $script:fbDefault = @{}; $script:fbDefaultCalls = @(); $script:fbDisabled = @(); $script:fbApp = $null; $script:fbFableCalls = @(); $script:fbUsageCalls = 0
 function Rank-Accounts { param($r, $f) $script:fbRows }
 function Get-AppSeatLabel { $script:fbApp }
+function Get-AppSeatLabels { @($script:fbApp) | Where-Object { $_ } }   # the set (own app seat + peer's); the stub has no peer
 function Read-AccessDisabled { param($l) if ($script:fbDisabled -contains $l) { 'marked' } }
 $script:fbFableProbe = @{}; $script:fbProbeLabels = @()
 function Get-UsageCached { param($Label, $Refresh, $Model, $CacheSuffix, $CacheOnly) $script:fbUsageCalls += 1; $script:fbProbeLabels += , $Label; $p = $script:fbFableProbe[$Label]; if ($p) { $p } else { [pscustomobject]@{ ok = $false } } }
@@ -772,7 +773,7 @@ Check 'without the switch nothing over the bar is taken' ($null -eq $w) "picked 
 $script:fbRows = @((UsableRow 'B' 100), (UsableRow 'C' 104))
 Check 'over-bar fallback never takes a seat at or past 100%' ($null -eq (Select-RotationTarget 85 -OverBarFallback)) 'picked a seat already at the wall'
 $script:fbFableProbe = @{}
-Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap, never a Fable cap' (($src -match '\$overBar = \[bool\]\$capped -and \$capped -ne ''fable''') -and ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\$overBar')) 'the call site no longer limits the fallback to session, weekly and access caps'
+Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap or an app seat, never a Fable cap' (($src -match '\$overBar = \(\[bool\]\$capped -and \$capped -ne ''fable''\) -or \[bool\]\$appNow') -and ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\$overBar')) 'the call site no longer limits the fallback to session, weekly and access caps'
 
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }
