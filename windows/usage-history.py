@@ -517,6 +517,9 @@ def muse_seat(j, now):
                 seat[key + "r"] = reset // 1000
             elif type(secs) is int and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):
                 seat[key + "r"] = int(now) + secs
+    if "s" not in seat and "w" not in seat and j.get("allowance_reason") == "server_sent_no_usage":
+        seat["note"] = "Idle: no usage reported yet (server_sent_no_usage)"      # an idle account, not a failure: the cards show no value
+        return seat
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
         return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or []))[:300] + (" | " + first if first else "")}
