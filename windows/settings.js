@@ -339,8 +339,22 @@
     if (a === 'sw-app') return confirmDlg('Switch the Claude app to seat ' + l + '?', ['This closes the Claude app and opens it again on seat ' + l + '.', 'Sessions running in the app end.'], () => act({ action: 'claude.app.switch', label: l }), 'Switch');
     if (a === 'sw-codex') return confirmDlg('Switch Codex to seat ' + l + '?', ['This closes the Codex app and opens it again on seat ' + l + '.', 'Anything the Codex app is doing stops.'], () => act({ action: 'codex.switch', label: l }), 'Switch');
     if (a === 'best') {
-      // Both Claude places move to their own best seat: the CLI first, then the app (one job at a time, so the second starts when the first succeeds).
-      if (p === 'claude') return confirmDlg('Switch Claude to the seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up is never picked.', 'The Claude CLI switches first. Then, only if the app seat in use is used up or another app seat has more room, the Claude app closes and reopens on it, and sessions running in the app end.'], () => act({ action: 'claude.cli.best' }, r => { if (r && (r.state === 'ok' || r.outcome === 'ok') && ((S.data.providers.find(x => x.id === 'claude') || {}).seats || []).some(x => x.active && x.active.app)) act({ action: 'claude.app.best' }); }), 'Switch');
+      if (p === 'claude') {
+        const seats = S.data.providers.find(x => x.id === 'claude').seats;
+        const cli = seats.some(x => x.roles.cli);
+        const app = seats.some(x => x.active.app);
+        const lines = [];
+        if (cli) lines.push('The CLI tries to switch to its best available seat first.');
+        if (app) lines.push('The app chooses independently, even if the CLI cannot switch. If another seat has more room, the app closes and reopens on it. Sessions running in the app end.');
+        if (!cli && !app) return toast('No Claude app seat is marked in use for comparison.', 'info');
+        return confirmDlg('Switch Claude to the seat with the most room left?', lines, () => {
+          if (!cli) return act({ action: 'claude.app.best' });
+          return act({ action: 'claude.cli.best' }, r => {
+            // Proceed after a completed job or a selection refusal. A lost reply or busy lock is inconclusive.
+            if (app && (r.state === 'ok' || r.state === 'error' || r.status === 400 || r.status === 404)) act({ action: 'claude.app.best' });
+          });
+        }, 'Switch');
+      }
       return confirmDlg('Switch to the free seat with the most room left?', ['Chosen from the dashboard\'s own numbers; a seat that is used up, or that is marked in use, is never picked.', 'Nothing changes if the seat in use already has the most room left, or has no reading yet.', 'This closes and reopens the Codex app.'], () => act({ action: 'best', provider: p }), 'Switch');
     }
     if (a === 'remove') return confirmDlg('Remove seat ' + l + '?', ['Its login is moved to "Removed seats" on this PC. Nothing is deleted.', 'You can restore it from that list at any time.'], () => act({ action: 'remove', provider: p, label: l }), 'Remove');

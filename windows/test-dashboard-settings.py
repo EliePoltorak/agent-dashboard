@@ -909,6 +909,31 @@ class TestAutomation(Base):
 
 
 class TestHeadroom(Base):
+    def test_cli_best_refuses_a_literal_best_seat(self):
+        self.claude_seat("BeSt")
+        self.assertEqual(self.do(action="claude.cli.best")[0], 400)
+        self.assertEqual(self.pop.calls, [])
+        self.wait(self.do(action="claude.cli.switch", label="BeSt"))
+        self.assertEqual(self.pop.argvs()[-1][-3:], ["--switch", "BeSt", "--no-usage"])
+
+    def test_app_best_obeys_rejection_until_reset_even_without_numeric_usage(self):
+        self.claude_seat("A", cli=False, app=True)
+        self.claude_seat("B", cli=False, app=True)
+        put(os.path.join(self.apps, ".active"), "A")
+        rejected = {"used": 0.01, "stat": "rejected", "reset": self.clock[0] + 60}
+        normal = {"used": 0.6}
+        accounts = [{"label": "A", "windows": [normal]}, {"label": "B", "windows": [rejected]}]
+        self.store.blob = {"providers": [{"id": "claude", "inUse": {"app": "A"}, "accounts": accounts}]}
+        self.assertIsNone(self.s.pick_best("claude", "app"))
+        accounts[0]["windows"], accounts[1]["windows"] = [rejected], [normal]
+        self.assertEqual(self.s.pick_best("claude", "app"), ("B", 0.4))
+        rejected.pop("used")
+        self.assertTrue(self.s.capped([rejected]))
+        self.assertIsNone(self.s.headroom([normal, rejected]))
+        rejected["reset"] = self.clock[0]
+        self.assertFalse(self.s.capped([rejected]))
+        self.assertEqual(self.s.headroom([normal, rejected]), 0.4)
+
     def test_capped_is_told_apart_from_no_reading(self):
         now = self.clock[0]
         self.assertTrue(self.s.capped([{"used": 0.2, "reset": now + 99}, {"used": 1.0, "reset": now + 99}]))

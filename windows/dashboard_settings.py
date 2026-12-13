@@ -271,6 +271,8 @@ class Settings:
     def headroom(self, windows, now=None):
         """1 - the most used window, None when there is no reading or any window is capped (a capped seat is never offered)."""
         now = now or self.now()
+        if self.capped(windows, now):
+            return None
         used = []
         for w in windows or ():
             u = w.get("used")
@@ -278,15 +280,18 @@ class Settings:
                 continue
             if isinstance(w.get("reset"), (int, float)) and w["reset"] <= now:
                 u = 0.0                                        # the window renewed since that reading
-            if u >= 1.0:
-                return None
             used.append(u)
         return None if not used else round(1.0 - max(used), 4)
 
     def capped(self, windows, now=None):
         """Some window is used up and has not renewed: headroom() says None for that as well as for no reading, and the page tells the two apart."""
         now = now or self.now()
-        return any(isinstance(w.get("used"), (int, float)) and w["used"] >= 1.0 and not (isinstance(w.get("reset"), (int, float)) and w["reset"] <= now) for w in windows or ())
+        for w in windows or ():
+            if isinstance(w.get("reset"), (int, float)) and w["reset"] <= now:
+                continue
+            if w.get("stat") == "rejected" or (isinstance(w.get("used"), (int, float)) and w["used"] >= 1.0):
+                return True
+        return False
 
     def pick_best(self, pid, role):
         """(label, headroom) of the usable seat with the most headroom, only when switching to it helps: the seat in use for `role` is capped, or has strictly less headroom.
@@ -596,6 +601,9 @@ class Settings:
 
     def do_claude_cli_best(self, b):
         self.need("claude-cli-account.ps1")
+        # Resolve-Target treats the keyword as a literal seat when this path exists.
+        if os.path.lexists(os.path.join(self.root, "best")) or self.ci("best", self.claude_labels()[1]):
+            raise Bad("A Claude CLI seat is named best. Choose a CLI seat explicitly instead.")
         return self.job_of("Switch Claude CLI to the seat with most headroom", self.ps("claude-cli-account.ps1", "--switch", "best", "--no-usage"))
 
     def claude_app_running(self):

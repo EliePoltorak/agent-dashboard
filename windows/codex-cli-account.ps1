@@ -103,9 +103,14 @@ function Get-RefreshHash([string]$path) {
 }
 # Temp file + rename, so a crash mid-copy can never leave a truncated (unrecoverable) store.
 function Write-AuthAtomic([string]$src, [string]$dst) {
-  $tmp = "$dst.tmp-$PID"
-  Copy-Item $src $tmp -Force
-  [IO.File]::Move($tmp, $dst, $true)   # one MoveFileEx(REPLACE_EXISTING); Move-Item -Force may delete first
+  $ErrorActionPreference = 'Stop'
+  $tmp = "$dst.tmp-$([guid]::NewGuid().ToString('N'))"
+  try {
+    Copy-Item -LiteralPath $src -Destination $tmp
+    [IO.File]::Move($tmp, $dst, $true)   # one MoveFileEx(REPLACE_EXISTING); Move-Item -Force may delete first
+  } finally {
+    if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+  }
 }
 # On the laptop (marker present) a seat whose email the Grok Bot VM also holds is off limits.
 # CODEX_VM_EMAIL_BLOCK / CODEX_VM_SHARED_EMAILS override, exactly as in the python script.
@@ -335,6 +340,8 @@ function Invoke-Switch([string]$label, [bool]$AllowShared = $false) {
   if (Get-Process -Name codex -ErrorAction SilentlyContinue) {
     Write-Warning "A running Codex CLI may share auth.json and undo this switch when it refreshes. Exit shared sessions before switching."
   }
+  # A failed backup, auth write or pointer update must never report a successful switch.
+  $ErrorActionPreference = 'Stop'
   # 1) re-save the leaving account into its own home (keep a refreshed token), if it maps to one.
   # Never write an older token over a newer one: if the home is newer, something else (a review)
   # refreshed it and the active copy is already dead; overwriting would destroy the live token.
@@ -441,6 +448,7 @@ switch ($mode) {
         (Get-AccessExp $Active) -le (Get-AccessExp $homeAuth) -and -not $Replace) {
       Write-Host "Refusing to capture: home '$label' already holds a NEWER token for $em than the active login (the active copy is likely revoked). Pass --replace to overwrite it anyway." -ForegroundColor Red; exit 1
     }
+    $ErrorActionPreference = 'Stop'  # capture must also stop if its backup fails
     $dst = Join-Path $HomesDir $label
     New-Item -ItemType Directory -Path $dst -Force | Out-Null
     if (Test-Path (Join-Path $dst 'auth.json')) {
