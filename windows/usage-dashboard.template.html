@@ -480,7 +480,8 @@ async function updateNow() {
     }
   } catch (e) { msg = 'Update failed: could not reach the app.'; }
   updating = false;
-  await loadData();
+  if (msg) render();  // Show the failure even if the data request hangs or returns unchanged data.
+  await loadData(Boolean(msg));  // A silent reload preserves the reason the update failed.
 }
 
 async function refreshAll() {

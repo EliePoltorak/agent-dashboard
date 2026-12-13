@@ -498,6 +498,33 @@ assert.strictEqual(quotaShare(600, 600), 100);
     assert.strictEqual(await poll({ build: 'b1', serverBuild: 'sb1' }), 0);                         // the same build again: nothing
   })().catch(e => { console.error(e); process.exit(1); });
 }
+// Exercise the actual loadData path: a failed update stays visible even when the data refresh works.
+// A lost switch POST must never borrow a successful result from a different request.
+{
+  const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');
+  const src = tpl.slice(tpl.indexOf('async function loadData('), tpl.indexOf('async function refreshAll('))
+    + tpl.slice(tpl.indexOf('async function doSwitch('), tpl.indexOf('function act('));
+  const messages = [], calls = [], results = [];
+  const run = new Function('fetch', 'toast', 'messages', '$', 'setTimeout',
+    'let D = {app:true}, BUILD = "", updating = false, msg = "", lastText = "", sw = {seat:"B", pid:"claude", role:"app"};\n' +
+    'function render() { messages.push(msg); }\n' + src + '\nreturn { updateNow, doSwitch };');
+  const fetchStub = async (url, opt) => {
+    calls.push([url, opt.method]);
+    if (url === '/api/update') return { ok: false, status: 409, json: async () => ({ text: 'A refresh is running.' }) };
+    if (url === '/api/data') return { ok: true, text: async () => '{"app":true}' };
+    if (opt.method === 'POST') throw new Error('disconnected');
+    return { ok: true, json: async () => ({ running: false, result: { outcome: 'ok', text: 'Done: seat A' } }) };
+  };
+  const page = run(fetchStub, (text, outcome) => results.push([text, outcome]), messages, () => ({ open: false }), f => f());
+  (async () => {
+    await page.updateNow();
+    assert.strictEqual(messages[messages.length - 1], 'A refresh is running.');
+    await page.doSwitch();
+    assert.deepStrictEqual(calls.filter(([url]) => url === '/api/switch'), [['/api/switch', 'POST']]);
+    assert.strictEqual(results.length, 1);
+    assert.ok(results[0][0].includes('unknown') && results[0][1] === 'error');
+  })().catch(e => { console.error(e); process.exit(1); });
+}
 // Update now (main page): after the server answers "restarting" the page polls /api/data. It reloads only when the SERVER changed, and takes a failure as this click's only when its attempt id is not older than the one /api/update returned
 {
   const tpl = require('fs').readFileSync(require('path').join(__dirname, 'usage-dashboard.template.html'), 'utf8');

@@ -566,7 +566,8 @@ def fetch_muse(now):
     _, reading = collect_usage(exe, timeout=30, run=run_muse)
     if str(reading.get("error", "")).startswith("Muse usage unavailable. not_logged_in"):
         return {"ok": False, "note": MUSE_SIGNED_OUT}, None
-    return muse_seat(reading, now), None
+    # Relative resets run from the CLI reading, which can be well after sample start.
+    return muse_seat(reading, time.time()), None
 
 
 KIMI_EVERY = 300
@@ -1270,6 +1271,9 @@ def update_outcome(rc, out):
     """rotator-sync --pull's exit code and output -> (ok, text for the page, a server file (usage-history.py or dashboard_settings.py) was replaced, so the server has to restart). Its output lists
     "replaced <file>" / "added <file>" per file; its last line is its error when it failed."""
     lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
+    # rotator-sync lists installed files only after the journal has committed.
+    done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
+    restart = any(f in done for f in SERVER_FILES)
     if rc:
         why = lines[-1] if lines else "it gave no reason"
         bad = [x for x in lines if "could not be put back" in x or "restore by hand" in x]
@@ -1277,11 +1281,12 @@ def update_outcome(rc, out):
             lst = re.search(r"(?:copies|restore by hand): (.*)$", bad[-1])
             stamp = None if lst and ".bak-sync-" in lst.group(1) else re.search(r"\.bak-sync-[\w-]+", bad[-1])      # which backups to restore from: the backups are the only copy of the old files. A recovered pull's list names each file's own backup already; a failed pull's list does not, so its stamp is added here
             return False, "The update failed and some files could not be put back%s: %s" % ("; restore them from their %s copies" % stamp.group(0) if stamp else "", scrub_update(lst.group(1) if lst else bad[-1])[:900]), False
+        if done:
+            return False, "The files were installed, but the update did not finish (%s). Check the update log." % scrub_update(why)[:200], restart
         return False, "The update did not install (%s). Nothing was changed." % scrub_update(why)[:200], False
-    done = [x.split(None, 1)[1] for x in lines if x.startswith(("replaced ", "added   ", "added "))]
     text = "Updated %d file%s." % (len(done), "" if len(done) == 1 else "s") if done else "Already up to date."
     text += "".join(" " + x for x in update_notes(out))      # rotator-sync's follow-up instructions (restart the proxy, re-run the installer, restore by hand after a recovered pull), also when no file was replaced: the plain status lines are the page's own business
-    return True, text, any(f in done for f in SERVER_FILES)
+    return True, text, restart
 
 
 def server_backup_for_running(name):
@@ -2217,9 +2222,13 @@ def latest_of(hist, pid):
     seats = dict(seats_of(rec, pid))
     for label, s in seats.items():          # a failed read keeps showing the last good one, with the failure as its note
         if s.get("ok") is False:
-            good = next((x for x in (seats_of(h, pid).get(label) for h in reversed(rows)) if x and x.get("ok") is not False and x.get("ts")), None)
-            if good:
-                seats[label] = dict(good, note=s.get("note"))
+            for h in reversed(rows):
+                x = seats_of(h, pid).get(label)
+                if x and x.get("note") in SIGNED_OUT_NOTES:
+                    break  # a failed probe after logout must not resurrect the old account
+                if x and x.get("ok") is not False and x.get("ts"):
+                    seats[label] = dict(x, note=s.get("note"))
+                    break
     return dict(rec, **{"s" if pid == "claude" else pid: seats}) if seats else rec
 
 
@@ -2233,6 +2242,9 @@ def carry_good(hist, pid):
     key, last, out = "s" if pid == "claude" else pid, {}, []
     for h in hist:
         seats = seats_of(h, pid)
+        for label, seat in seats.items():
+            if seat.get("note") in SIGNED_OUT_NOTES:
+                last.pop(label, None)
         fill = {label: last[label] for label, s in seats.items() if s.get("ok") is False and label in last and h["t"] - last[label]["ts"] <= CARRY_MAX}
         for label, s in seats.items():
             if s.get("ok") is not False and s.get("ts"):
@@ -4661,7 +4673,8 @@ def muse_selftest():
         marker = exe.with_name(".muse-version")
         marker.write_text(version, encoding="utf-8")
         with patch.object(shutil, "which", return_value=str(exe)), patch.dict(globals(), run_bounded=run):
-            seat, email = fetch_muse(now)
+            with patch.object(time, "time", return_value=now):
+                seat, email = fetch_muse(now)
             assert email is None and seat == {
                 "ts": now, "s": 0.09, "sr": 1793961242, "w": 0.03, "wr": 1794182400,
                 "plan": "Muse Code Everyday Usage",
@@ -4694,8 +4707,9 @@ def muse_selftest():
             version = "Muse Code 1.4.13"
             marker.write_text(version, encoding="utf-8")
             reading, usage_code = "Window: 40% used, resets in 46m", 0
-            text_seat, _ = fetch_muse(now + 4)
-            assert text_seat["s"] == 0.4 and text_seat["sr"] == now + 4 + 2760 and "w" not in text_seat, text_seat
+            with patch.object(time, "time", return_value=now + 21):
+                text_seat, _ = fetch_muse(now + 4)
+            assert text_seat["s"] == 0.4 and text_seat["sr"] == now + 21 + 2760 and "w" not in text_seat, text_seat
             assert calls == [["--version"], ["usage", "--json"]], calls
 
             calls.clear()
@@ -5111,6 +5125,12 @@ def selftest():
         assert nb_.get("signedOut") is True, nb_     # never signed in: the page hides its tab
         for pid_, note_ in (("gemini", GEMINI_NO_LOGIN), ("grok", GROK_SIGNED_OUT), ("muse", muse_seat({"ok": False, "error": MUSE_SIGNED_OUT}, 5)["note"])):
             assert build([{"t": 5, pid_: {pid_: {"ok": False, "note": note_}}}], 9, {}, False, {})["providers"][0].get("signedOut") is True, pid_     # each not-signed-in note, as the page gets it
+        signed_out_ = [{"t": 1, "kimi": {"kimi": {"ok": True, "ts": 1, "email": "old@example.org"}}},
+                       {"t": 2, "kimi": {"kimi": {"ok": False, "note": KIMI_SIGNED_OUT}}},
+                       {"t": 3, "kimi": {"kimi": {"ok": False, "note": "offline"}}}]
+        assert build(signed_out_[:2], 9, {}, False, {})["providers"][0].get("signedOut")
+        assert "email" not in latest_of(signed_out_, "kimi")["kimi"]["kimi"]
+        assert carry_good(signed_out_, "kimi") == signed_out_
         assert MUSE_SIGNED_OUT in SIGNED_OUT_NOTES
         fb_ = build([{"t": 5, "gemini": {"g": {"ok": False, "note": "Antigravity is running as administrator"}}}], 9, {}, False, {})["providers"][0]
         assert fb_["signed"] == 0 and "signedOut" not in fb_, fb_     # a reader that fails is not signed out: its tab and note stay
@@ -6189,6 +6209,8 @@ def selftest():
             assert update_outcome(0, "rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py\n") == (True, "Already up to date. rotator-sync: recovered an interrupted update: 1 file(s) put back; restore by hand: x.py", False)
             assert update_outcome(0, "rotator-sync: recovered an interrupted update: 1 file(s) put back\n") == (True, "Already up to date.", False)      # a recovery that put everything back asks for nothing
             ok_, txt_, rs_ = update_outcome(1, "rotator-sync: another update is running; nothing was changed\n")
+            post_ = update_outcome(1, "replaced usage-history.py\nPermissionError")
+            assert not post_[0] and post_[2] and "installed" in post_[1]
             assert not ok_ and "another update is running" in txt_ and "Nothing was changed" in txt_ and rs_ is False and not update_outcome(2, "")[0]
             # a failed pull whose rollback could not put files back: not "Nothing was changed", the whole list (not cut at 200), scrubbed
             many_ = ", ".join("windows/file%02d.py" % i for i in range(30))
