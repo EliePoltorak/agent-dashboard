@@ -954,8 +954,8 @@ $sidCli = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) { if ($r.j.sessionId -and $r.j.cliSessionId) { $sidCli[[string]$r.j.sessionId] = [string]$r.j.cliSessionId } } }
 # A session the app started a side session from is the app's, even if its own records are all fabricated-shape: the parent a
 # record names (spawnedFrom, or its chain's first session; the record may be of another workspace, as families link across
-# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. A spawnedFrom parent is written before its child (clone
-# order follows spawnedFrom); a chain root is not ordered (#59).
+# workspaces) joins $hasRec, so pass 2 may copy it when it is kept. Pass 2 writes a spawnedFrom parent, and a chain root
+# a record of this workspace names, before the sessions that link to them (clone order: Get-CloneAncestorCount).
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   if ($(if ($r.ContainsKey('fab')) { $r.fab } else { Test-Fabricated $r.j })) { continue }
   foreach ($ps in @([string]$r.j.spawnedFrom.sessionId, [string]$r.j.startChain.firstSessionId)) { if ($ps -and $sidCli.ContainsKey($ps)) { [void]$hasRec.Add($sidCli[$ps]) } }
@@ -974,18 +974,36 @@ foreach ($fm in $fams.Values) {
   foreach ($x in $fm) { if ($allT.Contains($x) -and $keep.Add($x)) { $famAdded++ } }
 }
 if (-not $Quiet -and $famAdded -gt 0) { "$famAdded linked (side) session(s) added to those eligible for every seat" }
-# Pass 2 clones a parent before its side sessions, so a child cloned in the same pass can point at the id the parent got on that seat.
+# Pass 2 writes parents, and chain roots this workspace's records name, before the sessions that link to them, so both links can use the ids on that seat.
 $cliParent = @{}
+$cliChainRoots = @{}
 foreach ($l in $bucketRecs.Values) { foreach ($r in $l) {
   $fc = [string]$r.j.cliSessionId; $fp = $sidCli[[string]$r.j.spawnedFrom.sessionId]
-  if ($fc -and $fp -and $fp -ne $fc -and -not $cliParent.ContainsKey($fc)) { $cliParent[$fc] = $fp }
+  if ($fc -and $fp -and $fp -ne $fc) {
+    if (-not $cliParent.ContainsKey($fc)) { $cliParent[$fc] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+    [void]$cliParent[$fc].Add($fp)   # the clone's spawnedFrom may come from any of the session's records
+  }
+  $root = $sidCli[[string]$r.j.startChain.firstSessionId]
+  if ($fc -and $root -and $root -ne $fc -and (Test-OfRepo $r.j)) {
+    if (-not $cliChainRoots.ContainsKey($fc)) { $cliChainRoots[$fc] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
+    [void]$cliChainRoots[$fc].Add($root)   # the clone may keep its own chain or take one from a different record
+  }
 } }
-function Get-FamDepth([string]$x) {
-  $d = 0; $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-  while ($cliParent.ContainsKey($x) -and $seen.Add($x) -and $d -lt 50) { $x = $cliParent[$x]; $d++ }
-  return $d
+function Get-CloneAncestorCount([string]$cli) {
+  if (-not ($cliParent.ContainsKey($cli) -or $cliChainRoots.ContainsKey($cli))) { return 0 }
+  # Every descendant in a valid chain has more ancestors. Visit each id once to handle cycles in saved links.
+  $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+  $pending = [System.Collections.Generic.Stack[string]]::new()
+  $pending.Push($cli)
+  while ($pending.Count) {
+    $id = $pending.Pop()
+    if (-not $seen.Add($id)) { continue }
+    foreach ($parent in $cliParent[$id]) { $pending.Push($parent) }
+    foreach ($root in $cliChainRoots[$id]) { $pending.Push($root) }
+  }
+  return ($seen.Count - 1)
 }
-$cloneOrder = @($transcripts | Sort-Object -Stable -Property @{ Expression = { Get-FamDepth $_.BaseName } })
+$cloneOrder = @($transcripts | Sort-Object -Stable -Property @{ Expression = { Get-CloneAncestorCount $_.BaseName } })
 foreach ($acct in $accts) {
   # primary sub for this workspace = the one holding the most of this cwd's records
   $bestSubName = $null; $bestCount = 0
