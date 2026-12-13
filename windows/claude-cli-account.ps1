@@ -1317,7 +1317,17 @@ function Invoke-CheckRotateCore {
     if ($capped -eq 'access') { Write-SeatHealth $false $act 'subscription_disabled' }
     return 3
   }
-  $win = Select-RotationTarget $sessBar
+  # The bar is a PROACTIVE margin for a seat that still works. When the active seat is already blocked
+  # (session, weekly or access cap) it protects nothing, and a seat at 85-99% is better than one at 100%.
+  # 2026-12-10 01:08-01:21 and 2026-12-09 15:26-16:01 stalled every worker 13-35 min on NO USABLE TARGET
+  # with B/A (85-87%) or D/A (85-88%) uncapped. Still excluded: capped, fable-capped, access-refused, app seat.
+  # A FABLE cap keeps the bar (behaviour unchanged by this fallback): Fable and Gate C sessions wait until
+  # another seat is under it. Whether a Fable cap should relax the bar too is the owner's call.
+  $overBar = [bool]$capped -and $capped -ne 'fable'
+  $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar
+  if ($win -and $overBar -and [int][math]::Round($win.s5 * 100) -ge $sessBar) {
+    Write-RotateLog "'$act' is capped and no usable seat is under the $sessBar% bar - taking the least-used usable seat, '$($win.label)'" DarkYellow
+  }
   # Access refusal only: if ranking learned nothing because the network failed, step once to the
   # first eligible seat in label order. Do not mark those seats disabled. Do not touch a seat the
   # desktop-app identity rule already excludes. One pick, no second wave of probes.
@@ -1326,15 +1336,15 @@ function Invoke-CheckRotateCore {
     if ($win) { Write-RotateLog "fallback '$($win.label)' with usage unknown (network); not marked disabled" DarkYellow }
   }
   if (-not $win) {
-    # Never rotate onto a fable-capped seat to escape this, and never onto one that would
-    # re-trigger next tick. Surface loudly and leave it to the owner — the same boundary
-    # codex_failover_review.py draws around redeeming a reset.
+    # Never rotate onto a fable-capped seat to escape this, and (unless the active seat is already blocked,
+    # see $overBar above) never onto one that would re-trigger next tick. Surface loudly and leave it to
+    # the owner — the same boundary codex_failover_review.py draws around redeeming a reset.
     $detail = (Rank-Accounts $false $false | ForEach-Object {
                  $sTxt = if ($null -eq $_.s5) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.s5*100) }
                  $wTxt = if ($null -eq $_.w7) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.w7*100) }
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
-    Write-RotateLog "  every alternative is capped, fable-capped, the desktop-app seat, or already >= $sessBar% session. Owner action needed." Red
+    Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
     if ($capped -eq 'access') { Write-SeatHealth $false $act 'exhausted' }
     return 3
   }
@@ -1441,7 +1451,7 @@ function Test-FableCapCached {
 # enough to look broken, and long enough to burn several more points at ~2%/min. Fable is only
 # needed to REJECT a capped target, so buy it one candidate at a time — normally exactly one.
 function Select-RotationTarget {
-  param([int]$Bar, [string]$UnknownExcept)
+  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback)   # -OverBarFallback: the active seat is capped, so after every under-bar seat try the rest, least used first
   if ($PSBoundParameters.ContainsKey('UnknownExcept')) {
     # The access-refusal fallback: usage unknown (network), so no session bar, but every other exclusion
     # still holds - the active seat, the desktop-app seat, a seat marked disabled, and a seat whose cached
@@ -1458,9 +1468,9 @@ function Select-RotationTarget {
     }
     return $null
   }
-  $viable = @(Rank-Accounts $true $false | Where-Object {
-                $_.usable -and ([int][math]::Round($_.s5 * 100)) -lt $Bar })
-  if (-not $viable) { return $null }
+  $usable = @(Rank-Accounts $true $false | Where-Object { $_.usable })
+  $viable = @($usable | Where-Object { ([int][math]::Round($_.s5 * 100)) -lt $Bar })
+  if (-not $viable -and -not $OverBarFallback) { return $null }
   # Among viable seats, prefer the one whose WEEKLY window renews SOONEST (owner, 2026-08-16):
   # that quota is use-it-or-lose-it, so burn the most perishable first. It costs nothing to know —
   # the reset epoch rides along on the session probe we already paid for. Same reasoning as
@@ -1469,6 +1479,8 @@ function Select-RotationTarget {
   # bar would win purely on renewal date and re-trigger a rotation minutes later.
   $roomy   = @($viable | Where-Object { ([int][math]::Round($_.s5 * 100)) -le ($Bar - $MinHeadroom) })
   $ordered = if ($roomy) { @($roomy | Sort-Object { [int64]$_.w7reset }) } else { @($viable | Sort-Object s5) }
+  # One ranking, one pass, each seat probed once: a seat the loop below rejects (Fable-capped) is never tried again.
+  if ($OverBarFallback) { $ordered = @($ordered) + @($usable | Where-Object { @($ordered).label -notcontains $_.label -and ([int][math]::Round($_.s5 * 100)) -lt 100 } | Sort-Object s5) }
   foreach ($c in $ordered) {
     $fu = Get-UsageCached $c.label $true 'fable' '-fable'
     if ($fu.access -eq 'disabled') { continue }                       # the Fable probe was an explicit access refusal: never a target
