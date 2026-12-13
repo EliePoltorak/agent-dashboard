@@ -1,7 +1,7 @@
 (Get-Process -Id $PID).PriorityClass = 'Idle'   # first statement: a long test must not freeze the desktop (children inherit it)
 <#
   test-sync-app-history.ps1 -- scenario test for sync-app-history.ps1's pass 1.4: the isArchived / isStarred
-  flags follow you across seats. (The sidebar pin LIST and groups are not synced -- see the script header.)
+  flags follow you across seats. (Sidebar groups are not synced; the sidebar pin LIST is synced at the seat switch by sidebar-sync.py -- see the script header.)
   Covers: first-run union (a planted disagreement, and again after the state folder is deleted); a record
   not seen last run spreads only when it is on; a record whose write fails, or that can't be read, keeps its
   session's last baseline (the rest is saved), so its stale value does not spread next run; a deleted record

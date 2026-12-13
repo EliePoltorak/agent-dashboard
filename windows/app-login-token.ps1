@@ -52,7 +52,7 @@ function Get-AppLogin([string]$Seat, [string]$AppDir, [string]$SeatRoot, [long]$
   $snap = Join-Path $dir 'config.json'
   if (-not (Test-Path -LiteralPath $snap)) { return @{ state = 'none'; why = 'no app login saved for this seat' } }
   $ownerFile = Join-Path $dir 'owner-uuid.txt'       # which account this seat IS, written at --capture (claude-app-rotator.ps1)
-  $owner = if (Test-Path -LiteralPath $ownerFile) { (Get-Content -LiteralPath $ownerFile -Raw).Trim() } else { '' }
+  $owner = if (Test-Path -LiteralPath $ownerFile) { "$(Get-Content -LiteralPath $ownerFile -Raw)".Trim() } else { '' }
   if (-not $owner) { return @{ state = 'none'; why = 'no usable app login: the seat has no owner-uuid.txt' } }
   # Reading the files can fail for a moment (the app rewriting its config.json, a lock): "busy", which the caller treats as a passing failure.
   # Only the decryption failing, with the files read, is "unreadable": that does not change until the app signs in again.

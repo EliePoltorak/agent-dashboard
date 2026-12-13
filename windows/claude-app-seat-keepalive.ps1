@@ -157,7 +157,8 @@ try {
     foreach ($s in $seats) {
       $tmp = $null
       try {
-        $owner = (Get-Content "$($s.FullName)\owner-uuid.txt" -Raw).Trim()
+        $owner = "$(Get-Content "$($s.FullName)\owner-uuid.txt" -Raw)".Trim()
+        if (-not $owner) { Write-Log "seat $($s.Name): owner-uuid.txt is empty - skipped (re-capture the seat)"; continue }
         if ($owner -eq $liveUuid) { Write-Log "seat $($s.Name): LIVE - skipped (the app owns this chain)"; continue }
         $cfgPath = Join-Path $s.FullName 'config.json'
         $raw = [IO.File]::ReadAllText($cfgPath)
