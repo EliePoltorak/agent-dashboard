@@ -115,9 +115,9 @@ function Get-MergePrTarget {
 # No `session`, no `parked_at`/`ts`, or the transcript missing/unreadable => no evidence => stays parked.
 function Get-OriginKind($o) { if ($null -ne $o -and $o.PSObject.Properties['kind']) { [string]$o.kind } else { $null } }
 function Get-Prop($o, [string]$n) { if ($null -ne $o -and $o.PSObject.Properties[$n]) { $o.$n } else { $null } }
-# The harness can put <system-reminder> blocks in front of the injected ping; they are not part of it.
+# The harness can put <system-reminder> blocks around the injected ping (in front or behind); they are not part of it.
 function Test-RotatorPing([string]$t) {
-  $t = ($t -replace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '').Trim()
+  $t = ($t -replace '(?s)<system-reminder>.*?</system-reminder>', '').Trim()
   return ($t.StartsWith('Usage reset:') -or $t.StartsWith('Claude subscription access was refused on the previous seat') -or $t -ceq 'resume')     # claude-cli-account.ps1's two cap pings
 }
 function Test-CacheKeeperPrompt([string]$t) {
@@ -135,6 +135,8 @@ function Test-ResubmittedText([string]$text, $Pr) {
   $text = ($text -replace '^(?s)(\s*<system-reminder>.*?</system-reminder>)+\s*', '').Trim()
   # A peer message can carry the harness's display prefix in front of its wrapper.
   $text = ($text -replace '^Another Claude session sent a message(?: while you were working)?:\s*', '').Trim()
+  # The harness's display prefix for a coordinator's message: a coordinator wrote it, not him (#3 item 10).
+  if ($text -match '^The coordinator sent a message[^:\r\n]*:') { return $false }
   if (-not $text -or (Test-RotatorPing $text) -or (Test-CacheKeeperPrompt $text)) { return $false }
   if ($text.StartsWith('<cross-session-message')) { return ((Test-RulingText $text $Pr) -eq $true) }
   return ($text -notmatch $script:WrapperTag)
@@ -337,18 +339,16 @@ function Test-ParkedLockAnswered {
   # window is pinged: the fail-open direction, which is what every limit-stopped window got before
   # this check. Both are read before every JSON parse and every 512 lines. If the CPU time cannot be
   # read, only the wall clock bounds the scan.
-  # PassSec bounds the whole resume pass: claude-resume-sessions.ps1 checks every window in one
-  # process, one after another, inside the rotation mutex, so the scans' wall time is summed across
-  # calls in this process ($script:ParkedScanPassSpent). Once the pass has spent PassSec, each further
-  # parked window counts as answered without a scan (fail-open, pinged).
+  # PassSec bounds the transcript scans of one resume pass (the launcher calls are outside it):
+  # claude-resume-sessions.ps1 checks every window in one process, one after another, inside the
+  # rotation mutex, so the scans' wall time is summed across calls in this process
+  # ($script:ParkedScanPassSpent). Once the pass has spent PassSec, each further parked window whose
+  # lock and transcript give evidence to read counts as answered without a scan (fail-open, pinged);
+  # one with no evidence (no session or park stamp, no transcript) stays parked, as it would scanned.
   param([string]$LockPath, [double]$BudgetSec = 15, [double]$WallSec = 60, [double]$PassSec = 60,
     # Test seam: returns this process's CPU seconds. A throw (or $null) leaves only the wall clock bounding the scan.
     [scriptblock]$CpuProbe = { [Diagnostics.Process]::GetCurrentProcess().TotalProcessorTime.TotalSeconds })
   if ($null -eq $script:ParkedScanPassSpent) { $script:ParkedScanPassSpent = 0.0 }
-  $left = $PassSec - $script:ParkedScanPassSpent
-  if ($left -le 0) { return $true }
-  if ($left -lt $WallSec) { $WallSec = $left }
-  $sw = [Diagnostics.Stopwatch]::StartNew()
   try {
     $lock = Get-Content -LiteralPath $LockPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
     # parked_at is the park moment; ts is a heartbeat the launcher re-stamps even while parked,
@@ -357,6 +357,15 @@ function Test-ParkedLockAnswered {
     if (-not $lock.session -or $null -eq $parkTs) { return $false }
     $since = [DateTimeOffset]::FromUnixTimeMilliseconds([long]([double]$parkTs * 1000))
     $sinceKey = $since.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
+    if (-not (Test-Path -LiteralPath ([string]$lock.session) -PathType Leaf)) { return $false }
+  } catch { return $false }
+  # The pass budget is judged only now, after the cheap no-evidence checks above (#3 item 5): a spent pass must not ping a window
+  # those checks keep parked. Nothing here is timed, so a window refused by a spent budget adds nothing to the pass.
+  $left = $PassSec - $script:ParkedScanPassSpent
+  if ($left -le 0) { return $true }
+  if ($left -lt $WallSec) { $WallSec = $left }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  try {
     # A queued_command attachment is stamped when he TYPED it, not when the session read it (it can sit
     # queued for minutes), so its stamp cannot say which side of the park it was read on. Its place in
     # the file can: it counts only when the conversation line (user/assistant) written most recently
