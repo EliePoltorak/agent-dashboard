@@ -1062,6 +1062,53 @@ function Invoke-CheckRotate {
   finally { $mx.ReleaseMutex(); $mx.Dispose() }
 }
 
+# A repeat check soon after NO USABLE TARGET (#97): while the active seat is capped, the proxy and the StopFailure hook ask again every
+# 2-3 s, and each run re-ranked every seat to reach the same answer. It is skipped only while ALL of these hold: same active seat, under
+# $NoTargetRepeatSec since that answer, no cached reset or refusal cooldown has passed since, and nothing ranking reads has changed
+# (Get-RankingInputs). Any new usable seat, sign-in, refusal, app-seat move or reset therefore takes effect at once. No plain time suppression.
+$NoTargetRepeatSec = 30
+# -> @{ fp = SHA-256 over every ranking input; ids = the same over all but the usage caches; until = the earliest reset or cooldown end after now,
+# in epoch s (0: none) }. Inputs: the seats,
+# the desktop-app seats, and each seat's token.txt, access-disabled.json and usage caches (size and write time). The ACTIVE seat's usage
+# caches are left out: the proxy rewrites them on every refused request, and the active seat is never the target while capped; its own
+# reset is in `until`, so it is re-checked once that passes.
+function Get-RankingInputs([string]$Act) {
+  $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $parts = [System.Collections.Generic.List[string]]::new(); $idParts = [System.Collections.Generic.List[string]]::new()
+  $idParts.Add('app=' + ((@(Get-AppSeatLabels) | Sort-Object) -join ','))
+  $until = [int64]0
+  foreach ($l in @(Get-Candidates)) {
+    foreach ($n in 'token.txt', 'access-disabled.json', 'usage-cache.json', 'usage-cache-fable.json') {
+      $f = Join-Path (Join-Path $Root $l) $n
+      $i = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
+      $one = "$l/$n=" + $(if (-not $i) { '-' } elseif ($l -eq $Act -and $n -like 'usage-cache*') { 'active' } else { "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" })
+      if ($n -like 'usage-cache*') { $parts.Add($one) } else { $idParts.Add($one) }
+      if ($i -and $n -ne 'token.txt') {
+        $raw = ''
+        try { $raw = [IO.File]::ReadAllText($f) } catch {}
+        # every *_reset (the proxy stores raw header strings, a probe numbers) and a refusal marker's `until`
+        foreach ($m in [regex]::Matches($raw, '"(?:\w+_reset|until)"\s*:\s*"?(\d+)')) {
+          $e = Get-UsableReset $m.Groups[1].Value
+          if ($e -gt $now -and ($until -eq 0 -or $e -lt $until)) { $until = $e }
+        }
+      }
+    }
+  }
+  $hash = { param($t) (([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) | ForEach-Object { $_.ToString('x2') }) -join '') }
+  $ids = & $hash ($idParts -join "`n")
+  @{ ids = $ids; fp = (& $hash ("$ids`n" + ($parts -join "`n"))); until = $until }
+}
+# True when this check may be skipped as a repeat of $Prev (the state's noTarget: act, ts, fp, until) for active seat $Act at $Now; $Cur is
+# Get-RankingInputs taken now.
+function Test-NoTargetRepeat($Prev, [string]$Act, [int64]$Now, $Cur) {
+  if (-not $Prev -or -not $Act -or [string]$Prev.act -ne $Act) { return $false }
+  $age = $Now - [int64]$Prev.ts
+  if ($age -lt 0 -or $age -ge $NoTargetRepeatSec) { return $false }
+  if ([int64]$Prev.until -gt 0 -and $Now -ge [int64]$Prev.until) { return $false }
+  if (-not $Cur -or [int64]$Cur.until -ne [int64]$Prev.until) { return $false }
+  return ([string]$Prev.fp -eq $Cur.fp)
+}
+
 # Rotations allowed per window before the watcher stops and asks for a human (headroom's
 # supervisor cap). Three in ten minutes means every seat is failing, not that one more will help.
 $RotateCapCount  = 3
@@ -1152,7 +1199,7 @@ function Invoke-CheckRotateCore {
   if (-not $act) { Write-RotateLog "no active account set - nothing to monitor" DarkYellow; return 0 }
   $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 
-  $st = [ordered]@{ acct=''; nextHaiku=0; lastWorst=0; lastTs=0; fableBase=0; fableTs=0; nextFable=0; rotations=@() }
+  $st = [ordered]@{ acct=''; nextHaiku=0; lastWorst=0; lastTs=0; fableBase=0; fableTs=0; nextFable=0; rotations=@(); noTarget=$null }
   if (Test-Path $RotateState) {
     try { $j = Get-Content $RotateState -Raw | ConvertFrom-Json
           foreach ($k in @($st.Keys)) { if ($null -ne $j.$k) { $st[$k] = $j.$k } } } catch {}
@@ -1168,6 +1215,15 @@ function Invoke-CheckRotateCore {
   if ([int64]$st.fableTs -gt $now) { $st.fableTs = 0 }
   # --now (StopFailure hook, proxy): something just hit a limit, so look immediately.
   if ($ForceNow) { $st.nextHaiku = 0 }
+  # The same NO USABLE TARGET moments ago, and nothing it was decided on has changed (#97): the answer cannot differ, so do not re-rank.
+  # Only for --now (the proxy and the hook are what repeat every few seconds; the 5-minute task never comes within 30 s), and never for a
+  # dry run or a forced --threshold, which a person runs to see the decision.
+  $in0 = if ($ForceNow -and -not $DryRun -and $Threshold -le 0) { Get-RankingInputs $act }   # also what a NO USABLE TARGET below is recorded against
+  if ($in0 -and (Test-NoTargetRepeat $st.noTarget $act $now $in0)) {
+    Write-Host "repeat check skipped: NO USABLE TARGET for '$act' $($now - [int64]$st.noTarget.ts)s ago and nothing has changed$(if ($Source) { " ($Source)" })" -ForegroundColor DarkGray
+    return 3
+  }
+  $st.noTarget = $null     # set again below only by a NO USABLE TARGET
 
   $trigger = $null; $capped = $null
   # A seat already marked subscription-disabled is not probed again until the cooldown ends.
@@ -1386,6 +1442,15 @@ function Invoke-CheckRotateCore {
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
     Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
+    # Recorded (so a repeat may be skipped) only when the answer cannot turn on the active seat's own readings, which the fingerprint leaves out:
+    # $overBar, the active seat already blocked (a cap, a refusal or the app seat), when getting more blocked changes nothing; a bar-kept or
+    # Fable-only answer is not, as a session cap arriving next relaxes the bar. Taken after the ranking, so its own cache writes are part of what
+    # a repeat compares, and only when no seat, sign-in, refusal marker or app seat changed during the check ($in0, taken before it).
+    $in = if ($in0 -and $overBar) { Get-RankingInputs $act }
+    if ($in -and $in.ids -eq $in0.ids) {
+      $st.noTarget = [ordered]@{ act = $act; ts = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); fp = $in.fp; until = $in.until }
+      Save-RotateState $st
+    }
     if ($capped -eq 'access') { Write-SeatHealth $false $act 'exhausted' }
     return 3
   }
@@ -1565,6 +1630,15 @@ function Ping-ActiveSessions {
     # by the resume script itself (owner, 2026-10-30) and counted here, never pinged.
     $idle  = @($out | Where-Object { "$_" -match '^Skipped idle session pid' }).Count
     if ($idle) { $skip += ", skipped $idle not stopped by a limit" }
+    # A held session (automatic continue cancelled, or no turn readable past harness lines: a limit stop is likely but not seen): logged by pid
+    # and reason, and counted apart from the idle ones (#75: they used to be counted as 'not stopped by a limit').
+    $held  = @($out | Where-Object { "$_" -match '^Skipped held session pid (\d+): (.*)$' } | ForEach-Object { "pid $($Matches[1]): $($Matches[2])" })
+    foreach ($h in $held) { Write-RotateLog "  skipped held session $h" DarkGray }
+    if ($held.Count) { $skip += ", skipped $($held.Count) held (not resumed, see above)" }
+    # Only when a looked-past line changed the verdict (#75): which kinds, so a wrong look-past leaves a trace.
+    foreach ($b in @($out | Where-Object { "$_" -match '^Limit stop found behind skipped lines, pid (\d+): (.*)$' } | ForEach-Object { "pid $($Matches[1]): $($Matches[2])" })) {
+      Write-RotateLog "  limit stop found behind skipped lines, $b" DarkGray
+    }
     Write-RotateLog "  pinged $n running own-window session(s)$($skip)$($miss): $Message" $(if ($miss) { 'DarkYellow' } else { 'Gray' })
   } catch { Write-RotateLog "  (ping failed: $($_.Exception.Message))" DarkYellow }
 }
