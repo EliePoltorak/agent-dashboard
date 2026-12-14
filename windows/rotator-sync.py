@@ -2,7 +2,7 @@
 """rotator-sync: keep the running rotator folder identical to this repo's windows/ folder.
 
   --check [--quiet] [--fetch | --no-fetch]   compare every file under windows/ at the ref with the live folder (--fetch: fetch first even when it did so recently; --no-fetch: never fetch, compare with the clone as it is)
-  --pull              copy differing / missing files from the ref into the live folder (backs up first)
+  --pull              copy differing / missing files from the ref into the live folder (backs up first), only once GitHub's CI passed on that commit
   --selftest          run the built-in checks
 
 Config (rotator.local.json next to this script, all keys optional):
@@ -10,6 +10,11 @@ Config (rotator.local.json next to this script, all keys optional):
   liveDir    folder the rotator runs from             (default: the folder this script is in)
 Run from inside the clone itself (liveDir in the clone), there is nothing to sync: --pull is refused and --check reports no drift; `git pull` is the update there.
 Python standard library only. It only ever reads the clone: it never commits, pushes or opens a PR.
+
+CI gate: --pull installs the commit the ref names only when that commit's GitHub check runs `test` and `relaunch`, from the
+github-actions app, both concluded success (asked of GitHub's public API, no token, CI_TIMEOUT s). Pending, failed, missing or
+unreachable: nothing is installed and the last line says why ("waiting for CI on <sha>" / "CI failed on <sha>" / "could not check
+CI for <sha>"); it never falls back to an older commit. The dashboard's Update now and its automatic updates both run --pull.
 """
 import argparse
 import contextlib
@@ -25,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = "windows/"
@@ -188,6 +194,47 @@ def update_state(state, change):
 def resolve(repo, ref):
     """The commit `ref` names now. --pull resolves it once, after fetching, so a fetch running meanwhile cannot move what it compares and writes."""
     return git(repo, "rev-parse", "--verify", ref + "^{commit}").stdout.decode().strip()
+
+
+CI_REPO = "EliePoltorak/agent-dashboard"      # main() refuses any other origin (trusted_origin)
+CI_CHECKS = ("test", "relaunch")              # the jobs of .github/workflows/test.yml that main's branch protection requires
+CI_APP = "github-actions"                     # a check run of the same name from another app does not count
+CI_TIMEOUT = 10
+
+
+def ci_runs(sha):
+    """GitHub's check runs for `sha` (the latest run per name), from the public API without a token. Raises on any network or HTTP error."""
+    # shortcut: one page of 100 runs; the workflow has 2 jobs, page if it ever has ~100
+    req = urllib.request.Request("https://api.github.com/repos/%s/commits/%s/check-runs?per_page=100" % (CI_REPO, sha),
+                                 headers={"Accept": "application/vnd.github+json", "User-Agent": "rotator-sync"})
+    with urllib.request.urlopen(req, timeout=CI_TIMEOUT) as r:
+        return json.load(r)
+
+
+def ci_gate(sha):
+    """None when every CI_CHECKS run from CI_APP on `sha` concluded success; otherwise the reason nothing may be installed (one line)."""
+    short = sha[:7]
+    try:
+        runs = ci_runs(sha).get("check_runs")
+        if not isinstance(runs, list):
+            raise ValueError("no check_runs in the answer")
+    except Exception as e:      # network, HTTP (rate limit, 404), JSON: unknown is not passed
+        return "could not check CI for %s (%s: %s)" % (short, type(e).__name__, str(e)[:120])
+    failed, waiting = [], []
+    for name in CI_CHECKS:
+        mine = [r for r in runs if isinstance(r, dict) and r.get("name") == name and (r.get("app") or {}).get("slug") == CI_APP]
+        if not mine:
+            waiting.append("%s: not started" % name)
+        for r in mine:
+            if r.get("status") != "completed":
+                waiting.append("%s: %s" % (name, r.get("status")))
+            elif r.get("conclusion") != "success":
+                failed.append("%s: %s" % (name, r.get("conclusion")))
+    if failed:
+        return "CI failed on %s (%s)" % (short, ", ".join(failed))
+    if waiting:
+        return "waiting for CI on %s (%s)" % (short, ", ".join(waiting))
+    return None
 
 
 def server_blobs(repo, ref):
@@ -437,6 +484,11 @@ def pull_locked(repo, live, ref, state, jpath):
     maybe_fetch(repo, ref, state, force=True)
     at = resolve(repo, ref)
     differing, missing = compare(repo, live, at)
+    why = (differing or missing) and ci_gate(at)       # only a commit whose CI passed is installed; nothing to install needs no CI
+    if why:
+        record(repo, live, ref, state, at)             # the page then shows the commit and files that are waiting, not the last check's
+        sys.stderr.write("rotator-sync: %s; nothing was installed\n" % why)
+        return 1
     stamp = time.strftime("%Y%m%d-%H%M%S")
     # All or nothing: a half-applied update (a script replaced before the new file it imports arrives) cannot start. So every new
     # version is read and written to a .tmp-sync sibling first, touching nothing live; only then is each one swapped in, after a
@@ -536,6 +588,9 @@ def selftest():
     root = tempfile.mkdtemp(prefix="rotator-sync-selftest-")
     real_task_dir = task_dir
     globals()["task_dir"] = lambda name=DASHBOARD_TASK: None      # never this machine's real task: unknown, unless a check below sets it
+    real_ci_runs = ci_runs
+    ci_ok = {"check_runs": [{"name": n, "status": "completed", "conclusion": "success", "app": {"slug": CI_APP}} for n in CI_CHECKS]}
+    globals()["ci_runs"] = lambda sha: ci_ok      # offline: every pull below sees CI passed, except where the CI gate itself is tested
     try:
         repo, live, state = (os.path.join(root, n) for n in ("repo", "live", "state.json"))
         os.makedirs(repo)
@@ -1334,6 +1389,82 @@ def selftest():
         check("a failed pull's list of files it could not put back names each file's backup (and an added file's deletion), not one stamp for all",
               rc_f == 1 and len(line3) == 1 and len(bak3) == 1 and "restore by hand: " in line3[0] and "copies" not in line3[0]
               and "usage-history.py (from %s)" % bak3[0] in line3[0] and "a.py (added by the update: delete it)" in line3[0])
+        # CI gate: only a commit whose `test` and `relaunch` runs (github-actions) concluded success is installed; anything else installs nothing and says why.
+        def run_(name, status="completed", conclusion="success", app=CI_APP):
+            return {"name": name, "status": status, "conclusion": conclusion if status == "completed" else None, "app": {"slug": app}}
+        sha_ = "0123456789abcdef0123456789abcdef01234567"
+
+        def gate_(answer):
+            def fake(sha):
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer
+            globals()["ci_runs"] = fake
+            try:
+                return ci_gate(sha_)
+            finally:
+                globals()["ci_runs"] = lambda sha: ci_ok
+        check("CI gate: both checks passed -> install", gate_({"check_runs": [run_("test"), run_("relaunch")]}) is None)
+        check("CI gate: a check still running -> waiting, naming the short sha",
+              gate_({"check_runs": [run_("test"), run_("relaunch", "in_progress")]}) == "waiting for CI on 0123456 (relaunch: in_progress)")
+        check("CI gate: a failed check -> CI failed, even while the other still runs",
+              gate_({"check_runs": [run_("test", conclusion="failure"), run_("relaunch", "queued")]}) == "CI failed on 0123456 (test: failure)")
+        check("CI gate: cancelled or skipped is not a pass", gate_({"check_runs": [run_("test"), run_("relaunch", conclusion="cancelled")]}).startswith("CI failed on 0123456"))
+        check("CI gate: a check with no run yet -> waiting", gate_({"check_runs": [run_("test")]}) == "waiting for CI on 0123456 (relaunch: not started)")
+        check("CI gate: no runs at all -> waiting", gate_({"total_count": 0, "check_runs": []}).startswith("waiting for CI on 0123456"))
+        check("CI gate: a same-named success from another app does not count",
+              gate_({"check_runs": [run_("test"), run_("relaunch", app="someone-elses-app")]}) == "waiting for CI on 0123456 (relaunch: not started)")
+        check("... and another app's same-named failure does not block",
+              gate_({"check_runs": [run_("test"), run_("relaunch"), run_("relaunch", conclusion="failure", app="someone-elses-app")]}) is None)
+        check("CI gate: the network failing -> could not check, nothing installed",
+              gate_(OSError("unreachable")).startswith("could not check CI for 0123456 (OSError: unreachable"))
+        check("CI gate: an answer without check_runs (an API error body) -> could not check",
+              gate_({"message": "API rate limit exceeded"}).startswith("could not check CI for 0123456"))
+        repo4, live4, st4 = (os.path.join(root, n) for n in ("repo4", "live4", "state4.json"))
+        os.makedirs(repo4)
+        git(repo4, "init", "-q")
+        for k_, v_ in (("user.name", "Self Test"), ("user.email", "selftest@example.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")):
+            git(repo4, "config", k_, v_)
+        write(os.path.join(repo4, "windows", "g.py"), b"new\n")
+        git(repo4, "add", "--", "windows/g.py")
+        git(repo4, "commit", "-q", "-m", "g")
+        head4 = resolve(repo4, "HEAD")
+        write(os.path.join(live4, "g.py"), b"old\n")
+        asked4 = []
+        globals()["ci_runs"] = lambda sha: asked4.append(sha) or {"check_runs": [run_("test", conclusion="failure"), run_("relaunch")]}
+        err4, out4 = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err4), contextlib.redirect_stdout(out4):
+                rc4 = cmd_pull(repo4, live4, "HEAD", st4)
+        finally:
+            globals()["ci_runs"] = lambda sha: ci_ok
+        with open(os.path.join(live4, "g.py"), "rb") as fh:
+            g4 = fh.read()
+        check("a --pull of a commit whose CI failed installs nothing, exits 1, and its last line says so with the sha it resolved",
+              rc4 == 1 and g4 == b"old\n" and asked4 == [head4] and err4.getvalue().strip().splitlines()[-1] == "rotator-sync: CI failed on %s (test: failure); nothing was installed" % head4[:7]
+              and not [n_ for n_ in os.listdir(live4) if ".bak-sync-" in n_ or n_.endswith(".tmp-sync")] and not os.path.exists(journal_path(live4)))
+        st4_ = load_json(st4)
+        check("... and it records what is waiting (the resolved commit and the differing file) in the drift state", st4_.get("ref") == "HEAD %s" % head4[:7] and st4_.get("differing") == ["g.py"])
+        asked4.clear()
+        globals()["ci_runs"] = lambda sha: asked4.append(sha) or {"check_runs": [run_("test"), run_("relaunch", "in_progress")]}
+        err4 = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(err4), contextlib.redirect_stdout(io.StringIO()):
+                rc4 = cmd_pull(repo4, live4, "HEAD", st4)
+        finally:
+            globals()["ci_runs"] = lambda sha: ci_ok
+        check("... and one whose CI is still running waits, also installing nothing", rc4 == 1 and "waiting for CI on %s" % head4[:7] in err4.getvalue() and open(os.path.join(live4, "g.py"), "rb").read() == b"old\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc4 = cmd_pull(repo4, live4, "HEAD", st4)
+        check("... once CI passed the same commit is installed", rc4 == 0 and open(os.path.join(live4, "g.py"), "rb").read() == b"new\n")
+        asked4.clear()
+        globals()["ci_runs"] = lambda sha: asked4.append(sha) or {}
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc4 = cmd_pull(repo4, live4, "HEAD", st4)
+        finally:
+            globals()["ci_runs"] = lambda sha: ci_ok
+        check("a --pull with nothing to install does not ask GitHub about CI", rc4 == 0 and asked4 == [])
         # Idle priority. No test process is ever raised above Idle (this selftest runs at Idle, as main() lowered it, and so does every child it starts), so nothing is started at Normal
         # here: lower_priority is checked by what it asks Windows for (the calls mocked), and by a real call leaving this process at Idle; the profile's rotator-sync function is run
         # from an Idle shell (a copy of the function runs a stand-in script that prints its own class) and must start the script at Idle and leave the shell's class as it found it
@@ -1362,6 +1493,7 @@ def selftest():
                   and "--check|a b" in r.stdout.decode("utf-8", "replace") and out[-1:] == ["shell:Idle"])
     finally:
         globals()["task_dir"] = real_task_dir
+        globals()["ci_runs"] = real_ci_runs
         rmtree(root)
     print("rotator-sync selftest: all passed")
     return 0
