@@ -122,7 +122,8 @@ Check 'probe deadline clears the next 5-min tick under worst-case jitter' `
 #     Fail-open: the ONLY thing that skips an inject is a clean exit-0 JSON status of exactly "parked".
 . (Join-Path (Split-Path -Parent $PSCommandPath) 'MergePrParked.ps1')
 # The suite runs far more scans than one resume pass, so it starts the pass's spent time far below
-# zero (a $PSDefaultParameterValues override does not reach every scope); the pass-budget tests below
+# zero (a $PSDefaultParameterValues override never applies: Test-ParkedLockAnswered is a simple function,
+# and such overrides bind only cmdlets and advanced functions); the pass-budget tests below
 # set it themselves and put it back.
 $script:ParkedScanPassSpent = -1e12
 function FakeStatus([string]$json, [int]$code = 0) { $r = @{ ExitCode = $code; Stdout = $json }; { $r }.GetNewClosure() }
@@ -243,6 +244,13 @@ stuff' 1787 $ts0 @{ origin = @{ kind = 'plugin'; name = 'cache-keeper'; asUser =
   Check 'a scan adds its wall time to the pass' ($script:ParkedScanPassSpent -gt 0)
   $script:ParkedScanPassSpent = 5.0
   Check 'pass budget spent by earlier windows => answered without a scan (fail-open, pinged)' (Test-ParkedLockAnswered -LockPath $lk -PassSec 5)
+  Check '... exactly at the budget (-le 0): no scan ran, the pass time is unchanged' ($script:ParkedScanPassSpent -eq 5.0) "spent $script:ParkedScanPassSpent"
+  $lkNo = Join-Path $sd 'locks/your-org__your-repo__pr89.lock'
+  WriteLock $lkNo $ts0 $null
+  Check 'pass budget spent, lock with no session => still parked (no evidence beats the budget)' (-not (Test-ParkedLockAnswered -LockPath $lkNo -PassSec 5))
+  WriteLock $lkNo $ts0 (Join-Path $sd 'no-such-transcript.jsonl')
+  Check 'pass budget spent, transcript missing => still parked' (-not (Test-ParkedLockAnswered -LockPath $lkNo -PassSec 5))
+  Remove-Item -LiteralPath $lkNo
   $script:ParkedScanPassSpent = 1e9
   Check 'pass budget spent => parked window pinged' (-not (Test-MergePrParked -Repo $repo -Pr 90 -Invoke (FakeStatus $parkedJson)))
   $script:ParkedScanPassSpent = -1e12
@@ -569,7 +577,7 @@ stuff' 1787 $ts0 @{ origin = @{ kind = 'plugin'; name = 'cache-keeper'; asUser =
       'Give me #90''s question so I can put it to the owner. If the owner has already answered it in your window, say so and give his words.',
       # Real broadcast shapes: another PR's answer, a request, a hold (#4904, #6468, #6585, #5986).
       '#91 has the owner''s approval ("A"). Once it''s on main, re-run #90''s halacha-check.',
-      # Another PR's answer beside this number as an issue or comment reference (Codex, c1e3b1b).
+      # Another PR's answer beside this number as an issue or comment reference (Codex, on PR #1's Fable gate pass).
       'The owner answered PR #91; details are recorded on issue #90.',
       'He approved #91, see comment #90 for the thread.',
       'Here is the #90 question. Please carry it to him; his answer must be given in session.',
@@ -704,6 +712,16 @@ stuff' 1787 $ts0 @{ origin = @{ kind = 'plugin'; name = 'cache-keeper'; asUser =
 # 10f. production calls Test-MergePrParked with no -TimeoutSec (claude-resume-sessions.ps1), so the default is the production cap.
 Check 'Test-MergePrParked default -TimeoutSec is 30 s (10 s raced the launcher and failed open)' `
   ((Get-Content (Join-Path (Split-Path -Parent $PSCommandPath) 'MergePrParked.ps1') -Raw) -match '\[int\]\$TimeoutSec = 30,') 'the launcher call needs headroom under load'
+
+# 10g. #3 items 9-10: reminder blocks anywhere around a rotator ping; a coordinator's resubmitted message is not his text.
+Check 'a "resume" ping with a TRAILING system-reminder is still the rotator''s ping' (Test-RotatorPing "resume`n<system-reminder>x</system-reminder>")
+Check '... and with reminders on both sides' (Test-RotatorPing "<system-reminder>a</system-reminder>`nUsage reset: x`n<system-reminder>b</system-reminder>")
+Check 'a "resume" inside other text is not a ping' (-not (Test-RotatorPing "please resume <system-reminder>x</system-reminder>"))
+Check 'a resubmission with the coordinator display prefix is not his text' (-not (Test-ResubmittedText "The coordinator sent a message while you were working:`nplain status text" 90))
+Check '... nor without "while you were working"' (-not (Test-ResubmittedText "The coordinator sent a message: plain" 90))
+Check '... but his own text that only starts like it is his' (Test-ResubmittedText "The coordinator sent a message about Q2 earlier: ignore it, approve A" 90)
+Check '... nor in another case' (Test-ResubmittedText "the coordinator sent a message: approve A" 90)
+Check 'his own text that mentions the coordinator still counts' (Test-ResubmittedText "Tell the coordinator sent a message: go ahead" 90)
 
 # 11. the summary counts skipped separately from pinged/failed (wiring present in both scripts).
 $resSrc = Get-Content (Join-Path (Split-Path -Parent $PSCommandPath) 'claude-resume-sessions.ps1') -Raw
