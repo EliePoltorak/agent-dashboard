@@ -40,6 +40,7 @@ import shutil
 import sys
 import tempfile
 import time
+import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # -I drops the script directory from sys.path
 import sidebar_ldb as L  # noqa: E402
@@ -55,6 +56,18 @@ IDB_DIR = ('IndexedDB', 'https_claude.ai_0.indexeddb.leveldb')
 LS_PIN_NAME = 'LSS-persisted.starred-local-code-sessions'
 CFG_PIN = 'starred-local-code-sessions'
 STATE_VERSION = 2
+GSTATE = '.sidebar-groups-state.json'     # the group edit log (PR 2); the pin state file and its version 2 are unchanged
+GSTATE_VERSION = 1
+DF_NAME = 'dframe-store'
+PEND_MARK = 'ccd-sync-pending:ccd/' + DF_NAME
+PEND_BASE = 'ccd-sync-pending-base:ccd/' + DF_NAME
+BASE_LIMIT = 99000           # the app caps a pending base at 100,000 characters
+GPLAN = 'groups-plan.json'   # <gen>\groups-plan.json: what the stage delivered, read by --verify to advance the cursor
+# the app's wire names for a scope's group fields and the top-level prefs it syncs (from $F / Lj, claude.ai bundle of 2026-12-13); fixtures/dframe-wire-keys.json pins both lists
+WIRE_GROUP = {'groups': 'customGroups', 'assignments': 'customGroupAssignments', 'order': 'customGroupOrder', 'orderedGroups': 'customGroupOrderedIds',
+              'filedApart': 'customGroupFiledApart', 'recentsShow': 'customGroupRecentsShow', 'filingStars': 'customGroupFilingStars'}
+WIRE_PREFS = ('pinnedOrder', 'homeProjectsPinnedOrder', 'groupByByMode', 'sortByByMode', 'recentsTypeFilter', 'recentsStatusFilter', 'coworkActivityDays',
+              'recentsOwnerPick', 'recentsScheduledFilter', 'routinesSidebarPlacement', 'navPinnedIds', 'navPinV')
 
 
 class Skip(Exception):
@@ -137,10 +150,10 @@ def owner_file_state(seats_root, name):
 
 
 class Rec:
-    __slots__ = ('sid', 'cli', 'archived', 'last', 'title')
+    __slots__ = ('sid', 'cli', 'archived', 'last', 'title', 'org')
 
-    def __init__(self, sid, cli, archived, last, title):
-        self.sid, self.cli, self.archived, self.last, self.title = sid, cli, archived, last, title
+    def __init__(self, sid, cli, archived, last, title, org=''):
+        self.sid, self.cli, self.archived, self.last, self.title, self.org = sid, cli, archived, last, title, org
 
 
 class View:
@@ -169,7 +182,7 @@ def read_view(app_dir, acct):
             if not isinstance(cli, str) or not cli or not isinstance(sid, str):
                 continue
             last = j.get('lastActivityAt')
-            recs[sid] = Rec(sid, cli, bool(j.get('isArchived')), last if isinstance(last, (int, float)) else 0, str(j.get('title') or sid))
+            recs[sid] = Rec(sid, cli, bool(j.get('isArchived')), last if isinstance(last, (int, float)) else 0, str(j.get('title') or sid), os.path.basename(os.path.dirname(p)))
         except (OSError, ValueError, AttributeError):
             continue
     return View(recs)
@@ -342,27 +355,42 @@ class Plan:
         self.skips = []              # reasons staging did not happen
         self.lines = []              # report lines
         self.target_pins = None      # Pins of the target's stash
+        self.g = None                # GPlan when the group part is on
 
 
-def compute(seats, views, state, markers, stash_pins, target, gen):
+def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
     """The whole decision, from already-read inputs.
     seats {seat: acct}; views {seat: View}; state dict (empty_state() when there is none); markers {seat: marker dict}; stash_pins {seat: Pins}; -> Plan.
-    Every marker whose `dep` differs from the state's record of that seat is merged (or dismissed) ONCE, oldest `at` first, and recorded in plan.state.seats."""
+    Every marker whose `dep` differs from the state's record of that seat is merged (or dismissed) ONCE, oldest `at` first, and recorded in plan.state.seats.
+    g = {'gs': group state, 'dfs': {seat: Df}} turns the group part on (a departure is merged into the group log once, by its own record `gdeps`)."""
     plan = Plan()
+    gs = gp = None
+    if g is not None:
+        gs, gp = copy.deepcopy(g['gs']), GPlan()
+        gp.on, plan.g = True, gp
     tview = views[target]
     pins = dict(state['pins'])
     merged = {k: dict(v) for k, v in state['seats'].items()}
-    pending = sorted(((m.get('at') if isinstance(m.get('at'), (int, float)) else 0, s, m) for s, m in markers.items() if merged.get(s, {}).get('dep') != m['dep']),
-                     key=lambda t: (t[0], t[1]))
+    pending = sorted(((m.get('at') if isinstance(m.get('at'), (int, float)) else 0, s, m) for s, m in markers.items()
+                      if merged.get(s, {}).get('dep') != m['dep'] or (gs is not None and gs['gdeps'].get(s) != m['dep'])), key=lambda t: (t[0], t[1]))
     for at, s, m in pending:
+        pin_p = merged.get(s, {}).get('dep') != m['dep']
+        grp_p = gs is not None and gs['gdeps'].get(s) != m['dep']          # a departure the group log has not acknowledged yet (S25: the group state is committed first)
         sp = stash_pins.get(s)
         if m.get('dismissed') is True and not m.get('bad'):
             # DISMISSED {dep, dismissed: true}, on purpose by the rotator (nothing to sync: no baseline and no live databases at the departure, or the repair path already reported the loss): silent
-            merged[s] = {'dep': m['dep']}
-            plan.lines.append('departure of %s: dismissed on purpose, nothing to merge' % s)
+            if pin_p:
+                merged[s] = {'dep': m['dep']}
+                plan.lines.append('departure of %s: dismissed on purpose, nothing to merge' % s)
+            if grp_p:
+                gs['gdeps'][s] = m['dep']
             continue
         why = (sp.why if sp else 'its stash was not read') if (sp is None or not sp.ok) else check_marker(m, sp)
         if why:
+            if grp_p:
+                gs['gdeps'][s] = m['dep']
+            if not pin_p:
+                continue
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again
             if why == 'it has no baseline' and s not in state['seats']:
                 plan.dismissed_seats.append(s)
@@ -372,6 +400,25 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
                 plan.not_synced.append('edits made on %s were not synced: %s; redo them' % (s, why))
             continue
         base = m['baseline']
+        if grp_p:
+            df = g['dfs'].get(s)
+            if df is None or not df.ok:
+                plan.not_synced_seats.append(s)
+                plan.not_synced.append('group edits made on %s were not synced: %s; redo them' % (s, df.why if df else 'its store was not read'))
+                gs['gdeps'][s] = m['dep']
+            else:
+                prevo = gs['gobs'].get(s, {})
+                if prevo.get('base') == base['gen'] and isinstance(prevo.get('g'), dict):
+                    bsnap, bconf, btouch, bdisp = prevo['g'], prevo.get('conf') or {}, {}, {}            # the lineage continues (a stash-pair install): compared with what the last merge observed
+                else:
+                    bsnap = base.get('g') if isinstance(base.get('g'), dict) else {}
+                    bconf, btouch, bdisp = base.get('gconf') or {}, base.get('gtouched') or {}, base.get('gdisp') or {}
+                g_departure(gs, s, seats[s], bsnap, bconf, btouch, bdisp, df, views[s], m['dep'], gp.lines, gp)
+                snap_now = group_snapshot(df.obj, seats[s])
+                gs['gobs'][s] = {'base': base['gen'], 'g': snap_now, 'conf': {sc: True for sc in snap_now}}
+                gs['gdeps'][s] = m['dep']
+        if not pin_p:
+            continue
         prev = merged.get(s, {})
         base_pins = set(prev['observed']) if prev.get('base') == base['gen'] and isinstance(prev.get('observed'), list) else set(base['pins'])
         # pins the app dropped at launch (written by the verifier) are no evidence of an unpin, on either path, but only for the activation that produced them
@@ -388,6 +435,8 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
     if tp is None or not tp.ok:
         plan.skips.append('the target seat %s: %s' % (target, tp.why if tp else 'no stash'))
         plan.state = {'version': STATE_VERSION, 'gen': gen, 'pins': pins, 'seats': merged}
+        if gp:
+            gp.state, gp.dirty = gs, gs != g['gs']
         return plan
     cur = list(tp.pins)
     new = list(cur)
@@ -413,7 +462,635 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
     plan.no_copy = len(plan.no_copy_items)
     plan.old_list, plan.new_list = cur, new
     plan.state = {'version': STATE_VERSION, 'gen': gen, 'pins': pins, 'seats': merged}
+    if gp:
+        tdf = g['dfs'].get(target)
+        if tdf is None:
+            gp.skips.append('groups on %s: its store was not read' % target)
+        else:
+            g_stage_target(gs, gp, target, seats[target], tdf, tview, gen, 'stage:' + gen)
+        gp.state, gp.dirty = gs, gs != g['gs']
     return plan
+
+
+# ---- groups (PR 2): sidebar GROUPS across seats --------------------------------------------------------------------------------------
+# The design is the plan "sidebar-sync-issue10-groups-plan" (wiki handoffs). A group is carried between seats as an EDIT LOG of ops on canonical group ids (cid),
+# kept in .sidebar-groups-state.json; each seat's own group ids (gid) map to cids in `gids`. Only the group part of `dframe-store` is touched; the staged store goes
+# in with the app's own offline-edit path (plain pending marker + three-way base), so the app merges it per item into what the server holds.
+
+def wire_base(state, scope, sections=False):
+    """The app's wire form of `state` for `scope`, as the three-way merge's ancestor. `sections` adds `sidebarSections` (members filtered to the assignment keys,
+    as the app's serverPartialize does). shortcut: the app's own normalisation of the section list (EUw) was not readable, so the list goes as stored; the journey proves it live."""
+    sc = (state.get('customGroupsByScope') or {}).get(scope) or {}
+    out = {w: sc[k] for k, w in WIRE_GROUP.items() if k in sc}
+    out.update({k: state[k] for k in WIRE_PREFS if k in state})
+    if sections:
+        secs = ((state.get('codeSidebarByScope') or {}).get(scope) or {}).get('sections')
+        if isinstance(secs, list):
+            keys = sc.get('assignments') or {}
+            out['sidebarSections'] = [({**x, 'members': [m for m in x['members'] if m in keys]} if isinstance(x, dict) and isinstance(x.get('members'), list) else x) for x in secs]
+    return out
+
+
+def encode_like(old, text):
+    """The new Local Storage value in the same one-byte prefix form as the old one (\\x00 UTF-16LE or \\x01 Latin-1), Latin-1 only when it fits."""
+    if old and old[0] == 0:
+        return b'\x00' + text.encode('utf-16-le')
+    return L.ls_encode(text)
+
+
+def new_cid():
+    return 'sg-' + str(uuid.uuid4())
+
+
+def empty_gstate():
+    return {'version': GSTATE_VERSION, 'head': 0, 'ops': [], 'cursor': {}, 'deferred': {}, 'gdeps': {}, 'gids': {}, 'names': {}, 'dead': {}, 'gobs': {}}
+
+
+def load_gstate(path):
+    """The empty group state when the file is absent; the dict when readable; Skip when present but unreadable or of another version (the group part is skipped)."""
+    if not os.path.exists(path):
+        return empty_gstate()
+    try:
+        j = jread(path)
+        if not isinstance(j, dict) or j.get('version') != GSTATE_VERSION or not isinstance(j.get('ops'), list) or not isinstance(j.get('head'), int):
+            raise ValueError('unknown shape')
+        for k, t in (('cursor', dict), ('deferred', dict), ('gdeps', dict), ('gids', dict), ('names', dict), ('dead', dict), ('gobs', dict)):
+            if not isinstance(j.get(k), t):
+                raise ValueError('unknown shape')
+        return j
+    except (OSError, ValueError) as e:
+        raise Skip('the group state file is unreadable (%s)' % e)
+
+
+def write_gstate(path, gs):
+    tmp = path + '.tmp'
+    try:
+        write_text(tmp, jdump(gs))
+        os.replace(tmp, path)
+    except OSError as e:
+        raise Skip('the group state could not be written (%s)' % e)
+
+
+class Df:
+    """A seat's `dframe-store` read from its Local Storage (ok False + why when it cannot be used), with the app's own pending-upload marker and base."""
+
+    def __init__(self, ok, why='', obj=None, raw=None, clean=True, marker=None, base=None):
+        self.ok, self.why, self.obj, self.raw, self.clean, self.marker, self.base = ok, why, obj, raw, clean, marker, base
+
+
+def read_df(ls_dir):
+    try:
+        snap = L.read_snapshot(ls_dir)
+    except (L.LdbError, OSError, ValueError) as e:
+        return Df(False, 'Local Storage unreadable (%s)' % e)
+    if snap.damaged_mid:
+        return Df(False, 'Local Storage is damaged mid-file; the app rewrites it in time')
+    e = snap.entries.get(L.ls_key(DF_NAME))
+    if not e:
+        return Df(False, 'it has no %s' % DF_NAME)
+    try:
+        obj = json.loads(L.ls_decode(e[1]))
+        if not isinstance(obj, dict) or not isinstance(obj.get('state'), dict):
+            raise ValueError('unknown shape')
+
+        def val(name):
+            v = snap.entries.get(L.ls_key(name))
+            return (L.ls_decode(v[1]) or None) if v else None
+        return Df(True, '', obj, e[1], bool(snap.clean), val(PEND_MARK), val(PEND_BASE))
+    except (L.LdbError, ValueError) as ex:
+        return Df(False, '%s is unreadable (%s)' % (DF_NAME, ex))
+
+
+def gview(obj, scope):
+    """One scope's group data from a dframe-store object: {groups [(gid, name)], names, assign {sid: gid} (code:local_ keys only), order [gid] (groups that have a manual
+    section, by section order)}; None when the scope has no usable group entry."""
+    st = obj['state']
+    cg = (st.get('customGroupsByScope') or {}).get(scope)
+    if not isinstance(cg, dict) or not isinstance(cg.get('groups'), list):
+        return None
+    groups = []
+    for g in cg['groups']:
+        if not isinstance(g, dict) or not isinstance(g.get('id'), str) or not isinstance(g.get('name'), str):
+            return None
+        groups.append((g['id'], g['name']))
+    asg = cg.get('assignments') if cg.get('assignments') is not None else {}
+    if not isinstance(asg, dict):
+        return None
+    ids = {g for g, _ in groups}
+    secs = ((st.get('codeSidebarByScope') or {}).get(scope) or {}).get('sections')
+    ordered = []
+    if isinstance(secs, list):
+        ms = [(x['order'] if isinstance(x.get('order'), (int, float)) else 0, i, x['id']) for i, x in enumerate(secs)
+              if isinstance(x, dict) and x.get('kind') == 'manual' and x.get('id') in ids]
+        ordered = [g for _, _, g in sorted(ms)]
+    return {'groups': groups, 'names': dict(groups), 'order': ordered,
+            'assign': {k[len('code:'):]: v for k, v in asg.items() if k.startswith('code:local_') and isinstance(v, str)}}
+
+
+def own_scopes(obj, acct):
+    return sorted(s for s in (obj['state'].get('customGroupsByScope') or {}) if isinstance(s, str) and s.casefold().startswith(acct.casefold() + '/'))
+
+
+def group_snapshot(obj, acct):
+    """The baseline's group part: {scope: {groups: {gid: {name, pos}}, assign: {sid: gid}}} for EVERY scope of the account in the store."""
+    out = {}
+    for scope in own_scopes(obj, acct):
+        v = gview(obj, scope)
+        if v is None:
+            continue
+        pos = {g: i for i, g in enumerate(v['order'])}
+        out[scope] = {'groups': {g: {'name': n, 'pos': pos.get(g)} for g, n in v['groups']}, 'assign': {s: g for s, g in v['assign'].items() if g in v['names']}}
+    return out
+
+
+def scope_org(scope):
+    return scope.split('/', 1)[1] if '/' in scope else ''
+
+
+def copies_in(view, cli, org):
+    return [r for r in view.by_cli.get(cli, []) if r.org.casefold() == org.casefold()]
+
+
+def pref_gid(copies, assign):
+    """The gid of the preferred copy (copies are preferred first) that has an assignment, else None."""
+    for r in copies:
+        if assign.get(r.sid) is not None:
+            return assign[r.sid]
+    return None
+
+
+# ---- the edit log ------------------------------------------------------------------------------------------------------------------
+
+def op_keys(o):
+    k, org = o['op'], o['org']
+    if k == 'create':
+        return [('x', org, o['cid']), ('n', org, o['cid'])]
+    if k == 'rename':
+        return [('n', org, o['cid'])]
+    if k == 'delete':
+        return [('x', org, o['cid'])]
+    if k in ('move', 'ungroup'):
+        return [('m', org, o['cli'])]
+    return [('o', org)]
+
+
+def newest_by_key(ops):
+    out = {}
+    for o in ops:
+        for k in op_keys(o):
+            if k not in out or o['seq'] > out[k]['seq']:
+                out[k] = o
+    return out
+
+
+def deliverable(gs, target, org):
+    """The ops to deliver to `target` in `org`, oldest first: per key only the newest op of the whole log counts; not from the target; after its cursor or deferred; a move
+    into a cid that is dead at the log head is dropped."""
+    cur = gs['cursor'].get(target, {}).get(org, 0)
+    dfr = set(gs['deferred'].get(target, {}).get(org, []))
+    dead = set(gs['dead'].get(org, []))
+    out = {}
+    for o in newest_by_key(gs['ops']).values():
+        if o['org'] != org or o['from_seat'] == target or not (o['seq'] > cur or o['seq'] in dfr):
+            continue
+        if o['op'] == 'move' and o['cid'] in dead:
+            continue
+        out[o['seq']] = o
+    return [out[k] for k in sorted(out)]
+
+
+def g_add(gs, org, op, seat, dep, **kw):
+    gs['head'] += 1
+    o = {'seq': gs['head'], 'org': org, 'op': op, 'from_seat': seat, 'dep': dep}
+    o.update({k: v for k, v in kw.items() if v is not None})
+    gs['ops'].append(o)
+    return o
+
+
+def g_identity(gs, org, seat, gid, name):
+    """-> (cid, is_new). A seat's gid is already mapped, or joins a live cid when EXACTLY ONE live cid in the org has its casefolded name and that cid has no gid on this seat
+    (a second 'Maintenance' on one seat stays apart), else a new cid (the caller logs the create). Names differing only in case are the same group (owner rule)."""
+    gm = gs['gids'].setdefault(org, {}).setdefault(seat, {})
+    if gid in gm:
+        return gm[gid], False
+    names = gs['names'].setdefault(org, {})
+    dead = set(gs['dead'].get(org, []))
+    same = [c for c, n in names.items() if c not in dead and n.casefold() == name.casefold()]
+    if len(same) == 1 and same[0] not in set(gm.values()):
+        gm[gid] = same[0]
+        return same[0], False
+    cid = new_cid()
+    gm[gid] = cid
+    names[cid] = name
+    return cid, True
+
+
+class GPlan:
+    """The group half of a Plan."""
+
+    def __init__(self):
+        self.on = False
+        self.state = None            # the new group state (dict) to commit BEFORE the pin state
+        self.dirty = False
+        self.lines = []              # report lines
+        self.skips = []              # why the group part of this stage was skipped
+        self.puts = None             # [(key, value)] for the staged Local Storage batch
+        self.baseline = None         # group fields for baseline.json
+        self.stash_baseline = None   # group fields for baseline-stash.json
+        self.plan_file = None        # groups-plan.json
+        self.stats = {}              # report counts by kind -> [text]
+        self.n = 0
+        self.projected = None        # (scope, new obj)
+
+    def stat(self, kind, text):
+        self.stats.setdefault(kind, []).append(text)
+
+
+# ---- departure diff ------------------------------------------------------------------------------------------------------------------
+
+def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines, gp):
+    """Merge one seat's group departure into the working group state `gs`: the seat's stash store `df` against `base` ({scope: {groups, assign}}). `bconf` {scope: bool}
+    says which scopes the baseline confirmed (only those may produce renames, deletes, ungroups and order ops: an unconfirmed one is read additively). `btouch` / `bdisp`
+    are the baseline's delivered-op and disputed items. -> number of ops added."""
+    n0 = gs['head']
+    snap = group_snapshot(df.obj, acct)
+    for scope in sorted(set(snap) | set(base)):
+        org = scope_org(scope)
+        v = gview(df.obj, scope) if scope in snap else None
+        if v is None:
+            lines.append('groups of %s in workspace %s: its store has no group entry for it (no evidence; nothing read)' % (seat, org))
+            continue
+        b = base.get(scope) or {}
+        conf = bool(b) and bconf.get(scope) is True and df.clean
+        bg, ba = b.get('groups', {}), b.get('assign', {})
+        tch, disp = btouch.get(scope, {}), bdisp.get(scope, {})
+        tgids, tsids = set(tch.get('gids', [])), set(tch.get('sids', []))
+        gm = gs['gids'].setdefault(org, {}).setdefault(seat, {})
+        names = gs['names'].setdefault(org, {})
+        dead = gs['dead'].setdefault(org, [])
+        new_ops = []
+
+        def add(op, **kw):
+            o = g_add(gs, org, op, seat, dep, **kw)
+            new_ops.append(o)
+            return o
+        if not conf:
+            lines.append('groups of %s in workspace %s: read additively (new groups and memberships only; the baseline is %s)' % (seat, org, 'missing' if not b else 'unconfirmed'))
+        # 1. new groups (identity), renames
+        disp_groups = set(disp.get('groups', []))
+        for gid, name in v['groups']:
+            if gid in disp_groups and gid not in bg:
+                continue                                       # the app kept a group a delivered delete removed (disputed): not a new group
+            if gid not in bg or gid not in gm:
+                cid, is_new = g_identity(gs, org, seat, gid, name)
+                if is_new:
+                    add('create', cid=cid, name=name)
+                    gp.stat('log:created', '%s (%s)' % (name, seat))
+                elif gid not in bg:
+                    lines.append('group %r on %s joins the group of the same name already synced' % (name, seat))
+                    names.setdefault(cid, name)
+            elif conf and bg[gid].get('name') != name and disp.get('names', {}).get(gid) != name:
+                cid = gm[gid]
+                names[cid] = name
+                add('rename', cid=cid, name=name)
+                gp.stat('log:renamed', '%s -> %s (%s)' % (bg[gid].get('name'), name, seat))
+        # 2. deleted groups: only from a confirmed, clean read, and never when EVERY untouched baseline group is gone at once
+        deleted = set()
+        untouched = [g for g in bg if g not in tgids]
+        gone = [g for g in bg if g not in v['names'] and g not in set(disp.get('dropped', []))]
+        if conf:
+            if untouched and all(g in gone for g in untouched):
+                lines.append('every group of %s in workspace %s is gone at once: not read as deletions (deleting the only or last group of a workspace never syncs)' % (seat, org))
+            else:
+                for gid in gone:
+                    cid = gm.get(gid)
+                    if cid:
+                        add('delete', cid=cid)
+                        deleted.add(gid)
+                        if cid not in dead:
+                            dead.append(cid)
+                        gp.stat('log:deleted', '%s (%s)' % (bg[gid].get('name'), seat))
+        # 3. memberships, per (org, cli) across that cli's copies
+        before_n = [s for s in ba if s not in tsids]
+        gone_a = [s for s in before_n if s not in v['assign'] and s in view.recs]
+        all_gone = bool(before_n) and bool([s for s in before_n if s in view.recs]) and len(gone_a) == len([s for s in before_n if s in view.recs])
+        if conf and all_gone:
+            lines.append('every group assignment of %s in workspace %s is gone at once: not read as un-grouping' % (seat, org))
+        for cli in sorted(view.by_cli):
+            cps = copies_in(view, cli, org)
+            if not cps:
+                continue
+            bgid, ngid = pref_gid(cps, ba), pref_gid(cps, v['assign'])
+            bcid, ncid = gm.get(bgid) if bgid else None, gm.get(ngid) if ngid else None
+            if ngid and ncid and ncid != bcid:
+                sid = next(r.sid for r in cps if v['assign'].get(r.sid) == ngid)
+                if disp.get('assign', {}).get(sid) == ngid:
+                    continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
+                add('move', cid=ncid, cli=cli)
+                gp.stat('log:moved', '%s -> %s (%s)' % (cps[0].title, v['names'].get(ngid), seat))
+            elif not ngid and bgid and conf and not all_gone and bgid not in deleted:
+                sid = next(r.sid for r in cps if ba.get(r.sid) == bgid)
+                if disp.get('assign', {}).get(sid, 0) is None:
+                    continue
+                add('ungroup', cli=cli)
+                gp.stat('log:ungrouped', '%s (%s)' % (cps[0].title, seat))
+        # 4. group order: the RELATIVE order of groups both lists know (a created group's default placement renumbers the others and is not an edit)
+        cur_o = [gm[g] for g in v['order'] if g in gm]
+        common = [g for g in v['order'] if g in bg and bg[g].get('pos') is not None and g not in disp_groups]
+        bcommon = [g for g in sorted((g for g in bg if bg[g].get('pos') is not None), key=lambda g: bg[g]['pos']) if g in set(common)]
+        seeded = any(o['op'] == 'order' and o['org'] == org for o in gs['ops'])
+        if conf and common != bcommon and disp.get('order') != common:
+            add('order', order=cur_o)
+            gp.stat('log:reordered', 'groups of workspace %s (%s)' % (org, seat))
+        elif not seeded and len(cur_o) >= 2:
+            add('order', order=cur_o)
+        # 5. the leaving seat wins: editing a dead cid revives it, with that seat's name and every member it holds now
+        for cid in sorted({o['cid'] for o in new_ops if o['op'] in ('rename', 'move') and o['cid'] in dead}):
+            gid = next((g for g, c in gm.items() if c == cid), None)
+            if gid is None or gid not in v['names']:
+                continue
+            dead.remove(cid)
+            names[cid] = v['names'][gid]
+            add('create', cid=cid, name=v['names'][gid])
+            have = {o['cli'] for o in new_ops if o['op'] == 'move' and o['cid'] == cid}
+            for cli in sorted(view.by_cli):
+                cps = copies_in(view, cli, org)
+                if cps and pref_gid(cps, v['assign']) == gid and cli not in have:
+                    add('move', cid=cid, cli=cli)
+            gp.stat('log:revived', '%s (%s won over a deletion elsewhere)' % (v['names'][gid], seat))
+    return gs['head'] - n0
+
+
+def g_target_unknown(gs, target, acct, df, tview, dep, gp):
+    """The target stash's groups and memberships the log lacks become create / move ops from the target (identity rule above), so they reach other seats and never return."""
+    n0 = gs['head']
+    for scope in sorted(group_snapshot(df.obj, acct)):
+        org = scope_org(scope)
+        v = gview(df.obj, scope)
+        if v is None:
+            continue
+        gm = gs['gids'].setdefault(org, {}).setdefault(target, {})
+        for gid, name in v['groups']:
+            if gid not in gm:
+                cid, is_new = g_identity(gs, org, target, gid, name)
+                if is_new:
+                    g_add(gs, org, 'create', target, dep, cid=cid, name=name)
+                    gp.stat('elsewhere', 'group %s already on %s, not yet synced' % (name, target))
+        keys = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org}
+        for cli in sorted(tview.by_cli):
+            cps = copies_in(tview, cli, org)
+            gid = pref_gid(cps, v['assign']) if cps else None
+            if gid and gid in gm and ('m', org, cli) not in keys:
+                g_add(gs, org, 'move', target, dep, cid=gm[gid], cli=cli)
+        cur_o = [gm[g] for g in v['order'] if g in gm]
+        if len(cur_o) >= 2 and not any(o['op'] == 'order' and o['org'] == org for o in gs['ops']):
+            g_add(gs, org, 'order', target, dep, order=cur_o)
+    return gs['head'] - n0
+
+
+# ---- projection onto the target ---------------------------------------------------------------------------------------------------
+
+def _find_group(groups, gid):
+    return next((g for g in groups if g.get('id') == gid), None)
+
+
+def _drop_key(order, key):
+    for gid in list(order):
+        if isinstance(order[gid], list) and key in order[gid]:
+            order[gid] = [k for k in order[gid] if k != key]
+            if not order[gid]:
+                del order[gid]
+
+
+def _apply_order(secs, groups, rev, op_cids, created, names):
+    """-> the new section list, or None when it would not change. Only the manual sections of groups move: every other section keeps its place; the groups the op does not list
+    stay after their nearest listed predecessor; a group created in this delivery gets a manual section (settings copied from a neighbouring manual section) at its op position."""
+    gid_set = {g['id'] for g in groups}
+    full = [s for _, _, s in sorted((((x.get('order') if isinstance(x.get('order'), (int, float)) else 0), i, x) for i, x in enumerate(secs)), key=lambda t: (t[0], t[1]))]
+
+    def is_g(x):
+        return x.get('kind') == 'manual' and x.get('id') in gid_set
+    cur = [x['id'] for x in full if is_g(x)]
+    sec = {x['id']: x for x in full if is_g(x)}
+    listed = [rev[c] for c in op_cids if c in rev and rev[c] in gid_set and (rev[c] in sec or rev[c] in created)]
+    res = list(listed)
+    for i, g in enumerate(cur):
+        if g not in res:
+            pred = next((p for p in reversed(cur[:i]) if p in res), None)
+            res.insert(0 if pred is None else res.index(pred) + 1, g)
+    keep = []
+    for i, g in enumerate(res):
+        if g not in sec:
+            nb = sec.get(res[i - 1]) if i else None
+            nb = nb or next((sec[x] for x in res[i + 1:] if x in sec), None)
+            if nb is None:
+                continue                                          # no neighbouring manual section to copy settings from: the group lands at the app's default spot
+            new = {**nb, 'id': g, 'name': names.get(g, '')}
+            if 'members' in nb:
+                new['members'] = []
+            sec[g] = new
+        keep.append(g)
+    slots = [i for i, x in enumerate(full) if is_g(x)]
+    if not slots:
+        return None
+    out, ri = [], 0
+    for i, x in enumerate(full):
+        if i in slots:
+            if ri < len(keep):
+                out.append(sec[keep[ri]])
+                ri += 1
+            if i == slots[-1]:
+                out += [sec[g] for g in keep[ri:]]
+                ri = len(keep)
+        else:
+            out.append(x)
+    out = [x if x.get('order') == i else {**x, 'order': i} for i, x in enumerate(out)]
+    if [(x.get('id'), x.get('order')) for x in out] == [(x.get('id'), x.get('order')) for x in secs] and len(out) == len(secs):
+        return None
+    return out
+
+
+def g_project(gs, target, scope, obj, tview, ops, gp):
+    """Apply the deliverable `ops` to a copy of the target's store `obj`, in `scope`. -> (new obj, touched, delivered seqs, deferred seqs, changed). Keys the sync does not own
+    (code:session_*, project:*, a code:local_ key with no record on the target) are never touched; section settings never change."""
+    new = copy.deepcopy(obj)
+    st = new['state']
+    org = scope_org(scope)
+    sc = st['customGroupsByScope'][scope]
+    groups = sc['groups']
+    for kk in ('assignments', 'order'):
+        if not isinstance(sc.get(kk), dict):
+            sc[kk] = {}
+    asg, order = sc['assignments'], sc['order']
+    cs = (st.get('codeSidebarByScope') or {}).get(scope)
+    secs = cs['sections'] if isinstance(cs, dict) and isinstance(cs.get('sections'), list) else None
+    gm = gs['gids'].setdefault(org, {}).setdefault(target, {})
+    rev = {c: g for g, c in gm.items()}
+    names = gs['names'].setdefault(org, {})
+    touched = {'gids': [], 'sids': [], 'order': False}
+    delivered, deferred, created = [], [], []
+    changed = False
+    sec_changed = False
+    mode = next((g.get('mode') for g in groups if g.get('mode')), 'code')
+    for o in ops:
+        k, cid = o['op'], o.get('cid')
+        gid = rev.get(cid) if cid else None
+        grp = _find_group(groups, gid) if gid else None
+        if k == 'create':
+            if grp:
+                delivered.append(o['seq'])
+                continue
+            name = names.get(cid) or o.get('name') or ''
+            gid = gid or 'cg-' + str(uuid.uuid4())
+            gm[gid] = cid
+            rev[cid] = gid
+            groups.append({'id': gid, 'name': name, 'mode': mode})
+            created.append(gid)
+            touched['gids'].append(gid)
+            gp.stat('created', '%s (from %s)' % (name, o['from_seat']))
+            changed = True
+        elif k == 'rename':
+            name = names.get(cid) or o.get('name') or ''
+            if grp and grp.get('name') != name:
+                gp.stat('renamed', '%s -> %s (from %s)' % (grp.get('name'), name, o['from_seat']))
+                grp['name'] = name
+                touched['gids'].append(gid)
+                changed = True
+        elif k in ('move', 'ungroup'):
+            cps = copies_in(tview, o['cli'], org)
+            if not cps:
+                if k == 'move':
+                    deferred.append(o['seq'])
+                    gp.stat('deferred', 'no copy of "%s" on %s yet (its group comes at a later switch)' % (o['cli'], target))
+                delivered.append(o['seq'])
+                continue
+            if k == 'move':
+                if not grp:
+                    gp.stat('skipped', 'move of %s: its group is not on %s' % (cps[0].title, target))
+                else:
+                    key = 'code:' + cps[0].sid
+                    if asg.get(key) != gid:
+                        asg[key] = gid
+                        _drop_key(order, key)
+                        order.setdefault(gid, []).append(key)
+                        touched['sids'].append(cps[0].sid)
+                        gp.stat('moved', '%s -> %s (from %s)' % (cps[0].title, grp.get('name'), o['from_seat']))
+                        changed = True
+            else:
+                for r in cps:
+                    key = 'code:' + r.sid
+                    if key in asg:
+                        del asg[key]
+                        _drop_key(order, key)
+                        touched['sids'].append(r.sid)
+                        gp.stat('ungrouped', '%s (from %s)' % (r.title, o['from_seat']))
+                        changed = True
+        elif k == 'delete':
+            if grp:
+                held = [kk for kk, vv in asg.items() if vv == gid]
+                owned = [kk for kk in held if kk.startswith('code:local_') and kk[len('code:'):] in tview.recs]
+                if len(owned) != len(held):
+                    gp.stat('kept', 'group %s on %s holds sessions this sync does not own: not deleted' % (grp.get('name'), target))
+                else:
+                    for kk in held:
+                        del asg[kk]
+                        touched['sids'].append(kk[len('code:'):])
+                    order.pop(gid, None)
+                    groups.remove(grp)
+                    if secs is not None and any(x.get('id') == gid for x in secs):
+                        secs[:] = [x for x in secs if x.get('id') != gid]
+                        sec_changed = True
+                    gm.pop(gid, None)
+                    rev.pop(cid, None)
+                    touched['gids'].append(gid)
+                    gp.stat('deleted', '%s (from %s)' % (grp.get('name'), o['from_seat']))
+                    changed = True
+        elif k == 'order':
+            if secs is None:
+                gp.stat('skipped', 'the group order: %s has no section list for this workspace' % target)
+            else:
+                ns = _apply_order(secs, groups, rev, o.get('order') or [], set(created), names_by_gid(groups))
+                if ns is not None:
+                    cs['sections'] = secs = ns
+                    sec_changed = True
+                    touched['order'] = True
+                    gp.stat('reordered', 'groups of workspace %s (from %s)' % (org, o['from_seat']))
+        delivered.append(o['seq'])
+    changed = changed or sec_changed
+    return new, touched, delivered, deferred, changed
+
+
+def names_by_gid(groups):
+    return {g['id']: g.get('name', '') for g in groups}
+
+
+# ---- the target: unknown groups, delivery, staged store, baseline -----------------------------------------------------------------------
+
+def g_fields(obj, acct, gscope=None, touched=None):
+    """The group fields of a baseline for the store `obj` (the target's installed store)."""
+    snap = group_snapshot(obj, acct)
+    return {'g': snap, 'gscope': gscope, 'gconf': {s: False for s in snap}, 'gconfirmed': False, 'gtouched': touched or {}, 'gdisp': {}}
+
+
+def g_stage_target(gs, gp, target, acct, df, tview, gen, dep):
+    """The target's side of one stage (the working group state `gs` already holds every merged departure). Fills gp: the stash baseline, and, when there is something to
+    deliver, the staged Local Storage puts (store + plain marker + three-way base), the baseline and groups-plan.json."""
+    if not df.ok:
+        gp.skips.append('groups on %s: %s' % (target, df.why))
+        return
+    g_target_unknown(gs, target, acct, df, tview, dep, gp)
+    gp.stash_baseline = g_fields(df.obj, acct)
+    scope = df.obj['state'].get('lastSidebarScopeKey')
+    scopes = own_scopes(df.obj, acct)
+    if scope not in scopes or gview(df.obj, scope) is None:
+        gp.lines.append('groups on %s: it has no active workspace of its own account (lastSidebarScopeKey %r); nothing delivered' % (target, scope))
+        return
+    others = [s for s in scopes if s != scope and deliverable(gs, target, scope_org(s))]
+    if others:
+        gp.lines.append('groups for workspace(s) %s wait until %s is switched in with that workspace active' % (', '.join(scope_org(s) for s in others), target))
+    org = scope_org(scope)
+    ops = deliverable(gs, target, org)
+    if not ops:
+        return
+    if df.marker or df.base:
+        gp.skips.append('groups on %s: the app has its own upload pending on %s; left as it is' % (target, scope))
+        return
+    saved_gids = copy.deepcopy(gs['gids'])
+    new, touched, delivered, deferred, changed = g_project(gs, target, scope, df.obj, tview, ops, gp)
+    gp.plan_file = {'target': target, 'gen': gen, 'org': org, 'scope': scope, 'head': gs['head'], 'delivered': delivered, 'deferred_new': deferred, 'staged': False}
+    if not changed:
+        gs['gids'] = saved_gids
+        return
+    base = jdump({'stamp': scope, 'replaced': [], 'base': wire_base(df.obj['state'], scope, sections=True)})
+    if len(base) > BASE_LIMIT:
+        gs['gids'] = saved_gids
+        gp.plan_file = None
+        gp.skips.append('groups on %s: the three-way base is %d characters (over %d); the group part is skipped' % (target, len(base), BASE_LIMIT))
+        return
+    text = json.dumps(new, separators=(',', ':'), ensure_ascii=False)
+    gp.puts = [(L.ls_key(DF_NAME), encode_like(df.raw, text)), (L.ls_key(PEND_MARK), L.ls_encode(scope)), (L.ls_key(PEND_BASE), L.ls_encode(base))]
+    gp.projected = (scope, new)
+    gp.baseline = g_fields(new, acct, scope, {scope: touched})
+    gp.plan_file['staged'] = True
+    gp.n = len([1 for k, v in gp.stats.items() if k in ('created', 'renamed', 'deleted', 'moved', 'ungrouped', 'reordered') for _ in v])
+    gp.dirty = True
+
+
+def g_report(gp):
+    out = []
+    for kind, label in (('log:created', 'groups logged as created'), ('log:renamed', 'groups logged as renamed'), ('log:deleted', 'groups logged as deleted'),
+                        ('log:moved', 'moves logged'), ('log:ungrouped', 'un-groupings logged'), ('log:reordered', 'group order logged'),
+                        ('log:revived', 'revived groups (the leaving seat won)'),
+                        ('created', 'created groups'), ('renamed', 'renamed groups'), ('deleted', 'deleted groups'), ('moved', 'group moves'), ('ungrouped', 'un-grouped sessions'),
+                        ('reordered', 'group order'), ('deferred', 'deferred (no copy yet)'), ('kept', 'kept'),
+                        ('skipped', 'left alone'), ('elsewhere', 'picked up from elsewhere'), ('disputed', 'disputed (the app did not keep it)')):
+        items = gp.stats.get(kind)
+        if items:
+            out.append('groups, %s: %d' % (label, len(items)))
+            out += ['  ' + t for t in items]
+    out += ['groups: ' + t for t in gp.lines]
+    out += ['groups skipped: ' + t for t in gp.skips]
+    return out
 
 
 # ---- locks -------------------------------------------------------------------------------------------------------------------
@@ -521,19 +1198,22 @@ def load_markers(seats_root, seats):
     return out
 
 
-def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known=None, extra=None):
+def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known=None, extra=None, dfs=None, gstate=None):
     """views and stash pins, read only for the seats the decision needs: the target, every seat with a marker not yet merged, and (records only, for the report's
     titles) the leaving seat. `extra` = {seat: (ls_dir, idb_dir)} replaces a seat's stash dirs (dry run's live snapshot). `known` = {seat: Pins} already read by
     this stage (the target's, read first): not read again."""
     merged = state['seats']
-    pending = {s for s, m in markers.items() if merged.get(s, {}).get('dep') != m['dep']}
+    pending = {s for s, m in markers.items() if merged.get(s, {}).get('dep') != m['dep'] or (gstate is not None and gstate['gdeps'].get(s) != m['dep'])}
     views, stash = {}, {}
     for s, acct in seats.items():
         need = s == target or s in pending or s in (extra or {})
         if need or s == leaving:
             views[s] = read_view(app_dir, acct)
         if need:
-            stash[s] = (known or {}).get(s) or read_pins(*((extra or {}).get(s) or seat_dirs(os.path.join(seats_root, s))))
+            dirs = (extra or {}).get(s) or seat_dirs(os.path.join(seats_root, s))
+            stash[s] = (known or {}).get(s) or read_pins(*dirs)
+            if dfs is not None and s not in dfs:
+                dfs[s] = read_df(dirs[0])
     return views, stash
 
 
@@ -575,12 +1255,14 @@ def report_text(plan, target, leaving, dry=False):
     for s in plan.not_synced:
         out.append('not synced: ' + s)
     out += plan.lines
+    if plan.g:
+        out += g_report(plan.g)
     return '\n'.join(out) + '\n'
 
 
 # ---- stage -------------------------------------------------------------------------------------------------------------------
 
-def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
+def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None, group_puts=None):
     """Copy the target's two sidebar dirs into the gen dir and write the new pin list into the COPIES. Returns the manifest numbers; on any
     failure removes what it made and raises Skip."""
     src = os.path.join(seats_root, target)
@@ -597,17 +1279,28 @@ def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
         else:
             lj, _ = read_ls_pins(ls_dir)
             _, ik, iv, _ = read_idb_pins(idb_dir)
-        lj['value'] = list(new_list)
-        lj['timestamp'] = ts
-        ij = json.loads(L.idb_json(iv))
-        ij['state']['starredIds'] = list(new_list)
-        ij['updatedAt'] = ts
-        new_iv = L.idb_replace(iv, json.dumps(ij, separators=(',', ':'), ensure_ascii=True))      # IndexedDB values are one-byte V8 strings: escape anything non-ASCII (the reader decodes \u escapes)
-        L.append_batch(ls_dir, [(L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj)))])
-        L.append_batch(idb_dir, [(ik, new_iv)])
+        pins_changed = set(new_list) != set(old_list)
+        ls_puts = []
+        if pins_changed:                                                  # a groups-only stage leaves the pin stores as they are
+            lj['value'] = list(new_list)
+            lj['timestamp'] = ts
+            ij = json.loads(L.idb_json(iv))
+            ij['state']['starredIds'] = list(new_list)
+            ij['updatedAt'] = ts
+            new_iv = L.idb_replace(iv, json.dumps(ij, separators=(',', ':'), ensure_ascii=True))      # IndexedDB values are one-byte V8 strings: escape anything non-ASCII (the reader decodes \u escapes)
+            ls_puts.append((L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj))))
+        ls_puts += list(group_puts or [])                                 # ONE batch: pins, the group store, the plain pending marker and the three-way base land together
+        L.append_batch(ls_dir, ls_puts)
+        if pins_changed:
+            L.append_batch(idb_dir, [(ik, new_iv)])
         back = read_pins(ls_dir, idb_dir)
         if not back.ok or back.pins != list(new_list):
             raise L.LdbError('the staged stores do not read back as written (%s)' % (back.why or 'differs'))
+        if group_puts:
+            rd = read_df(ls_dir)
+            want = {k: v for k, v in group_puts}
+            if not rd.ok or rd.raw != want[L.ls_key(DF_NAME)] or rd.marker != L.ls_decode(want[L.ls_key(PEND_MARK)]) or rd.base != L.ls_decode(want[L.ls_key(PEND_BASE)]):
+                raise L.LdbError('the staged group store does not read back as written (%s)' % (rd.why or 'differs'))
         return back.manifest
     except (L.LdbError, OSError, ValueError, KeyError, TypeError) as e:
         for d in made:
@@ -657,8 +1350,12 @@ def run_stage(a):
         # this stage is Skipped or killed (the rotator reads stash-result.json for exactly that case).
         tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)))
         bs = os.path.join(gdir, 'baseline-stash.json')
+        tdf = read_df(seat_dirs(os.path.join(seats_root, a.target))[0]) if a.groups else None
         if tp.ok:
-            write_text(bs, jdump(baseline_obj(gen, tp.pins, tp.manifest)))
+            bobj = baseline_obj(gen, tp.pins, tp.manifest)
+            if tdf is not None and tdf.ok:
+                bobj.update(g_fields(tdf.obj, seats[a.target]))             # the stash pair's group baseline: the stash as it is, unconfirmed (read additively until the app has loaded)
+            write_text(bs, jdump(bobj))
         else:
             try:
                 os.unlink(bs)
@@ -677,8 +1374,17 @@ def run_stage(a):
             spath = os.path.join(seats_root, STATE)
             state = load_state(spath)
             markers = load_markers(seats_root, seats)
-            views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp})
-            plan = compute(seats, views, state, markers, stash, a.target, gen)
+            gpath, gs0, gskip = os.path.join(seats_root, GSTATE), None, ''
+            if a.groups:
+                try:
+                    gs0 = load_gstate(gpath)
+                except Skip as e:
+                    gskip = str(e)                                      # only the group part is skipped; pins stage as before
+            dfs = {a.target: tdf} if gs0 is not None and tdf is not None else None
+            views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp}, dfs=dfs, gstate=gs0)
+            plan = compute(seats, views, state, markers, stash, a.target, gen, g={'gs': gs0, 'dfs': dfs} if gs0 is not None else None)
+            if gskip:
+                plan.lines.append('groups skipped: ' + gskip)
             if a.leaving and a.leaving not in seats:
                 # the leaving seat is not a seat with a readable owner-uuid.txt, so its departure marker was never loaded: say so instead of ignoring its edits
                 why_ = {'empty': 'its owner-uuid.txt is empty', 'unreadable': 'its owner-uuid.txt cannot be read'}.get(owner_file_state(seats_root, a.leaving), 'it has no owner-uuid.txt')
@@ -692,14 +1398,23 @@ def run_stage(a):
                 os.replace(dj + '.tmp', dj)
             except OSError as e:
                 sys.stderr.write('sidebar-sync: could not write %s (%s); the not-synced seats are in result.json only\n' % (DECISION, e))
+            gp = plan.g
+            if gp is not None and gp.dirty:
+                write_gstate(gpath, gp.state)       # S25: the group state first; a failed write skips the stage BEFORE the pin commit, so nothing is half-committed
             write_state(spath, plan.state)          # THE COMMIT: the merged departures and what was read from the target; nothing here depends on the install
-            n = len(plan.adds) + len(plan.removes)
+            gputs = gp.puts if gp is not None else None
+            n = len(plan.adds) + len(plan.removes) + (gp.n if gputs else 0)
             if plan.new_list is not None:
                 changed = set(plan.new_list) != set(plan.old_list)
-                if changed:
+                if changed or gputs:
                     try:
-                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp)
-                        write_text(os.path.join(gdir, 'baseline.json'), jdump(baseline_obj(gen, plan.new_list, man)))
+                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, group_puts=gputs)
+                        bobj = baseline_obj(gen, plan.new_list, man)
+                        if gp is not None and (gp.baseline or gp.stash_baseline):
+                            bobj.update(gp.baseline or gp.stash_baseline)
+                        write_text(os.path.join(gdir, 'baseline.json'), jdump(bobj))
+                        if gp is not None and gp.plan_file:
+                            write_text(os.path.join(gdir, GPLAN), jdump(gp.plan_file))
                         config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged'), 'staged'
                     except Skip as e:
                         plan.skips.append(str(e))
@@ -709,7 +1424,7 @@ def run_stage(a):
             if plan.skips:
                 res = {'status': 'skipped', 'n': 0, 'reason': plan.skips[0]}
             else:
-                res = {'status': 'synced' if n else 'nothing', 'n': n, 'reason': ''}
+                res = {'status': 'synced' if n else 'nothing', 'n': n, 'gn': gp.n if (gp is not None and gputs) else 0, 'reason': ''}
     except Skip as e:
         res = {'status': 'skipped', 'n': 0, 'reason': str(e)}
         for f in ('baseline.json', 'config.json'):          # the stash pair's baseline and config stay (they were made first)
@@ -739,7 +1454,8 @@ def summary_line(res, report):
     ns = res.get('not_synced') or []
     tail = '; edits on %s not synced - see %s' % (', '.join(ns), report) if ns else ''
     if res['status'] == 'synced':
-        return 'Sidebar: synced %d pins%s' % (res['n'], tail if tail else '.')
+        gn = res.get('gn') or 0
+        return 'Sidebar: synced %d pins%s%s' % (res['n'] - gn, ', %d group edits' % gn if gn else '', tail if tail else '.')
     if res['status'] == 'nothing':
         return 'Sidebar: nothing to sync%s' % (tail if tail else '.')
     return 'Sidebar: skipped (%s) - see %s' % (res['reason'], report)
@@ -876,6 +1592,12 @@ def run_dry(a):
         with HistLock(os.path.join(a.seats, HIST_LOCK), wait=5):
             state = load_state(os.path.join(a.seats, STATE))
             markers = load_markers(a.seats, seats)
+            gs0 = None
+            if a.groups:
+                try:
+                    gs0 = load_gstate(os.path.join(a.seats, GSTATE))      # read only: a dry run commits nothing
+                except Skip as e:
+                    print('groups skipped: %s' % e)
             if snap_failed:             # no live snapshot of the leaving seat: its OLD marker belongs to a previous visit and must not be previewed as this departure
                 markers.pop(leaving, None)
             if leaving in extra:        # the marker the rotator would write at this departure: the seat's baseline as it is now, the live creation times
@@ -885,8 +1607,9 @@ def run_dry(a):
                     base = None
                 markers[leaving] = {'dep': 'dry-run', 'at': now_filetime(), 'baseline': base, 'created': live_created(a.app)}
                 markers[leaving]['_pending_dropped'] = pending_dropped_for(load_pending_dropped(a.seats), leaving, markers[leaving])
-            views, stash = gather(a.seats, a.app, seats, a.target, state, markers, leaving=leaving, extra=extra)
-            plan = compute(seats, views, state, markers, stash, a.target, 'dry')
+            dfs = {} if gs0 is not None else None
+            views, stash = gather(a.seats, a.app, seats, a.target, state, markers, leaving=leaving, extra=extra, dfs=dfs, gstate=gs0)
+            plan = compute(seats, views, state, markers, stash, a.target, 'dry', g={'gs': gs0, 'dfs': dfs} if gs0 is not None else None)
             sys.stdout.write(report_text(plan, a.target, leaving, dry=True))
         return 0
     except Skip as e:
@@ -1135,6 +1858,188 @@ class Unread(Exception):
     '''a pin store that could not be read cleanly after every re-copy (torn, unreadable, or its copy failed)'''
 
 
+def _own_keys(gs, seat):
+    """The op keys of the ops this seat logged at its own last departure: an item the live store shows differently on a NO-OP entry is, if it is one of these, that edit
+    never having reached the server (the server copy replaced the stash at launch), not an edit made elsewhere (H2)."""
+    dep = gs['gdeps'].get(seat)
+    return {k for o in gs['ops'] if o['from_seat'] == seat and dep and o.get('dep') == dep for k in op_keys(o)}
+
+
+def confirm_groups(a, seats, inst, df, b, gs, view):
+    """The Confirmation of the plan, for the seat's baseline `b` against the LIVE store `df` (a clean read). -> (new gdisp, new gconf, lines, stats) where stats are
+    {'disputed': [..], 'elsewhere': [..], 'redo': [..]}. Per scope: a difference on an item a delivered op touched is DISPUTED (the app did not keep it: reported, not re-sent,
+    and at departure a value equal to it is not evidence); a difference on any other item is an edit made elsewhere (the baseline keeps the pre-sync value, so the departure
+    turns it into ops); except one that undoes an op this seat logged at its own last departure (H2). A scope whose pending upload the app has not taken yet, or whose
+    groups all vanished at once, stays unconfirmed."""
+    acct = seats[a.target]
+    lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': []}
+    gdisp, gconf = {}, dict(b.get('gconf') or {})
+    own = _own_keys(gs, a.target)
+    for scope, bs in (b.get('g') or {}).items():
+        org = scope_org(scope)
+        lv = gview(df.obj, scope) if scope in own_scopes(df.obj, acct) else None
+        if lv is None:
+            lines.append('groups: workspace %s is not in the live store yet; not confirmed' % org)
+            continue
+        if scope == b.get('gscope') and (df.marker is not None or df.base is not None):
+            lines.append('groups: the app has not taken the pending upload of workspace %s yet (marker or base still set); not confirmed' % org)
+            continue
+        tch = (b.get('gtouched') or {}).get(scope, {})
+        tg, ts = set(tch.get('gids', [])), set(tch.get('sids', []))
+        bg, ba = bs.get('groups', {}), bs.get('assign', {})
+        untouched = [g for g in bg if g not in tg]
+        if untouched and all(g not in lv['names'] for g in untouched):
+            lines.append('groups: every group of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
+            continue
+        gm = gs['gids'].get(org, {}).get(a.target, {})
+        disp = {'names': {}, 'assign': {}, 'groups': [], 'dropped': [], 'order': None}
+
+        def verdict(item_keys, touched, text):
+            """'disputed' | 'redo' | 'elsewhere'"""
+            if touched:
+                stats['disputed'].append(text)
+                return 'disputed'
+            if any(k in own for k in item_keys):
+                stats['redo'].append(text)
+                return 'redo'
+            stats['elsewhere'].append(text)
+            return 'elsewhere'
+        for gid, info in bg.items():
+            cid = gm.get(gid)
+            if gid not in lv['names']:
+                v = verdict([('x', org, cid)], gid in tg, 'group %s is missing from the live store' % info.get('name'))
+                if v != 'elsewhere':
+                    disp['dropped'].append(gid)
+            elif lv['names'][gid] != info.get('name'):
+                v = verdict([('n', org, cid)], gid in tg, 'group %s is %s in the live store' % (info.get('name'), lv['names'][gid]))
+                if v != 'elsewhere':
+                    disp['names'][gid] = lv['names'][gid]
+        for gid, name in lv['groups']:
+            if gid not in bg:
+                v = verdict([('x', org, gm.get(gid))], gid in tg, 'group %s is in the live store' % name)
+                if v != 'elsewhere':
+                    disp['groups'].append(gid)
+        for r in view.recs.values():
+            if r.org.casefold() != org.casefold():
+                continue
+            was, now = ba.get(r.sid), lv['assign'].get(r.sid)
+            if was != now:
+                v = verdict([('m', org, r.cli)], r.sid in ts, 'session %s is %s in the live store' % (r.title, 'in group ' + str(lv['names'].get(now)) if now else 'ungrouped'))
+                if v != 'elsewhere':
+                    disp['assign'][r.sid] = now
+        common = [g for g in lv['order'] if g in bg and bg[g].get('pos') is not None]
+        bcommon = [g for g in sorted((g for g in bg if bg[g].get('pos') is not None), key=lambda g: bg[g]['pos']) if g in set(common)]
+        if common != bcommon:
+            v = verdict([('o', org)], bool(tch.get('order')) or bool(tg), 'the group order of workspace %s differs in the live store' % org)
+            if v != 'elsewhere':
+                disp['order'] = common
+        gdisp[scope] = disp
+        gconf[scope] = True
+    return gdisp, gconf, lines, stats
+
+
+def group_report_lines(stats):
+    out = []
+    for t in stats['disputed']:
+        out.append('groups, disputed (the app did not keep it; not sent again): ' + t)
+    for t in stats['redo']:
+        out.append('groups, did not reach the server; redo it: ' + t)
+    for t in stats['elsewhere']:
+        out.append('groups, picked up from elsewhere (an edit made on the account elsewhere; it joins this seat\'s next departure): ' + t)
+    return out
+
+
+def write_group_confirmation(a, seats, inst, gdisp, gconf):
+    """The seat's baseline gains gdisp / gconf / gconfirmed (under the seat lock, only while this install is still the live one; an absent baseline is never created). -> None or why not."""
+    try:
+        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
+            if not _still_installed(a, seats, inst):
+                return 'this install is no longer the live one'
+            bp = os.path.join(a.seats, a.target, BASELINE)
+            b = jread(bp)
+            if not isinstance(b, dict) or not isinstance(b.get('g'), dict):
+                return 'the baseline has no group part'
+            b['gdisp'] = {**(b.get('gdisp') or {}), **gdisp}
+            b['gconf'] = {**(b.get('gconf') or {}), **gconf}
+            b['gconfirmed'] = bool(b['g']) and all(b['gconf'].get(s) is True for s in b['g'])
+            write_text(bp + '.tmp', jdump(b))
+            os.replace(bp + '.tmp', bp)
+    except (Skip, OSError, ValueError) as e:
+        return str(e)
+    return None
+
+
+def advance_cursor(a, inst, df, b):
+    """The cursor moves to the log head recorded AT THE STAGE only when verify sees the marker and base consumed AND install.json shows the STAGED pair installed; the delivered
+    seqs leave `deferred` (those with no copy yet stay). A stash-pair fallback moves neither. -> a line for verify.txt, or ''."""
+    try:
+        gp = jread(os.path.join(a.seats, WORK, a.gen, GPLAN))
+    except (OSError, ValueError):
+        return ''
+    if not isinstance(gp, dict) or gp.get('gen') != a.gen or gp.get('target') != a.target:
+        return ''
+    if inst.get('pair') != 'staged':
+        return 'groups: the stash pair was installed; the log position did not move'
+    if gp.get('staged') and (df.marker is not None or df.base is not None):
+        return 'groups: the pending upload was not taken yet; the log position did not move'
+    try:
+        with Lock(os.path.join(a.seats, SYNC_LOCK), wait=20):
+            path = os.path.join(a.seats, GSTATE)
+            gs = load_gstate(path)
+            org = gp['org']
+            cur = gs['cursor'].setdefault(a.target, {})
+            cur[org] = max(cur.get(org, 0), gp['head'])
+            dfr = gs['deferred'].setdefault(a.target, {})
+            dfr[org] = sorted((set(dfr.get(org, [])) - set(gp.get('delivered', []))) | set(gp.get('deferred_new', [])))
+            write_gstate(path, gs)
+    except Skip as e:
+        return 'groups: the log position could not be saved (%s)' % e
+    return 'groups: the log position of %s in workspace %s is now %d' % (a.target, org, gp['head'])
+
+
+def group_check(a, seats, inst, recopy, cur, sleep):
+    """The verify's group half: read the live store, confirm (twice: after the first settle and again ~3 minutes in), write the confirmation to the baseline, advance the cursor.
+    -> (lines, differences)."""
+    lines, diffs = [], 0
+    acct = seats[a.target]
+    for rnd in range(2):
+        if rnd:
+            sleep(getattr(a, 'regroup', 0))
+            recopy()
+            gone = _supersession(a, seats, inst, sleep)
+            if gone:
+                raise Superseded(gone[1])
+        df = None
+        for attempt in range(3):
+            if attempt:
+                sleep(2)
+                recopy()
+                gone = _supersession(a, seats, inst, sleep)
+                if gone:
+                    raise Superseded(gone[1])
+            df = read_df(cur['ls']) if cur['ls'] else None
+            if df is not None and df.ok and df.clean:
+                break
+        if df is None or not df.ok or not df.clean:
+            lines = ['groups: the live store could not be read cleanly (%s); not confirmed' % (df.why if df is not None and not df.ok else 'torn while the app wrote')]
+            continue
+        try:
+            b = jread(os.path.join(a.seats, a.target, BASELINE))
+            gs = load_gstate(os.path.join(a.seats, GSTATE))
+        except (OSError, ValueError, Skip) as e:
+            lines = ['groups: could not check (%s)' % e]
+            continue
+        if not isinstance(b.get('g'), dict):
+            lines = ['groups: this install has no group baseline; nothing to confirm']
+            continue
+        gdisp, gconf, gl, stats = confirm_groups(a, seats, inst, df, b, gs, read_view(a.app, acct))
+        why = write_group_confirmation(a, seats, inst, gdisp, gconf)
+        lines = gl + group_report_lines(stats) + ['groups: the baseline was not updated (%s)' % why if why else 'groups: confirmed %d of %d workspaces' % (sum(1 for v in gconf.values() if v), len(b['g']))]
+        lines.append(advance_cursor(a, inst, df, b))
+        diffs = len(stats['disputed']) + len(stats['redo'])
+    return [x for x in lines if x], diffs
+
+
 def run_verify(a, pids=app_pids, sleep=time.sleep):
     gdir = os.path.join(a.seats, WORK, a.gen)
     out = os.path.join(gdir, 'verify.txt')
@@ -1326,6 +2231,13 @@ def _verify(a, pids, sleep, done):
                 dropped |= base - reads[name]
         if dropped:
             lines.append(narrow_baseline(a, seats, inst, dropped))
+        if getattr(a, 'groups', False):
+            try:
+                gl, gd = group_check(a, seats, inst, recopy, cur, sleep)
+            except Superseded as e:
+                return done([str(e)])
+            lines += gl
+            diffs += gd
         if unread:        # a check that did not read every pin store is incomplete, never clean: differences=- (the next switch says "last check failed")
             return done(['incomplete: %d of the 3 stores (Local Storage, IndexedDB, config) could not be read (%d differences in what was read)' % (unread, diffs)] + lines)
         return done(lines, diffs)
@@ -1350,6 +2262,15 @@ def run_forget(a):
                     os.unlink(os.path.join(d, f))
                 except FileNotFoundError:
                     pass
+            gpath = os.path.join(a.seats, GSTATE)
+            if os.path.exists(gpath):
+                with Lock(os.path.join(a.seats, SYNC_LOCK), wait=0):
+                    gs = load_gstate(gpath)             # the seat's group baseline went with its baseline file; its log position goes here (the next entry is a bootstrap)
+                    for k in ('cursor', 'deferred', 'gdeps', 'gobs'):
+                        gs[k].pop(a.forget, None)
+                    for org in gs['gids'].values():
+                        org.pop(a.forget, None)
+                    write_gstate(gpath, gs)
     except Skip as e:
         print('forget refused: %s; try again when it has finished' % e)
         return 1
@@ -1371,7 +2292,7 @@ def run_reset(a):
                         os.unlink(os.path.join(d, f))
                     except FileNotFoundError:
                         pass
-            for f in (STATE, STATE + '.tmp'):
+            for f in (STATE, STATE + '.tmp', GSTATE, GSTATE + '.tmp'):          # the group state last: a state deleted alone replays every old marker
                 try:
                     os.unlink(os.path.join(a.seats, f))
                 except FileNotFoundError:
@@ -1454,6 +2375,8 @@ def main(argv=None):
     p.add_argument('--settle', type=int, default=75, help='verify: seconds after the app starts')
     p.add_argument('--wait', type=int, default=1800, help='verify: seconds to wait for the app to start')
     p.add_argument('--cli', default='')
+    p.add_argument('--groups', action='store_true', help='also sync the sidebar GROUPS (machine-local rotator.local.json "sidebarGroups"); off = exactly the pin sync')
+    p.add_argument('--regroup', type=int, default=105, help='verify: seconds after the first group check for the second read (the ~3 minute poll)')
     p.add_argument('--leaving-stash', action='store_true', help='dry run: read the leaving seat from its stash, not a live snapshot')
     a = p.parse_args(argv)
     for st in (sys.stdout, sys.stderr):

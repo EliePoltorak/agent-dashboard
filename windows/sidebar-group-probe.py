@@ -55,19 +55,8 @@ MARKER = 'ccd-sync-pending:ccd/' + STORE
 PIN_KEY = 'LSS-persisted.starred-local-code-sessions'
 BASE_KEY = 'ccd-sync-pending-base:ccd/' + STORE
 Z3 = 'zz3 '
-# the app's wire names for a scope's group fields and the top-level prefs it syncs (from $F / Lj, 2026-12-13 bundle)
-WIRE_GROUP = {'groups': 'customGroups', 'assignments': 'customGroupAssignments', 'order': 'customGroupOrder', 'orderedGroups': 'customGroupOrderedIds',
-              'filedApart': 'customGroupFiledApart', 'recentsShow': 'customGroupRecentsShow', 'filingStars': 'customGroupFilingStars'}
-WIRE_PREFS = ('pinnedOrder', 'homeProjectsPinnedOrder', 'groupByByMode', 'sortByByMode', 'recentsTypeFilter', 'recentsStatusFilter', 'coworkActivityDays',
-              'recentsOwnerPick', 'recentsScheduledFilter', 'routinesSidebarPlacement', 'navPinnedIds', 'navPinV')
-
-
-def wire_base(state, scope):
-    """The app's wire form of `state` for `scope` (no sidebarSections: the tool has no exact copy of it), as the three-way merge's ancestor."""
-    sc = (state.get('customGroupsByScope') or {}).get(scope) or {}
-    out = {w: sc[k] for k, w in WIRE_GROUP.items() if k in sc}
-    out.update({k: state[k] for k in WIRE_PREFS if k in state})
-    return out
+wire_base = S.wire_base          # moved into the sync module (PR 2); the probe's base has no sidebarSections, as in probe 3
+encode_like = S.encode_like
 
 
 def pick_sessions(app_dir, acct, org, n):
@@ -90,13 +79,6 @@ def pick_sessions(app_dir, acct, org, n):
 def ls_get(entries, name):
     e = entries.get(L.ls_key(name))
     return None if e is None else e[1]
-
-
-def encode_like(old, text):
-    """The new value in the same one-byte prefix form as the old one (\\x00 UTF-16LE or \\x01 Latin-1), Latin-1 only when it fits."""
-    if old and old[0] == 0:
-        return b'\x00' + text.encode('utf-16-le')
-    return L.ls_encode(text)
 
 
 def tree_sha(d):

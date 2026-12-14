@@ -337,10 +337,10 @@ class World:
         p = os.path.join(self.seats, SS.STATE)
         return json.load(open(p)) if os.path.exists(p) else None
 
-    def stage(self, leaving, target, gen='g1'):
+    def stage(self, leaving, target, gen='g1', groups=False):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            rc = SS.main(['--stage', '--seats', self.seats, '--app', self.app, '--leaving', leaving, '--target', target, '--gen', gen])
+            rc = SS.main(['--stage', '--seats', self.seats, '--app', self.app, '--leaving', leaving, '--target', target, '--gen', gen] + (['--groups'] if groups else []))
         g = os.path.join(self.seats, SS.WORK, gen)
         return Gen(g, rc, out.getvalue())
 
@@ -2075,6 +2075,122 @@ def test_logic(tmp):
     check('B: --reset under a held seat lock refuses and changes nothing', rc == 1 and 'refused' in out.getvalue() and kept, out.getvalue())
 
 
+
+# ---- sidebar GROUPS (PR 2) ----------------------------------------------------------------------------------------------------------
+
+GA = {'C': 'ac', 'D': 'ad', 'E': 'ae', 'F': 'af'}
+
+
+def gscope(seat):
+    return GA[seat] + '/' + ORG
+
+
+def mk_df(scope, groups, assign=None, sections=None, last=None, extra_state=None, other_scopes=None, secs_other=True):
+    """A dframe-store object: `groups` [(gid, name)], `assign` {sid: gid} (code:local_ keys), `sections` the gids that have a manual section (default: all, in order)."""
+    sections = [g for g, _ in groups] if sections is None else sections
+    nm = dict(groups)
+    secs = ([{'id': 'recents', 'kind': 'recents', 'name': 'Recents', 'order': 0, 'show': True}] if secs_other else []) + \
+           [{'id': g, 'kind': 'manual', 'name': nm[g], 'order': i + 1, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1} for i, g in enumerate(sections)]
+    order = {}
+    for sid, g in (assign or {}).items():
+        order.setdefault(g, []).append('code:' + sid)
+    st = {'lastSidebarScopeKey': last or scope, 'pinnedOrder': [], 'groupByByMode': {},
+          'customGroupsByScope': {scope: {'groups': [{'id': g, 'name': n, 'mode': 'code'} for g, n in groups], 'assignments': {'code:' + sid: g for sid, g in (assign or {}).items()}, 'order': order}},
+          'codeSidebarByScope': {scope: {'sections': secs, 'prefsSeeded': True}}}
+    st.update(extra_state or {})
+    for sc, (grp, asg) in (other_scopes or {}).items():
+        st['customGroupsByScope'][sc] = {'groups': [{'id': g, 'name': n, 'mode': 'code'} for g, n in grp], 'assignments': {'code:' + k: v for k, v in asg.items()}, 'order': {}}
+    return {'state': st, 'version': 1}
+
+
+def put_df(w, seat, obj, marker=None, base=None):
+    ls = os.path.join(w.seats, seat, 'Local Storage', 'leveldb')
+    puts = [(L.ls_key(SS.DF_NAME), L.ls_encode(json.dumps(obj, separators=(',', ':'), ensure_ascii=False)))]
+    if marker is not None:
+        puts.append((L.ls_key(SS.PEND_MARK), L.ls_encode(marker)))
+    if base is not None:
+        puts.append((L.ls_key(SS.PEND_BASE), L.ls_encode(base)))
+    L.append_batch(ls, puts)
+
+
+def seat_df(w, seat):
+    df = SS.read_df(os.path.join(w.seats, seat, 'Local Storage', 'leveldb'))
+    return df.obj if df.ok else None
+
+
+def gen_df(g):
+    df = SS.read_df(os.path.join(g.dir, 'Local Storage', 'leveldb'))
+    return df
+
+
+def gnames(obj, scope):
+    v = SS.gview(obj, scope)
+    return None if v is None else sorted(n for _, n in v['groups'])
+
+
+def gmembers(obj, scope):
+    """{session title-less sid: group name}"""
+    v = SS.gview(obj, scope)
+    return {} if v is None else {sid: v['names'].get(g) for sid, g in v['assign'].items()}
+
+
+def gworld(tmp):
+    """Seats C (ac), D (ad), E (ae: NO session records); cli1..cli3 on C and D. Every seat has a dframe-store with no groups."""
+    w = World(tmp)
+    for s in ('C', 'D', 'E'):
+        w.seat(s, GA[s], [])
+    for s in ('C', 'D'):
+        for i in (1, 2, 3):
+            w.rec(GA[s], 'local_%s%d' % (s.lower(), i), 'cli%d' % i, last=10 - i)
+    for s in ('C', 'D', 'E'):
+        put_df(w, s, mk_df(gscope(s), []))
+    return w
+
+
+def gbaseline(w, seat, obj, pins=(), conf=True, gen='b1', touched=None):
+    """The baseline the rotator would have written for `seat` after an install of `obj` (group part confirmed unless conf False)."""
+    b = w.baseline(seat, list(pins), gen=gen)
+    b.update(SS.g_fields(obj, GA[seat], None, touched))
+    if conf:
+        b['gconf'] = {sc: True for sc in b['g']}
+        b['gconfirmed'] = True
+    json.dump(b, open(os.path.join(w.seats, seat, SS.BASELINE), 'w'))
+    return b
+
+
+def gdepart(w, seat, before, after, dep='d1', at=1, conf=True, gen='b1', pins=()):
+    """The seat was entered with `before` (baseline), edited to `after`, and left: its stash holds `after`, its marker the baseline."""
+    b = gbaseline(w, seat, before, pins, conf, gen)
+    put_df(w, seat, after)
+    return w.marker(seat, b, dep=dep, at=at)
+
+
+def gstate_of(w):
+    p = os.path.join(w.seats, SS.GSTATE)
+    return json.load(open(p)) if os.path.exists(p) else None
+
+
+def test_groups(tmp):
+    n = [0]
+
+    def fresh():
+        n[0] += 1
+        return gworld(os.path.join(tmp, 'g%d' % n[0]))
+
+    # 1. create + move cross to another account's seat, with the pending marker and the three-way base
+    w = fresh()
+    before = seat_df(w, 'C')
+    gdepart(w, 'C', before, mk_df(gscope('C'), [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    df = gen_df(g)
+    check('G create+move: the target gets the group and the session in it', g.rc == 0 and g.staged and df.ok and gnames(df.obj, gscope('D')) == ['Alpha'] and
+          list(gmembers(df.obj, gscope('D')).items()) == [('local_d1', 'Alpha')], g.out + str(g.result))
+    check('G create+move: plain marker <acct>/<org> and a three-way base are staged beside it', df.marker == gscope('D') and df.base and json.loads(df.base)['stamp'] == gscope('D') and json.loads(df.base)['replaced'] == [], str(df.marker))
+    gs = gstate_of(w)
+    check('G create+move: the edit log holds create and move from C', gs and [o['op'] for o in gs['ops'] if o['from_seat'] == 'C'] == ['create', 'move'], str(gs and gs['ops']))
+    print(g.out)
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -2086,9 +2202,11 @@ def main():
     idle_priority()
     tmp = tempfile.mkdtemp(prefix='sidebar-sync-test-')
     try:
-        test_ldb(tmp)
-        test_v8_versions()
-        test_logic(tmp)
+        if '--groups-only' not in sys.argv:
+            test_ldb(tmp)
+            test_v8_versions()
+            test_logic(tmp)
+        test_groups(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)
