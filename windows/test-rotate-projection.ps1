@@ -792,14 +792,14 @@ try {
   $in = Get-RankingInputs 'A'
   $prev = [pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $in.until }
   Check '#97 until = the earliest reset still ahead (a raw header string counts, a passed one does not)' ($in.until -eq ($nowS + 600)) "until $($in.until) vs $($nowS + 600)"
-  Check '#97 nothing changed, 5 s later -> skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5))
-  Check '#97 a repeat for another active seat is not skipped' (-not (Test-NoTargetRepeat $prev 'B' ($nowS + 5)))
-  Check '#97 not after 30 s' (-not (Test-NoTargetRepeat $prev 'A' ($nowS + 30)))
-  Check '#97 not once a cached reset has passed' (-not (Test-NoTargetRepeat ([pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $nowS + 3 }) 'A' ($nowS + 5)))
-  Check '#97 not with no previous answer' (-not (Test-NoTargetRepeat $null 'A' ($nowS + 5)))
+  Check '#97 nothing changed, 5 s later -> skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5) (Get-RankingInputs 'A'))
+  Check '#97 a repeat for another active seat is not skipped' (-not (Test-NoTargetRepeat $prev 'B' ($nowS + 5) (Get-RankingInputs 'B')))
+  Check '#97 not after 30 s' (-not (Test-NoTargetRepeat $prev 'A' ($nowS + 30) (Get-RankingInputs 'A')))
+  Check '#97 not once a cached reset has passed' (-not (Test-NoTargetRepeat ([pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $nowS + 3 }) 'A' ($nowS + 5) (Get-RankingInputs 'A')))
+  Check '#97 not with no previous answer' (-not (Test-NoTargetRepeat $null 'A' ($nowS + 5) (Get-RankingInputs 'A')))
   Start-Sleep -Milliseconds 50
   Set-Content -LiteralPath (Join-Path $Root 'A/usage-cache.json') -Value ('{"ts":2,"data":{"s5_stat":"rejected","s5_reset":"' + ($nowS + 900) + '"}}')
-  Check '#97 the proxy rewriting the ACTIVE seat''s cache on a refused request -> still skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5))
+  Check '#97 the proxy rewriting the ACTIVE seat''s cache on a refused request -> still skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5) (Get-RankingInputs 'A'))
   $changes = [ordered]@{
     'another seat''s usage reading changed' = { Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"ts":3,"data":{"s5_stat":"allowed","s5_util":0.1}}' }
     'another seat was signed in again (token.txt)' = { Set-Content -LiteralPath (Join-Path $Root 'B/token.txt') -Value 'tok-B2' }
@@ -813,12 +813,15 @@ try {
     $in = Get-RankingInputs 'A'; $p2 = [pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $in.until }
     Start-Sleep -Milliseconds 50
     & $changes[$k]
-    Check "#97 $k -> checked again at once" (-not (Test-NoTargetRepeat $p2 'A' ($nowS + 5)))
+    Check "#97 $k -> checked again at once" (-not (Test-NoTargetRepeat $p2 'A' ($nowS + 5) (Get-RankingInputs 'A')))
   }
+  $ids1 = (Get-RankingInputs 'A'); Start-Sleep -Milliseconds 50; Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"ts":9}'; $ids2 = (Get-RankingInputs 'A')
+  Check '#97 ids leave the usage caches out; fp covers them' (($ids1.ids -eq $ids2.ids) -and ($ids1.fp -ne $ids2.fp))
 } finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
-Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --now, never for a dry run or --threshold, and records the answer after NO USABLE TARGET' `
-  (($src -match 'if \(\$ForceNow -and -not \$DryRun -and \$Threshold -le 0 -and \(Test-NoTargetRepeat \$st\.noTarget \$act \$now\)\)') -and ($src -match '\$st\.noTarget = \$null') -and
-   ($src -match '(?s)NO USABLE TARGET - staying on.{0,900}\$in = Get-RankingInputs \$act')) 'the call sites changed'
+Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --now, never for a dry run or --threshold' `
+  (($src -match '\$in0 = if \(\$ForceNow -and -not \$DryRun -and \$Threshold -le 0\) \{ Get-RankingInputs \$act \}') -and ($src -match 'if \(\$in0 -and \(Test-NoTargetRepeat \$st\.noTarget \$act \$now \$in0\)\)') -and ($src -match '\$st\.noTarget = \$null')) 'the call sites changed'
+Check '#97 NO USABLE TARGET is recorded only with the over-bar fallback (active seat already blocked) and when no seat, sign-in or marker changed during the check' `
+  ($src -match '(?s)NO USABLE TARGET - staying on.{0,1600}\$in = if \(\$in0 -and \$overBar\) \{ Get-RankingInputs \$act \}\s+if \(\$in -and \$in\.ids -eq \$in0\.ids\) \{') 'the record site changed'
 
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }

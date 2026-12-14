@@ -1067,20 +1067,22 @@ function Invoke-CheckRotate {
 # $NoTargetRepeatSec since that answer, no cached reset or refusal cooldown has passed since, and nothing ranking reads has changed
 # (Get-RankingInputs). Any new usable seat, sign-in, refusal, app-seat move or reset therefore takes effect at once. No plain time suppression.
 $NoTargetRepeatSec = 30
-# -> @{ fp = SHA-256 over every ranking input; until = the earliest reset or cooldown end after now, in epoch s (0: none) }. Inputs: the seats,
+# -> @{ fp = SHA-256 over every ranking input; ids = the same over all but the usage caches; until = the earliest reset or cooldown end after now,
+# in epoch s (0: none) }. Inputs: the seats,
 # the desktop-app seats, and each seat's token.txt, access-disabled.json and usage caches (size and write time). The ACTIVE seat's usage
 # caches are left out: the proxy rewrites them on every refused request, and the active seat is never the target while capped; its own
 # reset is in `until`, so it is re-checked once that passes.
 function Get-RankingInputs([string]$Act) {
   $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-  $parts = [System.Collections.Generic.List[string]]::new()
-  $parts.Add('app=' + ((@(Get-AppSeatLabels) | Sort-Object) -join ','))
+  $parts = [System.Collections.Generic.List[string]]::new(); $idParts = [System.Collections.Generic.List[string]]::new()
+  $idParts.Add('app=' + ((@(Get-AppSeatLabels) | Sort-Object) -join ','))
   $until = [int64]0
   foreach ($l in @(Get-Candidates)) {
     foreach ($n in 'token.txt', 'access-disabled.json', 'usage-cache.json', 'usage-cache-fable.json') {
       $f = Join-Path (Join-Path $Root $l) $n
       $i = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
-      $parts.Add("$l/$n=" + $(if (-not $i) { '-' } elseif ($l -eq $Act -and $n -like 'usage-cache*') { 'active' } else { "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" }))
+      $one = "$l/$n=" + $(if (-not $i) { '-' } elseif ($l -eq $Act -and $n -like 'usage-cache*') { 'active' } else { "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" })
+      if ($n -like 'usage-cache*') { $parts.Add($one) } else { $idParts.Add($one) }
       if ($i -and $n -ne 'token.txt') {
         $raw = ''
         try { $raw = [IO.File]::ReadAllText($f) } catch {}
@@ -1092,18 +1094,19 @@ function Get-RankingInputs([string]$Act) {
       }
     }
   }
-  $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($parts -join "`n"))
-  @{ fp = (($h | ForEach-Object { $_.ToString('x2') }) -join ''); until = $until }
+  $hash = { param($t) (([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) | ForEach-Object { $_.ToString('x2') }) -join '') }
+  $ids = & $hash ($idParts -join "`n")
+  @{ ids = $ids; fp = (& $hash ("$ids`n" + ($parts -join "`n"))); until = $until }
 }
-# True when this check may be skipped as a repeat of $Prev (the state's noTarget: act, ts, fp, until) for active seat $Act at $Now.
-function Test-NoTargetRepeat($Prev, [string]$Act, [int64]$Now) {
+# True when this check may be skipped as a repeat of $Prev (the state's noTarget: act, ts, fp, until) for active seat $Act at $Now; $Cur is
+# Get-RankingInputs taken now.
+function Test-NoTargetRepeat($Prev, [string]$Act, [int64]$Now, $Cur) {
   if (-not $Prev -or -not $Act -or [string]$Prev.act -ne $Act) { return $false }
   $age = $Now - [int64]$Prev.ts
   if ($age -lt 0 -or $age -ge $NoTargetRepeatSec) { return $false }
   if ([int64]$Prev.until -gt 0 -and $Now -ge [int64]$Prev.until) { return $false }
-  $cur = Get-RankingInputs $Act
-  if ([int64]$cur.until -ne [int64]$Prev.until) { return $false }
-  return ([string]$Prev.fp -eq $cur.fp)
+  if (-not $Cur -or [int64]$Cur.until -ne [int64]$Prev.until) { return $false }
+  return ([string]$Prev.fp -eq $Cur.fp)
 }
 
 # Rotations allowed per window before the watcher stops and asks for a human (headroom's
@@ -1215,7 +1218,8 @@ function Invoke-CheckRotateCore {
   # The same NO USABLE TARGET moments ago, and nothing it was decided on has changed (#97): the answer cannot differ, so do not re-rank.
   # Only for --now (the proxy and the hook are what repeat every few seconds; the 5-minute task never comes within 30 s), and never for a
   # dry run or a forced --threshold, which a person runs to see the decision.
-  if ($ForceNow -and -not $DryRun -and $Threshold -le 0 -and (Test-NoTargetRepeat $st.noTarget $act $now)) {
+  $in0 = if ($ForceNow -and -not $DryRun -and $Threshold -le 0) { Get-RankingInputs $act }   # also what a NO USABLE TARGET below is recorded against
+  if ($in0 -and (Test-NoTargetRepeat $st.noTarget $act $now $in0)) {
     Write-Host "repeat check skipped: NO USABLE TARGET for '$act' $($now - [int64]$st.noTarget.ts)s ago and nothing has changed$(if ($Source) { " ($Source)" })" -ForegroundColor DarkGray
     return 3
   }
@@ -1438,8 +1442,12 @@ function Invoke-CheckRotateCore {
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
     Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
-    if (-not $DryRun -and $Threshold -le 0) {      # taken after the ranking, so its own cache writes are part of what a repeat compares
-      $in = Get-RankingInputs $act
+    # Recorded (so a repeat may be skipped) only when the answer cannot turn on the active seat's own readings, which the fingerprint leaves out:
+    # $overBar, the active seat already blocked (a cap, a refusal or the app seat), when getting more blocked changes nothing; a bar-kept or
+    # Fable-only answer is not, as a session cap arriving next relaxes the bar. Taken after the ranking, so its own cache writes are part of what
+    # a repeat compares, and only when no seat, sign-in, refusal marker or app seat changed during the check ($in0, taken before it).
+    $in = if ($in0 -and $overBar) { Get-RankingInputs $act }
+    if ($in -and $in.ids -eq $in0.ids) {
       $st.noTarget = [ordered]@{ act = $act; ts = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); fp = $in.fp; until = $in.until }
       Save-RotateState $st
     }
