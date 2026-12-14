@@ -15,9 +15,9 @@ Implementer: Sonnet 5.5 (started 2026-12-14 ~14:15 EST). No PR, no merge. Tests 
 - [x] 8. stage eligibility, commit order (group state first, then pin state), report/dry-run text, summary counts
 - [x] 9. confirmation at verify (disputed / elsewhere / H2 / gconfirmed), additive read of unconfirmed baseline, lineage (gobserved)
 - [x] 10. --forget / --reset group parts
-- [~] 11. rotator (code + PS test done; README + example done below): `sidebarGroups` from rotator.local.json -> `--groups`, ack of both state files for marker replacement, example json, README
-- [ ] 12. journey-sidebar-groups.ps1
-- [ ] 13. tests (test-sidebar-sync.py cases per rule + rotator-side test), all existing suites green
+- [x] 11. rotator (code + PS test done; README + example done below): `sidebarGroups` from rotator.local.json -> `--groups`, ack of both state files for marker replacement, example json, README
+- [x] 12. journey-sidebar-groups.ps1
+- [~] 13. tests (test-sidebar-sync.py cases per rule + rotator-side test), all existing suites green
 - [ ] 14. DONE section
 
 ## Log
@@ -27,3 +27,5 @@ Implementer: Sonnet 5.5 (started 2026-12-14 ~14:15 EST). No PR, no merge. Tests 
 - Rotator: Get-SidebarGroupsOn / Test-DepAcknowledged / --groups passthrough / note text; windows/test-sidebar-groups-rotator.ps1 passes.
 - Test run notes: use `py -3 -X utf8 -I` (isolated mode ignores PYTHONIOENCODING; one existing test name has a non-cp1255 char). The whole test-sidebar-sync.py takes ~10+ min at idle priority. `--groups-only` runs just the group tests.
 - Open: README section, journey-sidebar-groups.ps1, batch-3 tests unrun at time of writing, full-suite + other suites, DONE section.
+
+- 14:59-15:10 EST: HEAD 72474c1 pushed. --groups-only: 73 checks pass. Journey script + rotator + rotator-test parse clean. Real-seat READ-ONLY dry run (`--dry-run --groups --target D --leaving C`) works: reads F and C additively (baseline missing = bootstrap), reports 4 groups "zz3 ..." from seat F (leftovers of the owner's earlier probe) and 2 moves. Full suites started detached at idle priority, outputs in C:\Dev\Temp\wt-ad-groups10-out\ (full-sync, sandbox, probe, history ps1s, groups-rotator, relaunch; done.txt when all finished).
