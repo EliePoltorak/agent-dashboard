@@ -719,6 +719,8 @@ Check '... and with reminders on both sides' (Test-RotatorPing "<system-reminder
 Check 'a "resume" inside other text is not a ping' (-not (Test-RotatorPing "please resume <system-reminder>x</system-reminder>"))
 Check 'a resubmission with the coordinator display prefix is not his text' (-not (Test-ResubmittedText "The coordinator sent a message while you were working:`nplain status text" 90))
 Check '... nor without "while you were working"' (-not (Test-ResubmittedText "The coordinator sent a message: plain" 90))
+Check '... but his own text that only starts like it is his' (Test-ResubmittedText "The coordinator sent a message about Q2 earlier: ignore it, approve A" 90)
+Check '... nor in another case' (Test-ResubmittedText "the coordinator sent a message: approve A" 90)
 Check 'his own text that mentions the coordinator still counts' (Test-ResubmittedText "Tell the coordinator sent a message: go ahead" 90)
 
 # 11. the summary counts skipped separately from pinged/failed (wiring present in both scripts).

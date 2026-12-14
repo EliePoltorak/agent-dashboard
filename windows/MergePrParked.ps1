@@ -136,7 +136,7 @@ function Test-ResubmittedText([string]$text, $Pr) {
   # A peer message can carry the harness's display prefix in front of its wrapper.
   $text = ($text -replace '^Another Claude session sent a message(?: while you were working)?:\s*', '').Trim()
   # The harness's display prefix for a coordinator's message: a coordinator wrote it, not him (#3 item 10).
-  if ($text -match '^The coordinator sent a message[^:\r\n]*:') { return $false }
+  if ($text -cmatch '^The coordinator sent a message(?: while you were working)?:') { return $false }      # exact, case-sensitive: his own words may begin this way
   if (-not $text -or (Test-RotatorPing $text) -or (Test-CacheKeeperPrompt $text)) { return $false }
   if ($text.StartsWith('<cross-session-message')) { return ((Test-RulingText $text $Pr) -eq $true) }
   return ($text -notmatch $script:WrapperTag)
