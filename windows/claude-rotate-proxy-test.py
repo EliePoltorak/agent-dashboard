@@ -91,6 +91,22 @@ def call(port, token, path="/v1/messages"):
     return r.status, r.read()
 
 
+def raw(port, head, body=b"", half_close=True):
+    """Send bytes as-is (framing the http client would not produce); return (status, body)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sk:
+        sk.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\nauthorization: Bearer tok-B\r\n" + head + b"\r\n" + body)
+        if half_close:
+            sk.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            got = sk.recv(65536)
+            if not got:
+                break
+            data += got
+    status = int(data.split(b" ", 2)[1])
+    return status, data.partition(b"\r\n\r\n")[2]
+
+
 def main():
     root = tempfile.mkdtemp(prefix="crp-test-")
     for seat in ("A", "B"):
@@ -307,6 +323,35 @@ def main():
         h = health()
         assert h["ok"] is True and h["active"] == "R" and h["reason"] == "ready", h    # the healthy replacement is not treated as refused
         print("ok  a refusal that lands after the token was replaced does not exclude the replacement")
+        # 11. malformed or oversized requests are refused locally: nothing reaches the upstream, the proxy stays up.
+        os.remove(os.path.join(root, ".no-rotate"))
+        with open(os.path.join(root, ".active"), "w") as f:
+            f.write("B")
+        seen.clear()
+        for head, body, want, why in (
+            (b"content-length: 33554433\r\n", b"", 413, "over the limit by length"),
+            (b"content-length: -1\r\n", b"", 400, "negative length"),
+            (b"content-length: 1x\r\n", b"", 400, "non-numeric length"),
+            (b"content-length: 100\r\n", b"0123456789", 400, "body shorter than its length"),
+            (b"transfer-encoding: chunked\r\n", b"zz\r\nab\r\n0\r\n\r\n", 400, "bad chunk size"),
+            (b"transfer-encoding: chunked\r\n", b"2000001\r\n", 413, "chunk over the limit"),
+            (b"transfer-encoding: chunked\r\n", b"a\r\nabc", 400, "chunk ended early"),
+            (b"transfer-encoding: chunked\r\n", b"2\r\nabXY0\r\n\r\n", 400, "chunk not followed by CRLF"),
+        ):
+            status, out = raw(port, head, body)
+            assert status == want, (why, status, out)
+            assert b"tok-" not in out and SECRET.encode() not in out, (why, out)
+        assert seen == [], seen
+        status, _ = raw(port, b"transfer-encoding: chunked\r\n", b"5\r\nhello\r\n0\r\n\r\n")
+        assert status == 200 and seen == ["tok-B"], (status, seen)      # well-formed chunked still forwards
+        assert health()["active"] == "B"                                # still serving after the refusals
+        print("ok  malformed and oversized requests are refused locally and never forwarded")
+
+        # 12. test-only settings: a non-loopback plain-HTTP upstream is refused at start-up.
+        bad = subprocess.run([sys.executable, "-I", os.path.join(HERE, "claude-rotate-proxy.py")], timeout=30, capture_output=True,
+                             env=dict(env, CLAUDE_ROTATE_PROXY_PORT=str(free_port()), CLAUDE_ROTATE_PROXY_TEST_UPSTREAM="example.com:80"))
+        assert bad.returncode != 0 and b"loopback" in bad.stderr, (bad.returncode, bad.stderr)
+        print("ok  the test upstream setting is refused for a non-loopback host")
         print("ALL PASSED")
     finally:
         proxy.terminate()

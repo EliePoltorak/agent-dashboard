@@ -17,6 +17,12 @@ Only requests that carry one of the rotator's own setup-tokens are re-pointed. A
 forwarded untouched. Binds 127.0.0.1 only. The desktop app cannot be routed through it: the app
 sets ANTHROPIC_BASE_URL itself, and that beats every settings file (tested 2026-10-30).
 
+A request is refused locally, never forwarded, when its framing is malformed (a bad Content-Length
+or chunk), its body ends early, or it is over MAX_BODY (32 MiB, the Messages API's own limit); a
+client that stalls for CLIENT_TIMEOUT seconds is dropped. A page in a local browser can reach the
+port, but its request carries none of the rotator's tokens, so it is forwarded untouched like any
+other foreign request and never spends a seat.
+
 Run:   pythonw -I claude-rotate-proxy.py          (the 'Claude rotate proxy' task does this)
 Check: claude-rotate-proxy.py --self-test         (offline checks: pure helpers, and cache writes in a temp root)
 """
@@ -45,9 +51,14 @@ ROTATOR_CMD = ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
 ACCESS_COOLDOWN = 1800
 # Test harness only (claude-rotate-proxy-test.py): a fake plain-HTTP upstream, a sandbox seat
 # store and a fake rotator. Never set in normal use.
-TEST_UPSTREAM = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_UPSTREAM")      # host:port, plain http
-ROOT = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROOT") or ROOT
-if os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROTATOR"):
+# Honoured only together with a sandbox root, and the plain-HTTP upstream only on loopback, so a stray
+# variable can neither send real seat tokens off this machine unencrypted nor swap the rotator for real seats.
+_TEST_ROOT = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROOT")
+TEST_UPSTREAM = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_UPSTREAM") if _TEST_ROOT else None   # host:port, plain http
+if TEST_UPSTREAM and TEST_UPSTREAM.rpartition(":")[0] not in ("127.0.0.1", "localhost", "[::1]"):
+    sys.exit("claude-rotate-proxy: CLAUDE_ROTATE_PROXY_TEST_UPSTREAM must be a loopback host:port")
+ROOT = _TEST_ROOT or ROOT
+if _TEST_ROOT and os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROTATOR"):
     ROTATOR_CMD = [sys.executable, "-I", os.environ["CLAUDE_ROTATE_PROXY_TEST_ROTATOR"]]
 ACTIVE = os.path.join(ROOT, ".active")
 LOG = os.path.join(ROOT, ".proxy-log.txt")
@@ -65,6 +76,8 @@ WRITE_EVERY = 5        # s between cache writes per seat. A rejection skips it, 
 CACHE_LOCK_TRIES = 40  # x 25 ms: a cold PowerShell writer can hold the cache lock for over 100 ms
 ROTATE_COOLDOWN = 20   # s: after a rotation attempt that changed nothing, don't ask again yet
 LOG_MAX = 1_000_000
+MAX_BODY = 32 * 1024 * 1024   # the Messages API's own request limit; a larger body is refused here, never buffered
+CLIENT_TIMEOUT = 120          # s a client may stall on its socket (request line, headers, body, or reading the reply)
 
 _lock = threading.Lock()          # tokens and log
 _cache_locks = {}                  # same-process writers to each cache path
@@ -512,25 +525,59 @@ def send_upstream(method, path, body, headers):
     raise RuntimeError("unreachable")
 
 
+class BadRequest(Exception):
+    def __init__(self, code, reason):
+        super().__init__(reason)
+        self.code, self.reason = code, reason
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"   # close after each response: the body ends at EOF, SSE streams as-is
 
     def log_message(self, *args):
         pass
 
+    timeout = CLIENT_TIMEOUT   # socketserver applies it to the client socket: a stalled client cannot hold a thread for good
+
     def _read_body(self):
+        """The request body, or raises BadRequest(code, reason): malformed framing, a short body, or one over MAX_BODY."""
         if (self.headers.get("transfer-encoding") or "").lower() == "chunked":
             out = bytearray()
             while True:
-                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                line = self.rfile.readline(1026)
+                try:
+                    size = int(line.split(b";")[0].strip(), 16)
+                except ValueError:
+                    raise BadRequest(400, "malformed chunk size")
+                if size < 0:
+                    raise BadRequest(400, "malformed chunk size")
                 if size == 0:
-                    while self.rfile.readline() not in (b"\r\n", b"\n", b""):
-                        pass
-                    return bytes(out)
-                out += self.rfile.read(size)
-                self.rfile.readline()
-        n = int(self.headers.get("content-length") or 0)
-        return self.rfile.read(n) if n else None
+                    for _ in range(100):   # trailers: bounded, like the headers
+                        if self.rfile.readline(65537) in (b"\r\n", b"\n", b""):
+                            return bytes(out)
+                    raise BadRequest(400, "too many trailer lines")
+                if len(out) + size > MAX_BODY:
+                    raise BadRequest(413, "request body over %d bytes" % MAX_BODY)
+                part = self.rfile.read(size)
+                if len(part) != size:
+                    raise BadRequest(400, "chunked body ended early")
+                out += part
+                if self.rfile.readline(3) not in (b"\r\n", b"\n"):
+                    raise BadRequest(400, "chunk not followed by CRLF")
+        raw = (self.headers.get("content-length") or "").strip()
+        if not raw:
+            return None
+        if not raw.isdigit():   # also rejects "-1", "+5" and a repeated header joined with a comma
+            raise BadRequest(400, "malformed content-length")
+        n = int(raw)
+        if n > MAX_BODY:
+            raise BadRequest(413, "request body over %d bytes" % MAX_BODY)
+        if not n:
+            return None
+        body = self.rfile.read(n)
+        if len(body) != n:
+            raise BadRequest(400, "request body ended early")
+        return body
 
     def _health(self):
         ok, label, reason = health_state()
@@ -555,7 +602,16 @@ class Handler(BaseHTTPRequestHandler):
     def _go(self):
         if self.path.startswith("/__proxy/health"):
             return self._health()
-        body = self._read_body()
+        try:
+            body = self._read_body()
+        except BadRequest as e:   # nothing is sent upstream; the reason names the framing, never request content
+            log("refused %s %s: %s" % (self.command, self.path.split("?")[0], e.reason))
+            self.close_connection = True
+            return self.send_error(e.code, "claude-rotate-proxy: " + e.reason)
+        except TimeoutError:
+            log("refused %s %s: client stalled sending the body" % (self.command, self.path.split("?")[0]))
+            self.close_connection = True
+            return self.send_error(408, "claude-rotate-proxy: request body not received in time")
         fwd = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         fwd["accept-encoding"] = "identity"
         model = None
@@ -654,7 +710,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionError):   # the client went away mid-stream
+        except (BrokenPipeError, ConnectionError, TimeoutError):   # the client went away, or stopped reading, mid-stream
             conn.close()
             return
         self._release(conn, r)
