@@ -1873,7 +1873,7 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
     groups all vanished at once, stays unconfirmed."""
     acct = seats[a.target]
     lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': []}
-    gdisp, gconf = {}, dict(b.get('gconf') or {})
+    gdisp, gconf, posfix = {}, dict(b.get('gconf') or {}), {}
     own = _own_keys(gs, a.target)
     for scope, bs in (b.get('g') or {}).items():
         org = scope_org(scope)
@@ -1933,9 +1933,13 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
             v = verdict([('o', org)], bool(tch.get('order')) or bool(tg), 'the group order of workspace %s differs in the live store' % org)
             if v != 'elsewhere':
                 disp['order'] = common
+        elif any(bg[g].get('pos') is None for g in lv['order'] if g in bg):
+            # no difference in the order the baseline knows, and the app has since given a group without a section its default place: from now on that place is the group's
+            # position, so a later reorder of it is an edit (H5 only exempts the placement itself)
+            posfix[scope] = {g: i for i, g in enumerate(g for g in lv['order'] if g in bg)}
         gdisp[scope] = disp
         gconf[scope] = True
-    return gdisp, gconf, lines, stats
+    return gdisp, gconf, posfix, lines, stats
 
 
 def group_report_lines(stats):
@@ -1949,7 +1953,7 @@ def group_report_lines(stats):
     return out
 
 
-def write_group_confirmation(a, seats, inst, gdisp, gconf):
+def write_group_confirmation(a, seats, inst, gdisp, gconf, posfix):
     """The seat's baseline gains gdisp / gconf / gconfirmed (under the seat lock, only while this install is still the live one; an absent baseline is never created). -> None or why not."""
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
@@ -1961,6 +1965,10 @@ def write_group_confirmation(a, seats, inst, gdisp, gconf):
                 return 'the baseline has no group part'
             b['gdisp'] = {**(b.get('gdisp') or {}), **gdisp}
             b['gconf'] = {**(b.get('gconf') or {}), **gconf}
+            for scope, fix in posfix.items():
+                for gid, pos in fix.items():
+                    if gid in b['g'].get(scope, {}).get('groups', {}):
+                        b['g'][scope]['groups'][gid]['pos'] = pos
             b['gconfirmed'] = bool(b['g']) and all(b['gconf'].get(s) is True for s in b['g'])
             write_text(bp + '.tmp', jdump(b))
             os.replace(bp + '.tmp', bp)
@@ -2032,8 +2040,8 @@ def group_check(a, seats, inst, recopy, cur, sleep):
         if not isinstance(b.get('g'), dict):
             lines = ['groups: this install has no group baseline; nothing to confirm']
             continue
-        gdisp, gconf, gl, stats = confirm_groups(a, seats, inst, df, b, gs, read_view(a.app, acct))
-        why = write_group_confirmation(a, seats, inst, gdisp, gconf)
+        gdisp, gconf, posfix, gl, stats = confirm_groups(a, seats, inst, df, b, gs, read_view(a.app, acct))
+        why = write_group_confirmation(a, seats, inst, gdisp, gconf, posfix)
         lines = gl + group_report_lines(stats) + ['groups: the baseline was not updated (%s)' % why if why else 'groups: confirmed %d of %d workspaces' % (sum(1 for v in gconf.values() if v), len(b['g']))]
         lines.append(advance_cursor(a, inst, df, b))
         diffs = len(stats['disputed']) + len(stats['redo'])

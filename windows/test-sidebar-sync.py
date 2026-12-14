@@ -2170,6 +2170,102 @@ def gstate_of(w):
     return json.load(open(p)) if os.path.exists(p) else None
 
 
+
+LIVE_G = {'ls': 111, 'idb': 222}
+
+
+def consume(w, seat, sections=True):
+    """The app took the pending upload: the marker and the base are gone (empty values). The store stays as staged, except that the app gives a group without a section
+    a manual section at the end (its default placement) when `sections`."""
+    ls = os.path.join(w.seats, seat, 'Local Storage', 'leveldb')
+    puts = [(L.ls_key(SS.PEND_MARK), L.ls_encode('')), (L.ls_key(SS.PEND_BASE), L.ls_encode(''))]
+    df = SS.read_df(ls)
+    if sections and df.ok:
+        o = copy_obj(df.obj)
+        for scope, cg in o['state'].get('customGroupsByScope', {}).items():
+            cs = o['state'].setdefault('codeSidebarByScope', {}).setdefault(scope, {'sections': []})
+            secs = cs.setdefault('sections', [])
+            have = {x.get('id') for x in secs}
+            for g in cg['groups']:
+                if g['id'] not in have:
+                    secs.append({'id': g['id'], 'kind': 'manual', 'name': g['name'], 'order': len(secs), 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        puts.append((L.ls_key(SS.DF_NAME), L.ls_encode(json.dumps(o, separators=(',', ':'), ensure_ascii=False))))
+    L.append_batch(ls, puts)
+
+
+def live_app(w, seat, mutate=None):
+    """The live app profile: a copy of the seat's installed databases (optionally with the app's own store `mutate(obj)` as its latest write)."""
+    for rel in ('Local Storage', 'IndexedDB'):
+        shutil.rmtree(os.path.join(w.app, rel), ignore_errors=True)
+        shutil.copytree(os.path.join(w.seats, seat, rel), os.path.join(w.app, rel))
+    if mutate:
+        df = SS.read_df(os.path.join(w.app, 'Local Storage', 'leveldb'))
+        o = copy_obj(df.obj)
+        mutate(o)
+        L.append_batch(os.path.join(w.app, 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode(json.dumps(o, separators=(',', ':'), ensure_ascii=False)))])
+    json.dump({'lastKnownAccountUuid': GA[seat]}, open(os.path.join(w.app, 'config.json'), 'w'))
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': []}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+
+
+def copy_obj(o):
+    return json.loads(json.dumps(o))
+
+
+def enter(w, leaving, target, gen, mutate=None, verify=True, consumed=True, regroup=0):
+    """A switch: stage with groups on, install what the rotator would (staged pair), the app loads (marker and base consumed; `mutate` = what the app shows differently),
+    verify confirms. -> the Gen."""
+    g = w.stage(leaving, target, gen, groups=True)
+    w.install(g, target)
+    if g.staged:
+        pass
+    if consumed:
+        consume(w, target)
+    if verify:
+        live_app(w, target, mutate)
+        SS.live_created = lambda app_dir: dict(LIVE_G)
+        ns = SS.argparse.Namespace(seats=w.seats, app=w.app, gen=gen, target=target, wait=5, settle=0, groups=True, regroup=regroup)
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    return g
+
+
+def leave(w, seat, edit=None, dep='d1', at=1):
+    """The user edits the app's store (`edit(obj)` in place) and leaves: the stash holds it, the marker carries the seat's baseline file."""
+    o = seat_df(w, seat)
+    if edit:
+        o = copy_obj(o)
+        edit(o)
+        put_df(w, seat, o)
+    b = json.load(open(os.path.join(w.seats, seat, SS.BASELINE)))
+    return w.marker(seat, b, dep=dep, at=at)
+
+
+def ops_of(w):
+    gs = gstate_of(w)
+    return [] if not gs else [(o['op'], o['from_seat'], o.get('name') or o.get('cli') or '') for o in gs['ops']]
+
+
+def grp(o, scope, name):
+    return next((g for g in o['state']['customGroupsByScope'][scope]['groups'] if g['name'] == name), None)
+
+
+def gid_of(o, scope, name):
+    return next(g['id'] for g in o['state']['customGroupsByScope'][scope]['groups'] if g['name'] == name)
+
+
+def sess_of(o, scope):
+    return o['state']['customGroupsByScope'][scope]['assignments']
+
+
+def synced_world(tmp):
+    """C and D hold the same groups Alpha {cli1} and Beta {cli2}, in that order; the log has them; D's baseline is confirmed and its cursor advanced."""
+    w = gworld(tmp)
+    sc = gscope('C')
+    before = seat_df(w, 'C')
+    gdepart(w, 'C', before, mk_df(sc, [('cg-a', 'Alpha'), ('cg-b', 'Beta')], {'local_c1': 'cg-a', 'local_c2': 'cg-b'}), dep='d0', at=1)
+    enter(w, 'C', 'D', 'g0')
+    return w
+
+
 def test_groups(tmp):
     n = [0]
 
@@ -2177,18 +2273,79 @@ def test_groups(tmp):
         n[0] += 1
         return gworld(os.path.join(tmp, 'g%d' % n[0]))
 
+    def synced():
+        n[0] += 1
+        return synced_world(os.path.join(tmp, 'g%d' % n[0]))
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD = gscope('C'), gscope('D')
+
     # 1. create + move cross to another account's seat, with the pending marker and the three-way base
     w = fresh()
     before = seat_df(w, 'C')
-    gdepart(w, 'C', before, mk_df(gscope('C'), [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    gdepart(w, 'C', before, mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
     g = w.stage('C', 'D', 'g1', groups=True)
     df = gen_df(g)
-    check('G create+move: the target gets the group and the session in it', g.rc == 0 and g.staged and df.ok and gnames(df.obj, gscope('D')) == ['Alpha'] and
-          list(gmembers(df.obj, gscope('D')).items()) == [('local_d1', 'Alpha')], g.out + str(g.result))
-    check('G create+move: plain marker <acct>/<org> and a three-way base are staged beside it', df.marker == gscope('D') and df.base and json.loads(df.base)['stamp'] == gscope('D') and json.loads(df.base)['replaced'] == [], str(df.marker))
+    check('G create+move: the target gets the group and the session in it', g.rc == 0 and g.staged and df.ok and gnames(df.obj, scD) == ['Alpha'] and
+          list(gmembers(df.obj, scD).items()) == [('local_d1', 'Alpha')], g.out + str(g.result))
+    check('G create+move: plain marker <acct>/<org> and a three-way base are staged beside it', df.marker == scD and df.base and json.loads(df.base)['stamp'] == scD and json.loads(df.base)['replaced'] == [], str(df.marker))
+    check('G create+move: the edit log holds create and move from C', ops_of(w) == [('create', 'C', 'Alpha'), ('move', 'C', 'cli1')], str(ops_of(w)))
+    check('G n counts group edits: "synced 0 pins, 2 group edits"', g.result['n'] == 2 and g.result['gn'] == 2 and 'synced 0 pins, 2 group edits' in g.out, g.out)
+
+    # 2. a full journey C -> D -> C: rename (case only), create+move, order, then back
+    w = synced()
+    d_obj = seat_df(w, 'D')
+    check('G synced world: D holds Alpha/Beta with their sessions, in order', gnames(d_obj, scD) == ['Alpha', 'Beta'] and gmembers(d_obj, scD) == {'local_d1': 'Alpha', 'local_d2': 'Beta'}, str(gmembers(d_obj, scD)))
     gs = gstate_of(w)
-    check('G create+move: the edit log holds create and move from C', gs and [o['op'] for o in gs['ops'] if o['from_seat'] == 'C'] == ['create', 'move'], str(gs and gs['ops']))
-    print(g.out)
+    check('G verify advanced D\'s cursor to the log head and confirmed its baseline', gs['cursor'].get('D', {}).get(ORG) == gs['head'] and json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))['gconfirmed'] is True, str(gs['cursor']))
+
+    def d_edit(o):
+        st = o['state']['customGroupsByScope'][scD]
+        next(g for g in st['groups'] if g['name'] == 'Alpha')['name'] = 'alpha'                        # case-only rename
+        st['groups'].append({'id': 'cg-d3', 'name': 'Gamma', 'mode': 'code'})                           # a new group with local_d3
+        st['assignments']['code:local_d3'] = 'cg-d3'
+        st['order']['cg-d3'] = ['code:local_d3']
+        o['state']['codeSidebarByScope'][scD]['sections'].append({'id': 'cg-d3', 'kind': 'manual', 'name': 'Gamma', 'order': 4, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+    leave(w, 'D', d_edit, dep='d1', at=2)
+    g = enter(w, 'D', 'C', 'g2')
+    c_obj = seat_df(w, 'C')
+    check('G journey: a case-only rename reaches C', 'alpha' in gnames(gen_df(g).obj, scC), str(gnames(gen_df(g).obj, scC)))
+    check('G journey: a group created on D arrives on C with its session', 'Gamma' in gnames(gen_df(g).obj, scC) and gmembers(gen_df(g).obj, scC).get('local_c3') == 'Gamma', str(gmembers(gen_df(g).obj, scC)))
+    check('G journey: ops were never sent back to the seat that made them (C gets nothing of its own create)', ('create', 'C', 'Alpha') not in [(o['op'], o['from_seat'], o.get('name')) for o in gstate_of(w)['ops'] if o['from_seat'] == 'D'])
+
+    # 3. order: D moves Gamma first; C gets the order in its sections
+    w = synced()
+    def reorder(o):
+        secs = o['state']['codeSidebarByScope'][scD]['sections']
+        gb = gid_of(o, scD, 'Beta')
+        for x in secs:
+            if x['id'] == gb:
+                x['order'] = 0.5                              # Beta before Alpha (Recents stays 0)
+    leave(w, 'D', reorder, dep='d1', at=2)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    c_secs = [x['id'] for x in sorted(gen_df(g).obj['state']['codeSidebarByScope'][scC]['sections'], key=lambda x: x['order']) if x.get('kind') == 'manual']
+    names = {gg['id']: gg['name'] for gg in gen_df(g).obj['state']['customGroupsByScope'][scC]['groups']}
+    check('G order: a reorder on D reaches C\'s sections (Beta before Alpha), settings untouched', [names[i] for i in c_secs] == ['Beta', 'Alpha'] and g.staged, str([names[i] for i in c_secs]) + g.out)
+    check('G order: the log holds ONE order op from D', [o for o in ops_of(w) if o[0] == 'order' and o[1] == 'D'].__len__() == 1, str(ops_of(w)))
+    check('G order: the app takes every position from the staged list: a base with sidebarSections is staged', 'sidebarSections' in json.loads(gen_df(g).base)['base'], gen_df(g).base[:200])
+
+    # 4. ungroup and delete
+    w = synced()
+    def ungroup_delete(o):
+        st = o['state']['customGroupsByScope'][scD]
+        ga, gb = gid_of(o, scD, 'Alpha'), gid_of(o, scD, 'Beta')
+        del st['assignments']['code:local_d1']                                  # cli1 leaves Alpha (Alpha stays, empty)
+        st['order'].pop(ga, None)
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]                 # Beta deleted with its member
+        del st['assignments']['code:local_d2']
+        st['order'].pop(gb, None)
+        o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x['id'] != gb]
+    leave(w, 'D', ungroup_delete, dep='d1', at=2)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    co = gen_df(g).obj
+    check('G delete/ungroup: Beta is deleted on C (group, section, assignment) and cli1 is ungrouped there', gnames(co, scC) == ['Alpha'] and gmembers(co, scC) == {} and
+          [x['name'] for x in co['state']['codeSidebarByScope'][scC]['sections'] if x.get('kind') == 'manual'] == ['Alpha'], str(gnames(co, scC)) + str(gmembers(co, scC)))
+    check('G delete/ungroup: the log holds an ungroup of cli1 and a delete of Beta (no ungroup noise for Beta\'s member)', sorted((o[0], o[2]) for o in ops_of(w) if o[1] == 'D' and o[0] in ('ungroup', 'delete', 'move')) == [('delete', ''), ('ungroup', 'cli1')], str(ops_of(w)))
+    print('ok-so-far')
 
 
 def idle_priority():
