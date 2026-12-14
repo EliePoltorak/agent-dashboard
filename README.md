@@ -11,6 +11,11 @@ page showing the usage left on every Claude, Codex, xAI, Gemini, Kimi and Muse (
 - **mods/seats/**: a Claude Code mod adding `/seats`, which prints seat status
   without a model turn.
 
+**Updates** (`windows/rotator-sync.py --pull`, which the dashboard's Update now and its automatic updates both run) install
+the commit `origin/main` names only once GitHub's CI checks `test` and `relaunch` both passed on that exact commit. While CI is
+still running, failed, or GitHub cannot be reached, nothing is installed and the dashboard shows why (`waiting for CI on
+<sha>`, `CI failed on <sha>`); an older commit is never installed instead.
+
 **Quick start:** `windows/README-claude-rotator.md` -> *Quick start* (prerequisites, install, first run, and what each
 dashboard tab needs). Paths, seat labels and account emails in the docs are examples (`seatN@example.com`); use your own.
 Rotating subscriptions you own is between you and each provider's terms. Windows only for now.
