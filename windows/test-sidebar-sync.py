@@ -2644,8 +2644,9 @@ def test_groups(tmp):
     check('G byte preservation: every other field of the store is unchanged', same and new['state']['customGroupsByScope']['zz/other'] == orig['state']['customGroupsByScope']['zz/other'] and new['version'] == orig['version'], g.out)
     check('G sections: a create/move delivery leaves the section list exactly as it was', new['state']['codeSidebarByScope'][scD]['sections'] == orig['state']['codeSidebarByScope'][scD]['sections'])
     check('G a groups-only stage leaves the pin stores as they are', g.pins() == pins_before == [], str(g.pins()))
+    n_ops = len(gstate_of(w)['ops'])
     g2 = w.stage('C', 'D', 'g2', groups=True)
-    check('G second stage is idempotent: same store, no new ops', gen_df(g2).raw == gen_df(g).raw and len(gstate_of(w)['ops']) == 2, g2.out)
+    check('G second stage is idempotent: same store, no new ops', gen_df(g2).obj == gen_df(g).obj and len(gstate_of(w)['ops']) == n_ops, g2.out)
 
     # 17. dry run == the staged diff, and it writes nothing
     w = fresh()
@@ -2703,6 +2704,72 @@ def test_groups(tmp):
         return out
     merged = merge3(base['customGroups'], local['customGroups'], server['customGroups'])
     check('G S14/S26 (simulated per-item merge): the server\'s newer name of an UNTOUCHED group survives, the sync\'s create uploads', merged['cg-r']['name'] == 'Renamed-on-server' and any(x['name'] == 'Alpha' for x in merged.values()) and merged['cg-k']['name'] == 'Kept', str(merged))
+
+
+    # 21. pins and groups in ONE staged batch; a failing group staging falls back to the pins; the additive report line; hand-made duplicates
+    w = fresh()
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G one batch: a pin and a group change stage together (pin list AND group store AND marker)', g.staged and g.pins() == ['local_d9'] and gnames(gen_df(g).obj, scD) == ['Alpha'] and gen_df(g).marker == scD and g.result['n'] == 3, g.out + str(g.pins()))
+    w = fresh()
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    real_rd = SS.read_df
+    def bad_readback(ls_dir):
+        r = real_rd(ls_dir)
+        if os.sep + 'g1' + os.sep in ls_dir and r.ok and r.marker:
+            r.raw = b'\x01{}'                                          # the staged store does not read back as written
+        return r
+    SS.read_df = bad_readback
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.read_df = real_rd
+    check('G S9/S21: a group staging that fails its read-back skips only the group part: the pin still stages, the marker is not set', g.staged and g.pins() == ['local_d9'] and not gen_df(g).marker and 'groups on D' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    w = synced()
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b['gconf'] = {k: False for k in b['gconf']}
+    json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    leave(w, 'D', rename_to('Alpha', 'Alpha7', scD), dep='d1', at=3)
+    g = w.stage('D', 'E', 'g3', groups=True)
+    check('G S18: an unconfirmed baseline reports "edits on X that undo a synced change were not synced; redo them"', 'that undo a synced change were not synced' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    w = synced()
+    clear_touched(w, 'D')
+    leave(w, 'C', None, dep='c1', at=3)
+    def dup(o):
+        o['state']['customGroupsByScope'][scD]['groups'].append({'id': 'cg-dup', 'name': 'ALPHA', 'mode': 'code'})
+    enter(w, 'C', 'D', 'g3', mutate=dup)
+    check('G G6: two groups of one name in a scope (hand-made elsewhere) are reported by the verify', 'named' in open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read(), open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read())
+
+    # 22. an elsewhere DELETE seen at confirmation becomes a delete op from this seat; a no-op entry with nothing different logs nothing
+    w = synced()
+    clear_touched(w, 'D')
+    leave(w, 'C', None, dep='c1', at=3)
+    def gone_elsewhere(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+    enter(w, 'C', 'D', 'g3', mutate=gone_elsewhere)
+    check('G confirmation: an elsewhere delete is reported as picked up from elsewhere', 'picked up from elsewhere' in open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read())
+    leave(w, 'D', gone_elsewhere, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G elsewhere DELETE: at departure it becomes a delete op from D (so it reaches the other seat)', ('delete', 'D', '') in ops_of(w), str(ops_of(w)))
+    w = synced()
+    n0 = len(gstate_of(w)['ops'])
+    clear_touched(w, 'D')
+    leave(w, 'C', None, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')
+    leave(w, 'D', None, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G H7: a visit with nothing changed logs zero ops at departure', len(gstate_of(w)['ops']) == n0, str(ops_of(w)))
 
     print('ok-so-far')
 

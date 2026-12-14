@@ -624,7 +624,7 @@ def pref_gid(copies, assign):
 def op_keys(o):
     k, org = o['op'], o['org']
     if k == 'create':
-        return [('x', org, o['cid']), ('n', org, o['cid'])]
+        return [('x', org, o['cid'])]          # its name travels in `names` (the latest name of the cid), so a later rename supersedes it without dropping the create
     if k == 'rename':
         return [('n', org, o['cid'])]
     if k == 'delete':
@@ -736,6 +736,14 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             return o
         if not conf:
             lines.append('groups of %s in workspace %s: read additively (new groups and memberships only; the baseline is %s)' % (seat, org, 'missing' if not b else 'unconfirmed'))
+            undone = [n for n in (['renamed groups'] if any(g in v['names'] and v['names'][g] != i.get('name') for g, i in bg.items()) else []) +
+                      (['deleted groups'] if any(g not in v['names'] for g in bg) else []) +
+                      (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] for sid in ba) else []) if bg or ba]
+            if undone and b:
+                lines.append('edits on %s that undo a synced change were not synced (%s); redo them' % (seat, ', '.join(undone)))
+        unmapped = [sid for sid in v['assign'] if sid not in view.recs]
+        if unmapped:
+            lines.append('%d group assignment(s) of %s in workspace %s name sessions with no record here: left alone' % (len(unmapped), seat, org))
         # 1. new groups (identity), renames
         disp_groups = set(disp.get('groups', []))
         for gid, name in v['groups']:
@@ -952,6 +960,8 @@ def g_project(gs, target, scope, obj, tview, ops, gp):
         elif k == 'rename':
             name = names.get(cid) or o.get('name') or ''
             if grp and grp.get('name') != name:
+                if any(g2 is not grp and g2.get('name', '').casefold() == name.casefold() for g2 in groups):
+                    gp.stat('skipped', 'rename of %s to %s: another group there already has that name; there are now two groups of that name' % (grp.get('name'), name))
                 gp.stat('renamed', '%s -> %s (from %s)' % (grp.get('name'), name, o['from_seat']))
                 grp['name'] = name
                 touched['gids'].append(gid)
@@ -1408,7 +1418,15 @@ def run_stage(a):
                 changed = set(plan.new_list) != set(plan.old_list)
                 if changed or gputs:
                     try:
-                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, group_puts=gputs)
+                        try:
+                            man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, group_puts=gputs)
+                        except Skip as e:
+                            if not (gputs and changed):
+                                raise
+                            gp.skips.append('groups on %s: %s' % (a.target, e))                # S9/S21: a group failure skips only the group part; the pins stage as before
+                            gp.puts = gp.baseline = gp.plan_file = gputs = None
+                            n = len(plan.adds) + len(plan.removes)
+                            man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp)
                         bobj = baseline_obj(gen, plan.new_list, man)
                         if gp is not None and (gp.baseline or gp.stash_baseline):
                             bobj.update(gp.baseline or gp.stash_baseline)
@@ -1892,6 +1910,12 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
             lines.append('groups: every group of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
             continue
         gm = gs['gids'].get(org, {}).get(a.target, {})
+        seen_names = {}
+        for _g, _n in lv['groups']:
+            seen_names.setdefault(_n.casefold(), []).append(_n)
+        for _k, _v in seen_names.items():
+            if len(_v) > 1:
+                lines.append('groups: workspace %s has %d groups named %r (made by hand elsewhere); they are separate groups' % (org, len(_v), _v[0]))
         disp = {'names': {}, 'assign': {}, 'groups': [], 'dropped': [], 'order': None}
 
         def verdict(item_keys, touched, text):
@@ -2322,8 +2346,41 @@ def run_journey(a):
     the leaving seat with no copy on the target (nocopy). --journey stores --target SEAT --cli CLI: JSON, per pin store of the LIVE app (read from a
     snapshot copy), whether that session is pinned there."""
     seats = list_seats(a.seats)
+    if a.journey == 'oplog':
+        try:
+            gs = load_gstate(os.path.join(a.seats, GSTATE))
+        except Skip as e:
+            print(e)
+            return 1
+        by = {}
+        for o in gs['ops']:
+            by[o['from_seat']] = by.get(o['from_seat'], 0) + 1
+        print(json.dumps({'head': gs['head'], 'by_seat': by, 'ops': [{k: o.get(k) for k in ('seq', 'op', 'from_seat', 'name', 'cli', 'dep')} for o in gs['ops']]}))
+        return 0
     tmp = tempfile.mkdtemp(prefix='sidebar-journey-')
     try:
+        if a.journey == 'groups':
+            # the LIVE app's groups for the workspace it shows: names, member session titles, section order (read from a snapshot copy, never the live files)
+            live_u = live_account(a.app)
+            seat = next((s for s, u in seats.items() if live_u and same_uuid(u, live_u)), '')
+            ls, _ = snapshot_live_locked(a.seats, a.app, tmp)
+            df = read_df(ls)
+            if not seat or not df.ok:
+                print(json.dumps({'seat': seat, 'error': df.why if not df.ok else 'the live login is no captured seat'}))
+                return 0
+            scope = df.obj['state'].get('lastSidebarScopeKey')
+            v = gview(df.obj, scope) if isinstance(scope, str) else None
+            if v is None:
+                print(json.dumps({'seat': seat, 'scope': scope, 'error': 'no group entry for the active workspace'}))
+                return 0
+            view = read_view(a.app, seats[seat])
+            titles = {r.sid: r.title for r in view.recs.values()}
+            members = {}
+            for sid, gid in v['assign'].items():
+                members.setdefault(gid, []).append(titles.get(sid, sid))
+            print(json.dumps({'seat': seat, 'scope': scope, 'marker': df.marker, 'base_pending': df.base is not None,
+                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None} for g, n in v['groups']]}, ensure_ascii=False))
+            return 0
         if a.journey == 'pick':
             def seat_view(s, live):
                 v = read_view(a.app, seats[s])
@@ -2373,7 +2430,7 @@ def main(argv=None):
     g.add_argument('--dry-run', action='store_true')
     g.add_argument('--forget', metavar='SEAT')
     g.add_argument('--reset', action='store_true', help="drop every seat's baseline and marker, then the global state")
-    g.add_argument('--journey', choices=('pick', 'stores'), help='read-only helpers for journey-sidebar-sync.ps1')
+    g.add_argument('--journey', choices=('pick', 'stores', 'groups', 'oplog'), help='read-only helpers for journey-sidebar-sync.ps1 and journey-sidebar-groups.ps1')
     p.add_argument('--leaving', default='')
     p.add_argument('--target', default='')
     p.add_argument('--gen', default='')

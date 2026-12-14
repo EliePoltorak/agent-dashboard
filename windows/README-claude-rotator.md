@@ -772,6 +772,53 @@ Tests: `py -3 -I windows\test-sidebar-sync.py` (engine), `windows\test-app-relau
 `windows\test-sidebar-sync-sandbox.py` (on synthetic seats built with the engine's own writer, nothing real is read, in a fresh directory under `C:\Dev\Temp\sidebar-sync-sandbox`), and the owner-run
 `windows\journey-sidebar-sync.ps1` (closes and reopens the app; run it from a plain terminal).
 
+## Sidebar groups follow you across seats (agent-dashboard #10, PR 2)
+
+The pins above are PR 1. This adds the sidebar's **groups**: creating, renaming (case-only too), deleting and ordering a group, and which session sits in which group. They follow
+you across app seats of one workspace (organisation); the seats may be on different accounts.
+
+**It is a switch, per machine.** `rotator.local.json` key `"sidebarGroups"` (default `false`, shown in `rotator.local.example.json`). Off is exactly the pin sync: no group state is read or
+written, a departure marker is acknowledged by the pin state alone. Turn it on on **one machine only**: the laptop and the desktop both run the rotator with app seats on the same accounts, and
+two edit logs would each re-create the other's groups. With it on, the stage, the verify and `--dry-run --groups` carry `--groups` to `sidebar-sync.py`. The other machine's app edits still reach this one
+through the server (they arrive as edits made elsewhere, below); group create, rename, delete and order cross accounts that way. Memberships of sessions only the other machine holds do not
+(this machine has no record of them), so such a group arrives empty on the seats here.
+
+**How it works.** Groups live in the app's `dframe-store` (Local Storage), per workspace scope `<account>/<org>`, and the app syncs that store with the server. At a seat's departure the sync compares the seat's store
+with what was installed at its entry (the baseline, which now also holds the seat's groups and memberships) and turns the differences into **ops** in an edit log (`.sidebar-groups-state.json`: create, rename, move, order,
+delete, ungroup, on canonical group ids). At a switch in, the target's stash gets the ops it has not had (per item only the newest op of the whole log counts; an op is never sent back to the seat that made it),
+written into the same batch as the pins: the new `dframe-store`, the app's own plain pending marker `<account>/<org>` and the app's three-way base (the wire form of the stash scope before the ops). At launch the app merges
+the staged store item by item into what the server holds: an item the sync did not touch keeps the server's newer value, a touched one uploads. A group is matched across seats by name ignoring case. **When two edits truly conflict, the seat being left wins** (owner decision 2026-12-13):
+editing a group another seat deleted brings it back with the leaving seat's name and all its sessions.
+
+**What the sync touches.** Only the active workspace of the entered seat (`lastSidebarScopeKey`) per switch; other workspaces wait for a switch where theirs is active (reported). Only `code:local_` sessions it can map
+through `cliSessionId`; `code:session_*`, `project:*` and any `code:local_` session with no record on that seat are left exactly as they are, and a group holding one is never deleted (reported). A session with no copy on the
+target yet is **deferred** and gets its group at the first later switch that finds a copy. Section settings (collapsed, sort, ...) are never changed; the section list changes only for a delivered order op (and a created group's section is
+copied from a neighbouring one) and a delete. If the app already has its own upload pending on the target (a pending marker or base in its Local Storage) or the base would pass 99,000 characters (the app caps it at 100,000), the group part is skipped and reported; pins stage as before.
+
+**After the launch** the verify (re-reading the live app at ~75 s and again ~3 minutes in) confirms each workspace: a difference on an item a delivered op touched is **disputed** (the app did not keep it; reported, not sent again);
+a difference on any other item is **picked up from elsewhere** (an edit made on the account elsewhere; it joins the seat's next departure); a difference that undoes an op this seat logged at its own last departure means that edit never reached
+the server (**redo it**). Only a confirmed baseline can produce renames, deletes, un-groupings and order changes; an unconfirmed one (marker never consumed, verify superseded, offline launch, stash-pair install) is read **additively**
+(new groups and memberships only). A store that is not a clean read, a missing workspace entry, **every** group (or every membership) gone at once, a vanished session record or an unmappable key is **no evidence** and never deletes anything.
+The verify moves the seat's log position (`cursor`) to the log head recorded at the stage only when the marker and base are consumed **and** the staged pair is installed; a stash-pair fallback moves neither the cursor nor `deferred`.
+
+**Commit order.** The group state is written first, then the pin state; a failed group write skips the stage before the pin commit; a departure the group state acknowledged and the pin state lacks is re-read for pins only. With groups on a marker is
+replaced or dismissed only when **both** state files acknowledge it. A group state that cannot be read skips only the group part.
+
+**Known limits (residuals).**
+- **Sections.** The app takes every section position from the staged list whenever the upload touches sections. A reorder made elsewhere since the seat's stash was taken is therefore lost when an order op or a delete is delivered with it; a created group lands at the app's default spot when no order op places it (reported as disputed, not sent again).
+- The only or last group of a workspace cannot be deleted through the sync (that looks the same as the store having lost its groups); delete it on each seat.
+- An edit made in the few seconds before the first confirmation read counts as an edit made elsewhere.
+- If the app rejects the base, or its merge throws, it uploads the full staged store unmerged (the verify cannot see that). A store key a future app build adds is missing from the base (local wins for it): `fixtures/dframe-wire-keys.json` pins the list; re-run the journey after an app update. The section list goes into the base as stored (the app's own normalisation of it could not be read); the journey proves its order live.
+- Two groups of one name on a seat stay two groups; a rename onto a name another group holds makes two groups (reported). Hand-made duplicates made elsewhere are reported by the verify.
+
+**Reset and recovery.** `sidebar-sync.py --forget <seat>` also drops that seat's group baseline, log position (`cursor`, `deferred`, `gdeps`), group-id map and last-observed groups (its next entry is a bootstrap that reads the seat's groups additively);
+`--reset` also deletes `.sidebar-groups-state.json` (last). The pin state file stays version 2 and is not touched by groups, so going back to the pin-only scripts is safe: they ignore the group state file and the extra baseline fields, and pin intent and departure lineage are unchanged.
+Turning `sidebarGroups` off later leaves the group state file in place (it is simply not read); delete it only together with `--reset`.
+
+**Release gate.** The PR stays a draft until the owner-run `windows\journey-sidebar-groups.ps1` passes (seats C to D to C: create and the new group's position, case-only rename, move, reorder, delete, un-group, one edit made elsewhere that changes the server's groups and sections, one elsewhere delete, and an unchanged visit that must log zero ops), each expectation checked after the relaunch and after the ~3 minute poll. Before the first live stage read the dry run
+(`py -3 -I windows\sidebar-sync.py --dry-run --groups --target <seat>`): its "picked up from elsewhere" lines are what each seat's first entry turns into ops. Re-run the journey after a Claude desktop app update.
+Tests: `windows\test-sidebar-sync.py` (the group cases are named `G ...`; `--groups-only` runs just those), `windows\test-sidebar-groups-rotator.ps1`, `windows\test-sidebar-group-probe.py`.
+
 ## Desktop app session history (`claude-sync-history`)
 
 The **CLI** (`claude --resume`) sees every session, because all accounts share one
