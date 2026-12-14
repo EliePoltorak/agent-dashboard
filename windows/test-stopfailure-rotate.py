@@ -328,16 +328,16 @@ def test_refusal_marks_the_sessions_seat():
         time.sleep(0.05)
     check("a proxied session marks no seat, and the check still runs", not os.path.exists(mb) and os.path.exists(sink))
     env["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com"
+    os.remove(sink)                                 # so the wait below sees THIS run's detached check land, not the proxied one's
     run({"error": "oauth_org_not_allowed"})
     check("a direct session with an explicit API URL is still marked", os.path.exists(mb))
     # #94: a refusal behind a harness line (no error field) runs the check at once, but marks no seat: the token may be an earlier stop's.
     os.remove(mb)
-    deadline = time.time() + 15                     # the run above spawned a detached check too: let it land before clearing the sink
+    deadline = time.time() + 15                     # the run above spawned a detached check: let it land before clearing the sink
     while time.time() < deadline and not os.path.exists(sink):
         time.sleep(0.05)
-    time.sleep(0.5)
-    if os.path.exists(sink):
-        os.remove(sink)
+    check("(the previous run's check landed before #94's run)", os.path.exists(sink))
+    os.remove(sink)
     env.pop("ANTHROPIC_BASE_URL", None)
     tr = os.path.join(root, "t94.jsonl")
     with open(tr, "w", encoding="utf-8") as handle:
