@@ -554,7 +554,8 @@ def pull_locked(repo, live, ref, state, jpath):
     here, where = task_here(live) if (installer or server) else (None, None)
     elsewhere = ("the logon task \"%s\" runs from %s, not this folder, so leave this folder's installer alone (running it would move the task here); "
                  "update that folder instead" % (DASHBOARD_TASK, where))
-    cond = "" if here else " (if the logon task \"%s\" runs from this folder: it could not be read)" % DASHBOARD_TASK
+    cond = ("" if here else " (if the logon task \"%s\" runs from this folder: it could not be read)" % DASHBOARD_TASK if where is None else
+            " (only if this folder is the one the logon task \"%s\" is registered to run from, %s, which could not be checked now)" % (DASHBOARD_TASK, where))
     if server and here is False:
         print("rotator-sync: the usage dashboard's files changed in this folder; %s" % elsewhere)
     elif server and not installer:      # with the installer replaced too, its line below says the one thing to do (a re-run restarts the server as well)
@@ -1317,7 +1318,7 @@ def selftest():
             out_ = buf.getvalue()
             if want_ == "unknown":
                 check("#58 a task folder that is missing or mis-decoded (%s) is unknown, never \"another folder\"" % where_,
-                      "not this folder" not in out_ and "could not be read" in out_ and "pwsh -File" in out_)
+                      "not this folder" not in out_ and "%s, which could not be checked now" % where_ in out_ and "pwsh -File" in out_)
             elif want_ == "here":
                 check("#58 the task runs from this folder: re-run named, no condition", "re-run" in out_ and "could not be read" not in out_ and "not this folder" not in out_)
             else:
@@ -1340,8 +1341,9 @@ def selftest():
         check("#58 a pull whose output cannot be printed still recorded its drift state", load_json(st2).get("differing") == [])
         # ... and a record that fails after the swap still prints what was installed, then fails
         write(os.path.join(live2, "other.ps1"), b"changed once more\n")
-        real_record, buf, raised_ = record, io.StringIO(), None
+        real_record, buf, raised_, asked_ = record, io.StringIO(), None, []
         globals()["record"] = lambda *a_: (_ for _ in ()).throw(OSError("state locked"))
+        globals()["task_dir"] = lambda name=DASHBOARD_TASK: asked_.append(name)
         try:
             with contextlib.redirect_stdout(buf):
                 cmd_pull(repo2, live2, "HEAD", st2)
@@ -1351,6 +1353,8 @@ def selftest():
             globals()["record"] = real_record
         check("#58 a record that fails after the swap still prints the installed files, then raises", "replaced other.ps1" in buf.getvalue())
         check("... and the failure is not swallowed", str(raised_) == "state locked")
+        check("#58 a pull that changes neither the installer nor the server files never queries the task", asked_ == [])
+        globals()["task_dir"] = lambda name=DASHBOARD_TASK: None
         check("#58 main() makes stdout and stderr replace what the console cannot encode", 'stream.reconfigure(errors="backslashreplace")' in __import__("inspect").getsource(main))
         # the drift state carries the git blob ids of the server files at the commit it was compared with (the dashboard keys its hold on a commit whose server code would not start on them)
         bl_ = {n_: git(repo2, "rev-parse", "HEAD:windows/" + n_).stdout.decode().strip() for n_ in SERVER_FILES}
