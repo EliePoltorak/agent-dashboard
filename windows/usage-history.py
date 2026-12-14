@@ -5005,6 +5005,10 @@ def selftest():
     assert next(x for x in mf_["limits"] if x["id"] == "w")["now"] == 100.0, mf_["limits"]
     mg_ = mp_([(1000, real_), (1000 + 7200, idle_), (1000 + 50000, idle_)], 51100)      # a long gap (closed laptop) and a long idle chain: weekly still carried from the last real read
     assert [x["id"] for x in mg_["limits"]] == ["s", "w"] and round(mg_["limits"][1]["now"]) == 21, mg_["limits"]
+    mj_ = mp_([(1000, real_), (1000 + 3 * DAY, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000 + 3 * DAY)), (1000 + 3 * DAY + 300, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000 + 3 * DAY + 300))], 1000 + 3 * DAY + 400)      # a multi-day gap, each idle read stamped at its own time: weekly still carried (a re-added time cap would hide it)
+    assert [x["id"] for x in mj_["limits"]] == ["s", "w"] and round(mj_["limits"][1]["now"]) == 21, mj_["limits"]
+    mk_ = mp_([(1000, real_), (1000 + 7200, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000 + 7200)), (1000 + 7500, {"ok": False, "note": "timed out"})], 1000 + 7600)      # real read, idle 2 h later, then a failure: counts stay 1/1/1 and weekly is shown, the failure is the note
+    assert (mk_["total"], mk_["loaded"], mk_["signed"]) == (1, 1, 1) and [x["id"] for x in mk_["limits"]] == ["w"] and round(mk_["limits"][0]["now"]) == 21 and "timed out" in mk_["accounts"][0]["note"].lower(), mk_
     mh_ = mp_([(1000, real_), (1100, {"ok": False, "note": sorted(SIGNED_OUT_NOTES)[0]}), (1300, idle_)], 1400)      # signed out between the real read and the idle one: nothing carried
     assert [x["id"] for x in mh_["limits"]] == ["s"], mh_["limits"]
     cache_ = {"pnote": {"muse": "Plan: Pro"}}
