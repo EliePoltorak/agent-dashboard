@@ -1565,6 +1565,15 @@ function Ping-ActiveSessions {
     # by the resume script itself (owner, 2026-10-30) and counted here, never pinged.
     $idle  = @($out | Where-Object { "$_" -match '^Skipped idle session pid' }).Count
     if ($idle) { $skip += ", skipped $idle not stopped by a limit" }
+    # A limit stop the resume script still did not resume (automatic continue cancelled, or no turn readable past harness lines): logged by pid
+    # and reason, and counted apart from the idle ones (#75: they used to be counted as 'not stopped by a limit').
+    $held  = @($out | Where-Object { "$_" -match '^Skipped limit-stopped session pid (\d+): (.*)$' } | ForEach-Object { "pid $($Matches[1]): $($Matches[2])" })
+    foreach ($h in $held) { Write-RotateLog "  skipped limit-stopped session $h" DarkGray }
+    if ($held.Count) { $skip += ", skipped $($held.Count) stopped by a limit (not resumed)" }
+    # Only when a looked-past line changed the verdict (#75): which kinds, so a wrong look-past leaves a trace.
+    foreach ($b in @($out | Where-Object { "$_" -match '^Limit stop found behind skipped lines, pid (\d+): (.*)$' } | ForEach-Object { "pid $($Matches[1]): $($Matches[2])" })) {
+      Write-RotateLog "  limit stop found behind skipped lines, $b" DarkGray
+    }
     Write-RotateLog "  pinged $n running own-window session(s)$($skip)$($miss): $Message" $(if ($miss) { 'DarkYellow' } else { 'Gray' })
   } catch { Write-RotateLog "  (ping failed: $($_.Exception.Message))" DarkYellow }
 }
