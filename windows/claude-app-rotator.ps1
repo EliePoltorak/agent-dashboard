@@ -944,6 +944,24 @@ function Write-DepartureMarker([string]$seat, $marker) {
   # live sidebar databases at the departure. The stage merges a marker once, by its `dep`, and records that in the state file.
   Write-JsonAtomic (Join-Path (Join-Path $SeatRoot $seat) 'sidebar-departure.json') $marker
 }
+$script:RotatorLocalJson = Join-Path $PSScriptRoot 'rotator.local.json'
+function Get-SidebarGroupsOn {
+  # Machine-local switch (agent-dashboard #10 PR 2): rotator.local.json "sidebarGroups": true makes the stage, the verify and the dry run also sync the sidebar GROUPS (--groups).
+  # Default false and any unreadable file = off = exactly the pin sync: no group state is read or written. It is true on ONE machine only (two edit logs would duplicate groups).
+  try { $j = Get-Content -LiteralPath $script:RotatorLocalJson -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable; return [bool]($j -is [System.Collections.IDictionary] -and $j['sidebarGroups'] -is [bool] -and $j['sidebarGroups']) }
+  catch { return $false }
+}
+function Test-DepAcknowledged([string]$seat, [string]$dep) {
+  # Has the sync recorded this departure marker as merged? The pin state always; with groups on the group state too (a marker is replaced or dismissed only when BOTH acknowledge it).
+  if (-not $dep) { return $false }
+  $st = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+  $pin = try { $st['seats'][$seat]['dep'] -eq $dep } catch { $false }
+  if (-not $pin) { return $false }
+  if (-not (Get-SidebarGroupsOn)) { return $true }
+  $gst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-groups-state.json')
+  $g = try { $gst['gdeps'][$seat] -eq $dep } catch { $false }
+  return [bool]$g
+}
 function Get-SidebarSyncCommand {
   # @{ file; args } for sidebar-sync.py (the real python.exe, not the py launcher, so stopping the PID stops the work), or $null.
   $script = Join-Path $PSScriptRoot 'sidebar-sync.py'
@@ -979,6 +997,7 @@ function Invoke-SidebarStage([string]$prev, [string]$label, [string]$gen) {
   $cmd = Get-SidebarSyncCommand
   if (-not $cmd) { return @{ ran = $false; reason = 'python or sidebar-sync.py was not found'; gdir = $gdir } }
   $argv = @($cmd.args) + @('--stage', '--leaving', $prev, '--target', $label, '--gen', $gen, '--seats', $SeatRoot, '--app', $AppDir)
+  if (Get-SidebarGroupsOn) { $argv += '--groups' }
   try {
     $p = Start-IdleProcess @{ FilePath = $cmd.file; ArgumentList = (Join-Args $argv); PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $gdir 'stage.out'); RedirectStandardError = (Join-Path $gdir 'stage.err') }
     if (-not $p.WaitForExit($script:StageTimeoutSec * 1000)) {
@@ -1039,6 +1058,7 @@ function Start-SidebarVerify([string]$label, [string]$gen) {
     $gdir = Join-Path $SidebarWork $gen
     New-Item -ItemType Directory -Path $gdir -Force | Out-Null      # the redirects below need it
     $argv = @($cmd.args) + @('--verify', '--gen', $gen, '--target', $label, '--seats', $SeatRoot, '--app', $AppDir)
+    if (Get-SidebarGroupsOn) { $argv += '--groups' }
     $line = '/d /c "{0} {1} > "{2}" 2> "{3}""' -f (Join-Args @($cmd.file)), (Join-Args $argv), (Join-Path $gdir 'verify.out'), (Join-Path $gdir 'verify.err')
     Start-IdleProcess @{ FilePath = 'cmd.exe'; ArgumentList = $line; WindowStyle = 'Hidden' } | Out-Null
   } catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -1111,7 +1131,7 @@ function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
       }
     } catch {}
   }
-  $script:SidebarWarn = ($text -notmatch '^Sidebar: (synced \d+ pins\.|nothing to sync\.)$')
+  $script:SidebarWarn = ($text -notmatch '^Sidebar: (synced \d+ pins(, \d+ group edits)?\.|nothing to sync\.)$')
   if ($text.Length -gt 80) { $text = $text.Substring(0, 77) + '...' }          # the full reason is in report.txt; the last line must leave room for what to do next
   $script:SidebarNote = $text
   if ($script:SidebarWarn -and $gdir) { Write-Host "  sidebar report: $(Join-Path $gdir 'report.txt')" -ForegroundColor DarkGray }
@@ -1481,9 +1501,7 @@ function Invoke-Switch([string]$label) {
           # a FULL marker the state has not merged yet is replaced: the two visits become one delta (per-visit records were ruled out). Said ("from two visits merged") only once the
           # re-capture succeeded AND the new FULL marker was written; when the old marker was replaced and the new one was not, those edits are reported as lost instead (below)
           if ($oldM -and $oldM['baseline']) {
-            $stt = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
-            $mergedDep = try { $stt['seats'][$prev]['dep'] } catch { $null }
-            if ($mergedDep -ne $oldM['dep']) { $twoVisitCand = $true }
+            if (-not (Test-DepAcknowledged $prev $oldM['dep'])) { $twoVisitCand = $true }
           }
           # the login file is copied FIRST and must succeed: a failed copy here followed by the /MIR below would overwrite the stash of $prev with another login
           foreach ($f in $LoginFiles) {
@@ -1687,9 +1705,7 @@ function Invoke-Switch([string]$label) {
         # then reported as "merged": it is DISMISSED instead ({dep, dismissed:true}; only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
         $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
         if ($tm0 -and $tm0['baseline']) {
-          $stt0 = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
-          $md0 = try { $stt0['seats'][$label]['dep'] } catch { $null }
-          if ($md0 -ne $tm0['dep']) {
+          if (-not (Test-DepAcknowledged $label $tm0['dep'])) {
             $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
             try {
               Write-DepartureMarker $label @{ dep = $gen; dismissed = $true }
@@ -1734,6 +1750,8 @@ function Invoke-Switch([string]$label) {
             $tmb = if ($tm) { $tm['baseline'] } else { $null }
             if ($sres['marker_ok'] -eq $true -and $tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
               $b0 = @{}; foreach ($k in $cur.Keys) { $b0[$k] = $cur[$k] }
+              # the group part of a continued lineage is read ADDITIVELY at the next departure: the stash pair was not projected, and the app's launch fetch replaces what it holds
+              if ($b0.ContainsKey('gconf')) { $b0['gconfirmed'] = $false; $b0['gconf'] = @{}; foreach ($gk in @($cur['gconf'].Keys)) { $b0['gconf'][$gk] = $false } }
               # `dropped` (pins the app dropped at an earlier launch) applies until a MERGED departure has consumed it. The state file is the truth, whatever
               # happened to the stage afterwards: was the departure marker that carries this baseline (same dep and baseline gen) merged into it? Merged: the
               # drop is consumed (the merged `observed` already lacks the pin), so both fields go. Not merged, or unknown (state missing, unreadable, stage
@@ -1812,7 +1830,10 @@ function Invoke-Switch([string]$label) {
         elseif ($partial) { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: partial ($partial)" $res) $gdir '' }
         elseif ($res['status'] -eq 'skipped') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($res['reason']))" $res) $gdir '' }
         elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
-        elseif ($res['status'] -eq 'synced') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $($res['n']) pins." $res) $gdir '' }
+        elseif ($res['status'] -eq 'synced') {
+          $gn = if ($res['gn']) { [int]$res['gn'] } else { 0 }
+          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $([int]$res['n'] - $gn) pins$(if ($gn) { ", $gn group edits" })." $res) $gdir ''
+        }
         else { Set-SidebarNote (Register-NotSyncedSeats 'Sidebar: nothing to sync.' $res) $gdir '' }
         Add-VerifyNote $gen
       }
