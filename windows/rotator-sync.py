@@ -455,6 +455,7 @@ def pull_locked(repo, live, ref, state, jpath):
     differing, missing = compare(repo, live, at)
     why = (differing or missing) and ci_gate(at)       # only a commit whose CI passed is installed; nothing to install needs no CI
     if why:
+        record(repo, live, ref, state, at)             # the page then shows the commit and files that are waiting, not the last check's
         sys.stderr.write("rotator-sync: %s; nothing was installed\n" % why)
         return 1
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -1354,6 +1355,8 @@ def selftest():
         check("a --pull of a commit whose CI failed installs nothing, exits 1, and its last line says so with the sha it resolved",
               rc4 == 1 and g4 == b"old\n" and asked4 == [head4] and err4.getvalue().strip().splitlines()[-1] == "rotator-sync: CI failed on %s (test: failure); nothing was installed" % head4[:7]
               and not [n_ for n_ in os.listdir(live4) if ".bak-sync-" in n_ or n_.endswith(".tmp-sync")] and not os.path.exists(journal_path(live4)))
+        st4_ = load_json(st4)
+        check("... and it records what is waiting (the resolved commit and the differing file) in the drift state", st4_.get("ref") == "HEAD %s" % head4[:7] and st4_.get("differing") == ["g.py"])
         asked4.clear()
         globals()["ci_runs"] = lambda sha: asked4.append(sha) or {"check_runs": [run_("test"), run_("relaunch", "in_progress")]}
         err4 = io.StringIO()
