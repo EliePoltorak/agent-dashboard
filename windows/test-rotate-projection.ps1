@@ -775,6 +775,51 @@ Check 'over-bar fallback never takes a seat at or past 100%' ($null -eq (Select-
 $script:fbFableProbe = @{}
 Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap or an app seat, never a Fable cap' (($src -match '\$overBar = \(\[bool\]\$capped -and \$capped -ne ''fable''\) -or \[bool\]\$appNow') -and ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\$overBar')) 'the call site no longer limits the fallback to session, weekly and access caps'
 
+# 14. #97: a repeat check right after NO USABLE TARGET is skipped only while nothing ranking reads has changed and no reset has passed.
+#     The real Get-RankingInputs / Test-NoTargetRepeat / Get-UsableReset over a temp seat store.
+foreach ($n in 'Get-RankingInputs', 'Test-NoTargetRepeat', 'Get-UsableReset') {
+  . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+}
+$NoTargetRepeatSec = 30
+$Root = Join-Path ([IO.Path]::GetTempPath()) ("rot97-" + [guid]::NewGuid().ToString('N'))
+try {
+  foreach ($l in 'A', 'B', 'C') { New-Item -ItemType Directory -Path (Join-Path $Root $l) -Force | Out-Null; Set-Content -LiteralPath (Join-Path $Root "$l/token.txt") -Value "tok-$l" }
+  function Get-Candidates { @(Get-ChildItem $Root -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'token.txt') } | ForEach-Object { $_.Name } | Sort-Object) }
+  $script:apps97 = @('C'); function Get-AppSeatLabels { $script:apps97 }
+  $nowS = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  Set-Content -LiteralPath (Join-Path $Root 'A/usage-cache.json') -Value ('{"ts":1,"data":{"s5_stat":"rejected","s5_reset":"' + ($nowS + 900) + '"}}')
+  Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value ('{"ts":1,"data":{"s5_stat":"rejected","s5_reset":' + ($nowS + 600) + ',"w7_reset":' + ($nowS - 50) + '}}')
+  $in = Get-RankingInputs 'A'
+  $prev = [pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $in.until }
+  Check '#97 until = the earliest reset still ahead (a raw header string counts, a passed one does not)' ($in.until -eq ($nowS + 600)) "until $($in.until) vs $($nowS + 600)"
+  Check '#97 nothing changed, 5 s later -> skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5))
+  Check '#97 a repeat for another active seat is not skipped' (-not (Test-NoTargetRepeat $prev 'B' ($nowS + 5)))
+  Check '#97 not after 30 s' (-not (Test-NoTargetRepeat $prev 'A' ($nowS + 30)))
+  Check '#97 not once a cached reset has passed' (-not (Test-NoTargetRepeat ([pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $nowS + 3 }) 'A' ($nowS + 5)))
+  Check '#97 not with no previous answer' (-not (Test-NoTargetRepeat $null 'A' ($nowS + 5)))
+  Start-Sleep -Milliseconds 50
+  Set-Content -LiteralPath (Join-Path $Root 'A/usage-cache.json') -Value ('{"ts":2,"data":{"s5_stat":"rejected","s5_reset":"' + ($nowS + 900) + '"}}')
+  Check '#97 the proxy rewriting the ACTIVE seat''s cache on a refused request -> still skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5))
+  $changes = [ordered]@{
+    'another seat''s usage reading changed' = { Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"ts":3,"data":{"s5_stat":"allowed","s5_util":0.1}}' }
+    'another seat was signed in again (token.txt)' = { Set-Content -LiteralPath (Join-Path $Root 'B/token.txt') -Value 'tok-B2' }
+    'a refusal marker appeared' = { Set-Content -LiteralPath (Join-Path $Root 'B/access-disabled.json') -Value '{"until":1}' }
+    'the active seat''s refusal marker went' = { Remove-Item -LiteralPath (Join-Path $Root 'A/access-disabled.json') }
+    'the desktop app moved off a seat' = { $script:apps97 = @() }
+    'a new seat was added' = { New-Item -ItemType Directory -Path (Join-Path $Root 'D') -Force | Out-Null; Set-Content -LiteralPath (Join-Path $Root 'D/token.txt') -Value 'tok-D' }
+  }
+  foreach ($k in $changes.Keys) {
+    Set-Content -LiteralPath (Join-Path $Root 'A/access-disabled.json') -Value '{"until":1}'
+    $in = Get-RankingInputs 'A'; $p2 = [pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $in.until }
+    Start-Sleep -Milliseconds 50
+    & $changes[$k]
+    Check "#97 $k -> checked again at once" (-not (Test-NoTargetRepeat $p2 'A' ($nowS + 5)))
+  }
+} finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
+Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --now, never for a dry run or --threshold, and records the answer after NO USABLE TARGET' `
+  (($src -match 'if \(\$ForceNow -and -not \$DryRun -and \$Threshold -le 0 -and \(Test-NoTargetRepeat \$st\.noTarget \$act \$now\)\)') -and ($src -match '\$st\.noTarget = \$null') -and
+   ($src -match '(?s)NO USABLE TARGET - staying on.{0,900}\$in = Get-RankingInputs \$act')) 'the call sites changed'
+
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }
 Write-Host "all checks passed" -ForegroundColor Green
