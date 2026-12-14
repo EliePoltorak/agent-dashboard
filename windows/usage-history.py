@@ -2310,9 +2310,9 @@ def cap_note(s):
 def muse_fill_idle(hist):
     """An idle Muse read (no 5-hour window open, so no usage figures) gets the weekly value of the last real read: idle means no requests, so weekly cannot have moved
     (live history 2026-12-13: weekly identical before and after both idle stretches). Only weekly is carried, never the 5-hour value. Done when the page is built; the stored
-    history keeps only what was measured. Carried only while that is proven: within CARRY_MAX of a real read, or while the idle reads run on (each good for 5 hours).
-    shortcut: weekly use in the last CARRY_MAX of a real read's window is missed until the next real read; upgrade only if Muse's weekly can grow without a 5-hour window."""
-    last, until, out = {}, {}, []
+    history keeps only what was measured. Carried from the last real read however long ago (owner chose this 2026-12-13: a closed laptop must not hide Weekly).
+    shortcut: weekly is assumed unchanged while idle, so use after the last real read, or a shared quota that moves without a 5-hour window, is missed until the next real read; upgrade only if that proves real."""
+    last, out = {}, []
     for h in hist:
         seats, fill = h.get("muse") or {}, {}
         if isinstance(seats, dict):
@@ -2320,11 +2320,10 @@ def muse_fill_idle(hist):
                 if s.get("note") in SIGNED_OUT_NOTES:
                     last.pop(label, None)
                 elif s.get("idle"):
-                    if label in last and h["t"] < until[label]:
+                    if label in last:
                         fill[label] = dict({k: last[label][k] for k in ("w", "wr", "wp") if k in last[label]}, **s)
-                        until[label] = h["t"] + 18000
                 elif s.get("ok") is not False and s.get("ts"):
-                    last[label], until[label] = s, h["t"] + CARRY_MAX
+                    last[label] = s
         out.append(dict(h, muse=dict(seats, **fill)) if fill else h)
     return out
 
@@ -5004,8 +5003,10 @@ def selftest():
     assert [(x["id"], bool(x.get("idle"))) for x in me_["limits"]] == [("s", True)] and (me_["total"], me_["loaded"], me_["signed"]) == (1, 1, 1), me_
     mf_ = mp_([(1000, dict(real_, wr=1500)), (1300, idle_)], 2000)      # weekly reset passed while idle: 100% left again, not the old 79% used
     assert next(x for x in mf_["limits"] if x["id"] == "w")["now"] == 100.0, mf_["limits"]
-    mg_ = mp_([(1000, real_), (1000 + 7200, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 8200))], 8300)      # a real read too old to prove idle since: weekly is not carried
-    assert [x["id"] for x in mg_["limits"]] == ["s"], mg_["limits"]
+    mg_ = mp_([(1000, real_), (1000 + 7200, idle_), (1000 + 50000, idle_)], 51100)      # a long gap (closed laptop) and a long idle chain: weekly still carried from the last real read
+    assert [x["id"] for x in mg_["limits"]] == ["s", "w"] and round(mg_["limits"][1]["now"]) == 21, mg_["limits"]
+    mh_ = mp_([(1000, real_), (1100, {"ok": False, "note": sorted(SIGNED_OUT_NOTES)[0]}), (1300, idle_)], 1400)      # signed out between the real read and the idle one: nothing carried
+    assert [x["id"] for x in mh_["limits"]] == ["s"], mh_["limits"]
     cache_ = {"pnote": {"muse": "Plan: Pro"}}
     from unittest.mock import patch
     with patch.dict(globals(), fetch_muse=lambda n_: (muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, n_), None)):
