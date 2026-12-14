@@ -240,7 +240,7 @@ function Get-LastExchange([string]$sessionId) {
         continue
       }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
-      if ($plainWalk) { return $e }
+      if ($plainWalk) { if ($skipped.Count) { $e | Add-Member -NotePropertyName _skipped -NotePropertyValue ($skipped -join ', ') -Force }; return $e }   # what was looked past before the notice still decided it
       # A harness-written user entry is not an answer: look past it to the real last turn. Local-command echoes and their stdout carry no reliable
       # stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
       if ($e.type -eq 'user') {
@@ -263,8 +263,8 @@ function Get-LastExchange([string]$sessionId) {
   return $null
 }
 # 'yes' / 'no' / 'unknown', plus why, plus a note for the log (#75): for 'yes', the kinds of line looked past to find the limit stop (each
-# changed the verdict: without the look-past the newest entry was a user line, 'no'); 'limit' for a 'no' that is a limit stop held on purpose or
-# unreadable past harness lines (not an idle session); else ''.
+# changed the verdict: without the look-past the newest entry was a user line, 'no'); 'limit' for a 'no' that is held rather than idle (an automatic
+# continue was cancelled, or the tail holds only harness lines: a limit stop is likely but not seen); else ''.
 function Test-StoppedByLimit([int]$pid_) {
   $s = Get-SessionFile $pid_
   if (-not $s -or -not $s.sessionId) { return @('unknown', 'no session file') }
@@ -311,7 +311,7 @@ function Select-Blocked($list) {
     if ($All) { $r; continue }
     $v = Test-StoppedByLimit $r.Pid
     if ($v[0] -eq 'no') {
-      $what = if ($v.Count -gt 2 -and $v[2] -eq 'limit') { 'limit-stopped' } else { 'idle' }
+      $what = if ($v.Count -gt 2 -and $v[2] -eq 'limit') { 'held' } else { 'idle' }
       Write-Host "Skipped $what session pid $($r.Pid): $($v[1])" -ForegroundColor DarkGray; continue
     }
     if ($v[0] -eq 'yes' -and $v.Count -gt 2 -and $v[2]) { Write-Host "Limit stop found behind skipped lines, pid $($r.Pid): $($v[2])" -ForegroundColor DarkGray }

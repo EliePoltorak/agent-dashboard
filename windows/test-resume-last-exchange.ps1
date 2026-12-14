@@ -164,6 +164,7 @@ try {
   Check '#75 a limit stop that is the newest entry: nothing looked past, no note' ((Note @($prompt, $limit)) -eq '')
   Check '#75 a skip that did not change the verdict is not noted (finished turn, then a notice)' ([string](Note @($prompt, $answer, $notif)) -eq '')
   Check '#75 nor a real user message behind a notice' ([string](Note @($prompt, $limit, $notif, $real)) -eq '')
+  Check '#75 a look-past before a notice cancel that decided the verdict is still noted' ((Note @($prompt, $limit, $rlNotice, $notif)) -eq 'task-notification') (Note @($prompt, $limit, $rlNotice, $notif))
   Check '#75 a cancelled automatic continue is a limit-held skip' ((Note @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'limit')
   Check '#75 a tail of only harness lines is a limit-held skip' ((Note @($notif)) -eq 'limit')
   Check '#75 an ordinary user message is an idle skip' ([string](Note @($prompt, $limit, $real)) -eq '')
@@ -182,17 +183,17 @@ $Root = Join-Path ([IO.Path]::GetTempPath()) ("ping-test-" + [guid]::NewGuid().T
 $script:rlog = @()
 function Write-RotateLog([string]$m, [string]$c) { $script:rlog += $m }
 function pwsh { @('Own-window session pid 11', 'OK injected into PID 11', 'Skipped idle session pid 12: its last turn ended normally (finished, or waiting on a question)',
-  'Skipped limit-stopped session pid 13: automatic continue was cancelled (/rate-limit-options)', 'Skipped limit-stopped session pid 14: no turn in the tail (only harness entries)',
+  'Skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)', 'Skipped held session pid 14: no turn in the tail (only harness entries)',
   'Limit stop found behind skipped lines, pid 11: task-notification') }
 try {
   Ping-ActiveSessions 'msg'
   $sum = @($script:rlog | Where-Object { $_ -like '  pinged *' })
-  Check '#75 Ping-ActiveSessions counts idle and limit-stopped skips apart' (($sum.Count -eq 1) -and ($sum[0] -like '*skipped 1 not stopped by a limit, skipped 2 stopped by a limit (not resumed)*') -and ($sum[0] -like '  pinged 1 *')) ($sum -join ' | ')
-  Check '#75 each limit-stopped skip is logged by pid and reason' ((@($script:rlog) -contains '  skipped limit-stopped session pid 13: automatic continue was cancelled (/rate-limit-options)') -and (@($script:rlog) -contains '  skipped limit-stopped session pid 14: no turn in the tail (only harness entries)')) ($script:rlog -join ' | ')
+  Check '#75 Ping-ActiveSessions counts idle and held skips apart' (($sum.Count -eq 1) -and ($sum[0] -like '*skipped 1 not stopped by a limit, skipped 2 held (not resumed, see above)*') -and ($sum[0] -like '  pinged 1 *')) ($sum -join ' | ')
+  Check '#75 each held skip is logged by pid and reason' ((@($script:rlog) -contains '  skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)') -and (@($script:rlog) -contains '  skipped held session pid 14: no turn in the tail (only harness entries)')) ($script:rlog -join ' | ')
   Check '#75 a verdict a looked-past line decided is logged with its kind' (@($script:rlog) -contains '  limit stop found behind skipped lines, pid 11: task-notification') ($script:rlog -join ' | ')
 } finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item Function:\pwsh }
 $resSrc = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'claude-resume-sessions.ps1') -Raw
-Check '#75 the resume script prints the lines Ping-ActiveSessions reads' (($resSrc -match [regex]::Escape('$what = if ($v.Count -gt 2 -and $v[2] -eq ''limit'') { ''limit-stopped'' } else { ''idle'' }')) -and ($resSrc -match [regex]::Escape('Write-Host "Skipped $what session pid $($r.Pid): $($v[1])"')) -and ($resSrc -match [regex]::Escape('Write-Host "Limit stop found behind skipped lines, pid $($r.Pid): $($v[2])"'))) 'wording drifted between the two scripts'
+Check '#75 the resume script prints the lines Ping-ActiveSessions reads' (($resSrc -match [regex]::Escape('$what = if ($v.Count -gt 2 -and $v[2] -eq ''limit'') { ''held'' } else { ''idle'' }')) -and ($resSrc -match [regex]::Escape('Write-Host "Skipped $what session pid $($r.Pid): $($v[1])"')) -and ($resSrc -match [regex]::Escape('Write-Host "Limit stop found behind skipped lines, pid $($r.Pid): $($v[2])"'))) 'wording drifted between the two scripts'
 
 
 if ($fail) { Write-Host "$fail check(s) failed" -ForegroundColor Red; exit 1 }
