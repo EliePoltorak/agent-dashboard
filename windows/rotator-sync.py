@@ -456,11 +456,15 @@ def task_dir(name=DASHBOARD_TASK):
 
 
 def task_here(live, name=DASHBOARD_TASK):
-    """True when the task `name` runs from the live folder, False when it runs from another one, None when unknown (task_dir)."""
+    """(here, folder): here is True when the task `name` runs from the live folder, False when it runs from another existing one, None when unknown
+    (task_dir gave nothing, or a folder that is mis-decoded or missing: never "elsewhere" on a path that may be this folder misread)."""
     d = task_dir(name)
     if d is None:
-        return None
-    return os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.realpath(live))
+        return None, None
+    d = os.path.expandvars(d)
+    if "?" in d or "\ufffd" in d or not os.path.isdir(d):
+        return None, d
+    return os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.realpath(live)), d
 
 
 def ps_quote(s):
@@ -533,7 +537,11 @@ def pull_locked(repo, live, ref, state, jpath):
                          "these could not be put back, restore by hand: %s" % ", ".join(restore_note(d, {dest: bak for dest, bak in plan}) for d in bad)))
         record(repo, live, ref, state, at)
         return 1
-    record(repo, live, ref, state, at)                  # before any output (#58): a print that fails must not leave a finished pull unrecorded
+    try:
+        record(repo, live, ref, state, at)              # before any output (#58): a print that fails must not leave a finished pull unrecorded
+        rec_err = None
+    except Exception as e:
+        rec_err = e                                     # the files are swapped: still say so (and what to restart) before failing
     for rel, _ in staged:
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
     if differing:      # for a person reading the output or the log: which stamp the backups carry (the dashboard finds the backup to name by comparing bytes with the running code, not from this line)
@@ -543,9 +551,9 @@ def pull_locked(repo, live, ref, state, jpath):
     installer = any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged)      # replaced, not added: an installer new to this folder cannot have registered a task from it
     server = any(rel in SERVER_FILES for rel, _ in staged)
     # #58: the installer re-registers the task to the folder it is run from, so it is named only when the task runs from this one.
-    here = task_here(live) if (installer or server) else None
+    here, where = task_here(live) if (installer or server) else (None, None)
     elsewhere = ("the logon task \"%s\" runs from %s, not this folder, so leave this folder's installer alone (running it would move the task here); "
-                 "update that folder instead" % (DASHBOARD_TASK, task_dir()))
+                 "update that folder instead" % (DASHBOARD_TASK, where))
     cond = "" if here else " (if the logon task \"%s\" runs from this folder: it could not be read)" % DASHBOARD_TASK
     if server and here is False:
         print("rotator-sync: the usage dashboard's files changed in this folder; %s" % elsewhere)
@@ -569,6 +577,8 @@ def pull_locked(repo, live, ref, state, jpath):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
         print("rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"%s\") and it is "
               "relaunched with the new code within a minute" % PROXY_TASK)
+    if rec_err:
+        raise rec_err
     return 0
 
 
@@ -1296,7 +1306,8 @@ def selftest():
               "restart it now" not in out_ and not [x for x in out_.splitlines() if x.startswith("rotator-sync: the usage dashboard's files changed")] and "also restarts the dashboard" in out_ and "reload any open dashboard windows" in out_)
         check("#58 a task that could not be read is named as the condition", "if the logon task \"%s\" runs from this folder" % DASHBOARD_TASK in out_)
         # #58 item 3: the task runs from this folder -> as before, no condition; from another -> no re-run instruction for this folder
-        for where_, want_ in ((live2, "here"), (os.path.join(root, "elsewhere"), "elsewhere")):
+        os.makedirs(os.path.join(root, "elsewhere"), exist_ok=True)
+        for where_, want_ in ((live2, "here"), (os.path.join(root, "elsewhere"), "elsewhere"), (os.path.join(root, "gone"), "unknown"), ("C:\\Agent ?ashboard", "unknown")):
             globals()["task_dir"] = lambda name=DASHBOARD_TASK, w=where_: w
             write(os.path.join(live2, INSTALL_FILE), b"old\n")
             write(os.path.join(live2, "dashboard_settings.py"), b"old\n")
@@ -1304,7 +1315,10 @@ def selftest():
             with contextlib.redirect_stdout(buf):
                 cmd_pull(repo2, live2, "HEAD", st2)
             out_ = buf.getvalue()
-            if want_ == "here":
+            if want_ == "unknown":
+                check("#58 a task folder that is missing or mis-decoded (%s) is unknown, never \"another folder\"" % where_,
+                      "not this folder" not in out_ and "could not be read" in out_ and "pwsh -File" in out_)
+            elif want_ == "here":
                 check("#58 the task runs from this folder: re-run named, no condition", "re-run" in out_ and "could not be read" not in out_ and "not this folder" not in out_)
             else:
                 check("#58 the task runs from another folder: no re-run of this folder's installer, and that folder is named",
@@ -1324,6 +1338,19 @@ def selftest():
         except UnicodeEncodeError:
             pass
         check("#58 a pull whose output cannot be printed still recorded its drift state", load_json(st2).get("differing") == [])
+        # ... and a record that fails after the swap still prints what was installed, then fails
+        write(os.path.join(live2, "other.ps1"), b"changed once more\n")
+        real_record, buf, raised_ = record, io.StringIO(), None
+        globals()["record"] = lambda *a_: (_ for _ in ()).throw(OSError("state locked"))
+        try:
+            with contextlib.redirect_stdout(buf):
+                cmd_pull(repo2, live2, "HEAD", st2)
+        except OSError as e_:
+            raised_ = e_
+        finally:
+            globals()["record"] = real_record
+        check("#58 a record that fails after the swap still prints the installed files, then raises", "replaced other.ps1" in buf.getvalue())
+        check("... and the failure is not swallowed", str(raised_) == "state locked")
         check("#58 main() makes stdout and stderr replace what the console cannot encode", 'stream.reconfigure(errors="backslashreplace")' in __import__("inspect").getsource(main))
         # the drift state carries the git blob ids of the server files at the commit it was compared with (the dashboard keys its hold on a commit whose server code would not start on them)
         bl_ = {n_: git(repo2, "rev-parse", "HEAD:windows/" + n_).stdout.decode().strip() for n_ in SERVER_FILES}
