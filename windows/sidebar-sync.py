@@ -1585,22 +1585,27 @@ def run_stage(a):
             state = load_state(spath)
             markers = load_markers(seats_root, seats)
             gpath, gs0, gskip = os.path.join(seats_root, GSTATE), None, ''
-            if a.groups and gerr0:
-                gskip = 'a group error (%s)' % gerr0                    # only the group part is skipped; pins stage as before
-            elif a.groups:
+            if a.groups:
                 try:
                     gs0 = load_gstate(gpath)
                     if mark_installed(seats_root, gs0):
                         write_gstate(gpath, gs0)                        # the fact "installed" is kept in the gdel entry (a pruned generation folder never turns into a retry)
                 except Skip as e:
                     gskip, gs0 = str(e), None                           # only the group part is skipped; pins stage as before
-            dfs = {a.target: tdf} if gs0 is not None and tdf is not None else None
+            # a target store the group code cannot serialize: the group part of the stage is skipped (pins stage as before), but the LEAVING seat's read is still saved first, so that
+            # only the target's group delivery is dropped. shortcut: one such seat turns the group part off for every stage to it until its store is fixed (reported, not fixed).
+            gdrop = bool(a.groups and gerr0)
+            if gdrop:
+                gskip = 'a group error (%s)' % gerr0
+            dfs = {a.target: Df(False, 'its store cannot be saved') if gdrop else tdf} if gs0 is not None and tdf is not None else None
             views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp}, dfs=dfs, gstate=gs0)
             if gs0 is not None:
                 try:
                     gs0 = early_pending(gpath, gs0, seats, markers, stash, dfs, views)      # the FIRST durable group write, before anything that can fail
                 except Exception as e:                                           # a Skip (the write failed) or any other error: the group half is skipped, the previous gpending is untouched
                     gskip, gs0 = '%s; the departure stays unacknowledged' % (e if isinstance(e, Skip) else '%s: %s' % (type(e).__name__, e)), None
+            if gdrop:
+                gs0 = None
             plan = compute(seats, views, state, markers, stash, a.target, gen, g={'gs': gs0, 'dfs': dfs, 'installed': installed_gens(gs0, a.target)} if gs0 is not None else None)
             if gskip:
                 plan.lines.append('groups skipped: ' + gskip)

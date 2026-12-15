@@ -3551,6 +3551,20 @@ def test_groups_fix2(tmp):
     ren = [o for o in gstate_of(w)['ops'] if o['op'] == 'rename']
     check('F2r2-5 ...so the newest rename op is the other seat\'s, not the stale one', ren and max(ren, key=lambda o: o['seq'])['from_seat'] == 'C', str([(o['seq'], o['from_seat'], o['name']) for o in ren]))
 
+    # 6. a target store that cannot be serialized: the LEAVING seat's read is still saved (gpending), the pins still sync; only the group delivery is dropped
+    w = gworld(os.path.join(tmp, 's6'))
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    b = gbaseline(w, 'C', seat_df(w, 'C'))
+    put_df(w, 'C', mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}), ascii_=True)
+    w.marker('C', b, dep='d1', at=1)
+    put_df(w, 'D', mk_df(scD, [('cg-bad', 'Bad\ud83d')]), ascii_=True)
+    g = w.stage('C', 'D', 'g1', groups=True)
+    gs = gstate_of(w)
+    check('F2r2-6 a lone surrogate in the TARGET store: the leaving seat\'s read is saved in gpending, the departure stays unacknowledged', gs is not None and [e['dep'] for e in gs['gpending'].get('C', [])] == ['d1'] and gs['gdeps'].get('C') != 'd1', g.out + str(gs and gs['gpending']))
+    check('F2r2-6 ...and the pins still sync, the report says the group part was skipped', g.rc == 0 and g.staged and g.pins() == ['local_d9'] and bool(g.result.get('gerror')), g.out + str(g.result))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
