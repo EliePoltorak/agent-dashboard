@@ -3520,6 +3520,21 @@ def test_groups_fix2(tmp):
     w, v = unacked_world(restore=True, kind='session')
     check('F2r2-3 (membership) the server RESTORED the membership: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
 
+    # 4. the cap of 3 unacknowledged departures: the one that would be dropped is logged first, so no edit is lost
+    def names_of(w_, seat, op):
+        return [o.get('name') for o in gstate_of(w_)['ops'] if o['op'] == op and o['from_seat'] == seat]
+    w, v = unacked_world(restore=True)                                   # d1: the rename, saved; the server restored the old name
+    for i in (2, 3):
+        depart_live(w, 'D', 'd%d' % i, 2 * i + 2)                        # untouched visits whose group stage fails after the saved read
+        with gwrites(1):
+            w.stage('D', 'C', 'g%d' % (2 * i + 2), groups=True)
+        leave(w, 'C', None, dep='c%d' % i, at=2 * i + 3)
+        revisit(w, 'C', 'D', 'g%d' % (2 * i + 3), allow=1)
+    check('F2r2-4 setup: three unacknowledged departures are saved', [e['dep'] for e in gstate_of(w)['gpending'].get('D', [])] == ['d1', 'd2', 'd3'], str([e['dep'] for e in gstate_of(w)['gpending'].get('D', [])]))
+    depart_live(w, 'D', 'd4', 20)
+    w.stage('D', 'C', 'g20', groups=True)
+    check('F2r2-4 a fourth departure: the first one\'s rename (restored by the server) is still logged', names_of(w, 'D', 'rename') == ['Beta3'] and gstate_of(w)['gdeps'].get('D') == 'd4' and 'D' not in gstate_of(w)['gpending'], str(ops_of(w)) + str(gstate_of(w)['gpending'].keys()))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""

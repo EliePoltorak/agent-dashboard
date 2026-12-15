@@ -431,7 +431,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                 # (gpending), so it is logged FIRST, then this departure's own delta (newest op per key wins: a server restore never becomes a newer op)
                 try:
                     for pe in [e for e in gs['gpending'].get(s, []) if isinstance(e, dict) and e.get('dep') != m['dep']]:
-                        g_departure(gs, s, seats[s], pe.get('base') or {}, pe.get('gconf') or {}, pe.get('gtouched') or {}, pe.get('gdisp') or {}, Df(True, '', pe['store'], None, True), views[s], m['dep'], gp.lines, gp)
+                        replay_pending(gs, s, seats[s], pe, views[s], m['dep'], gp.lines, gp)
                     g_departure(gs, s, seats[s], bsnap, bconf, btouch, bdisp, df, views[s], m['dep'], gp.lines, gp)
                     gs['gdeps'][s] = m['dep']
                     gs['gpending'].pop(s, None)
@@ -648,16 +648,26 @@ def g_store(obj, acct):
     return {'state': {'customGroupsByScope': {sc: st['customGroupsByScope'][sc] for sc in scopes}, 'codeSidebarByScope': secs}, 'version': 1}
 
 
-def save_pending(gs, seat, acct, m, df):
+def replay_pending(gs, seat, acct, pe, view, dep, lines, gp):
+    """Log one saved departure read (a gpending entry) into the working group state: its delta against the baseline fields it was taken with."""
+    return g_departure(gs, seat, acct, pe.get('base') or {}, pe.get('gconf') or {}, pe.get('gtouched') or {}, pe.get('gdisp') or {}, Df(True, '', pe['store'], None, True), view, dep, lines, gp)
+
+
+def save_pending(gs, seat, acct, m, df, view):
     """gpending[seat]: this departure's own group read, saved at the departure itself (the stash can be overwritten by a server restore before the departure is acknowledged).
-    One entry per unacknowledged departure, newest last, each self-contained: the store read, and the baseline fields it is to be compared against. -> True when gs changed."""
+    One entry per unacknowledged departure, newest last, each self-contained: the store read, and the baseline fields it is to be compared against. A seat keeps the last 3; the oldest
+    one pushed out is logged into the group log RIGHT HERE (replayed, the newer entries' values still win on a key both changed, because they are logged after it), so no unacknowledged
+    edit is lost. -> True when gs changed."""
     b = m['baseline']
     entry = {'dep': m['dep'], 'store': g_store(df.obj, acct), 'base': b.get('g') if isinstance(b.get('g'), dict) else {}, 'gconf': b.get('gconf') or {},
              'gtouched': b.get('gtouched') or {}, 'gdisp': b.get('gdisp') or {}}
     cur = [e for e in gs['gpending'].get(seat, []) if isinstance(e, dict)]
-    new = ([e for e in cur if e.get('dep') != m['dep']] + [entry])[-3:]      # shortcut: the last 3 unacknowledged departures of a seat; older ones drop, raise it if a seat can go that long with its group stage failing
+    allp = [e for e in cur if e.get('dep') != m['dep']] + [entry]
+    new = allp[-3:]
     if new == cur:
         return False
+    for pe in allp[:-3]:
+        replay_pending(gs, seat, acct, pe, view, m['dep'], [], GPlan())
     gs['gpending'][seat] = new
     return True
 
@@ -1491,7 +1501,7 @@ def installed_gens(gs, target):
     return {e['gen'] for org in gs['gdel'].values() for e in ((org.get(target) or {}).values() if isinstance(org, dict) else []) if isinstance(e, dict) and e.get('inst') and e.get('gen')}
 
 
-def early_pending(gpath, gs0, seats, markers, stash, dfs):
+def early_pending(gpath, gs0, seats, markers, stash, dfs, views):
     """Every departure the group state has not acknowledged and whose stash reads CLEANLY gets its group read saved in gpending[seat] NOW, before compute and before anything that
     can fail or be killed: a visit that follows an unacknowledged departure can lose the edit (the app loads the server copy over the stash). -> the group state to use; a write
     that fails raises Skip with the previous gpending untouched (the file is replaced atomically)."""
@@ -1503,7 +1513,7 @@ def early_pending(gpath, gs0, seats, markers, stash, dfs):
             continue
         if sp is None or not sp.ok or check_marker(m, sp) or df is None or not df.ok or not df.clean:
             continue
-        changed = save_pending(gs1, s, seats[s], m, df) or changed
+        changed = save_pending(gs1, s, seats[s], m, df, views[s]) or changed
     if not changed:
         return gs0
     write_gstate(gpath, gs1)
@@ -1575,7 +1585,7 @@ def run_stage(a):
             views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp}, dfs=dfs, gstate=gs0)
             if gs0 is not None:
                 try:
-                    gs0 = early_pending(gpath, gs0, seats, markers, stash, dfs)      # the FIRST durable group write, before anything that can fail
+                    gs0 = early_pending(gpath, gs0, seats, markers, stash, dfs, views)      # the FIRST durable group write, before anything that can fail
                 except Exception as e:                                           # a Skip (the write failed) or any other error: the group half is skipped, the previous gpending is untouched
                     gskip, gs0 = '%s; the departure stays unacknowledged' % (e if isinstance(e, Skip) else '%s: %s' % (type(e).__name__, e)), None
             plan = compute(seats, views, state, markers, stash, a.target, gen, g={'gs': gs0, 'dfs': dfs, 'installed': installed_gens(gs0, a.target)} if gs0 is not None else None)
