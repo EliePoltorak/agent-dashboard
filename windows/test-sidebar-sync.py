@@ -3720,6 +3720,23 @@ def test_groups_fix3(tmp):
     eo = gen_df(g).obj if g.staged else seat_df(w, 'E')
     check('F3-4 the revive: E gets the delivered member (it is no longer in the group on D) un-grouped', g.staged and gmembers(eo, scE) == {'local_e1': 'Alpha'}, g.out + str(gnames(eo, scE)) + str(gmembers(eo, scE)))
 
+    # 5. verify's restore report on a STASH baseline (lineage not continued: the baseline already holds the saved edit): the live value is compared with the saved value directly
+    for restore in (False, True):
+        w = synced()
+        leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+        with gwrites(1):
+            w.stage('D', 'C', 'g2', groups=True)
+        leave(w, 'C', None, dep='c1', at=3)
+        with gwrites(1):
+            g = w.stage('C', 'D', 'g3', groups=True)
+        w.install(g, 'D')                                          # the stash pair: baseline-stash.json, no continuation
+        live_app(w, 'D', rename_to('Beta3', 'Beta', scD) if restore else None)
+        v = run_verify_g(w, 'g3', 'D')
+        if restore:
+            check('F3-5 stash baseline, the server RESTORED the old name: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
+        else:
+            check('F3-5 stash baseline, the app KEPT the edit: no line, differences=0', 'disputed' not in v and 'differences=0' in v, v)
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""

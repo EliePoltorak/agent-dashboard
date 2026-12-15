@@ -2238,9 +2238,11 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         # (the ops are unchanged: the saved read is replayed at departure whatever the live store shows)
         for gid in sorted(pv['gids'] - tgd - seen['g']):
             gnow = lv['names'].get(gid)
+            if gnow == pv['gval'].get(gid):
+                continue                                           # the live store shows the saved edit itself (the baseline may already hold it: a stash baseline): the app kept it
             stats['disputed'].append('group %s: this seat\'s edit (%s) was replaced by the server\'s value in the live store' % (gnow or (bg.get(gid) or {}).get('name') or gid, 'removed' if pv['gval'].get(gid) is None else pv['gval'][gid]))
         for r in view.recs.values():
-            if r.org.casefold() == org.casefold() and r.sid in pv['sids'] - tsd - seen['s']:
+            if r.org.casefold() == org.casefold() and r.sid in pv['sids'] - tsd - seen['s'] and lv['assign'].get(r.sid) != pv['sval'].get(r.sid):
                 stats['disputed'].append('session %s: this seat\'s edit (%s) was replaced by the server\'s value in the live store' % (r.title, 'in group ' + str(lv['names'].get(pv['sval'].get(r.sid))) if pv['sval'].get(r.sid) else 'ungrouped'))
         if pv['order'] and not tch.get('order') and not seen['o'] and not _same_rel_order(lv['order'], pv['oval']):
             stats['disputed'].append('the group order of workspace %s: this seat\'s edit was replaced by the server\'s value in the live store' % org)
