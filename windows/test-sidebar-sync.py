@@ -3535,6 +3535,22 @@ def test_groups_fix2(tmp):
     w.stage('D', 'C', 'g20', groups=True)
     check('F2r2-4 a fourth departure: the first one\'s rename (restored by the server) is still logged', names_of(w, 'D', 'rename') == ['Beta3'] and gstate_of(w)['gdeps'].get('D') == 'd4' and 'D' not in gstate_of(w)['gpending'], str(ops_of(w)) + str(gstate_of(w)['gpending'].keys()))
 
+    # 5. a departure acknowledged WITHOUT being read ("redo them") replays the pending entries and clears them: a stale saved rename is never logged later, as the newest
+    w, v = unacked_world(restore=True)                                   # d1: rename Beta -> Beta3 saved, never acknowledged
+    L.append_batch(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode('{not json'))])
+    w.marker('D', json.load(open(os.path.join(w.seats, 'D', SS.BASELINE))), dep='d2', at=4)         # d2: the stash cannot be read
+    g = w.stage('D', 'C', 'g4', groups=True)
+    gs = gstate_of(w)
+    check('F2r2-5 the unreadable departure is acknowledged with "redo them"; the pending d1 is replayed (logged) and cleared', gs['gdeps'].get('D') == 'd2' and 'D' not in gs['gpending'] and names_of(w, 'D', 'rename') == ['Beta3'] and 'redo them' in open(os.path.join(g.dir, 'report.txt')).read(), str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
+    leave(w, 'C', rename_to('Beta', 'Beta9', scC), dep='c2', at=5)
+    w.stage('C', 'E', 'g5', groups=True)                                 # another seat renames the same group, later
+    depart_live(w, 'D', 'd3', 6)
+    w.stage('D', 'E', 'g6', groups=True)
+    depart_live(w, 'D', 'd4', 7)
+    w.stage('D', 'E', 'g7', groups=True)
+    ren = [o for o in gstate_of(w)['ops'] if o['op'] == 'rename']
+    check('F2r2-5 ...so the newest rename op is the other seat\'s, not the stale one', ren and max(ren, key=lambda o: o['seq'])['from_seat'] == 'C', str([(o['seq'], o['from_seat'], o['name']) for o in ren]))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""

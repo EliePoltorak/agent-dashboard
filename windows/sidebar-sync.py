@@ -368,6 +368,19 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
     if g is not None:
         gs, gp = copy.deepcopy(g['gs']), GPlan()
         gp.on, plan.g = True, gp
+
+    def ack_unread(s, m):
+        """A departure the group state acknowledges WITHOUT reading it: the saved reads of this seat's earlier unacknowledged departures (gpending) are logged now and cleared, so a later
+        departure never logs a stale value as the newest. -> the group state to go on with (None when the group half failed: it is dropped as a whole)."""
+        gs['gdeps'][s] = m['dep']
+        try:
+            for pe in [e for e in gs['gpending'].get(s, []) if isinstance(e, dict) and e.get('dep') != m['dep']]:
+                replay_pending(gs, s, seats[s], pe, views[s], m['dep'], gp.lines, gp)
+            gs['gpending'].pop(s, None)
+        except Exception as e:
+            gp.fail(e)
+            return None
+        return gs
     tview = views[target]
     pins = dict(state['pins'])
     merged = {k: dict(v) for k, v in state['seats'].items()}
@@ -383,7 +396,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                 merged[s] = {'dep': m['dep']}
                 plan.lines.append('departure of %s: dismissed on purpose, nothing to merge' % s)
             if grp_p:
-                gs['gdeps'][s] = m['dep']
+                gs = ack_unread(s, m)
             continue
         why = (sp.why if sp else 'its stash was not read') if (sp is None or not sp.ok) else check_marker(m, sp)
         if why:
@@ -395,7 +408,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                 boot = sp is not None and sp.ok and s not in gs['gdeps'] and not (isinstance(mb, dict) and isinstance(mb.get('g'), dict))
                 df = g['dfs'].get(s)
                 if not boot:
-                    gs['gdeps'][s] = m['dep']
+                    gs = ack_unread(s, m)
                 elif df is not None and df.ok and df.clean:
                     try:
                         g_target_unknown(gs, s, seats[s], df, views[s], m['dep'], gp)
@@ -422,7 +435,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
             if df is None or not df.ok:
                 plan.not_synced_seats.append(s)
                 plan.not_synced.append('group edits made on %s were not synced: %s; redo them' % (s, df.why if df else 'its store was not read'))
-                gs['gdeps'][s] = m['dep']
+                gs = ack_unread(s, m)
             else:
                 # the baseline's own group fields, whenever it has them (a continued lineage keeps them: the rotator copies the stash baseline's only for an acknowledged departure)
                 bsnap = base.get('g') if isinstance(base.get('g'), dict) else {}
