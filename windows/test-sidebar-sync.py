@@ -3666,6 +3666,29 @@ def test_groups_fix3(tmp):
     rep = open(os.path.join(g8.dir, 'report.txt')).read()
     check('F3-1 C deletes the revived group again: the second delete reaches D', g8.staged and 'Beta5' not in gnames(gen_df(g8).obj, scD) and 'not deleted again' not in rep, g8.out + rep)
 
+    # 2. "landed" is not judged from a stash whose staged upload the app never took (marker still set)
+    for member in (None, 'local_d2'):
+        w = synced()
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', deletes('Beta', scC), dep='c1', at=3)
+        g = w.stage('C', 'D', 'g3', groups=True)
+        w.install(g, 'D')                                          # no consume, no verify: the marker stays set
+        gbaseline(w, 'C', seat_df(w, 'C'))
+        leave(w, 'D', None, dep='d1', at=4)
+        w.stage('D', 'E', 'g4', groups=True)
+        gs = gstate_of(w)
+        check('F3-2 (member %s) D left before the app took the upload: the delete is still waiting (entry and gid mapping kept)' % member, gb in gs['gdel'][ORG].get('D', {}) and gb in gs['gids'][ORG]['D'], str(gs['gdel']) + str(gs['gids']))
+        h0 = gs['head']
+        g5 = w.stage('E', 'D', 'g5', groups=True)
+        w.install(g5, 'D')
+        consume(w, 'D')
+        live_app(w, 'D', readd_beta(gb, member))
+        run_verify_g(w, 'g5', 'D')
+        depart_live(w, 'D', 'd2', 6)
+        g6 = w.stage('D', 'C', 'g6', groups=True)
+        check('F3-2 (member %s) the app shows Beta on D later: not a new group (no create from D)' % member, not [o for o in gstate_of(w)['ops'] if o['seq'] > h0 and o['op'] == 'create' and o['from_seat'] == 'D'], str(ops_of(w)))
+        check('F3-2 (member %s) ...and Beta does not return on C' % member, 'Beta' not in (gnames(gen_df(g6).obj, scC) if g6.staged else gnames(seat_df(w, 'C'), scC)), g6.out)
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""

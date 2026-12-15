@@ -866,8 +866,9 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             if gid in bg or not df.clean or not isinstance(E, dict):
                 continue
             if gid not in v['names']:
-                gd.pop(gid)
-                gm.pop(gid, None)                                  # the delete landed: a later revive of its cid gets a fresh gid here
+                if not (df.marker or df.base):                     # a stash whose staged upload the app never took says nothing about what it will do with the delete
+                    gd.pop(gid)
+                    gm.pop(gid, None)                              # the delete landed: a later revive of its cid gets a fresh gid here
                 continue
             if E.get('inst') and not E.get('obs'):
                 continue                                           # installed but never observed at launch: the group stays as it is, nothing is logged for it (the next stage reports it)
