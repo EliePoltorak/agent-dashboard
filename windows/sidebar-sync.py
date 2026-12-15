@@ -885,7 +885,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 cps = copies_in(view, cli, org)
                 if cps and pref_gid(cps, v['assign']) == gid:
                     add('move', cid=cid, cli=cli)
-            for sid in sorted(set(E.get('members') or []) - set(now_m)):
+            for sid in sorted((set(E.get('members') or []) | set(E.get('dmembers') or [])) - set(now_m)):      # the launch members and the delivered ones
                 r = view.recs.get(sid)
                 cps = copies_in(view, r.cli, org) if r else []
                 dest = pref_gid(cps, v['assign']) if cps else None
@@ -2295,6 +2295,7 @@ def record_launch(gs, a, gp, df, acct):
             continue
         e['inst'] = True
         if v is not None and gid in v['names'] and not e.get('obs'):
+            e['dmembers'] = e.get('members') or []                  # the members AS DELIVERED, for a later revive (members is overwritten with the launch state next)
             e['name'], e['members'], e['obs'] = v['names'][gid], sorted(sid for sid, g_ in v['assign'].items() if g_ == gid), True
 
 

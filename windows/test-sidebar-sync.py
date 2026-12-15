@@ -3703,6 +3703,23 @@ def test_groups_fix3(tmp):
     ren = [o for o in gs['ops'] if o['seq'] > h0 and o['op'] == 'rename' and o['from_seat'] == 'D']
     check('F3-3 same marker, stash unreadable at the next stage: acknowledged, saved read replayed (rename logged) and cleared', gs['gdeps'].get('D') == 'd1' and 'D' not in gs['gpending'] and [o['name'] for o in ren] == ['Beta3'], str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
 
+    # 4. once verify overwrites `members` with the launch state, a revive still knows the DELIVERED members: seat E that holds one of them in the group gets it ungrouped
+    w = synced()
+    w.rec('ae', 'local_e1', 'cli1')
+    w.rec('ae', 'local_e2', 'cli2')
+    put_df(w, 'E', mk_df(scE, [('cg-ea', 'Alpha'), ('cg-eb', 'Beta')], {'local_e1': 'cg-ea', 'local_e2': 'cg-eb'}))
+    w.stage('D', 'E', 'gE0', groups=True)
+    gs = gstate_of(w)
+    gs['cursor'].setdefault('E', {})[ORG] = gs['head']
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    deleted_and_kept(w, member=None)                               # the app keeps Beta WITHOUT local_d2, which the delete delivered as a member
+    e = list(gstate_of(w)['gdel'][ORG]['D'].values())[0]
+    check('F3-4 setup: verify overwrote members with the launch state and kept the delivered ones', e.get('members') == [] and e.get('dmembers') == ['local_d2'], str(e))
+    depart_live(w, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else seat_df(w, 'E')
+    check('F3-4 the revive: E gets the delivered member (it is no longer in the group on D) un-grouped', g.staged and gmembers(eo, scE) == {'local_e1': 'Alpha'}, g.out + str(gnames(eo, scE)) + str(gmembers(eo, scE)))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
