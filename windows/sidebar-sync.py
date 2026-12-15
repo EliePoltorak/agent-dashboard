@@ -370,11 +370,11 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
         gp.on, plan.g = True, gp
 
     def ack_unread(s, m):
-        """A departure the group state acknowledges WITHOUT reading it: the saved reads of this seat's earlier unacknowledged departures (gpending) are logged now and cleared, so a later
+        """A departure the group state acknowledges WITHOUT reading it: the saved reads of this seat's unacknowledged departures (gpending; this departure's own too: a stage that failed after saving it) are logged now and cleared, so a later
         departure never logs a stale value as the newest. -> the group state to go on with (None when the group half failed: it is dropped as a whole)."""
         gs['gdeps'][s] = m['dep']
         try:
-            for pe in [e for e in gs['gpending'].get(s, []) if isinstance(e, dict) and e.get('dep') != m['dep']]:
+            for pe in [e for e in gs['gpending'].get(s, []) if isinstance(e, dict)]:
                 replay_pending(gs, s, seats[s], pe, views[s], m['dep'], gp.lines, gp)
             gs['gpending'].pop(s, None)
         except Exception as e:

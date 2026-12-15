@@ -3689,6 +3689,20 @@ def test_groups_fix3(tmp):
         check('F3-2 (member %s) the app shows Beta on D later: not a new group (no create from D)' % member, not [o for o in gstate_of(w)['ops'] if o['seq'] > h0 and o['op'] == 'create' and o['from_seat'] == 'D'], str(ops_of(w)))
         check('F3-2 (member %s) ...and Beta does not return on C' % member, 'Beta' not in (gnames(gen_df(g6).obj, scC) if g6.staged else gnames(seat_df(w, 'C'), scC)), g6.out)
 
+    # 3. a departure acknowledged without being read replays its OWN saved read too (same marker, saved by the failed stage before)
+    w = synced()
+    leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+    with gwrites(1):
+        w.stage('D', 'C', 'g2', groups=True)
+    gs = gstate_of(w)
+    h0 = gs['head']
+    check('F3-3 setup: the departure\'s read is saved and unacknowledged', [e['dep'] for e in gs['gpending'].get('D', [])] == ['d1'] and gs['gdeps'].get('D') != 'd1', str(gs['gpending'].keys()) + str(gs['gdeps']))
+    L.append_batch(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode('{not json'))])
+    g = w.stage('D', 'C', 'g3', groups=True)
+    gs = gstate_of(w)
+    ren = [o for o in gs['ops'] if o['seq'] > h0 and o['op'] == 'rename' and o['from_seat'] == 'D']
+    check('F3-3 same marker, stash unreadable at the next stage: acknowledged, saved read replayed (rename logged) and cleared', gs['gdeps'].get('D') == 'd1' and 'D' not in gs['gpending'] and [o['name'] for o in ren] == ['Beta3'], str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
