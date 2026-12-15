@@ -1750,8 +1750,22 @@ function Invoke-Switch([string]$label) {
             $tmb = if ($tm) { $tm['baseline'] } else { $null }
             if ($sres['marker_ok'] -eq $true -and $tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
               $b0 = @{}; foreach ($k in $cur.Keys) { $b0[$k] = $cur[$k] }
-              # the group part of a continued lineage is read ADDITIVELY at the next departure: the stash pair was not projected, and the app's launch fetch replaces what it holds
-              if ($b0.ContainsKey('gconf')) { $b0['gconfirmed'] = $false; $b0['gconf'] = @{}; foreach ($gk in @($cur['gconf'].Keys)) { $b0['gconf'][$gk] = $false } }
+              # the group fields of a continued lineage (agent-dashboard #10, fix round 1): ONLY when the group state already acknowledged this departure (gdeps[seat] == dep, as
+              # Test-DepAcknowledged checks) the six group fields come from the stash baseline (the stash as it is installed: it holds the departure's edits, the next delta is measured
+              # from them). When it did NOT (a skipped or interrupted group stage) the PREVIOUS baseline's group fields stay, so that departure's edits are still found as a delta at the
+              # next departure (the stage saved its own group read in gpending); the stash snapshot then only confirms the new visit. Pins, manifest, dropped and gen are not touched here.
+              if (Get-SidebarGroupsOn) {
+                $gst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-groups-state.json')
+                $gack = [bool](try { $tm['dep'] -and $gst['gdeps'][$label] -eq $tm['dep'] } catch { $false })
+                if ($gack) {
+                  $bs0 = if (Test-Path -LiteralPath $bsrc) { Read-JsonFile $bsrc } else { $null }
+                  foreach ($gk in @('g', 'gscope', 'gconf', 'gconfirmed', 'gtouched', 'gdisp')) {
+                    if ($bs0 -is [System.Collections.IDictionary] -and $bs0.ContainsKey($gk)) { $b0[$gk] = $bs0[$gk] } else { $b0.Remove($gk) }      # no group part in the stash baseline: none here, read additively
+                  }
+                }
+              }
+              # the group part of a continued lineage is unconfirmed until the verify has seen the app load: the stash pair was not projected, and the app's launch fetch replaces what it holds
+              if ($b0['gconf'] -is [System.Collections.IDictionary]) { $gk0 = @($b0['gconf'].Keys); $b0['gconfirmed'] = $false; $b0['gconf'] = @{}; foreach ($gk in $gk0) { $b0['gconf'][$gk] = $false } }
               # `dropped` (pins the app dropped at an earlier launch) applies until a MERGED departure has consumed it. The state file is the truth, whatever
               # happened to the stage afterwards: was the departure marker that carries this baseline (same dep and baseline gen) merged into it? Merged: the
               # drop is consumed (the merged `observed` already lacks the pin), so both fields go. Not merged, or unknown (state missing, unreadable, stage
@@ -1832,9 +1846,13 @@ function Invoke-Switch([string]$label) {
         elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
         elseif ($res['status'] -eq 'synced') {
           $gn = if ($res['gn']) { [int]$res['gn'] } else { 0 }
-          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $([int]$res['n'] - $gn) pins$(if ($gn) { ", $gn group edits" })." $res) $gdir ''
+          $gw = if ($res['gerror']) { '; groups skipped (see report)' } else { '' }          # a group error the stage survived: the note is a warning, report.txt names it
+          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $([int]$res['n'] - $gn) pins$(if ($gn) { ", $gn group edits" })$gw." $res) $gdir ''
         }
-        else { Set-SidebarNote (Register-NotSyncedSeats 'Sidebar: nothing to sync.' $res) $gdir '' }
+        else {
+          $gw = if ($res['gerror']) { '; groups skipped (see report)' } else { '' }
+          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: nothing to sync$gw." $res) $gdir ''
+        }
         Add-VerifyNote $gen
       }
     }

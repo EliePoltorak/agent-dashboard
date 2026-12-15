@@ -1000,7 +1000,8 @@ function Cfg($file, $pair, $bad) {
 $staged = $env:STUB_MODE -eq 'staged'
 $cfgenv = $env:STUB_CONFIG
 # the stash pair's baseline, config outcome and stash-result.json come FIRST, before anything that can skip or run long
-'{"gen":"' + $gen + '","pins":["stash"],"manifest":{"ls":1,"idb":1}}' | Set-Content (Join-Path $g 'baseline-stash.json')
+$gf = if ($env:STUB_GROUPS) { ',"g":{"S":{"groups":{"gs":{"name":"fromstash","pos":0}},"assign":{}}},"gscope":null,"gconf":{"S":false},"gconfirmed":false,"gtouched":{},"gdisp":{}' } else { '' }
+'{"gen":"' + $gen + '","pins":["stash"],"manifest":{"ls":1,"idb":1}' + $gf + '}' | Set-Content (Join-Path $g 'baseline-stash.json')
 $sco = 'match'
 if ($staged -and $env:STUB_STASHCFG) { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($env:STUB_STASHCFG -eq 'badhash') }
 if (-not $staged -and $cfgenv) { if ($cfgenv -eq 'refused') { $sco = 'refused: config not changed (boom)' } else { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($cfgenv -eq 'badhash') } }
@@ -1963,6 +1964,29 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
   Check 'stash install with no marker at all: baseline-stash.json plus created' ($bl.pins -contains 'stash' -and $bl.created.ls -gt 0) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+
+  # the GROUP fields of a continued lineage (agent-dashboard #10, fix round 1): the stash baseline's six fields only for an ACKNOWLEDGED departure; otherwise the previous baseline's stay
+  foreach ($c in @(@('r5g1', 'acked', '"d0"', '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}'),
+                   @('r5g2', 'unacked', '"dZ"', '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6},"g":{"S":{"groups":{"go":{"name":"old","pos":0}},"assign":{}}},"gscope":"S","gconf":{"S":true},"gconfirmed":true,"gtouched":{"S":{"gids":["go"]}},"gdisp":{}}'),
+                   @('r5g3', 'acked-with-prior-groups', '"d0"', '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6},"g":{"S":{"groups":{"go":{"name":"old","pos":0}},"assign":{}}},"gscope":"S","gconf":{"S":true},"gconfirmed":true,"gtouched":{"S":{"gids":["go"]}},"gdisp":{"S":{}}}'))) {
+    $sc = New-Scenario $c[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'; $st = Join-Path $sc '.claude-app-seats'
+    $c[3] | Set-Content "$st\D\sidebar-baseline.json"
+    ('{"dep":"d0","at":1,"baseline":' + $c[3] + ',"created":{"ls":5,"idb":6}}') | Set-Content "$st\D\sidebar-departure.json"
+    ('{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{"D":' + $c[2] + '},"gids":{},"names":{},"dead":{},"gpending":{}}') | Set-Content "$st\.sidebar-groups-state.json"
+    '{"sidebarGroups":true}' | Set-Content "$sc\rotator.local.json"
+    $r = Invoke-Scenario $sc ("`$script:RotatorLocalJson = '$sc\rotator.local.json'`nInvoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
+    $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
+    $pinsKept = ($bl['gen'] -eq 'bX' -and @($bl['pins']) -contains 'old' -and $bl['manifest']['ls'] -eq 7 -and $bl['created']['ls'] -gt 0)
+    if ($c[1] -eq 'acked') { Check 'groups, continued lineage, departure ACKNOWLEDGED: the stash baseline''s six group fields are copied in (gconf reset to false); gen, pins, manifest are the old lineage''s; a pin-only old baseline still produces a baseline' ($pinsKept -and $bl['g'].ContainsKey('S') -and $bl['g']['S']['groups'].ContainsKey('gs') -and $bl['gconf']['S'] -eq $false -and $bl['gconfirmed'] -eq $false -and $bl.ContainsKey('gtouched') -and $bl.ContainsKey('gscope')) (Get-Content "$st\D\sidebar-baseline.json" -Raw) }
+    elseif ($c[1] -eq 'unacked') { Check 'groups, continued lineage, departure NOT acknowledged: the PREVIOUS baseline''s group fields stay (so its edits are still a delta at the next departure); gconf reset to false; touched / scope as they were' ($pinsKept -and $bl['g']['S']['groups'].ContainsKey('go') -and -not $bl['g']['S']['groups'].ContainsKey('gs') -and $bl['gconf']['S'] -eq $false -and $bl['gconfirmed'] -eq $false -and $bl['gscope'] -eq 'S' -and $bl['gtouched']['S']['gids'][0] -eq 'go') (Get-Content "$st\D\sidebar-baseline.json" -Raw) }
+    else { Check 'groups, continued lineage, ACKNOWLEDGED with an older group part: the stash baseline replaces it (touched / disputed lists reset)' ($pinsKept -and $bl['g']['S']['groups'].ContainsKey('gs') -and -not $bl['g']['S']['groups'].ContainsKey('go') -and $bl['gscope'] -eq $null -and $bl['gtouched'].Count -eq 0 -and $bl['gdisp'].Count -eq 0) (Get-Content "$st\D\sidebar-baseline.json" -Raw) }
+  }
+  $sc = New-Scenario 'r5g4'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $st = Join-Path $sc '.claude-app-seats'
+  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-baseline.json"
+  '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-departure.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
+  $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
+  Check 'groups OFF: a continued lineage carries no group field at all (exactly the pin sync)' ($bl['gen'] -eq 'bX' -and -not $bl.ContainsKey('g') -and -not $bl.ContainsKey('gconf')) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
 
   # an owner's login must be live after the install; the login file copies must succeed
   $sc = New-Scenario 'r5d'; $env:STUB_LOG = Join-Path $sc 'stub.log'
