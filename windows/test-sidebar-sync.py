@@ -3041,7 +3041,7 @@ def test_groups_fix1(tmp):
         c_gamma(o)
         for x in o['state']['codeSidebarByScope'][scC]['sections']:
             if x['name'] == 'Gamma':
-                x['order'] = 1.5                                  # Beta (reordered first), Gamma, Alpha: a real reorder of the untouched groups, so an order op is logged
+                x['order'] = 0.7                                  # Beta (reordered first), Gamma, Alpha: a real reorder of the untouched groups, so an order op is logged
             elif x['name'] == 'Beta':
                 x['order'] = 0.5
     leave(w, 'C', c_gamma_first, dep='c1', at=3)
