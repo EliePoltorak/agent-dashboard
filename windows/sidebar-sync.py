@@ -2080,8 +2080,9 @@ def _own_keys(gs, seat):
 
 
 def pending_items(entries, acct):
-    """{scope: {'gids': set, 'sids': set, 'order': bool}}: what the saved departure reads (gpending) changed against the baseline fields they were taken with. A live value that
-    differs from the saved one on such an item is a SERVER RESTORE of an edit this seat made and has not yet had acknowledged (S13)."""
+    """{scope: {'gids': set, 'sids': set, 'order': bool, 'gval': {gid: name|None}, 'sval': {sid: gid|None}, 'oval': [gid]|None}}: what the saved departure reads (gpending) changed against
+    the baseline fields they were taken with, and the SAVED value of each such key (the newest entry that changed it wins). A live value that differs from the saved one on such a
+    key is a SERVER RESTORE of an edit this seat made and has not yet had acknowledged (S13); one equal to it is the app having kept the edit."""
     out = {}
     for e in entries:
         if not isinstance(e, dict) or not isinstance(e.get('store'), dict):
@@ -2089,12 +2090,23 @@ def pending_items(entries, acct):
         for scope, now in group_snapshot(e['store'], acct).items():
             was = (e.get('base') or {}).get(scope) or {}
             bg, ba, ng, na = was.get('groups', {}), was.get('assign', {}), now['groups'], now['assign']
-            o = out.setdefault(scope, {'gids': set(), 'sids': set(), 'order': False})
-            o['gids'] |= {g for g in set(bg) | set(ng) if (bg.get(g) or {}).get('name') != (ng.get(g) or {}).get('name') or (g in bg) != (g in ng)}
-            o['sids'] |= {x for x in set(ba) | set(na) if ba.get(x) != na.get(x)}
+            o = out.setdefault(scope, {'gids': set(), 'sids': set(), 'order': False, 'gval': {}, 'sval': {}, 'oval': None})
+            gch = {g for g in set(bg) | set(ng) if (bg.get(g) or {}).get('name') != (ng.get(g) or {}).get('name') or (g in bg) != (g in ng)}
+            sch = {x for x in set(ba) | set(na) if ba.get(x) != na.get(x)}
+            o['gids'] |= gch
+            o['sids'] |= sch
+            o['gval'].update({g: (ng.get(g) or {}).get('name') if g in ng else None for g in gch})
+            o['sval'].update({x: na.get(x) for x in sch})
             common = [g for g in ng if g in bg and bg[g].get('pos') is not None and ng[g].get('pos') is not None]
-            o['order'] = o['order'] or sorted(common, key=lambda g: bg[g]['pos']) != sorted(common, key=lambda g: ng[g]['pos'])
+            if sorted(common, key=lambda g: bg[g]['pos']) != sorted(common, key=lambda g: ng[g]['pos']):
+                o['order'], o['oval'] = True, sorted((g for g in ng if ng[g].get('pos') is not None), key=lambda g: ng[g]['pos'])
     return out
+
+
+def _same_rel_order(live, saved):
+    """The groups both orders know are in the same relative order."""
+    live, saved = live or [], saved or []
+    return [g for g in live if g in set(saved)] == [g for g in saved if g in set(live)]
 
 
 def confirm_groups(a, seats, inst, df, b, gs, view):
@@ -2118,9 +2130,9 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
             lines.append('groups: the app has not taken the pending upload of workspace %s yet (marker or base still set); not confirmed' % org)
             continue
         tch = (b.get('gtouched') or {}).get(scope, {})
-        tg, ts = set(tch.get('gids', [])), set(tch.get('sids', []))
-        pv = pend.get(scope) or {'gids': set(), 'sids': set(), 'order': False}
-        tg, ts = tg | pv['gids'], ts | pv['sids']
+        tgd, tsd = set(tch.get('gids', [])), set(tch.get('sids', []))          # touched by a DELIVERED op
+        pv = pend.get(scope) or {'gids': set(), 'sids': set(), 'order': False, 'gval': {}, 'sval': {}, 'oval': None}
+        tg, ts = tgd | pv['gids'], tsd | pv['sids']
         bg, ba = bs.get('groups', {}), bs.get('assign', {})
         untouched = [g for g in bg if g not in tg]
         if untouched and all(g not in lv['names'] for g in untouched):
@@ -2140,10 +2152,13 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
                 lines.append('groups: workspace %s has %d groups named %r (made by hand elsewhere); they are separate groups' % (org, len(_v), _v[0]))
         disp = {'names': {}, 'assign': {}, 'groups': [], 'dropped': [], 'order': None}
 
-        def verdict(item_keys, touched, text):
-            """'disputed' | 'redo' | 'elsewhere'"""
+        seen = {'g': set(), 's': set(), 'o': False}                  # the items the loops below found different from the baseline
+
+        def verdict(item_keys, touched, text, kept=False):
+            """'disputed' | 'redo' | 'elsewhere'. kept: the live value equals the one this seat's saved (unacknowledged) read holds: the app kept the edit, nothing to report"""
             if touched:
-                stats['disputed'].append(text)
+                if not kept:
+                    stats['disputed'].append(text)
                 return 'disputed'
             if any(k in own for k in item_keys):
                 stats['redo'].append(text)
@@ -2153,16 +2168,19 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         for gid, info in bg.items():
             cid = gm.get(gid)
             if gid not in lv['names']:
-                v = verdict([('x', org, cid)], gid in tg, 'group %s is missing from the live store' % info.get('name'))
+                seen['g'].add(gid)
+                v = verdict([('x', org, cid)], gid in tg, 'group %s is missing from the live store' % info.get('name'), gid not in tgd and gid in pv['gval'] and pv['gval'][gid] is None)
                 if v != 'elsewhere':
                     disp['dropped'].append(gid)
             elif lv['names'][gid] != info.get('name'):
-                v = verdict([('n', org, cid)], gid in tg, 'group %s is %s in the live store' % (info.get('name'), lv['names'][gid]))
+                seen['g'].add(gid)
+                v = verdict([('n', org, cid)], gid in tg, 'group %s is %s in the live store' % (info.get('name'), lv['names'][gid]), gid not in tgd and gid in pv['gval'] and pv['gval'][gid] == lv['names'][gid])
                 if v != 'elsewhere':
                     disp['names'][gid] = lv['names'][gid]
         for gid, name in lv['groups']:
             if gid not in bg:
-                v = verdict([('x', org, gm.get(gid))], gid in tg, 'group %s is in the live store' % name)
+                seen['g'].add(gid)
+                v = verdict([('x', org, gm.get(gid))], gid in tg, 'group %s is in the live store' % name, gid not in tgd and gid in pv['gval'] and pv['gval'][gid] == name)
                 if v != 'elsewhere':
                     disp['groups'].append(gid)
         for r in view.recs.values():
@@ -2170,19 +2188,32 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
                 continue
             was, now = ba.get(r.sid), lv['assign'].get(r.sid)
             if was != now:
-                v = verdict([('m', org, r.cli)], r.sid in ts, 'session %s is %s in the live store' % (r.title, 'in group ' + str(lv['names'].get(now)) if now else 'ungrouped'))
+                seen['s'].add(r.sid)
+                v = verdict([('m', org, r.cli)], r.sid in ts, 'session %s is %s in the live store' % (r.title, 'in group ' + str(lv['names'].get(now)) if now else 'ungrouped'),
+                            r.sid not in tsd and r.sid in pv['sval'] and pv['sval'][r.sid] == now)
                 if v != 'elsewhere':
                     disp['assign'][r.sid] = now
         common = [g for g in lv['order'] if g in bg and bg[g].get('pos') is not None and g not in tg]          # the relative order of the groups no delivered op touched (plan v8): a group a delivered op moved or placed does not make a reorder of the others "disputed"
         bcommon = [g for g in sorted((g for g in bg if bg[g].get('pos') is not None), key=lambda g: bg[g]['pos']) if g in set(common)]
         if common != bcommon:
-            v = verdict([('o', org)], bool(tch.get('order')) or pv['order'], 'the group order of workspace %s differs in the live store' % org)
+            seen['o'] = True
+            v = verdict([('o', org)], bool(tch.get('order')) or pv['order'], 'the group order of workspace %s differs in the live store' % org, not tch.get('order') and pv['order'] and _same_rel_order(lv['order'], pv['oval']))
             if v != 'elsewhere':
                 disp['order'] = common
         elif any(bg[g].get('pos') is None for g in lv['order'] if g in bg):
             # no difference in the order the baseline knows, and the app has since given a group without a section its default place: from now on that place is the group's
             # position, so a later reorder of it is an edit (H5 only exempts the placement itself)
             posfix[scope] = {g: i for i, g in enumerate(g for g in lv['order'] if g in bg)}
+        # a key this seat's saved read changed that the live store shows as the BASELINE has it (so the loops above saw no difference) is the server's restore of that edit: disputed
+        # (the ops are unchanged: the saved read is replayed at departure whatever the live store shows)
+        for gid in sorted(pv['gids'] - tgd - seen['g']):
+            gnow = lv['names'].get(gid)
+            stats['disputed'].append('group %s: this seat\'s edit (%s) was replaced by the server\'s value in the live store' % (gnow or (bg.get(gid) or {}).get('name') or gid, 'removed' if pv['gval'].get(gid) is None else pv['gval'][gid]))
+        for r in view.recs.values():
+            if r.org.casefold() == org.casefold() and r.sid in pv['sids'] - tsd - seen['s']:
+                stats['disputed'].append('session %s: this seat\'s edit (%s) was replaced by the server\'s value in the live store' % (r.title, 'in group ' + str(lv['names'].get(pv['sval'].get(r.sid))) if pv['sval'].get(r.sid) else 'ungrouped'))
+        if pv['order'] and not tch.get('order') and not seen['o'] and not _same_rel_order(lv['order'], pv['oval']):
+            stats['disputed'].append('the group order of workspace %s: this seat\'s edit was replaced by the server\'s value in the live store' % org)
         gdisp[scope] = disp
         gconf[scope] = True
     return gdisp, gconf, posfix, lines, stats

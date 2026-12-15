@@ -3490,6 +3490,36 @@ def test_groups_fix2(tmp):
     nb = [x['id'] for x in gen_df(g5).obj['state']['customGroupsByScope'][scD]['groups'] if x['name'] == 'Beta'] if g5.staged else []
     check('F2r2-7 a revived group is delivered with a FRESH gid on the seat where the delete landed', len(nb) == 1 and nb[0] != gb, str(nb) + g5.out)
 
+    # 3. verify's restore report compares the live store with the SAVED read (gpending) on the keys its delta changed
+    def unacked_world(restore, kind='rename'):
+        w = synced()
+
+        def ungroup_d1(o):
+            st = o['state']['customGroupsByScope'][scD]
+            st['assignments'].pop('code:local_d1', None)
+            st['order'].pop(gid_of(o, scD, 'Alpha'), None)
+
+        def regroup_d1(o):
+            st = o['state']['customGroupsByScope'][scD]
+            ga = gid_of(o, scD, 'Alpha')
+            st['assignments']['code:local_d1'] = ga
+            st['order'][ga] = ['code:local_d1']
+        edit, back = (rename_to('Beta', 'Beta3', scD), rename_to('Beta3', 'Beta', scD)) if kind == 'rename' else (ungroup_d1, regroup_d1)
+        leave(w, 'D', edit, dep='d1', at=2)
+        with gwrites(1):
+            w.stage('D', 'C', 'g2', groups=True)                          # saves gpending[D], then the commit fails
+        leave(w, 'C', None, dep='c1', at=3)
+        v = revisit(w, 'C', 'D', 'g3', live_edit=back if restore else None, allow=1)
+        return w, v
+    w, v = unacked_world(restore=False)
+    check('F2r2-3 the app KEPT the unacknowledged rename: no line, no difference', 'disputed' not in v and 'differences=0' in v, v)
+    w, v = unacked_world(restore=True)
+    check('F2r2-3 the server RESTORED the old name: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
+    w, v = unacked_world(restore=False, kind='session')
+    check('F2r2-3 (membership) the app KEPT the unacknowledged un-grouping: no line, no difference', 'disputed' not in v and 'differences=0' in v, v)
+    w, v = unacked_world(restore=True, kind='session')
+    check('F2r2-3 (membership) the server RESTORED the membership: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
