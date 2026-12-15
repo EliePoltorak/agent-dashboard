@@ -663,7 +663,7 @@ def g_store(obj, acct):
 
 def replay_pending(gs, seat, acct, pe, view, dep, lines, gp):
     """Log one saved departure read (a gpending entry) into the working group state: its delta against the baseline fields it was taken with."""
-    return g_departure(gs, seat, acct, pe.get('base') or {}, pe.get('gconf') or {}, pe.get('gtouched') or {}, pe.get('gdisp') or {}, Df(True, '', pe['store'], None, True), view, dep, lines, gp)
+    return g_departure(gs, seat, acct, pe.get('base') or {}, pe.get('gconf') or {}, pe.get('gtouched') or {}, pe.get('gdisp') or {}, Df(True, '', pe['store'], None, True, marker=pe.get('pend') or None), view, dep, lines, gp)
 
 
 def save_pending(gs, seat, acct, m, df, view):
@@ -672,7 +672,7 @@ def save_pending(gs, seat, acct, m, df, view):
     one pushed out is logged into the group log RIGHT HERE (replayed, the newer entries' values still win on a key both changed, because they are logged after it), so no unacknowledged
     edit is lost. -> True when gs changed."""
     b = m['baseline']
-    entry = {'dep': m['dep'], 'store': g_store(df.obj, acct), 'base': b.get('g') if isinstance(b.get('g'), dict) else {}, 'gconf': b.get('gconf') or {},
+    entry = {'dep': m['dep'], 'pend': bool(df.marker or df.base), 'store': g_store(df.obj, acct), 'base': b.get('g') if isinstance(b.get('g'), dict) else {}, 'gconf': b.get('gconf') or {},
              'gtouched': b.get('gtouched') or {}, 'gdisp': b.get('gdisp') or {}}
     cur = [e for e in gs['gpending'].get(seat, []) if isinstance(e, dict)]
     allp = [e for e in cur if e.get('dep') != m['dep']] + [entry]
@@ -886,6 +886,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 dead.remove(cid)
             names[cid] = v['names'][gid]
             add('create', cid=cid, name=v['names'][gid])
+            add('rename', cid=cid, name=v['names'][gid])   # a seat that never received the delete still holds the old name
             for cli in sorted(view.by_cli):
                 cps = copies_in(view, cli, org)
                 if cps and pref_gid(cps, v['assign']) == gid:
