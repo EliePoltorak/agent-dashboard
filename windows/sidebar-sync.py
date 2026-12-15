@@ -841,6 +841,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         if unmapped:
             lines.append('%d group assignment(s) of %s in workspace %s name sessions with no record here: left alone' % (len(unmapped), seat, org))
         # 1. new groups (identity), renames
+        gd0 = gs['gdel'].get(org, {}).get(seat, {})
         disp_groups = set(disp.get('groups', []))
         for gid, name in v['groups']:
             if gid in disp_groups and gid not in bg:
@@ -851,7 +852,11 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                     add('create', cid=cid, name=name)
                     gp.stat('log:created', '%s (%s)' % (name, seat))
                 elif gid not in bg:
-                    lines.append('group %r on %s joins the group of the same name already synced' % (name, seat))
+                    ge = gd0.get(gid)
+                    if isinstance(ge, dict) and ge.get('inst') and not ge.get('obs'):
+                        lines.append('group %r on %s: a delete of it was installed but not observed; the group is kept. Delete it again on %s if you want it gone' % (name, seat, seat))
+                    else:
+                        lines.append('group %r on %s joins the group of the same name already synced' % (name, seat))
                     names.setdefault(cid, name)
             elif conf and bg[gid].get('name') != name and disp.get('names', {}).get(gid) != name:
                 cid = gm[gid]

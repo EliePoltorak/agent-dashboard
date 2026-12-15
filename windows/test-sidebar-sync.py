@@ -3737,6 +3737,14 @@ def test_groups_fix3(tmp):
         else:
             check('F3-5 stash baseline, the app KEPT the edit: no line, differences=0', 'disputed' not in v and 'differences=0' in v, v)
 
+    # 7. an installed delete with no verify observation: the line says so, not "joins the group of the same name already synced"
+    w = synced()
+    deleted_and_kept(w, member='local_d2', verify=False)
+    depart_live(w, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+    g4 = w.stage('D', 'C', 'g4', groups=True)
+    rep = open(os.path.join(g4.dir, 'report.txt')).read()
+    check('F3-7 installed delete, never observed: the line says the delete was installed but not observed, the group is kept, delete it again', "a delete of it was installed but not observed; the group is kept. Delete it again on D if you want it gone" in rep and 'joins the group of the same name' not in rep, rep)
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
