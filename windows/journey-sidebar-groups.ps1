@@ -115,9 +115,21 @@ function Wait-Taken([string]$seat) {
     Start-Sleep -Seconds 5
   }
 }
+# One row's verdict on one snapshot (also the retry's stop test)
+function Test-Row([object]$g, [string]$seat, [scriptblock]$t) { [bool]($g.seat -eq $seat -and $g.groups -and (& $t $g)) }
 function Check-Switch([string]$seat, [string]$gen, [object[]]$tests) {
   $launch = Wait-Taken $seat
   if (-not $launch) { Incomplete "the app took the staged upload on seat $seat (marker and base clear) within 3 minutes" "gen $gen"; return $null }
+  # The launch snapshot can still be taken before an elsewhere edit has reached the store (nothing was staged, so there was no upload to wait for): re-take it every ~15 s, up to 3 minutes,
+  # until every launch-phase row passes, and only then record. It stops as soon as the sync's own check for this gen has started writing (verify.txt), so it stays a LAUNCH snapshot.
+  # A re-taken snapshot that is not clean (Get-Groups throws) or is not this seat's with the upload taken makes the run INCOMPLETE.
+  $vf = Join-Path (Join-Path $work $gen) 'verify.txt'
+  $end = (Get-Date).AddMinutes(3)
+  while (@($tests | Where-Object { -not (Test-Row $launch $seat $_.t) }).Count -gt 0 -and (Get-Date) -lt $end -and -not (Test-Path $vf)) {
+    Start-Sleep -Seconds 15
+    $launch = Get-Groups
+    if ($launch.seat -ne $seat -or $launch.marker -or $launch.base_pending) { Incomplete "the launch snapshot re-taken on seat $seat was this seat's, with the upload taken" "gen $gen"; return $null }
+  }
   $v = Wait-Verify $seat $gen
   if (-not $v.ok) { Incomplete "the sync's own check for gen $gen ran clean on seat $seat" $v.text; return $null }
   Record "the sync's own check for THIS switch (gen $gen) ran, clean" $true $v.text
@@ -125,7 +137,7 @@ function Check-Switch([string]$seat, [string]$gen, [object[]]$tests) {
   foreach ($t in $tests) {
     foreach ($ph in @(@('at launch', $launch), @('after the re-read', $post))) {
       $g = $ph[1]
-      Record "$($t.n) ($($ph[0]))" ([bool]($g.seat -eq $seat -and $g.groups -and (& $t.t $g))) (GroupsText $g)
+      Record "$($t.n) ($($ph[0]))" (Test-Row $g $seat $t.t) (GroupsText $g)
     }
   }
   $post
