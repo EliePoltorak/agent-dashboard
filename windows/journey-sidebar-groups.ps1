@@ -10,7 +10,8 @@ PREREQUISITE: rotator.local.json on THIS machine has  "sidebarGroups": true  (th
 START WITH THE APP ON THE -From SEAT. Use two seats of DIFFERENT accounts in the same workspace (organisation). The PR stays a DRAFT until this passes, and it is
 run again after every Claude desktop app update (the app's merge code can change).
 
-After every relaunch the journey reads the LIVE app's groups (read-only snapshot) TWICE: a LAUNCH snapshot right after the app opens, before the sync's own check has
+After every relaunch the journey reads the LIVE app's groups (read-only snapshot) TWICE: a LAUNCH snapshot once the app has taken the staged upload (its pending marker and base
+are clear; up to 3 minutes, else INCOMPLETE), before the sync's own check has
 published (.sidebar-sync-work\<gen>\verify.txt is written only after the check's second read, ~3 minutes in), and a POST-RE-READ snapshot once verify.txt for THAT switch
 (same gen) exists and says its group re-read was clean. Every expectation is checked at both phases. Evidence that is not clean or not for this gen makes the run INCOMPLETE,
 never a passed row. The result block at the end is what goes into the PR comment: JOURNEY: PASS only when all 33 required checks ran and passed; JOURNEY: INCOMPLETE when
@@ -92,7 +93,8 @@ function Wait-Verify([string]$seat, [string]$gen) {
     if (Test-Path $v) {
       $t = Get-Content $v -Raw
       if ($t -notmatch 'differences=') { Start-Sleep -Seconds 2; continue }
-      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=\d') -and ($t -match 'groups: confirmed \d+ of \d+') -and ($t -notmatch 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped')
+      $cm = [regex]::Match($t, 'groups: confirmed (\d+) of (\d+)')          # ALL workspaces confirmed: "confirmed 0 of N" is no evidence
+      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=\d') -and $cm.Success -and ($cm.Groups[1].Value -eq $cm.Groups[2].Value) -and ([int]$cm.Groups[1].Value -gt 0) -and ($t -notmatch 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped')
       return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
     }
     Start-Sleep -Seconds 5
@@ -102,8 +104,20 @@ function Wait-Verify([string]$seat, [string]$gen) {
 function GroupsText($g) { if ($g.groups) { ($g.groups | ForEach-Object { "$($_.name)[$($_.members -join ',')]" }) -join '; ' } else { $g.error } }
 # One switch, all its expectations: LAUNCH snapshot first (before verify.txt can exist), then the sync's own check for THIS gen, then the POST-RE-READ snapshot.
 # $tests: @( @{ n = 'what'; t = { param($g) ... } }, ... ). Each runs at both phases = 2 rows; the verify row is 1 more.
+# The launch snapshot is taken only once the app has TAKEN the staged upload on the target seat (its pending marker and base are clear): an elsewhere edit cannot be in the
+# store before the app has fetched. Up to 3 minutes; a timeout makes the run INCOMPLETE.
+function Wait-Taken([string]$seat) {
+  $end = (Get-Date).AddMinutes(3)
+  while ($true) {
+    $g = Get-Groups
+    if ($g.seat -eq $seat -and -not $g.marker -and -not $g.base_pending) { return $g }
+    if ((Get-Date) -ge $end) { return $null }
+    Start-Sleep -Seconds 5
+  }
+}
 function Check-Switch([string]$seat, [string]$gen, [object[]]$tests) {
-  $launch = Get-Groups
+  $launch = Wait-Taken $seat
+  if (-not $launch) { Incomplete "the app took the staged upload on seat $seat (marker and base clear) within 3 minutes" "gen $gen"; return $null }
   $v = Wait-Verify $seat $gen
   if (-not $v.ok) { Incomplete "the sync's own check for gen $gen ran clean on seat $seat" $v.text; return $null }
   Record "the sync's own check for THIS switch (gen $gen) ran, clean" $true $v.text
