@@ -1756,7 +1756,8 @@ function Invoke-Switch([string]$label) {
               # next departure (the stage saved its own group read in gpending); the stash snapshot then only confirms the new visit. Pins, manifest, dropped and gen are not touched here.
               if (Get-SidebarGroupsOn) {
                 $gst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-groups-state.json')
-                $gack = [bool](try { $tm['dep'] -and $gst['gdeps'][$label] -eq $tm['dep'] } catch { $false })
+                $gack = $false
+                try { $gack = [bool]($tm['dep'] -and $gst['gdeps'][$label] -eq $tm['dep']) } catch { }
                 if ($gack) {
                   $bs0 = if (Test-Path -LiteralPath $bsrc) { Read-JsonFile $bsrc } else { $null }
                   foreach ($gk in @('g', 'gscope', 'gconf', 'gconfirmed', 'gtouched', 'gdisp')) {

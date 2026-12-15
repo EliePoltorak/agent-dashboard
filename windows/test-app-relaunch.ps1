@@ -1032,7 +1032,8 @@ $rg = if ($env:STUB_RESULT -eq 'wronggen') { 'some-other-gen' } else { $gen }
 $rp = if ($staged) { 'staged' } else { 'stash' }
 $cf = if ($env:STUB_NOCONFIG) { '' } else { ',"config":"' + $co + '","config_pair":"' + $rp + '"' }
 $ns = if ($env:STUB_NOTSYNCED) { ',"not_synced":["' + $env:STUB_NOTSYNCED + '"]' } else { '' }
-('{"status":"' + $(if ($n) { 'synced' } else { 'nothing' }) + '","n":' + $n + ',"reason":"","target":"' + $target + '","gen":"' + $rg + '","pair":"' + $rp + '"' + $cf + $ns + '}') | Set-Content (Join-Path $g 'result.json')
+$ge = if ($env:STUB_GERROR) { ',"gerror":"UnicodeEncodeError: boom"' } else { '' }
+('{"status":"' + $(if ($n) { 'synced' } else { 'nothing' }) + '","n":' + $n + ',"reason":"","target":"' + $target + '","gen":"' + $rg + '","pair":"' + $rp + '"' + $cf + $ns + $ge + '}') | Set-Content (Join-Path $g 'result.json')
 'report' | Set-Content (Join-Path $g 'report.txt')
 'done'
 '@ | Set-Content $stub
@@ -1987,6 +1988,11 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
   $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
   Check 'groups OFF: a continued lineage carries no group field at all (exactly the pin sync)' ($bl['gen'] -eq 'bX' -and -not $bl.ContainsKey('g') -and -not $bl.ContainsKey('gconf')) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
+
+  # a group error the stage survived (result.gerror): the pins synced, the last line is a WARNING, not the clean "synced N pins."
+  $sc = New-Scenario 'r5g5'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GERROR = '1' }
+  Check 'a group error the stage survived: the last line says "synced 1 pins; groups skipped (see report)." (a warning), never the clean "synced 1 pins."' ((@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]) -match 'Sidebar: synced 1 pins; groups skipped \(see report\)\. Now reopen') $r.out
 
   # an owner's login must be live after the install; the login file copies must succeed
   $sc = New-Scenario 'r5d'; $env:STUB_LOG = Join-Path $sc 'stub.log'

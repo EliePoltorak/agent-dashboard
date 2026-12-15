@@ -2992,6 +2992,63 @@ def test_groups_fix1(tmp):
     b1 = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
     check('F3 confirmation: a scope with NO local assignments (an empty set never fires) still confirms', b1['gconf'][scD] is True and b1['gconfirmed'] is True, str(b1['gconf']))
 
+    def c_gamma(o):
+        st = o['state']['customGroupsByScope'][scC]
+        st['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+        o['state']['codeSidebarByScope'][scC]['sections'].append({'id': 'cg-new', 'kind': 'manual', 'name': 'Gamma', 'order': 9, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+
+    # 8. rules that had no test: the cursor, consumption, deferred across a fallback, a create delivered with an order op
+    def fresh_g():
+        n[0] += 1
+        return gworld(os.path.join(tmp, 'h%d' % n[0]))
+    w = fresh_g()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    head_at_stage = g.f('groups-plan.json')['head']
+    gs = gstate_of(w)
+    gs['head'] += 1
+    gs['ops'].append({'seq': gs['head'], 'org': ORG, 'op': 'rename', 'cid': next(o['cid'] for o in gs['ops'] if o['op'] == 'create'), 'name': 'Alpha2', 'from_seat': 'C', 'dep': 'later'})      # appended between the stage and the verify
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    w.install(g, 'D')
+    consume(w, 'D')
+    live_app(w, 'D')
+    run_verify_g(w, 'g1', 'D')
+    gs = gstate_of(w)
+    check('F8 the cursor advances to the head recorded AT THE STAGE: an op appended between stage and verify is not skipped', gs['cursor']['D'][ORG] == head_at_stage < gs['head'] and any(o['seq'] == gs['head'] for o in SS.deliverable(gs, 'D', ORG)), str(gs['cursor']) + str(head_at_stage))
+    w = fresh_g()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    enter(w, 'C', 'D', 'g1', consumed=False)
+    v = open(os.path.join(w.seats, SS.WORK, 'g1', 'verify.txt')).read()
+    check('F8 no advance while the marker and base are unconsumed (the app has not taken the upload)', gstate_of(w)['cursor'].get('D', {}).get(ORG, 0) == 0 and 'pending upload was not taken' in v, str(gstate_of(w)['cursor']) + v)
+    w = fresh_g()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    enter(w, 'C', 'E', 'g1')                                           # E has no copy of cli1: the move is deferred
+    d0 = list(gstate_of(w)['deferred']['E'][ORG])
+    cur0 = gstate_of(w)['cursor']['E'][ORG]
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha'), ('cg-b', 'Beta')], {'local_c1': 'cg-a'}), dep='c2', at=2)
+    g = w.stage('C', 'E', 'g2', groups=True)
+    for rel in ('Local Storage', 'IndexedDB'):
+        shutil.rmtree(os.path.join(g.dir, rel))                        # the staged pair could not be installed
+    w.install(g, 'E')
+    live_app(w, 'E')
+    run_verify_g(w, 'g2', 'E')
+    gs = gstate_of(w)
+    check('F8 a NON-EMPTY deferred list survives a stash-pair fallback (and the cursor does not move)', d0 and gs['deferred']['E'][ORG] == d0 and gs['cursor']['E'][ORG] == cur0, str(d0) + str(gs['deferred']) + str(gs['cursor']))
+    w = synced()
+    clear_touched(w, 'C')
+    clear_touched(w, 'D')
+    def c_gamma_first(o):
+        c_gamma(o)
+        for x in o['state']['codeSidebarByScope'][scC]['sections']:
+            if x['name'] == 'Gamma':
+                x['order'] = 1.5                                  # Beta (reordered first), Gamma, Alpha: a real reorder of the untouched groups, so an order op is logged
+            elif x['name'] == 'Beta':
+                x['order'] = 0.5
+    leave(w, 'C', c_gamma_first, dep='c1', at=3)
+    g = w.stage('C', 'D', 'g3', groups=True)
+    secs = [x['name'] for x in sorted(gen_df(g).obj['state']['codeSidebarByScope'][scD]['sections'], key=lambda x: x['order']) if x.get('kind') == 'manual']
+    check('F8 a create delivered together with an order op gets a manual section, at its op position', g.staged and secs == ['Beta', 'Gamma', 'Alpha'], str(secs) + g.out + str([(o['seq'], o['op'], o.get('order')) for o in gstate_of(w)['ops'] if o['seq'] > 5]))
+
     # 7. an elsewhere reorder is judged as the relative order of the groups no delivered op touched (at confirmation and at departure)
     def c_gamma(o):
         st = o['state']['customGroupsByScope'][scC]
