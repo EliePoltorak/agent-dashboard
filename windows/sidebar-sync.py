@@ -844,7 +844,10 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 continue
             if gid not in v['names']:
                 gd.pop(gid)
+                gm.pop(gid, None)                                  # the delete landed: a later revive of its cid gets a fresh gid here
                 continue
+            if E.get('inst') and not E.get('obs'):
+                continue                                           # installed but never observed at launch: the group stays as it is, nothing is logged for it (the next stage reports it)
             now_m = sorted(sid for sid, g_ in v['assign'].items() if g_ == gid)
             if v['names'][gid] == E.get('name') and now_m == sorted(E.get('members') or []):
                 continue
@@ -1132,7 +1135,7 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
                     if secs is not None and any(x.get('id') == gid for x in secs):
                         secs[:] = [x for x in secs if x.get('id') != gid]
                         sec_changed = True
-                    gdel[gid] = {'cid': cid, 'name': grp.get('name'), 'members': sorted(kk[len('code:'):] for kk in held), 'gen': gen}      # the gid stays mapped to its cid; name and members as delivered, to recognise a later user edit
+                    gdel[gid] = {'cid': cid, 'name': grp.get('name'), 'members': sorted(kk[len('code:'):] for kk in held), 'gen': gen}      # the gid stays mapped to its cid; name and members as delivered (replaced by the launch state verify observes), to recognise a later user edit
                     touched['gids'].append(gid)
                     gp.stat('deleted', '%s (from %s)' % (grp.get('name'), o['from_seat']))
                     changed = True
@@ -1461,22 +1464,31 @@ def prepare_config(app_dir, pins, gdir, name, pair):
     return 'prepared'
 
 
-def installed_gens(seats_root, gs, target):
-    """The generations (of the target's own delivered deletes, `gdel`) whose STAGED pair install.json shows installed: a delete that was delivered in one of them and whose group is still
-    there was not retried (the app kept it, or the check never saw it): only a delete that never went in is delivered again."""
-    out = set()
-    for org in gs['gdel'].values():
-        for e in ((org.get(target) or {}).values() if isinstance(org, dict) else []):
-            gen = e.get('gen') if isinstance(e, dict) else None
-            if not isinstance(gen, str) or not SAFE_GEN.match(gen):
-                continue
-            try:
-                j = jread(os.path.join(seats_root, WORK, gen, INSTALL))
-            except (OSError, ValueError):
-                continue
-            if isinstance(j, dict) and j.get('gen') == gen and j.get('target') == target and j.get('pair') == 'staged':
-                out.add(gen)
-    return out
+def mark_installed(seats_root, gs):
+    """Records, in each `gdel` entry (any seat), that its generation's group upload WAS installed: that generation's groups-plan.json says `staged: true` AND its install.json shows the
+    staged pair installed for that seat. The fact is kept in the entry (`inst`), so a generation folder the rotator prunes later never turns into a retry. -> True when gs changed."""
+    changed = False
+    for orgd in gs['gdel'].values():
+        for seat, ents in (orgd.items() if isinstance(orgd, dict) else []):
+            for e in (ents.values() if isinstance(ents, dict) else []):
+                gen = e.get('gen') if isinstance(e, dict) else None
+                if not isinstance(gen, str) or e.get('inst') or not SAFE_GEN.match(gen):
+                    continue
+                try:
+                    gp = jread(os.path.join(seats_root, WORK, gen, GPLAN))
+                    j = jread(os.path.join(seats_root, WORK, gen, INSTALL))
+                except (OSError, ValueError):
+                    continue
+                if (isinstance(gp, dict) and gp.get('gen') == gen and gp.get('target') == seat and gp.get('staged') is True
+                        and isinstance(j, dict) and j.get('gen') == gen and j.get('target') == seat and j.get('pair') == 'staged'):
+                    e['inst'] = changed = True
+    return changed
+
+
+def installed_gens(gs, target):
+    """The generations of the target's own delivered deletes (`gdel`) whose group upload was installed (`inst`): a delete delivered in one of them whose group is still there was not
+    retried (the app kept it, or the check never saw it); only a delete that never went in is delivered again."""
+    return {e['gen'] for org in gs['gdel'].values() for e in ((org.get(target) or {}).values() if isinstance(org, dict) else []) if isinstance(e, dict) and e.get('inst') and e.get('gen')}
 
 
 def early_pending(gpath, gs0, seats, markers, stash, dfs):
@@ -1555,8 +1567,10 @@ def run_stage(a):
             elif a.groups:
                 try:
                     gs0 = load_gstate(gpath)
+                    if mark_installed(seats_root, gs0):
+                        write_gstate(gpath, gs0)                        # the fact "installed" is kept in the gdel entry (a pruned generation folder never turns into a retry)
                 except Skip as e:
-                    gskip = str(e)                                      # only the group part is skipped; pins stage as before
+                    gskip, gs0 = str(e), None                           # only the group part is skipped; pins stage as before
             dfs = {a.target: tdf} if gs0 is not None and tdf is not None else None
             views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp}, dfs=dfs, gstate=gs0)
             if gs0 is not None:
@@ -1564,7 +1578,7 @@ def run_stage(a):
                     gs0 = early_pending(gpath, gs0, seats, markers, stash, dfs)      # the FIRST durable group write, before anything that can fail
                 except Exception as e:                                           # a Skip (the write failed) or any other error: the group half is skipped, the previous gpending is untouched
                     gskip, gs0 = '%s; the departure stays unacknowledged' % (e if isinstance(e, Skip) else '%s: %s' % (type(e).__name__, e)), None
-            plan = compute(seats, views, state, markers, stash, a.target, gen, g={'gs': gs0, 'dfs': dfs, 'installed': installed_gens(seats_root, gs0, a.target)} if gs0 is not None else None)
+            plan = compute(seats, views, state, markers, stash, a.target, gen, g={'gs': gs0, 'dfs': dfs, 'installed': installed_gens(gs0, a.target)} if gs0 is not None else None)
             if gskip:
                 plan.lines.append('groups skipped: ' + gskip)
             if a.leaving and a.leaving not in seats:
@@ -1795,6 +1809,7 @@ def run_dry(a):
             if a.groups:
                 try:
                     gs0 = load_gstate(os.path.join(a.seats, GSTATE))      # read only: a dry run commits nothing
+                    mark_installed(a.seats, gs0)
                 except Skip as e:
                     print('groups skipped: %s' % e)
             if snap_failed:             # no live snapshot of the leaving seat: its OLD marker belongs to a previous visit and must not be previewed as this departure
@@ -1808,7 +1823,7 @@ def run_dry(a):
                 markers[leaving]['_pending_dropped'] = pending_dropped_for(load_pending_dropped(a.seats), leaving, markers[leaving])
             dfs = {} if gs0 is not None else None
             views, stash = gather(a.seats, a.app, seats, a.target, state, markers, leaving=leaving, extra=extra, dfs=dfs, gstate=gs0)
-            plan = compute(seats, views, state, markers, stash, a.target, 'dry', g={'gs': gs0, 'dfs': dfs, 'installed': installed_gens(a.seats, gs0, a.target)} if gs0 is not None else None)
+            plan = compute(seats, views, state, markers, stash, a.target, 'dry', g={'gs': gs0, 'dfs': dfs, 'installed': installed_gens(gs0, a.target)} if gs0 is not None else None)
             sys.stdout.write(report_text(plan, a.target, leaving, dry=True))
         return 0
     except Skip as e:
@@ -2208,7 +2223,21 @@ def write_group_confirmation(a, seats, inst, gdisp, gconf, posfix):
     return None
 
 
-def advance_cursor(a, inst, df, b):
+def record_launch(gs, a, gp, df, acct):
+    """The `gdel` entries of THIS generation (the staged pair is installed and the app has taken the upload, as the caller checked): `inst` is recorded, and the first clean read of the
+    live store overwrites each entry's name and members with the LAUNCH state the app shows (a group the app kept, in whatever shape). The departure revives a kept group only on a
+    difference from that."""
+    org, scope = gp.get('org'), gp.get('scope')
+    v = gview(df.obj, scope) if scope in own_scopes(df.obj, acct) else None
+    for gid, e in ((gs['gdel'].get(org) or {}).get(a.target) or {}).items():
+        if not isinstance(e, dict) or e.get('gen') != a.gen:
+            continue
+        e['inst'] = True
+        if v is not None and gid in v['names'] and not e.get('obs'):
+            e['name'], e['members'], e['obs'] = v['names'][gid], sorted(sid for sid, g_ in v['assign'].items() if g_ == gid), True
+
+
+def advance_cursor(a, inst, df, b, acct):
     """The cursor moves to the log head recorded AT THE STAGE only when verify sees the marker and base consumed AND install.json shows the STAGED pair installed; the delivered
     seqs leave `deferred` (those with no copy yet stay). A stash-pair fallback moves neither. -> a line for verify.txt, or ''."""
     try:
@@ -2230,6 +2259,8 @@ def advance_cursor(a, inst, df, b):
             cur[org] = max(cur.get(org, 0), gp['head'])
             dfr = gs['deferred'].setdefault(a.target, {})
             dfr[org] = sorted((set(dfr.get(org, [])) - set(gp.get('delivered', []))) | set(gp.get('deferred_new', [])))
+            if gp.get('staged'):
+                record_launch(gs, a, gp, df, acct)
             write_gstate(path, gs)
     except Skip as e:
         return 'groups: the log position could not be saved (%s)' % e
@@ -2274,7 +2305,7 @@ def group_check(a, seats, inst, recopy, cur, sleep):
         gdisp, gconf, posfix, gl, stats = confirm_groups(a, seats, inst, df, b, gs, read_view(a.app, acct))
         why = write_group_confirmation(a, seats, inst, gdisp, gconf, posfix)
         lines = gl + group_report_lines(stats) + ['groups: the baseline was not updated (%s)' % why if why else 'groups: confirmed %d of %d workspaces' % (sum(1 for v in gconf.values() if v), len(b['g']))]
-        lines.append(advance_cursor(a, inst, df, b))
+        lines.append(advance_cursor(a, inst, df, b, acct))
         diffs = len(stats['disputed']) + len(stats['redo'])
     return [x for x in lines if x], diffs
 

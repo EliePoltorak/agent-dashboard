@@ -3333,6 +3333,164 @@ def test_groups_fix1(tmp):
           (str(gmembers(eo, scE)) + str(ops_of(w))) if eo else g.out + str(ops_of(w)))
 
 
+# ---- fix round 2 (Fable re-review of round 1) -----------------------------------------------------------------------------------------------------
+
+def test_groups_fix2(tmp):
+    n = [0]
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD, scE = gscope('C'), gscope('D'), gscope('E')
+
+    def synced():
+        n[0] += 1
+        w = synced_world(os.path.join(tmp, 'x%d' % n[0]))
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        return w
+
+    def rename_to(name_from, name_to, scope):
+        def f(o):
+            for x in o['state']['customGroupsByScope'][scope]['groups']:
+                if x['name'] == name_from:
+                    x['name'] = name_to
+        return f
+
+    def c_deletes_beta(o):
+        st = o['state']['customGroupsByScope'][scC]
+        gb = gid_of(o, scC, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+        st['order'].pop(gb, None)
+        o['state']['codeSidebarByScope'][scC]['sections'] = [x for x in o['state']['codeSidebarByScope'][scC]['sections'] if x['id'] != gb]
+
+    def readd_beta(gid, member=None):
+        def f(o):                                                  # the app kept Beta on D (with `member` or without any)
+            st = o['state']['customGroupsByScope'][scD]
+            st['groups'].append({'id': gid, 'name': 'Beta', 'mode': 'code'})
+            if member:
+                st['assignments']['code:' + member] = gid
+                st['order'][gid] = ['code:' + member]
+            o['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'name': 'Beta', 'order': 3, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        return f
+
+    def deleted_and_kept(w, member=None, gen='g3', verify=True):
+        """C deletes Beta, the stage for D delivers it (staged pair installed and consumed), the app KEEPS Beta on D (with `member` or without), verify runs (or not)."""
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+        g = w.stage('C', 'D', gen, groups=True)
+        assert g.staged and 'Beta' not in gnames(gen_df(g).obj, scD), g.out
+        w.install(g, 'D')
+        consume(w, 'D')
+        live_app(w, 'D', readd_beta(gb, member))
+        if verify:
+            run_verify_g(w, gen, 'D')
+        return g
+
+    def creates_from(w, seat):
+        return [o for o in gstate_of(w)['ops'] if o['op'] == 'create' and o['from_seat'] == seat]
+
+    # 1. a delete the app kept, in a different shape (without the member the delete took), is not a user edit
+    w = synced()
+    deleted_and_kept(w, member=None)
+    depart_live(w, 'D', 'd1', 4)                                       # D leaves untouched
+    g4 = w.stage('D', 'E', 'g4', groups=True)
+    ops = ops_of(w)
+    check('F2r2-1 app kept the group without its member, D untouched: no create and no ungroup is logged from D', not creates_from(w, 'D') and not any(o[0] in ('ungroup', 'move') and o[1] == 'D' for o in ops), str(ops))
+    g6 = w.stage('D', 'C', 'g6', groups=True)
+    check('F2r2-1 ...and the group does not return on the deleting seat C', 'Beta' not in (gnames(gen_df(g6).obj, scC) if g6.staged else []), g6.out)
+    w2 = synced()
+    deleted_and_kept(w2, member=None)
+    cid0 = list(gstate_of(w2)['dead'][ORG])
+    depart_live(w2, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))        # a real rename on the kept group, after verify
+    w2.stage('D', 'E', 'g4', groups=True)
+    rv = creates_from(w2, 'D')
+    check('F2r2-1 same world, a real rename on the kept group after verify: revived under the SAME cid', len(rv) == 1 and rv[0]['cid'] == cid0[0] and rv[0]['name'] == 'Beta5' and gstate_of(w2)['dead'].get(ORG) == [], str(rv) + str(cid0))
+    w3 = synced()
+    deleted_and_kept(w3, member=None, verify=False)
+    gs3 = gstate_of(w3)
+    depart_live(w3, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+    w3.stage('D', 'E', 'g4', groups=True)
+    check('F2r2-1 no verify ran for the install: the kept group is left as it is and nothing is logged for it', not creates_from(w3, 'D') and gstate_of(w3)['dead'].get(ORG), str(ops_of(w3)))
+
+    # S15 in the app-kept path: a recorded member dragged into ANOTHER group reaches another seat as its move, not an ungroup
+    w = synced()
+    w.rec('ae', 'local_e1', 'cli1')
+    w.rec('ae', 'local_e2', 'cli2')
+    put_df(w, 'E', mk_df(scE, [('cg-ea', 'Alpha'), ('cg-eb', 'Beta')], {'local_e1': 'cg-ea', 'local_e2': 'cg-eb'}))
+    w.stage('D', 'E', 'gE0', groups=True)
+    gs = gstate_of(w)
+    gs['cursor'].setdefault('E', {})[ORG] = gs['head']
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    deleted_and_kept(w, member='local_d2')
+
+    def into_alpha(o):
+        st = o['state']['customGroupsByScope'][scD]
+        ga = gid_of(o, scD, 'Alpha')
+        st['assignments']['code:local_d2'] = ga
+        st['order'].pop(gid_of(o, scD, 'Beta'), None)
+        st['order'].setdefault(ga, []).append('code:local_d2')
+    depart_live(w, 'D', 'd1', 4, edit=into_alpha)
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else None
+    check('F2r2-1 S15, app-kept path: a recorded member dragged into ANOTHER group reaches the other seat as its move, not an ungroup', eo is not None and gmembers(eo, scE) == {'local_e1': 'Alpha', 'local_e2': 'Alpha'},
+          (str(gmembers(eo, scE)) + str(ops_of(w))) if eo else g.out + str(ops_of(w)))
+
+    # 2. "installed" is the generation's own record (groups-plan.json staged AND install.json), kept in the gdel entry
+    def pin_synced():
+        w = synced()
+        w.rec('ac', 'local_c9', 'cli9')
+        w.rec('ad', 'local_d9', 'cli9')
+        w.state({'cli9': True})
+        return w
+    w = pin_synced()
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    real_sd = SS.stage_databases
+
+    def sd_group_fails(*a, **k):
+        if k.get('group_puts'):
+            raise SS.Skip('injected group failure')
+        return real_sd(*a, **k)
+    SS.stage_databases = sd_group_fails
+    try:
+        g3 = w.stage('C', 'D', 'g3', groups=True)
+    finally:
+        SS.stage_databases = real_sd
+    assert g3.staged and g3.f('groups-plan.json') is None and g3.pins() == ['local_d9'], g3.out
+    w.install(g3, 'D')
+    live_app(w, 'D')
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    rep = open(os.path.join(g5.dir, 'report.txt')).read()
+    check('F2r2-2a group half dropped after the commit while the pins staged: the delete is RETRIED at the next stage, no "disputed" line', g5.staged and 'Beta' not in gnames(gen_df(g5).obj, scD) and 'not deleted again' not in rep, g5.out + rep)
+
+    w = synced()
+    deleted_and_kept(w, member='local_d2', verify=False)                     # installed and consumed, no verify: the cursor never moves
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)                                   # the fact "installed" is recorded in the gdel entry here
+    shutil.rmtree(os.path.join(w.seats, SS.WORK, 'g3'))                    # the rotator prunes the generation folder
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    rep = open(os.path.join(g5.dir, 'report.txt')).read()
+    check('F2r2-2b installed and recorded, then the generation folder pruned: no retry (still reported, never deleted again)', not g5.staged and 'not deleted again' in rep, g5.out + rep)
+
+    # 7. a delete seen LANDED on a seat drops that seat's gid mapping, so a later revive of the cid gets a fresh gid there
+    w = synced()
+    gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+    cid_b = gstate_of(w)['gids'][ORG]['D'][gb]
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')                                              # the staged pair is installed, the app took it: Beta is gone on D
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)                                  # the departure read sees the delete landed
+    gs = gstate_of(w)
+    check('F2r2-7 the landed delete pops the seat\'s gid mapping and its gdel entry', gb not in gs['gids'][ORG]['D'] and not gs['gdel'].get(ORG, {}).get('D'), str(gs['gids']) + str(gs['gdel']))
+    gs['dead'][ORG].remove(cid_b)                                         # the cid is revived elsewhere (a create op from another seat)
+    gs['head'] += 1
+    gs['ops'].append({'seq': gs['head'], 'org': ORG, 'op': 'create', 'cid': cid_b, 'name': 'Beta', 'from_seat': 'E', 'dep': 'e1'})
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    nb = [x['id'] for x in gen_df(g5).obj['state']['customGroupsByScope'][scD]['groups'] if x['name'] == 'Beta'] if g5.staged else []
+    check('F2r2-7 a revived group is delivered with a FRESH gid on the seat where the delete landed', len(nb) == 1 and nb[0] != gb, str(nb) + g5.out)
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -3344,12 +3502,16 @@ def main():
     idle_priority()
     tmp = tempfile.mkdtemp(prefix='sidebar-sync-test-')
     try:
-        if '--groups-only' not in sys.argv:
-            test_ldb(tmp)
-            test_v8_versions()
-            test_logic(tmp)
-        test_groups(tmp)
-        test_groups_fix1(tmp)
+        if '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
+            test_groups_fix2(tmp)
+        else:
+            if '--groups-only' not in sys.argv:
+                test_ldb(tmp)
+                test_v8_versions()
+                test_logic(tmp)
+            test_groups(tmp)
+            test_groups_fix1(tmp)
+            test_groups_fix2(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)
