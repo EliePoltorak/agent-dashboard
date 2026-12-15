@@ -3565,6 +3565,37 @@ def test_groups_fix2(tmp):
     check('F2r2-6 a lone surrogate in the TARGET store: the leaving seat\'s read is saved in gpending, the departure stays unacknowledged', gs is not None and [e['dep'] for e in gs['gpending'].get('C', [])] == ['d1'] and gs['gdeps'].get('C') != 'd1', g.out + str(gs and gs['gpending']))
     check('F2r2-6 ...and the pins still sync, the report says the group part was skipped', g.rc == 0 and g.staged and g.pins() == ['local_d9'] and bool(g.result.get('gerror')), g.out + str(g.result))
 
+    # 9a. confirmation: a group a delivered op touched is left out of the relative-order comparison (the app may place it anywhere)
+    def beta_first(o):
+        nm = {g['id']: g['name'] for g in o['state']['customGroupsByScope'][scD]['groups']}
+        for x in o['state']['codeSidebarByScope'][scD]['sections']:
+            if x.get('kind') == 'manual':
+                x['order'] = {'Beta': 1, 'Alpha2': 2}[nm[x['id']]]
+    w = synced()
+    leave(w, 'C', rename_to('Alpha', 'Alpha2', scC), dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3', mutate=beta_first)                          # the delivered rename touches Alpha; the app shows it AFTER Beta: with only Beta left to compare there is no order difference
+    v = open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read()
+    bd = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('F2r2-9a confirmation: where the app places a group a delivered op touched is no order difference (no line, no gdisp order)', 'Alpha2' in gnames(seat_df(w, 'D'), scD) and 'group order' not in v and not (bd.get('gdisp') or {}).get(scD, {}).get('order'), v + str(bd.get('gdisp')))
+
+    # 9b. the pre-commit strict check is NOT redundant: a name that cannot be saved, read from a stash that is not clean (so it never reached gpending) and in a workspace the target
+    # does not deliver (so the staged store never meets it), degrades to pins-only; without it write_gstate's own check would Skip the whole stage and the pins would not sync
+    w = gworld(os.path.join(tmp, 's9'))
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    b = gbaseline(w, 'C', seat_df(w, 'C'))
+    put_df(w, 'C', mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}, other_scopes={GA['C'] + '/org2': ([('cg-z', 'Zeta\ud83d')], {})}), ascii_=True)
+    lsd = os.path.join(w.seats, 'C', 'Local Storage', 'leveldb')
+    lp = sorted(f for f in os.listdir(lsd) if f.endswith('.log'))[-1]
+    with open(os.path.join(lsd, lp), 'ab') as fh:
+        fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+    assert SS.read_df(lsd).ok and not SS.read_df(lsd).clean
+    w.marker('C', b, dep='d1', at=1)
+    g = w.stage('C', 'D', 'g1', groups=True)
+    gs = gstate_of(w)
+    check('F2r2-9b a name that cannot be saved, from a torn stash: the pins still sync and nothing of the group part is committed', g.rc == 0 and g.staged and g.pins() == ['local_d9'] and bool(g.result.get('gerror')) and not (gs and gs['ops']), g.out + str(g.result))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
