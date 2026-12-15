@@ -10,18 +10,24 @@ PREREQUISITE: rotator.local.json on THIS machine has  "sidebarGroups": true  (th
 START WITH THE APP ON THE -From SEAT. Use two seats of DIFFERENT accounts in the same workspace (organisation). The PR stays a DRAFT until this passes, and it is
 run again after every Claude desktop app update (the app's merge code can change).
 
-After every relaunch it waits (at most 5 min) for the sync's own check (.sidebar-sync-work\<gen>\verify.txt; that check re-reads the app a second time ~3 minutes
-in, so it ends later than a pin check), then reads the LIVE app's groups (read-only snapshot) and prints them next to your answer. Each expectation is checked
-twice: right after the relaunch, and once more after that ~3 minute poll. The result block at the end is what goes into the PR comment.
+After every relaunch the journey reads the LIVE app's groups (read-only snapshot) TWICE: a LAUNCH snapshot right after the app opens, before the sync's own check has
+published (.sidebar-sync-work\<gen>\verify.txt is written only after the check's second read, ~3 minutes in), and a POST-RE-READ snapshot once verify.txt for THAT switch
+(same gen) exists and says its group re-read was clean. Every expectation is checked at both phases. Evidence that is not clean or not for this gen makes the run INCOMPLETE,
+never a passed row. The result block at the end is what goes into the PR comment: JOURNEY: PASS only when all 33 required checks ran and passed; JOURNEY: INCOMPLETE when
+the run stopped, was declined, or lacked clean evidence; JOURNEY: FAIL when a check failed.
 
 Steps (seats From = C, To = D):
   0  initialization: one switch to -To and back to -From, so both seats have a baseline
-  1  on From: CREATE group "Journey A" with one session and group "Journey B" with another   -> switch to To: both groups, with their sessions; WHERE the new
-     group sits on To (you say: at the end / at the top / somewhere else)
-  2  on To: rename "Journey A" to "journey a" (case only), MOVE the session of B into A, REORDER (B above A)   -> switch to From: all three arrived
+  1  on From: CREATE group "Journey A" with one session and group "Journey B" with another   -> switch to To: both groups, with their sessions, each at the position
+     the origin seat shows (rank among the groups both seats have)
+  1b a LATER visit: switch to From and back to To touching nothing, so the two journey groups are delivered, confirmed and untouched
+  2  on To (that later visit): rename "Journey A" to "journey a" (case only), MOVE the session of B into A, REORDER (B above A)   -> switch to From: all three arrived,
+     and the relative order is B above A
   3  ELSEWHERE EDIT: while the app is on From, on ANOTHER device or client of To's account make a change that touches the server's groups AND sections (create
-     "Journey E" and collapse another group), then switch to To (its stash is older than that edit): the elsewhere edit must survive on To and reach From
-  4  on From: DELETE "Journey B" and UN-GROUP a session of A   -> switch to To: both arrived (a reorder made elsewhere in step 3 may be lost here: expected)
+     "Journey E" and COLLAPSE another group; you name it), then switch to To (its stash is older than that edit): the elsewhere edit AND the collapse must survive on To
+     and Journey E must reach From
+  4  on From: DELETE "Journey B" and UN-GROUP a session of A (you name it)   -> switch to To: both arrived, that session is no longer a member (a reorder made elsewhere
+     in step 3 may be lost here: expected)
   5  ELSEWHERE DELETE: delete "Journey E" elsewhere, switch to From, then To: it is gone on both
   6  an UNCHANGED visit: switch to From, then to To touching nothing: the departure logs ZERO ops (the app alters no untouched item at load)
   7  you restore the original state (delete the Journey groups by hand); the script prints PASS/FAIL
@@ -36,14 +42,23 @@ $sync = Join-Path $here 'sidebar-sync.py'
 $seats = Join-Path $env:USERPROFILE '.claude-app-seats'
 $work = Join-Path $seats '.sidebar-sync-work'
 $results = New-Object System.Collections.Generic.List[string]
-$allOk = $true
+$script:failed = 0          # rows that ran and FAILED
+$script:passed = 0          # required rows that ran and passed
+$script:incomplete = $false # a row lacked clean, generation-matched evidence, or the run stopped / was declined
+$script:finished = $false   # set only by the last statement of the run
+$REQUIRED = 33           # every Record/Check row below that must pass: step 0 (1), 1 (5), 1b (2), 2 (5), 3 (8), 4 (3), 5 (6), 6 (3)
 
 function Say([string]$m, [string]$c = 'Cyan') { Write-Host $m -ForegroundColor $c }
 function Ask([string]$q) { (Read-Host "$q [y/n]") -match '^(y|yes)$' }
 function Record([string]$name, [bool]$ok, [string]$detail = '') {
-  $script:allOk = $script:allOk -and $ok
+  if ($ok) { $script:passed++ } else { $script:failed++ }
   $line = "{0}  {1}{2}" -f $(if ($ok) { 'PASS' } else { 'FAIL' }), $name, $(if ($detail) { "  ($detail)" } else { '' })
   $script:results.Add($line); Say $line $(if ($ok) { 'Green' } else { 'Red' })
+}
+function Incomplete([string]$name, [string]$why) {
+  $script:incomplete = $true
+  $line = "INCOMPLETE  $name  ($why)"
+  $script:results.Add($line); Say $line 'Yellow'
 }
 function Invoke-Sync([string[]]$a) {
   $all = @(& py -3 -I $sync @a --seats $seats 2>&1)
@@ -52,7 +67,12 @@ function Invoke-Sync([string[]]$a) {
   if ($rc -ne 0) { throw ("sidebar-sync {0} failed (exit {1}): {2}" -f ($a -join ' '), $rc, (($all | ForEach-Object { "$_" } | Out-String).Trim())) }
   $text
 }
-function Get-Groups { (Invoke-Sync @('--journey', 'groups')) | ConvertFrom-Json }
+# the helper refuses a store that is not clean (a read torn by the app's own write): retry a few times, then the run is INCOMPLETE (the exception stops it)
+function Get-Groups {
+  for ($i = 1; ; $i++) {
+    try { return ((Invoke-Sync @('--journey', 'groups')) | ConvertFrom-Json) } catch { if ($i -ge 4) { throw }; Start-Sleep -Seconds 3 }
+  }
+}
 function Get-OpLog { (Invoke-Sync @('--journey', 'oplog')) | ConvertFrom-Json }
 function Switch-To([string]$seat) {
   Say "Switching to seat $seat (the app will close and reopen)..." 'Yellow'
@@ -61,109 +81,145 @@ function Switch-To([string]$seat) {
   $out | ForEach-Object { Write-Host $_ }
   if ($rc -ne 0) { Record "switch to $seat succeeded" $false "the rotator exited $rc; the journey stops here"; throw "rotator exit $rc" }
   $m = $out | ForEach-Object { [regex]::Match($_, 'sidebar gen:\s*(\S+)') } | Where-Object { $_.Success } | Select-Object -First 1
-  if (-not $m) { Record "switch to $seat reported its sidebar generation" $false 'no "sidebar gen:" line in the rotator output'; throw 'no generation' }
+  if (-not $m) { Incomplete "switch to $seat reported its sidebar generation" 'no "sidebar gen:" line in the rotator output'; throw 'no generation' }
   $m.Groups[1].Value
 }
+# verify.txt of THIS switch (same gen, same seat), written after the check's second read: clean evidence only
 function Wait-Verify([string]$seat, [string]$gen) {
   $d = Join-Path $work $gen; $v = Join-Path $d 'verify.txt'
-  $end = (Get-Date).AddMinutes(5)
+  $end = (Get-Date).AddMinutes(6)
   while ((Get-Date) -lt $end) {
     if (Test-Path $v) {
       $t = Get-Content $v -Raw
       if ($t -notmatch 'differences=') { Start-Sleep -Seconds 2; continue }
-      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -notmatch 'could not read') -and ($t -notmatch 'incomplete')
+      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=\d') -and ($t -match 'groups: confirmed \d+ of \d+') -and ($t -notmatch 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped')
       return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
     }
     Start-Sleep -Seconds 5
   }
-  return @{ dir = $d; ok = $false; text = 'no verify.txt within 5 min' }
+  return @{ dir = $d; ok = $false; text = 'no verify.txt within 6 min' }
 }
-function Check-Groups([string]$what, [string]$seat, [scriptblock]$test) {
-  # right after the relaunch (the verify has run) AND once more after the ~3 minute poll: the app polls the server about every 2 minutes and may change its mind
-  foreach ($phase in 'after the relaunch', 'after the ~3 minute poll') {
-    if ($phase -ne 'after the relaunch') { Say 'Waiting 3 minutes for the app''s own poll...' 'DarkGray'; Start-Sleep -Seconds 180 }
-    $g = Get-Groups
-    $names = if ($g.groups) { ($g.groups | ForEach-Object { "$($_.name)[$($_.members -join ',')]" }) -join '; ' } else { $g.error }
-    Record "$what ($phase)" ([bool]($g.seat -eq $seat -and $g.groups -and (& $test $g))) $names
+function GroupsText($g) { if ($g.groups) { ($g.groups | ForEach-Object { "$($_.name)[$($_.members -join ',')]" }) -join '; ' } else { $g.error } }
+# One switch, all its expectations: LAUNCH snapshot first (before verify.txt can exist), then the sync's own check for THIS gen, then the POST-RE-READ snapshot.
+# $tests: @( @{ n = 'what'; t = { param($g) ... } }, ... ). Each runs at both phases = 2 rows; the verify row is 1 more.
+function Check-Switch([string]$seat, [string]$gen, [object[]]$tests) {
+  $launch = Get-Groups
+  $v = Wait-Verify $seat $gen
+  if (-not $v.ok) { Incomplete "the sync's own check for gen $gen ran clean on seat $seat" $v.text; return $null }
+  Record "the sync's own check for THIS switch (gen $gen) ran, clean" $true $v.text
+  $post = Get-Groups
+  foreach ($t in $tests) {
+    foreach ($ph in @(@('at launch', $launch), @('after the re-read', $post))) {
+      $g = $ph[1]
+      Record "$($t.n) ($($ph[0]))" ([bool]($g.seat -eq $seat -and $g.groups -and (& $t.t $g))) (GroupsText $g)
+    }
   }
+  $post
 }
 function G([object]$g, [string]$name) { @($g.groups | Where-Object { $_.name -ceq $name }) | Select-Object -First 1 }
+# the rank of a group among the groups BOTH seats have (by position), -1 when it has no position
+function Rank([object]$g, [string]$name, [string[]]$common) {
+  $ordered = @($g.groups | Where-Object { $null -ne $_.pos -and ($common -contains $_.name) } | Sort-Object { [int]$_.pos } | ForEach-Object { $_.name })
+  [array]::IndexOf($ordered, $name)
+}
 function Remind-Restore { Say 'Step 7 still applies: delete every group whose name starts with "Journey" or "journey" on both seats, by hand, in the app.' 'Yellow' }
 
 try {
   $lj = try { Get-Content (Join-Path $here 'rotator.local.json') -Raw | ConvertFrom-Json } catch { $null }
   if (-not ($lj -and $lj.sidebarGroups -eq $true)) { Say 'rotator.local.json does not say "sidebarGroups": true on this machine; set it first (the journey never edits that file).' 'Red'; return }
   Say "Journey: groups must follow you from seat $From to seat $To and back. Seats come from $seats." 'White'
-  Say 'Make sure nothing in the app is mid-task: it will be closed and reopened many times. Allow about an hour: every check waits for the app''s ~3 minute poll.' 'Yellow'
+  Say 'Make sure nothing in the app is mid-task: it will be closed and reopened many times. Allow about an hour: every check waits for the sync''s own ~3 minute re-read.' 'Yellow'
   if (-not (Ask 'Start?')) { return }
 
   Say "Step 0. Initialization: switching to seat $To and back to seat $From once. Do not touch the app." 'White'
   $null = Switch-To $To
   $g0 = Switch-To $From
-  $null = Wait-Verify $From $g0
+  $v = Wait-Verify $From $g0
+  if ($v.ok) { Record "step 0: the sync's own check for the initialization (gen $g0) ran, clean" $true $v.text } else { Incomplete "step 0: the initialization check (gen $g0)" $v.text; return }
 
   Say "Step 1. In the app on seat ${From}: create the group ""Journey A"" and put ONE session in it; create the group ""Journey B"" and put ANOTHER session in it. Note the two session titles." 'White'
   $tA = Read-Host 'Title of the session in Journey A'
   $tB = Read-Host 'Title of the session in Journey B'
   if (-not (Ask 'Both groups exist on this seat now?')) { Remind-Restore; return }
+  $gFrom = Get-Groups
   $gen = Switch-To $To
-  $v = Wait-Verify $To $gen
-  Record "step 1: the sync's own check for THIS switch (gen $gen) ran" $v.ok $v.text
-  Check-Groups 'step 1: both groups arrived with their sessions on the target' $To { param($g) $a = G $g 'Journey A'; $b = G $g 'Journey B'; $a -and $b -and ($a.members -contains $tA) -and ($b.members -contains $tB) }
-  $pos = Read-Host "Look at seat ${To}'s sidebar: where do Journey A and Journey B sit among the groups? (end / top / other)"
-  Record 'step 1: position of the new groups on the target (recorded for the PR: the app places a group no order op positions at its default spot)' $true $pos
+  # the expected position of a new group on the target = its rank among the groups both seats have (the origin's own order, projected)
+  $step1 = @(
+    @{ n = 'step 1: both groups arrived with their sessions on the target'; t = { param($g) $a = G $g 'Journey A'; $b = G $g 'Journey B'; $a -and $b -and ($a.members -contains $tA) -and ($b.members -contains $tB) } },
+    @{ n = 'step 1: each new group sits at the position the origin seat shows (rank among the groups both seats have)'; t = { param($g)
+        $common = @($g.groups | ForEach-Object { $_.name } | Where-Object { $n = $_; @($gFrom.groups | Where-Object { $_.name -ceq $n }).Count -gt 0 })
+        $ra = Rank $g 'Journey A' $common; $rb = Rank $g 'Journey B' $common
+        ($ra -ge 0) -and ($rb -ge 0) -and ($ra -eq (Rank $gFrom 'Journey A' $common)) -and ($rb -eq (Rank $gFrom 'Journey B' $common)) } })
+  $null = Check-Switch $To $gen $step1
 
-  Say "Step 2. On seat ${To}: rename ""Journey A"" to ""journey a"" (lower case only), MOVE the session of Journey B into it, then DRAG Journey B above ""journey a""." 'White'
-  if (-not (Ask 'Done?')) { Remind-Restore; return }
+  Say "Step 1b. A LATER visit with nothing touched: I switch to seat $From and back to seat $To, so the two journey groups are delivered, confirmed and untouched. Do not touch the app." 'White'
   $gen = Switch-To $From
   $v = Wait-Verify $From $gen
-  Record "step 2: the sync's check (gen $gen) ran" $v.ok $v.text
-  Check-Groups 'step 2: the case-only rename, the move and the order arrived on the origin seat' $From { param($g) $a = G $g 'journey a'; $a -and ($a.members -contains $tB) -and (G $g 'Journey A') -eq $null -and ((G $g 'Journey B').pos -lt $a.pos) }
-
-  Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"" and COLLAPSE another group. Wait ~3 minutes." 'White'
-  if (-not (Ask 'Done?')) { Remind-Restore; return }
+  if ($v.ok) { Record "step 1b: the check for the visit to $From (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 1b: the check for the visit to $From (gen $gen)" $v.text; return }
   $gen = Switch-To $To
   $v = Wait-Verify $To $gen
-  Record "step 3: the sync's check (gen $gen) ran" $v.ok $v.text
-  Check-Groups 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there)' $To { param($g) (G $g 'Journey E') -ne $null }
+  if ($v.ok) { Record "step 1b: the check for the return to $To (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 1b: the check for the return to $To (gen $gen)" $v.text; return }
+
+  Say "Step 2. On seat ${To}, in THIS visit: rename ""Journey A"" to ""journey a"" (lower case only), MOVE the session of Journey B into it, then DRAG Journey B above ""journey a""." 'White'
+  if (-not (Ask 'Done?')) { Remind-Restore; return }
   $gen = Switch-To $From
-  $v = Wait-Verify $From $gen
-  Check-Groups 'step 3: ...and reached the other seat' $From { param($g) (G $g 'Journey E') -ne $null }
+  $step2 = @(
+    @{ n = 'step 2: the case-only rename and the move arrived on the origin seat'; t = { param($g) $a = G $g 'journey a'; $a -and ($a.members -contains $tB) -and (G $g 'Journey A') -eq $null } },
+    @{ n = 'step 2: the relative order arrived (Journey B above journey a)'; t = { param($g) $a = G $g 'journey a'; $b = G $g 'Journey B'; $a -and $b -and $null -ne $a.pos -and $null -ne $b.pos -and ([int]$b.pos -lt [int]$a.pos) } })
+  $null = Check-Switch $From $gen $step2
 
-  Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it)." 'White'
+  Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"" and COLLAPSE another group (note its name). Wait ~3 minutes." 'White'
+  $collapsed = Read-Host 'Name of the group you collapsed'
   if (-not (Ask 'Done?')) { Remind-Restore; return }
   $gen = Switch-To $To
-  $v = Wait-Verify $To $gen
-  Check-Groups 'step 4: the deletion and the un-grouping arrived (Journey B gone, journey a lost a session)' $To { param($g) (G $g 'Journey B') -eq $null -and (G $g 'journey a') -ne $null }
+  $step3 = @(
+    @{ n = 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there)'; t = { param($g) (G $g 'Journey E') -ne $null } },
+    @{ n = "step 3: the elsewhere COLLAPSE survived on the target ($collapsed is collapsed)"; t = { param($g) $c = G $g $collapsed; $c -and ($c.collapsed -eq $true) } })
+  $null = Check-Switch $To $gen $step3
+  $gen = Switch-To $From
+  $null = Check-Switch $From $gen @(@{ n = 'step 3: Journey E reached the other seat'; t = { param($g) (G $g 'Journey E') -ne $null } })
+
+  Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it); note its title." 'White'
+  $tU = Read-Host 'Title of the session you un-grouped'
+  if (-not (Ask 'Done?')) { Remind-Restore; return }
+  $gen = Switch-To $To
+  $null = Check-Switch $To $gen @(@{ n = 'step 4: the deletion and the un-grouping arrived (Journey B gone, journey a exists without that session)'; t = { param($g) $j = G $g 'journey a'; (G $g 'Journey B') -eq $null -and $j -and -not ($j.members -contains $tU) } })
   Say 'Note: a reorder made elsewhere since the stash was taken may be lost here (expected, README: Sidebar groups, Sections).' 'DarkGray'
 
   Say "Step 5. ELSEWHERE DELETE. On the other device or client delete ""Journey E"". Wait ~3 minutes, then I switch to $From and back to $To." 'White'
   if (-not (Ask 'Done?')) { Remind-Restore; return }
   $null = Switch-To $From
   $gen = Switch-To $To
-  $v = Wait-Verify $To $gen
-  Check-Groups 'step 5: the elsewhere DELETE reached the target' $To { param($g) (G $g 'Journey E') -eq $null }
+  $null = Check-Switch $To $gen @(@{ n = 'step 5: the elsewhere DELETE reached the target'; t = { param($g) (G $g 'Journey E') -eq $null } })
   $gen = Switch-To $From
-  $v = Wait-Verify $From $gen
-  Check-Groups 'step 5: ...and the other seat' $From { param($g) (G $g 'Journey E') -eq $null }
+  $null = Check-Switch $From $gen @(@{ n = 'step 5: ...and the other seat'; t = { param($g) (G $g 'Journey E') -eq $null } })
 
   Say 'Step 6. An UNCHANGED visit: I switch to the other seat and back; touch NOTHING in the app.' 'White'
   $n0 = (Get-OpLog).head
-  $null = Switch-To $To
-  $gen = Switch-To $From
-  $null = Wait-Verify $From $gen
   $gen = Switch-To $To
-  $null = Wait-Verify $To $gen
+  $v = Wait-Verify $To $gen
+  if ($v.ok) { Record "step 6: the check for the first switch (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 6: the first switch's check (gen $gen)" $v.text; return }
+  $gen = Switch-To $From
+  $v = Wait-Verify $From $gen
+  if ($v.ok) { Record "step 6: the check for the second switch (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 6: the second switch's check (gen $gen)" $v.text; return }
+  $gen = Switch-To $To
+  $v = Wait-Verify $To $gen
+  if (-not $v.ok) { Incomplete "step 6: the last switch's check (gen $gen)" $v.text; return }
   $log = Get-OpLog
   Record 'step 6: a visit with nothing changed logged ZERO ops at departure (the app altered no untouched item at load)' ($log.head -eq $n0) "log head $n0 -> $($log.head)"
 
   Remind-Restore
   Say 'Step 7. Delete the Journey groups by hand on both seats, then answer.' 'White'
   $null = Ask 'Restored?'
+  $script:finished = $true
 }
-catch { Say "Journey stopped: $($_.Exception.Message)" 'Red'; $allOk = $false; Remind-Restore }
+catch { Say "Journey stopped: $($_.Exception.Message)" 'Red'; $script:incomplete = $true; Remind-Restore }
 finally {
   Say "`n===== RESULT (paste into the PR comment) =====" 'White'
   $results | ForEach-Object { Write-Host $_ }
-  Say $(if ($allOk) { 'JOURNEY: PASS' } else { 'JOURNEY: FAIL (or stopped early)' }) $(if ($allOk) { 'Green' } else { 'Red' })
+  Say "required checks that passed: $($script:passed) of $REQUIRED; failed: $($script:failed)" 'White'
+  if ($script:failed -gt 0) { $verdict = 'JOURNEY: FAIL'; $col = 'Red' }
+  elseif ($script:finished -and -not $script:incomplete -and $script:passed -eq $REQUIRED) { $verdict = 'JOURNEY: PASS'; $col = 'Green' }
+  else { $verdict = 'JOURNEY: INCOMPLETE (a check did not run, was not clean, or the run stopped early)'; $col = 'Yellow' }
+  Say $verdict $col
 }

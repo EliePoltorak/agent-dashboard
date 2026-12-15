@@ -3087,6 +3087,32 @@ def test_groups_fix1(tmp):
     v = open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read()
     check('F7 confirmation: an elsewhere reorder of the untouched groups is "picked up from elsewhere", not disputed, although a delivered op touched another group', 'picked up from elsewhere' in v and 'group order' in v and not any('disputed' in l and 'order' in l for l in v.splitlines()), v)
 
+    # 5. --journey groups: ASCII-only JSON, the section fields, and a torn store is refused (non-zero exit, a message)
+    def journey_groups(w):
+        out_ = io.StringIO()
+        with contextlib.redirect_stdout(out_):
+            rc_ = SS.main(['--journey', 'groups', '--seats', w.seats, '--app', w.app])
+        return rc_, out_.getvalue()
+    w = synced()
+    live_app(w, 'D', lambda o: (o['state']['customGroupsByScope'][scD]['groups'][0].update(name='\u05e7\u05d1\u05d5\u05e6\u05d4'),
+                                [x.update(collapsed=True) for x in o['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') == 'manual' and x['id'] == o['state']['customGroupsByScope'][scD]['groups'][0]['id']]))
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    shutil.copytree(os.path.join(w.seats, 'D', 'Local Storage', 'blob_storage'), os.path.join(w.app, 'blob_storage')) if os.path.isdir(os.path.join(w.seats, 'D', 'Local Storage', 'blob_storage')) else None
+    rc_, txt_ = journey_groups(w)
+    try:
+        jg = json.loads(txt_)
+    except ValueError:
+        jg = {}
+    first = (jg.get('groups') or [{}])[0]
+    check('F5 --journey groups: exit 0, ASCII-only JSON (a Hebrew name is escaped), and each group carries its section fields (collapsed, show)',
+          rc_ == 0 and txt_.isascii() and first.get('name') == '\u05e7\u05d1\u05d5\u05e6\u05d4' and first.get('collapsed') is True and 'show' in first, str(rc_) + txt_)
+    lsd = os.path.join(w.app, 'Local Storage', 'leveldb')
+    lp = sorted(f for f in os.listdir(lsd) if f.endswith('.log'))[-1]
+    with open(os.path.join(lsd, lp), 'ab') as fh:
+        fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+    rc_, txt_ = journey_groups(w)
+    check('F5 --journey groups: a parseable but NOT clean live store is refused (non-zero exit, a message, no JSON)', rc_ != 0 and 'not clean' in txt_ and not txt_.lstrip().startswith('{'), str(rc_) + txt_)
+
     # 6. a first departure with no baseline is read ADDITIVELY (a group fact, a clean read), not dismissed
     def first_leave(w, seat, obj, dep='d1', at=1):
         put_df(w, seat, obj)

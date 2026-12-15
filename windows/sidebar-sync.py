@@ -2575,6 +2575,9 @@ def run_journey(a):
             if not seat or not df.ok:
                 print(json.dumps({'seat': seat, 'error': df.why if not df.ok else 'the live login is no captured seat'}))
                 return 0
+            if not df.clean:                                 # a torn read is no evidence: the journey must not turn it into a passed row (S17)
+                print('the live store is not clean (torn while the app wrote); try again')
+                return 1
             scope = df.obj['state'].get('lastSidebarScopeKey')
             v = gview(df.obj, scope) if isinstance(scope, str) else None
             if v is None:
@@ -2585,8 +2588,10 @@ def run_journey(a):
             members = {}
             for sid, gid in v['assign'].items():
                 members.setdefault(gid, []).append(titles.get(sid, sid))
+            secs = {x.get('id'): x for x in (((df.obj['state'].get('codeSidebarByScope') or {}).get(scope) or {}).get('sections') or []) if isinstance(x, dict)}
             print(json.dumps({'seat': seat, 'scope': scope, 'marker': df.marker, 'base_pending': df.base is not None,
-                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None} for g, n in v['groups']]}, ensure_ascii=False))
+                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None,
+                                          'collapsed': (secs.get(g) or {}).get('collapsed'), 'show': (secs.get(g) or {}).get('show')} for g, n in v['groups']]}))   # ASCII-only JSON: the console codepage cannot garble a Hebrew title
             return 0
         if a.journey == 'pick':
             def seat_view(s, live):
