@@ -3597,6 +3597,76 @@ def test_groups_fix2(tmp):
     check('F2r2-9b a name that cannot be saved, from a torn stash: the pins still sync and nothing of the group part is committed', g.rc == 0 and g.staged and g.pins() == ['local_d9'] and bool(g.result.get('gerror')) and not (gs and gs['ops']), g.out + str(g.result))
 
 
+def test_groups_fix3(tmp):
+    n = [0]
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD, scE = gscope('C'), gscope('D'), gscope('E')
+
+    def synced():
+        n[0] += 1
+        w = synced_world(os.path.join(tmp, 'y%d' % n[0]))
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        return w
+
+    def rename_to(name_from, name_to, scope):
+        def f(o):
+            for x in o['state']['customGroupsByScope'][scope]['groups']:
+                if x['name'] == name_from:
+                    x['name'] = name_to
+        return f
+
+    def deletes(name, scope):
+        def f(o):
+            st = o['state']['customGroupsByScope'][scope]
+            gb = gid_of(o, scope, name)
+            st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+            st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+            st['order'].pop(gb, None)
+            o['state']['codeSidebarByScope'][scope]['sections'] = [x for x in o['state']['codeSidebarByScope'][scope]['sections'] if x['id'] != gb]
+        return f
+
+    def readd_beta(gid, member=None):
+        def f(o):                                                  # the app kept Beta on D (with `member` or without any)
+            st = o['state']['customGroupsByScope'][scD]
+            st['groups'].append({'id': gid, 'name': 'Beta', 'mode': 'code'})
+            if member:
+                st['assignments']['code:' + member] = gid
+                st['order'][gid] = ['code:' + member]
+            o['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'name': 'Beta', 'order': 3, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        return f
+
+    def deleted_and_kept(w, member=None, gen='g3', verify=True):
+        """C deletes Beta, the stage for D delivers it (installed and consumed), the app KEEPS Beta on D (with `member` or without), verify runs (or not)."""
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', deletes('Beta', scC), dep='c1', at=3)
+        g = w.stage('C', 'D', gen, groups=True)
+        assert g.staged, g.out
+        w.install(g, 'D')
+        consume(w, 'D')
+        live_app(w, 'D', readd_beta(gb, member))
+        if verify:
+            run_verify_g(w, gen, 'D')
+        gbaseline(w, 'C', seat_df(w, 'C'))                         # C's baseline now is its store without Beta
+        return gb
+
+    # 1. a kept group its own seat later revives loses its gdel entry: C's second delete of the revived group reaches D
+    w = synced()
+    deleted_and_kept(w, member='local_d2')
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    enter(w, 'E', 'D', 'g5')
+    depart_live(w, 'D', 'd2', 6, edit=rename_to('Beta', 'Beta5', scD))
+    enter(w, 'D', 'C', 'g6')                                       # the revive (Beta5) reaches C
+    check('F3-1 setup: the renamed kept group is revived on C', 'Beta5' in gnames(seat_df(w, 'C'), scC), str(gnames(seat_df(w, 'C'), scC)))
+    check('F3-1 the revive drops the stale gdel entry of that group', not gstate_of(w)['gdel'][ORG].get('D'), str(gstate_of(w)['gdel'][ORG].get('D')))
+    gbaseline(w, 'C', seat_df(w, 'C'))
+    leave(w, 'C', deletes('Beta5', scC), dep='c9', at=9)
+    g8 = w.stage('C', 'D', 'g8', groups=True)
+    rep = open(os.path.join(g8.dir, 'report.txt')).read()
+    check('F3-1 C deletes the revived group again: the second delete reaches D', g8.staged and 'Beta5' not in gnames(gen_df(g8).obj, scD) and 'not deleted again' not in rep, g8.out + rep)
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -3608,7 +3678,9 @@ def main():
     idle_priority()
     tmp = tempfile.mkdtemp(prefix='sidebar-sync-test-')
     try:
-        if '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
+        if '--fix3-only' in sys.argv:            # just the fix-round-3 tests
+            test_groups_fix3(tmp)
+        elif '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
             test_groups_fix2(tmp)
         else:
             if '--groups-only' not in sys.argv:
@@ -3618,6 +3690,7 @@ def main():
             test_groups(tmp)
             test_groups_fix1(tmp)
             test_groups_fix2(tmp)
+            test_groups_fix3(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)

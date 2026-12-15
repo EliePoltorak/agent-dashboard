@@ -954,6 +954,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             if gid is None or gid not in v['names']:
                 continue
             dead.remove(cid)
+            gd.pop(gid, None)                                      # a kept group its own seat revives is no longer one a delete is waiting on
             names[cid] = v['names'][gid]
             add('create', cid=cid, name=v['names'][gid])
             have = {o['cli'] for o in new_ops if o['op'] == 'move' and o['cid'] == cid}
