@@ -89,6 +89,7 @@ function Switch-To([string]$seat) {
 function Wait-Verify([string]$seat, [string]$gen) {
   $d = Join-Path $work $gen; $v = Join-Path $d 'verify.txt'
   $end = (Get-Date).AddMinutes(6)
+  if (-not (Test-Path $v)) { Say "Waiting for the sync's own check on seat $seat (3 to 6 minutes, nothing is printed meanwhile). STILL RUNNING: do not close this window." 'Yellow' }
   while ((Get-Date) -lt $end) {
     if (Test-Path $v) {
       $t = Get-Content $v -Raw
