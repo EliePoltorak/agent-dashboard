@@ -178,7 +178,8 @@ def locks(seats):
 def stage_and_swap(a, seat_ls, puts, check, record, pf):
     """Copy the seat's Local Storage, append `puts` to the copy, verify it with `check(state)`, back up the original, record, then swap. -> backup path."""
     stamp = time.strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:6]   # two probes in one second must not share a backup dir
-    work = tempfile.mkdtemp(prefix='probe-', dir=a.seats)
+    work = os.path.join(a.seats, 'probe-' + stamp)     # not mkdtemp: its owner-only ACL would move into the seat with the folder and lock the user out of admin-written files
+    os.mkdir(work)
     try:
         staged = os.path.join(work, 'Local Storage')
         shutil.copytree(seat_ls, staged, ignore=shutil.ignore_patterns('LOCK'))

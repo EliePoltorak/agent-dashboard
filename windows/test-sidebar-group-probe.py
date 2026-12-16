@@ -40,14 +40,21 @@ def run(root, *args):
     return p.returncode, p.stdout + p.stderr
 
 
+def acl(path):
+    out = subprocess.run(['icacls', path], capture_output=True, text=True, errors='replace').stdout
+    return sorted(x.replace(path, '').strip().replace('(I)', '') for x in out.splitlines() if ':(' in x.replace(path, ''))
+
+
 def main():
-    root = tempfile.mkdtemp(prefix='probe-test-')
+    root = os.path.join(tempfile.gettempdir(), 'probe-test-%d' % os.getpid())      # not mkdtemp: its own owner-only ACL would hide the check on the seat folder's permissions
+    os.mkdir(root)
     try:
         seat = build(root)
         ls = os.path.join(seat, 'Local Storage', 'leveldb')
         orig = L.read_db(ls)
         rc, out = run(root, '--prepare', '--seat', 'F')
         assert rc == 0, out
+        assert acl(os.path.join(seat, 'Local Storage')) == acl(seat)                                    # the swapped-in folder keeps the seat's own permissions
         db = L.read_db(ls)
         st = json.loads(L.ls_decode(db[L.ls_key('dframe-store')]))
         sc = st['state']['customGroupsByScope'][SCOPE]
