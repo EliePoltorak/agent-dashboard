@@ -461,7 +461,10 @@ def task_here(live, name=DASHBOARD_TASK):
     d = task_dir(name)
     if d is None:
         return None, None
-    d = os.path.expandvars(d)
+    # Windows task folders may contain a literal $NAME. Expanding it can point
+    # at a different existing folder, or print an environment value in a notice.
+    if "$" not in d:
+        d = os.path.expandvars(d)
     if "?" in d or "\ufffd" in d or not os.path.isdir(d):
         return None, d
     return os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.realpath(live)), d
@@ -556,24 +559,26 @@ def pull_locked(repo, live, ref, state, jpath):
                  "update that folder instead" % (DASHBOARD_TASK, where))
     cond = ("" if here else " (if the logon task \"%s\" runs from this folder: it could not be read)" % DASHBOARD_TASK if where is None else
             " (only if this folder is the one the logon task \"%s\" is registered to run from, %s, which could not be checked now)" % (DASHBOARD_TASK, where))
-    if server and here is False:
-        print("rotator-sync: the usage dashboard's files changed in this folder; %s" % elsewhere)
-    elif server and not installer:      # with the installer replaced too, its line below says the one thing to do (a re-run restarts the server as well)
-        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match: "
-              "re-run, from a PowerShell prompt, pwsh -File %s%s (it keeps the task's port and state folder, stops the running dashboard, wherever it was started from, and starts it again; the logon task is \"%s\"), "
-              "and reload any open dashboard windows" % (ps_quote(os.path.join(live, INSTALL_FILE)), cond, DASHBOARD_TASK))
-    elif server:
-        pass
-    elif any(rel in PAGE_FILES for rel, _ in staged):
-        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py or dashboard_settings.py changed in an earlier pull and the dashboard "
-              "was not restarted since, re-run usage-app-install.ps1 (it stops the running dashboard and starts it again)")
+    page = any(rel in PAGE_FILES for rel, _ in staged)
+    # Only one dashboard notice. Re-running the installer already restarts the server,
+    # and a page-only hint must not contradict the advice for a task registered elsewhere.
     if installer and here is False:
         print("rotator-sync: the dashboard installer changed in this folder; %s" % elsewhere)
     elif installer:
         print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run, from a PowerShell prompt, "
               "pwsh -File %s%s (a re-run keeps the task's port and state folder; give -Port, or set QUOTA_STATE_DIR, only to change them)%s"
               % (DASHBOARD_TASK, ps_quote(os.path.join(live, INSTALL_FILE)), cond,
-                 "; the usage dashboard's server files changed too, and the re-run also restarts the dashboard on them: re-run it now, then reload any open dashboard windows" if server else ""))
+                 "; the usage dashboard's server files changed too, and the re-run also restarts the dashboard on them; then reload any open dashboard windows" if server else
+                 "; then reload any open dashboard windows" if page else ""))
+    elif server and here is False:
+        print("rotator-sync: the usage dashboard's files changed in this folder; %s" % elsewhere)
+    elif server:
+        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match: "
+              "re-run, from a PowerShell prompt, pwsh -File %s%s (it keeps the task's port and state folder, stops the running dashboard, wherever it was started from, and starts it again; the logon task is \"%s\"), "
+              "and reload any open dashboard windows" % (ps_quote(os.path.join(live, INSTALL_FILE)), cond, DASHBOARD_TASK))
+    elif page:
+        print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py or dashboard_settings.py changed in an earlier pull and the dashboard "
+              "was not restarted since, restart it from its registered folder")
     if any(rel in PROXY_FILES for rel, _ in staged):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
         print("rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"%s\") and it is "
@@ -1272,7 +1277,8 @@ def selftest():
         with contextlib.redirect_stdout(buf):
             rc_3 = cmd_pull(repo2, live2, "HEAD", st2)
         check("a pull that replaces only the page says to reload open windows, and to restart only if an earlier server update still needs a restart",
-              rc_3 == 0 and "reload any open dashboard windows" in buf.getvalue() and "changed in an earlier pull" in buf.getvalue() and "restart it now" not in buf.getvalue())
+              rc_3 == 0 and "reload any open dashboard windows" in buf.getvalue() and "changed in an earlier pull" in buf.getvalue() and "restart it now" not in buf.getvalue()
+              and "re-run usage-app-install.ps1" not in buf.getvalue())
         write(os.path.join(live2, "usage-dashboard.template.html"), b"old\n")
         write(os.path.join(live2, "usage-history.py"), b"old\n")
         buf = io.StringIO()
@@ -1316,6 +1322,8 @@ def selftest():
             with contextlib.redirect_stdout(buf):
                 cmd_pull(repo2, live2, "HEAD", st2)
             out_ = buf.getvalue()
+            check("#58 server and installer (%s): exactly one installer notice, no separate server notice" % want_,
+                  out_.count("rotator-sync: the dashboard installer changed") == 1 and "rotator-sync: the usage dashboard's files changed" not in out_)
             if want_ == "unknown":
                 check("#58 a task folder that is missing or mis-decoded (%s) is unknown, never \"another folder\"" % where_,
                       "not this folder" not in out_ and "%s, which could not be checked now" % where_ in out_ and "pwsh -File" in out_)
@@ -1325,6 +1333,34 @@ def selftest():
                 check("#58 the task runs from another folder: no re-run of this folder's installer, and that folder is named",
                       "re-run" not in out_ and "pwsh -File" not in out_ and "runs from %s, not this folder" % where_ in out_
                       and [x for x in out_.splitlines() if x.startswith("rotator-sync: the dashboard installer changed")])
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"ROTATOR_TEST_FOLDER": "elsewhere"}):
+            literal_ = os.path.join(root, "$ROTATOR_TEST_FOLDER")
+            globals()["task_dir"] = lambda name=DASHBOARD_TASK: literal_
+            check("#58 a literal $NAME must not silently select an existing task folder from the environment",
+                  task_here(os.path.join(root, "elsewhere")) == (None, literal_))
+        # A page notice must not revive a re-run instruction for the wrong task folder.
+        for where_ in (live2, os.path.join(root, "elsewhere")):
+            globals()["task_dir"] = lambda name=DASHBOARD_TASK, w=where_: w
+            write(os.path.join(live2, INSTALL_FILE), b"old\n")
+            write(os.path.join(live2, "settings.js"), b"old\n")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                cmd_pull(repo2, live2, "HEAD", st2)
+            out_ = buf.getvalue()
+            check("#58 page and installer: one installer notice, no conflicting page notice",
+                  out_.count("rotator-sync: the dashboard installer changed") == 1 and "changed in an earlier pull" not in out_)
+            if where_ == live2:
+                check("#58 page and installer in the task folder: re-run and reload", "pwsh -File" in out_ and "reload any open dashboard windows" in out_)
+            else:
+                check("#58 page and installer outside the task folder: no re-run", "re-run" not in out_ and "pwsh -File" not in out_ and "not this folder" in out_)
+                write(os.path.join(live2, "usage-history.py"), b"old\n")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cmd_pull(repo2, live2, "HEAD", st2)
+                out_ = buf.getvalue()
+                check("#58 server alone outside the task folder still names the other folder",
+                      "rotator-sync: the usage dashboard's files changed" in out_ and "runs from %s, not this folder" % where_ in out_ and "pwsh -File" not in out_)
         globals()["task_dir"] = lambda name=DASHBOARD_TASK: None
         # #58 item 2: the drift state is recorded before any output, so a print that fails leaves a finished pull recorded
         write(os.path.join(live2, "other.ps1"), b"changed again\n")
@@ -1501,7 +1537,6 @@ def selftest():
         # from an Idle shell (a copy of the function runs a stand-in script that prints its own class) and must start the script at Idle and leave the shell's class as it found it
         if os.name == "nt":
             import ctypes
-            from unittest import mock
             kd = mock.MagicMock()
             with mock.patch.object(ctypes, "WinDLL", return_value=kd) as wd:
                 lower_priority()
