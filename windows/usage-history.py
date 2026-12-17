@@ -486,6 +486,8 @@ def fetch_grok(now):
 
 
 MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
+_MUSE_LOAD_LOCK = threading.Lock()
+_muse_helper = None
 
 
 MUSE_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -549,6 +551,24 @@ def sweep_stale(folder, prefix, max_age=3600):
         pass
 
 
+def load_muse_collector():
+    """Keep the adjacent helper's version cache until its source changes; lock the load, never its provider I/O."""
+    global _muse_helper
+    path = MUSE_SCRIPT
+    with _MUSE_LOAD_LOCK:
+        stat = os.stat(path)
+        key = path, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        if _muse_helper is None or _muse_helper[0] != key:
+            # runpy swaps process-wide argv[0] and a temporary module; the server can restart during this load.
+            # Use this exact source, not a timestamp-rounded .pyc, in a private, non-__main__ namespace.
+            ns = {"__name__": "_usage_history_muse_helper", "__file__": path, "__package__": ""}
+            with open(path, "rb") as source:
+                body = source.read()
+            exec(compile(body, path, "exec", dont_inherit=True), ns)
+            _muse_helper = key, ns["collect_usage"]
+        return _muse_helper[1]
+
+
 def fetch_muse(now):
     """Read Muse allowance with the dashboard's process timeout and child priority."""
     exe = (os.name == "nt" and (shutil.which("muse.exe") or shutil.which("muse.cmd"))) or shutil.which("muse")
@@ -556,13 +576,7 @@ def fetch_muse(now):
         return None, None       # Muse Code is not installed: no account, so no tab and no count
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
-    # Load the local helper again after an update. Keep the version cache between reads.
-    import runpy
-    stamp = os.stat(MUSE_SCRIPT).st_mtime_ns
-    if getattr(fetch_muse, "stamp", None) != stamp:
-        fetch_muse.collect = runpy.run_path(MUSE_SCRIPT)["collect_usage"]
-        fetch_muse.stamp = stamp
-    collect_usage = fetch_muse.collect
+    collect_usage = load_muse_collector()
 
     def run_muse(argv, **kwargs):
         return run_bounded(argv, creationflags=CHILD_FLAGS, **kwargs)
@@ -4712,6 +4726,78 @@ def tpl_idle():
     return "".join(re.findall(r"l\.idle \? '—'|<span class=\"big\">—</span>", open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()))
 
 
+def muse_loader_selftest():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    # Pause a cold helper load, then let two reads overlap without serializing the provider calls.
+    # A server restart must not see the helper as argv[0], even during the load.
+    argv, restart = sys.argv[:], new_server_argv()
+    getenv = os.getenv
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "fake_muse.py"
+        path.write_text("import os\nos.getenv('_usage_history_muse_test_', __name__)\n"
+                        "def collect_usage(exe, timeout, *, run):\n"
+                        "    return run([exe], timeout=timeout)\n", encoding="utf-8")
+        for order in ((0, 1), (1, 0)):
+            loading, load_done, second = threading.Event(), threading.Event(), threading.Event()
+            reading, read_done = ([threading.Event(), threading.Event()] for _ in range(2))
+            loaded, results, started = [], [None, None], []
+
+            def on_load(key, default=None):
+                if key != "_usage_history_muse_test_":
+                    return getenv(key, default)
+                loaded.append((sys.argv[:], default in sys.modules))
+                loading.set()
+                assert load_done.wait(10), "test did not release the helper load"
+
+            def which(name):
+                if threading.current_thread() is threads[1]:
+                    second.set()
+                return str(path)
+
+            def run(argv, *, timeout, creationflags):
+                i = threads.index(threading.current_thread())
+                assert timeout == 30 and creationflags == CHILD_FLAGS
+                reading[i].set()
+                assert read_done[i].wait(10), "test did not release the provider read"
+                return 0, {"ok": True, "weekly_used_percent": 30 + i * 10}
+
+            def fetch(i):
+                try:
+                    results[i] = fetch_muse(1793948473)
+                except Exception as e:
+                    results[i] = e
+
+            threads = [threading.Thread(target=fetch, args=(i,), daemon=True) for i in range(2)]
+            with patch.object(os, "getenv", on_load), patch.object(shutil, "which", which), \
+                    patch.dict(globals(), MUSE_SCRIPT=str(path), _muse_helper=None, run_bounded=run):
+                try:
+                    threads[0].start()
+                    started.append(threads[0])
+                    assert loading.wait(10), results
+                    threads[1].start()
+                    started.append(threads[1])
+                    assert second.wait(10), results
+                    assert sys.argv == argv and new_server_argv() == restart, "Muse load changed the server restart command"
+                    load_done.set()
+                    assert all(e.wait(10) for e in reading), results
+                    for i in order:
+                        read_done[i].set()
+                        threads[i].join(10)
+                        assert not threads[i].is_alive(), results
+                    assert loaded == [(argv, False)], loaded
+                    assert sys.argv == argv and new_server_argv() == restart
+                    assert all(isinstance(r, tuple) for r in results), results
+                    assert [r[0]["w"] for r in results] == [0.3, 0.4], results
+                finally:
+                    load_done.set()
+                    for e in read_done:
+                        e.set()
+                    for t in started:
+                        t.join(10)
+
+
 def muse_selftest():
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
@@ -4991,6 +5077,7 @@ def selftest():
     assert parse_grok({"error": 1}) is None and parse_grok(None) is None
     assert "cursor" not in PROVIDERS and not any(n in globals() for n in ("fetch_cursor", "parse_cursor"))     # A: Cursor is gone
     # Muse Code: unknown fields stay unknown, a failed read is a note, never a zero
+    muse_loader_selftest()
     muse_selftest()
     ms = muse_seat({"ok": True, "tier": "Power Usage", "five_hour_used_percent": 12.0, "five_hour_resets_at": "11 PM", "weekly_used_percent": None, "weekly_resets_at": None, "parse_notes": ["Weekly usage % not found in text."]}, 50)
     assert ms["s"] == 0.12 and "w" not in ms and ms["ts"] == 50 and ms["plan"] == "Power Usage" and "5-hour resets 11 PM" in ms["note"], ms
