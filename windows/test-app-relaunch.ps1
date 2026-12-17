@@ -1077,6 +1077,7 @@ $ge = if ($env:STUB_GERROR) { ',"gerror":"UnicodeEncodeError: boom"' } else { ''
 . '$script_'
 `$stamp = '$gen'
 `$script:StartWaitSec = 2
+`$script:RotatorLocalJson = '$sc\rotator.local.json'     # never this checkout's own machine settings
 if (-not `$env:REAL_GEN) { function New-SwitchGen { `$g = '$gen'; `$null = New-Item -ItemType Directory -Path (Join-Path `$SidebarWork `$g) -Force; `$g } }
 function Invoke-AppHistorySync {}
 function Invoke-AppSeatPublish {}
