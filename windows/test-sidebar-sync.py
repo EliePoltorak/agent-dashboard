@@ -2626,6 +2626,24 @@ def test_groups(tmp):
     check('G S14: a base of 50k supplementary characters exceeds the app limit in UTF-16 units',
           not g.staged and 'over 99000' in g.f('report.txt'), g.out)
 
+    # The same verify report can follow a clean no-op or skipped group work. Its stage result
+    # must distinguish the two, even after the app consumes its own pending upload.
+    for cause in ('no-op', 'pending upload', 'oversized base'):
+        w = fresh()
+        if cause == 'no-op':
+            put_df(w, 'D', mk_df(scD, [('cg-local', 'Local')]))
+        else:
+            gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')]))
+            obj = mk_df(scD, [], extra_state={'groupByByMode': {'wide': 'x' * 100000}} if cause == 'oversized base' else None)
+            put_df(w, 'D', obj, marker=scD if cause == 'pending upload' else None)
+        g = enter(w, 'C', 'D', 'g1')  # stages, installs the stash, clears any marker, and runs the actual two reads
+        v = g.f('verify.txt')
+        expected = 'complete' if cause == 'no-op' else 'skipped'
+        check('G journey: %s has group status %s despite a clean verify' % (cause, expected),
+              not g.staged and g.result['status'] == 'nothing' and g.result.get('groups_status') == expected
+              and g.result['gen'] == 'g1' and g.result['target'] == 'D' and v.splitlines()[:3] == ['seat D', 'gen g1', 'differences=0']
+              and 'groups: confirmed 1 of 1 workspaces' in v, str(g.result) + v)
+
     # 15. S25: kill between the two state commits; a failed group write stops the stage before the pin commit
     w = fresh()
     gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))

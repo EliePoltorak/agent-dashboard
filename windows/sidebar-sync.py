@@ -418,7 +418,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                         gs = None
                         gp.fail(e)
                 else:
-                    gp.lines.append('groups of %s: its first departure could not be read cleanly (%s); tried again at the next stage' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
+                    gp.skips.append('groups of %s: its first departure could not be read cleanly (%s); tried again at the next stage' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
             if not pin_p:
                 continue
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again
@@ -1230,7 +1230,7 @@ def g_stage_target(gs, gp, target, acct, df, tview, gen, dep, installed=()):
     scope = df.obj['state'].get('lastSidebarScopeKey')
     scopes = own_scopes(df.obj, acct)
     if scope not in scopes or gview(df.obj, scope) is None:
-        gp.lines.append('groups on %s: it has no active workspace of its own account (lastSidebarScopeKey %r); nothing delivered' % (target, scope))
+        gp.skips.append('groups on %s: it has no active workspace of its own account (lastSidebarScopeKey %r); nothing delivered' % (target, scope))
         return
     others = [s for s in scopes if s != scope and deliverable(gs, target, scope_org(s))]
     if others:
@@ -1709,6 +1709,12 @@ def run_stage(a):
         if plan is None:
             plan = Plan()
         plan.skips.append(str(e))
+    if a.groups:
+        # Pin status "synced" or "nothing" does not prove that the group half ran. A clean
+        # no-op is complete; a skipped group stage is not, even if a later verify confirms the stash.
+        gp = plan.g if plan else None
+        res['groups_status'] = ('complete' if res['status'] in ('synced', 'nothing') and gp is not None
+                                and not gp.skips and not res.get('gerror') else 'skipped')
     text = report_text(plan, a.target, a.leaving) if plan else ''
     write_text(os.path.join(gdir, 'report.txt'), text)
     # the rotator installs a staged pair only when this names ITS target, ITS generation and the pair that exists

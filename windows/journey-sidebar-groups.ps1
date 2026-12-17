@@ -13,7 +13,7 @@ run again after every Claude desktop app update (the app's merge code can change
 After every relaunch the journey reads the LIVE app's groups (read-only snapshot) TWICE: a LAUNCH snapshot once the app has taken the staged upload (its pending marker and base
 are clear; up to 3 minutes, else INCOMPLETE), before the sync's own check has
 published (.sidebar-sync-work\<gen>\verify.txt is written only after the check's second read, ~3 minutes in), and a POST-RE-READ snapshot once verify.txt for THAT switch
-(same gen) exists and says its group re-read was clean. Every expectation is checked at both phases. Evidence that is not clean or not for this gen makes the run INCOMPLETE,
+(same gen) exists and says its group re-read was clean. The matching result.json must also say the group stage completed (a clean no-op counts). Every expectation is checked at both phases. Evidence that is not clean or not for this gen makes the run INCOMPLETE,
 never a passed row. The result block at the end is what goes into the PR comment: JOURNEY: PASS only when all 33 required checks ran and passed; JOURNEY: INCOMPLETE when
 the run stopped, was declined, or lacked clean evidence; JOURNEY: FAIL when a check failed.
 
@@ -107,6 +107,9 @@ function Wait-Verify([string]$seat, [string]$gen) {
                 $stage['status'] -cin @('synced', 'nothing') -and -not $stage['gerror'] -and -not $stage['not_synced'])) {
         $ok = $false
         $t += ' (stage result missing, mismatched, skipped or incomplete; see report.txt)'
+      } elseif (-not ($stage['groups_status'] -is [string] -and $stage['groups_status'] -ceq 'complete')) {
+        $ok = $false
+        $t += ' (group stage did not report completion; see report.txt)'
       }
       return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
     }

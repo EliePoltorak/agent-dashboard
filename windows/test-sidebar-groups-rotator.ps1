@@ -77,15 +77,19 @@ try {
   $clean | Set-Content -LiteralPath $report -NoNewline
   Check 'journey: a missing stage is not proof of zero edits' (-not (Wait-Verify C $gen).ok)
   foreach ($result in @(
-    '{"target":"C","gen":"g-1","status":"skipped"}',
-    '{"target":"C","gen":"g-1","status":"synced","gerror":"group step failed"}',
-    '{"target":"C","gen":"g-1","status":"synced","not_synced":["D"]}',
-    '{"target":"C","gen":"g-2","status":"nothing"}'
+    '{"target":"C","gen":"g-1","status":"skipped","groups_status":"skipped"}',
+    '{"target":"C","gen":"g-1","status":"nothing","groups_status":"skipped","not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"skipped","not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"nothing","not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"nothing","groups_status":["complete"],"not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","gerror":"group step failed"}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","not_synced":["D"]}',
+    '{"target":"C","gen":"g-2","status":"nothing","groups_status":"complete"}'
   )) {
     $result | Set-Content -LiteralPath $stageFile
     Check 'journey: no clean verdict on a failed or mismatched stage' (-not (Wait-Verify C $gen).ok) $result
   }
-  '{"target":"C","gen":"g-1","status":"nothing","not_synced":[]}' | Set-Content -LiteralPath $stageFile
+  '{"target":"C","gen":"g-1","status":"nothing","groups_status":"complete","not_synced":[]}' | Set-Content -LiteralPath $stageFile
   foreach ($sep in "`n", "`r`n") {
     $clean.Replace("`n", $sep) | Set-Content -LiteralPath $report -NoNewline
     Check 'journey: a clean report for this generation and seat passes' (Wait-Verify C $gen).ok
