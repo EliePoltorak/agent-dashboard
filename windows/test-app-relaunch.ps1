@@ -1194,7 +1194,7 @@ function Get-SidebarSyncCommand { @{ file = 'pwsh'; args = @('-NoProfile', '-Fil
   Check 'both sidebar copies fail: the LAST unindented line is "Switch failed, app NOT reopened. Run --switch C to repair; details: --status." (at most 200 characters, no seat path); the backup path and the reason are in the output above it' ($last.Length -le 200 -and $last -match 'NOT reopened' -and $last.Contains('Run --switch C to repair; details: --status.') -and $last -notmatch [regex]::Escape($sc) -and $r.out -match '\.swap-backups\\' -and $r.out -match 'could not copy the sidebar databases') "last=[$last] len=$($last.Length)"
   $sc = New-Scenario 's4c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = @'
-function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force)
+function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force, [switch]$Recurse)
   if ($Destination -like '*AppData\Claude\config.json') { Write-Error 'access denied' } else { Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters } }
 Invoke-SwitchRelaunch 'D'
 '@
@@ -1232,7 +1232,7 @@ Invoke-SwitchRelaunch 'D'
   New-Item -ItemType Directory -Path $st -Force | Out-Null
   @{ state = 'failed'; seat = 'D'; leaving = 'C'; gen = $gen; backup = "$st\.swap-backups\$gen"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   Check 'while the failed-install sentinel exists a refused --relaunch does NOT reopen the app, and its last line says how to repair' ($r.rc -eq 1 -and $r.out -notmatch 'LAUNCHED' -and $last -match 'NOT reopened' -and $last.Contains('Run --switch C to repair; details: --status.') -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
@@ -1241,7 +1241,7 @@ Invoke-SwitchRelaunch 'D'
   $st = Join-Path $sc '.claude-app-seats'
   Set-Content "$st\.install-failed.json" '{ "seat": "D", this is not json \. '
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $last = @($r.out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^\s' }) | Select-Object -Last 1
   Check 'an unparsable sentinel: the refused --relaunch exits non-zero, does not reopen the app, and prints no success line' ($r.rc -ne 0 -and $r.out -notmatch 'LAUNCHED' -and $r.out -notmatch 'Now reopen' -and $r.out -notmatch 'Relaunched' -and $r.out -notmatch 'Switched the Claude app login' -and $last -match 'NOT reopened' -and $last.Length -le 200) "rc=$($r.rc) last=[$last] $($r.out)"
@@ -1270,19 +1270,19 @@ Invoke-SwitchRelaunch 'D'
     $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
     if ($pre) { Set-Content "$st\C\sidebar-departure.json" '{"dep":"old1"}' -NoNewline }
     $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-    $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+    $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
     $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
     $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
     Check "a refusal after the re-capture and the stage ($(if ($pre) { 'a marker existed' } else { 'no marker before' })): the NEW marker (dep = this gen, the one the committed state references) is kept, and no sentinel is left" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and $mk -and $mk.dep -eq $gen -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) marker=[$(Rdf "$st\C\sidebar-departure.json")] $($r.out)"
   }
-  # a refusal BEFORE the re-capture (the leaving login's config.json cannot be saved): nothing of the seat was touched, so the marker that was on disk is put back (or removed)
+  # a refusal BEFORE the re-capture (the leaving login's config.json cannot be saved): nothing of the seat was touched, so the previous marker (or absence) is unchanged
   foreach ($pre in @($true, $false)) {
     $sc = New-Scenario $(if ($pre) { 'r9a' } else { 'r9b' }); $env:STUB_LOG = Join-Path $sc 'stub.log'
     $st = Join-Path $sc '.claude-app-seats'
     if ($pre) { Set-Content "$st\C\sidebar-departure.json" '{"dep":"old1"}' -NoNewline }
-    $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*claude-app-seats*C*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+    $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force, [switch]`$Recurse) if (`"`$Destination`" -like '*.recapture-work*next*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
     $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
-    Check "a refusal before the re-capture ($(if ($pre) { 'a marker existed' } else { 'no marker before' })): the departure marker is what it was before the switch" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not save the current login' -and $(if ($pre) { (Rdf "$st\C\sidebar-departure.json") -eq '{"dep":"old1"}' } else { -not (Test-Path "$st\C\sidebar-departure.json") })) "rc=$($r.rc) marker=[$(Rdf "$st\C\sidebar-departure.json")] $($r.out)"
+    Check "a refusal before the re-capture ($(if ($pre) { 'a marker existed' } else { 'no marker before' })): the departure marker is what it was before the switch" ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not re-capture' -and $(if ($pre) { (Rdf "$st\C\sidebar-departure.json") -eq '{"dep":"old1"}' } else { -not (Test-Path "$st\C\sidebar-departure.json") })) "rc=$($r.rc) marker=[$(Rdf "$st\C\sidebar-departure.json")] $($r.out)"
   }
   # a second failed attempt keeps the ORIGINAL backup and leaving seat and adds itself to attempts; the FAILED line still names the original backup
   $sc = New-Scenario 'r7m'; $env:STUB_LOG = Join-Path $sc 'stub.log'
@@ -1339,13 +1339,6 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
   $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
   Check 'an unreadable sentinel then a failed install: the old file is kept as .unreadable-<gen> (the exact name is in unreadableKept), backupUnknown is set and backup empty, and the advice says the original backup is unknown (it does not call this attempt''s backup the old login)' ($r.rc -eq 1 -and $sj -and $sj.backupUnknown -eq $true -and -not $sj.backup -and $sj.unreadableKept -like '*install-failed.json.unreadable-*' -and (Rdf $sj.unreadableKept) -eq 'garbage { not json' -and $r.out -match 'An earlier record was unreadable \(kept as .*install-failed\.json\.unreadable-[^)]*\); its backups are not listed\.' -and $r.out -notmatch 'The old login is in') "rc=$($r.rc) $($r.out)"
-  # a leaving seat whose RE-CAPTURE failed is not recorded as `leaving`: the advice says so
-  $sc = New-Scenario 'r9f'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  $st = Join-Path $sc '.claude-app-seats'
-  $body4 = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*IndexedDB.new'' -or $d -like ''*claude-app-seats\C\*'') { $script:RobocopyRc = 8 } }' + "`nInvoke-Switch 'D'"
-  $r = Invoke-Scenario $sc $body4 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
-  $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
-  Check 'a failed re-capture of the leaving seat: the sentinel has no `leaving`, names recaptureFailed C, and the advice says to use the original backup' ($r.rc -eq 1 -and $sj -and -not $sj.leaving -and $sj.recaptureFailed -eq 'C' -and $r.out -match 'The re-capture of seat C failed; its stash may be stale\.' -and $r.out -notmatch 'Seat C was re-captured') "rc=$($r.rc) $($r.out)"
   # the repair path ENTERS a seat with an unmerged pending marker: it is dismissed and reported now (never later claimed "merged")
   $sc = New-Scenario 'r9g'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -1397,7 +1390,7 @@ Invoke-SwitchRelaunch 'D'
   $mraw = '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}'
   Set-Content "$st\D\sidebar-departure.json" $mraw -NoNewline
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $body2 = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body2 @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'a repair switch refused at the move-aside: the target''s pending full marker is untouched (the dismissal comes only after a complete install)' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$st\D\sidebar-departure.json") -eq $mraw) "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
   # R11-3: a repair whose install FAILS after the move-aside (the dismissal is after a complete install only) leaves the target's pending full marker byte-identical
@@ -1411,7 +1404,7 @@ Invoke-SwitchRelaunch 'D'
   $sc = New-Scenario 'r10c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
   Set-Content "$st\.install-failed.json" 'garbage { original' -NoNewline
-  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force) if (`"`$Destination`" -like '*.unreadable*') { throw 'denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force, [switch]`$Recurse) if (`"`$Destination`" -like '*.unreadable*') { throw 'denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'the .unreadable copy fails: REFUSED (nothing was switched, live profile untouched) and the unreadable original is still there, unchanged' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not record this switch as in progress' -and (Rdf "$st\.install-failed.json") -eq 'garbage { original' -and (Rdf "$app\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
   # an EMPTY owner-uuid.txt (and meta.txt, .active) in an unrelated seat must not abort the switch
@@ -1445,7 +1438,7 @@ Invoke-SwitchRelaunch 'D'
   # R13-2: the FULL marker write fails after a good re-capture: the marker stays STARTED {dep} (not dismissed), and the seat is reported as not synced
   $sc = New-Scenario 'r13b'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
-  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''baseline'')) { throw ''disk full'' }; & $orig $seat $marker }' + "`nInvoke-Switch 'D'"
+  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''baseline'')) { throw ''disk full'' }; & $orig $seat $marker @args }' + "`nInvoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
   Check 'R13-2: the full-marker write fails: the marker stays STARTED {dep} (no baseline, no dismissed) and the seat is reported as not synced' ($mk -and $mk.dep -eq $gen -and $mk.PSObject.Properties.Name -notcontains 'baseline' -and $mk.PSObject.Properties.Name -notcontains 'dismissed' -and $r.out -match 'Sidebar: edits on C not synced') "rc=$($r.rc) marker=[$mk] $($r.out)"
@@ -1453,7 +1446,7 @@ Invoke-SwitchRelaunch 'D'
   $sc = New-Scenario 'r14a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
   Remove-Item -LiteralPath (Join-Path $sc 'AppData\Claude\IndexedDB') -Recurse -Force
-  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''dismissed'')) { throw ''disk full'' }; & $orig $seat $marker }' + "`nInvoke-Switch 'D'"
+  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''dismissed'')) { throw ''disk full'' }; & $orig $seat $marker @args }' + "`nInvoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'P3-3: the dismissed marker write fails: the STARTED marker is removed, nothing is reported as lost' (-not (Test-Path "$st\C\sidebar-departure.json") -and $r.out -notmatch 'Sidebar: edits on C not synced') "rc=$($r.rc) $($r.out)"
   # item 9: the state file exists but cannot be read: the seat counts as having a record, so it is reported, never silently dismissed
@@ -1468,7 +1461,7 @@ Invoke-SwitchRelaunch 'D'
   $sc = New-Scenario 'r14c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
   Set-Content "$st\C\sidebar-departure.json" '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' -NoNewline
-  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''baseline'')) { throw ''disk full'' }; & $orig $seat $marker }' + "`nInvoke-Switch 'D'"
+  $body = '$orig = ${function:Write-DepartureMarker}; function Write-DepartureMarker($seat, $marker) { if ($marker.Contains(''baseline'')) { throw ''disk full'' }; & $orig $seat $marker @args }' + "`nInvoke-Switch 'D'"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   Check 'P3-4: the old unmerged marker was replaced and the new FULL marker was not written: C is reported as not synced, and "two visits merged" is NOT said' ($r.out -match 'Sidebar: edits on C not synced' -and $r.out -notmatch 'two visits merged') "rc=$($r.rc) $($r.out)"
   # R12-3: a leaving seat whose owner-uuid.txt EXISTS but is empty is called "an empty owner-uuid.txt", not "no owner-uuid.txt"
@@ -1485,15 +1478,72 @@ Invoke-SwitchRelaunch 'D'
   [IO.File]::WriteAllText("$st\E\config.json", '{}'); [IO.File]::WriteAllText("$st\E\owner-uuid.txt", '')
   $r = Invoke-Scenario $sc '$rs = @(Get-RotationSeats); Write-Host ("SEATS=" + ($rs -join ","))' @{}
   Check 'R12-3: Get-RotationSeats leaves out a captured seat whose owner-uuid.txt is empty, with one printed line, and keeps the others' ($r.out -match 'SEATS=C,D\b' -and $r.out -match 'Skipping seat ''E'': its owner-uuid\.txt is empty') "rc=$($r.rc) $($r.out)"
-  # R12-2: a re-capture whose login folders failed to mirror leaves the departure incomplete: the seat is reported as not synced (line and report.txt), and the STARTED {dep} marker is what the stage later reads as "started but not completed"
-  $sc = New-Scenario 'r12c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  # #91: a real Windows sharing conflict during the outgoing mirror cannot publish any of the candidate.
+  $sc = New-Scenario 'partial-departure'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  'new-indexeddb-file' | Set-Content "$app\IndexedDB\https_claude.ai_0.indexeddb.leveldb\first.ldb"
+  '{"dep":"old","dismissed":true}' | Set-Content "$st\C\sidebar-departure.json" -NoNewline
+  $oldHash = (Get-FileHash "$st\C\sidebar-departure.json").Hash
+  $body = @'
+$fs = [IO.File]::Open((Join-Path $AppDir 'IndexedDB\https_claude.ai_0.indexeddb.leveldb\marker.txt'), 'Open', 'Read', 'None')
+try { Invoke-Switch 'D' } finally { $fs.Dispose() }
+'@
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
+  Check '#91 outgoing copy: sharing failure stops before stage; old stash, marker and live login are intact' ($r.rc -eq 1 -and $r.out -match "REFUSED: could not re-capture 'C'.*IndexedDB" -and
+    (Rdf "$st\C\$ls") -eq 'C-stash' -and (Rdf "$st\C\$idb") -eq 'C-stash' -and (Get-FileHash "$st\C\sidebar-departure.json").Hash -eq $oldHash -and
+    (Rdf "$st\.active") -eq 'C' -and (Rdf "$app\$ls") -eq 'live-C' -and -not (Test-Path $env:STUB_LOG) -and
+    -not (Test-Path "$st\.install-failed.json") -and -not (Test-Path "$st\.recapture-work")) "rc=$($r.rc) $($r.out)"
+
+  # A real partial /E copy (one of two files is locked) must not count as an install.
+  $sc = New-Scenario 'partial-install'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  'other D data' | Set-Content "$st\D\Network\auxiliary.txt"
+  $body = @'
+$fs = [IO.File]::Open((Join-Path $SeatRoot 'D\Network\marker.txt'), 'Open', 'Read', 'None')
+function Get-AppProcs { if ($script:launched -or $script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }
+try { Invoke-SwitchRelaunch 'D' } finally { $fs.Dispose() }
+'@
+  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $sj = if (Test-Path "$st\.install-failed.json") { Get-Content "$st\.install-failed.json" -Raw | ConvertFrom-Json } else { $null }
+  Check '#91 incoming copy: real robocopy error leaves failed record, backup and original target stash; no reopen or active-seat change' ($r.rc -eq 1 -and $sj.state -eq 'failed' -and $sj.leaving -eq 'C' -and
+    $r.out -match "could not copy the login folder 'Network'" -and $r.out -match 'NOT reopened' -and $r.out -notmatch 'LAUNCHED|Switched the Claude app login' -and
+    (Rdf "$st\.active") -eq 'C' -and (Rdf "$($sj.backup)\Network\marker.txt") -eq 'live-C' -and (Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and
+    (Rdf "$app\Network\auxiliary.txt") -eq 'other D data' -and -not (Test-Path "$app\Network\marker.txt")) "rc=$($r.rc) $($r.out)"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; REAL_GEN = '1' }
+  Check '#91 incoming copy: same-seat retry repairs without first mirroring the partial profile over D' ($r.rc -eq 0 -and (Rdf "$app\Network\marker.txt") -eq 'D-stash' -and
+    (Rdf "$st\D\Network\marker.txt") -eq 'D-stash' -and (Rdf "$st\.active") -eq 'D' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+
+  # Cut only this synthetic child after the first of the two real stash renames.
+  $sc = New-Scenario 'interrupted-recapture'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  '{"dep":"old"}' | Set-Content "$st\C\sidebar-departure.json" -NoNewline
+  $body = @'
+$orig = ${function:Move-DirAtomic}
+function Move-DirAtomic($src,$dst) {
+  & $orig $src $dst
+  if ($dst -like '*\.recapture-work\prior') { [Environment]::Exit(73) }
+}
+Invoke-Switch 'D'
+'@
+  $r = Invoke-Scenario $sc $body @{}
+  $work = "$st\.recapture-work"
+  Check '#91 interrupted re-capture: old copy and record exist, no partial stash or live-profile change' ($r.rc -eq 73 -and
+    -not (Test-Path "$st\C") -and (Rdf "$work\prior\$ls") -eq 'C-stash' -and (Test-Path "$work\transaction.json") -and (Test-Path "$work\next") -and
+    (Rdf "$app\$ls") -eq 'live-C' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'C'" @{}
+  Check '#91 re-capture recovery: switching to the moved-aside seat restores its old copy and marker before target validation' ($r.rc -eq 0 -and
+    $r.out -match 'Restored the saved copy' -and (Rdf "$st\C\$ls") -eq 'C-stash' -and (Rdf "$st\C\sidebar-departure.json") -eq '{"dep":"old"}' -and
+    (Rdf "$app\$ls") -eq 'live-C' -and -not (Test-Path $work)) "rc=$($r.rc) $($r.out)"
+
+  # Detected recreation: retain just the old sidebar pair under the existing backup retention.
+  $sc = New-Scenario 'recreated-stores'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
-  $body = '$orig = ${function:Mirror-Dir}; function Mirror-Dir($s, $d) { & $orig $s $d; if ($d -like ''*.claude-app-seats*\C\*'') { $script:RobocopyRc = 8 } }' + "`
-Invoke-Switch 'D'"
-  $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
-  $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
-  $mk = if (Test-Path "$st\C\sidebar-departure.json") { Get-Content "$st\C\sidebar-departure.json" -Raw | ConvertFrom-Json } else { $null }
-  Check 'R12-2: a failed re-capture of the leaving seat: its edits are reported as not synced ("departure record could not be completed") and its marker stays STARTED {dep}, not dismissed' ($r.out -match 'Sidebar: edits on C not synced' -and $rep -match 'edits on C not synced: its departure record could not be completed' -and $mk -and $mk.dep -eq $gen -and -not ($mk.PSObject.Properties.Name -contains 'baseline') -and $mk.PSObject.Properties.Name -notcontains 'dismissed') "rc=$($r.rc) marker=[$mk] report=[$rep] $($r.out)"
+  '{"gen":"old","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":2}}' | Set-Content "$st\C\sidebar-baseline.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
+  $archive = "$st\.sidebar-sync-backups\$gen\before-recreation"
+  Check '#91 recreated databases: the old saved pair is archived without retaining other login data' ($r.rc -eq 0 -and
+    (Rdf "$archive\$ls") -eq 'C-stash' -and (Rdf "$archive\$idb") -eq 'C-stash' -and -not (Test-Path "$archive\Network") -and
+    -not (Test-Path "$archive\config.json") -and (Rdf "$st\C\$ls") -eq 'live-C' -and -not (Test-Path "$st\.recapture-work")) "rc=$($r.rc) $($r.out)"
   # a live login that is no captured seat: this visit's edits will not sync, said in report.txt
   $sc = New-Scenario 'r7e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   Set-Content "$sc\AppData\Claude\config.json" '{"lastKnownAccountUuid":"stranger"}'
@@ -1539,21 +1589,21 @@ Invoke-Switch 'D'"
   # 7) move-aside failure: what was moved goes back, nothing cleared, the old login is intact and the relaunch reopens it only once verified (S75)
   $sc = New-Scenario 's7'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`ntry { Invoke-SwitchRelaunch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
   Check 'move-aside fails on the second dir: the first is moved back, live login intact, nothing cleared' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Rdf "$app\$ls") -eq 'live-C' -and (Rdf "$app\Session Storage\marker.txt") -eq 'live-C' -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
   Check 'R20-4: the move-aside refusal (everything put back) leaves no swap backup folder behind (it would count against the 10 kept)' (@(Get-ChildItem "$st\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$st\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName | Out-String) + $r.out)
   Check 'move-aside refusal: the app is reopened on the old login only because it was verified intact' ($r.out -match 'LAUNCHED' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
-  # R27-2: the locked file sorts AFTER another file in the folder (and the lock is held from the start, so the re-capture of C fails too). Login folders are RENAMED (Move-DirAtomic), never copied and
+  # R27-2: the locked file sorts AFTER another file in the folder (shared for reading so the re-capture of C completes). Login folders are RENAMED (Move-DirAtomic), never copied and
   # deleted: the rename of Session Storage throws with nothing moved, so there is exactly ONE outcome: the clean REFUSED, exit 1, no sentinel, no backup holding a moved file, and the live Session
   # Storage tree exactly as before (both files live).
   foreach ($nm in @('s7b', 's7c')) {
     $sc = New-Scenario $nm; $env:STUB_LOG = Join-Path $sc 'stub.log'
     Set-Content -LiteralPath "$sc\AppData\Claude\Session Storage\000001.ldb" -Value 'early'
     $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-    $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + $(if ($nm -eq 's7b') { "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" } else { '' }) + "try { " + $(if ($nm -eq 's7b') { "Invoke-SwitchRelaunch 'D'" } else { "Invoke-Switch 'D'" }) + " } finally { `$fs.Dispose() }"
+    $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + $(if ($nm -eq 's7b') { "function Get-AppProcs { if (`$script:launched -or `$script:n++ -lt 1) { [pscustomobject]@{ Id = 7; MainWindowHandle = [IntPtr]::Zero } } }`n" } else { '' }) + "try { " + $(if ($nm -eq 's7b') { "Invoke-SwitchRelaunch 'D'" } else { "Invoke-Switch 'D'" }) + " } finally { `$fs.Dispose() }"
     $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
     $app = "$sc\AppData\Claude"; $st = "$sc\.claude-app-seats"
     $bkFiles = @(Get-ChildItem "$st\.swap-backups" -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Parent -and $_.Directory.Parent.Name -ne '.swap-backups' })
@@ -1564,7 +1614,7 @@ Invoke-Switch 'D'"
   # R31-1: a REFUSED switch (the move-aside fails on a locked file) after the stage built its staged copies: the two staged folders are removed in the finally, result.json stays
   $sc = New-Scenario 'r31a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" + "try { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" + "try { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   $gd = "$sc\.claude-app-seats\.sidebar-sync-work\$gen"
   Check 'R31-1: a REFUSED switch removes the staged Local Storage and IndexedDB copies and keeps result.json' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not move the current login' -and (Test-Path "$gd\result.json") -and -not (Test-Path "$gd\Local Storage") -and -not (Test-Path "$gd\IndexedDB")) "rc=$($r.rc) $((Get-ChildItem $gd -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ',') $($r.out)"
@@ -1581,7 +1631,7 @@ Invoke-Switch 'D'"
   # (the failed sentinel, the backup folder with its subfolder), with the repair message
   $sc = New-Scenario 'r21a'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`n" +
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`n" +
     "function Move-DirAtomic([string]`$src, [string]`$dst) { if (`$src -like '*\AppData\Claude\Session Storage') { New-Item -ItemType Directory -Path '$sc\AppData\Claude\Local Storage' -Force | Out-Null; 'recreated' | Set-Content '$sc\AppData\Claude\Local Storage\recreated.txt' }; [System.IO.Directory]::Move(`$src, `$dst) }`n" +
     "try { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
@@ -1724,7 +1774,7 @@ Invoke-Switch 'D'"
   # the config backup fails (ErrorActionPreference is Continue here, as in a plain run): the live config must NOT be replaced, nothing counts as committed
   $sc = New-Scenario 'r1k'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $body = @'
-function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force)
+function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]$Path, [Parameter(Position=1)]$Destination, $LiteralPath, [switch]$Force, [switch]$Recurse)
   if ($Destination -like '*sidebar-sync-backups*') { Write-Error 'disk full' } else { Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters } }
 Invoke-Switch 'D'
 '@
@@ -1856,9 +1906,9 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG }
   Check 'a switch whose install fails (both pairs): exit 1 and the departure marker is still there' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not copy the sidebar databases' -and -not (Test-Path "$sc\.claude-app-seats\.sidebar-sync-state.json") -and (Test-Path "$sc\.claude-app-seats\C\sidebar-departure.json")) "rc=$($r.rc) $($r.out)"
   $sc = New-Scenario 'r4c'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  '{"dep":"earlier"}' | Set-Content "$sc\.claude-app-seats\C\sidebar-departure.json"      # a pending marker (the locked file also fails the re-capture, so no full one is written now)
+  '{"dep":"earlier"}' | Set-Content "$sc\.claude-app-seats\C\sidebar-departure.json"      # a pending marker (the successful re-capture replaces it before the move-aside fails)
   $lockf = "$sc\AppData\Claude\Session Storage\marker.txt"
-  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'None')`ntry { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
+  $body = "`$fs = [IO.File]::Open('$lockf', 'Open', 'Read', 'Read')`ntry { Invoke-Switch 'D' } finally { `$fs.Dispose() }"
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'a REFUSED switch (move-aside failure) after the stage ran leaves the marker in place' ($r.rc -eq 1 -and -not (Test-Path "$sc\.claude-app-seats\.sidebar-sync-state.json") -and (Test-Path "$sc\.claude-app-seats\C\sidebar-departure.json")) "rc=$($r.rc) $($r.out)"
 
@@ -1970,18 +2020,18 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc $body @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'after the install the live login is not the owner''s account: FAILED, exit 1, nothing marked as switched (.active unchanged)' ($r.rc -eq 1 -and $r.out -match 'is not the account of seat .D.' -and (Rdf "$sc\.claude-app-seats\.active") -eq 'C' -and -not (Test-Path "$sc\.claude-app-seats\D\sidebar-baseline.json")) "rc=$($r.rc) $($r.out)"
   $sc = New-Scenario 'r5e'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*swap-backups*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force, [switch]`$Recurse) if (`"`$Destination`" -like '*swap-backups*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'the backup copy of config.json fails: REFUSED before anything is moved (exit 1, live login untouched)' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not back up the current login' -and (Rdf "$sc\AppData\Claude\$ls") -eq 'live-C') "rc=$($r.rc) $($r.out)"
   Check 'R21-4: the refused login-file backup leaves no swap backup folder behind' (@(Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Directory -ErrorAction SilentlyContinue).Count -eq 0) ((Get-ChildItem "$sc\.claude-app-seats\.swap-backups" -Force -Recurse -ErrorAction SilentlyContinue | Out-String))
   $sc = New-Scenario 'r5f'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*AppData*Claude*config.json' -and `"`$Path`" -like '*claude-app-seats*D*') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force, [switch]`$Recurse) if (`"`$Destination`" -like '*AppData*Claude*config.json' -and `"`$Path`" -like '*claude-app-seats*D*') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   Check 'the apply copy of config.json fails: FAILED naming the backup, exit 1, .active unchanged' ($r.rc -eq 1 -and $r.out -match 'FAILED: could not copy the login file config.json' -and $r.out -match 'swap-backups' -and (Rdf "$sc\.claude-app-seats\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
   $sc = New-Scenario 'r5g'; $env:STUB_LOG = Join-Path $sc 'stub.log'
-  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, [switch]`$Force) if (`"`$Destination`" -like '*claude-app-seats*C*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
+  $shadow = "function Copy-Item { [CmdletBinding()] param([Parameter(Position=0)]`$Path, [Parameter(Position=1)]`$Destination, `$LiteralPath, [switch]`$Force, [switch]`$Recurse) if (`"`$Destination`" -like '*.recapture-work*next*config.json') { throw 'access denied' }; Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters }`n"
   $r = Invoke-Scenario $sc ($shadow + "Invoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
-  Check 'the re-capture copy of the leaving login''s config.json fails: REFUSED BEFORE the /MIR of the databases, nothing switched' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not save the current login' -and (Rdf "$sc\.claude-app-seats\C\$ls") -eq 'C-stash' -and (Rdf "$sc\.claude-app-seats\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
+  Check 'the re-capture copy of the leaving login''s config.json fails: REFUSED BEFORE the /MIR of the databases, nothing switched' ($r.rc -eq 1 -and $r.out -match 'REFUSED: could not re-capture' -and (Rdf "$sc\.claude-app-seats\C\$ls") -eq 'C-stash' -and (Rdf "$sc\.claude-app-seats\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
 
   # the sidebar note on the last line is capped (the full reason is in report.txt)
   $sc = New-Scenario 'r5h'
