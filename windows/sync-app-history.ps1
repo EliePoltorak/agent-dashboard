@@ -142,7 +142,8 @@
     -Quiet (the scheduled task) skips at once; so does -NoWait, which keeps every output line (a seat switch that already gave up
     waiting for the lock, 3 min in its session carry, runs the sync with it). The flag step runs only when -Cwd has transcripts.
   - Classification is cached in ~/.claude-app-seats\.sync-classify-cache.json keyed by file
-    size+mtime, so repeated runs don't re-read every transcript.
+    size+mtime, so repeated runs don't re-read every transcript. Classification and title lookups
+    stream JSONL one line at a time; memory depends on the largest line, not the number of turns.
 #>
 [CmdletBinding()]
 param(
@@ -316,40 +317,34 @@ $AutoSignature = '(?i)^\s*/?(merge-pr|address-pr|orch-pass)\b' +
   '|^\s*/(compact|clear|resume|status|cost|help|context|export|init|review|security-review|code-review)\b'
 $MergePrSignature = '(?i)^\s*/?(merge-pr|address-pr)\b'
 
-function Get-FirstInstruction([string]$raw, [int]$maxLines = 40) {
-  foreach ($line in (($raw -split "`n") | Select-Object -First $maxLines)) {
-    $lt = $line.Trim(); if (-not $lt) { continue }
-    try { $o = $lt | ConvertFrom-Json } catch { continue }
-    if ($o.type -eq 'user' -and $o.message.content) {
-      $c = $o.message.content; $t = ''
-      if ($c -is [string]) { $t = $c } elseif ($c[0].text) { $t = ($c | Where-Object { $_.type -eq 'text' } | Select-Object -First 1).text }
-      if (-not $t) { continue }
-      if ($t[0] -eq '<') {
-        # A slash-command session records the command as a wrapper (<command-name>/merge-pr
-        # ... <command-args>554) followed by the expanded skill text as a SECOND user message.
-        # Skipping every '<' text made the skill preamble the "first instruction", so
-        # /merge-pr sessions matched no signature and 179 of them synced as substantive
-        # (2026-07-07). Surface the command itself; skip other wrappers (caveats, reminders).
-        if ($t -match '<command-name>\s*(/?[^<\r\n]+?)\s*</command-name>') {
-          $cmd = $Matches[1]; if ($cmd[0] -ne '/') { $cmd = "/$cmd" }
-          $cargs = if ($t -match '<command-args>([^<]*)</command-args>') { ' ' + $Matches[1].Trim() } else { '' }
-          return ($cmd + $cargs).Trim()
-        }
-        continue
+# A null result means keep looking; a real instruction can trim down to the empty string.
+function Get-Instruction([string]$line) {
+  $lt = $line.Trim(); if (-not $lt) { return }
+  try { $o = $lt | ConvertFrom-Json } catch { return }
+  if ($o.type -eq 'user' -and $o.message.content) {
+    $c = $o.message.content; $t = ''
+    if ($c -is [string]) { $t = $c } elseif ($c[0].text) { $t = ($c | Where-Object { $_.type -eq 'text' } | Select-Object -First 1).text }
+    if (-not $t) { return }
+    if ($t[0] -eq '<') {
+      # A slash-command session records the command as a wrapper (<command-name>/merge-pr
+      # ... <command-args>554) followed by the expanded skill text as a SECOND user message.
+      # Surface the command itself; skip other wrappers (caveats, reminders).
+      if ($t -match '<command-name>\s*(/?[^<\r\n]+?)\s*</command-name>') {
+        $cmd = $Matches[1]; if ($cmd[0] -ne '/') { $cmd = "/$cmd" }
+        $cargs = if ($t -match '<command-args>([^<]*)</command-args>') { ' ' + $Matches[1].Trim() } else { '' }
+        return ($cmd + $cargs).Trim()
       }
-      return ($t -replace '\s+', ' ').Trim()
+      return
     }
+    return ($t -replace '\s+', ' ').Trim()
   }
-  return ''
 }
 
 # Did the transcript end with a COMPLETED assistant turn? $false = died mid-work
 # (unanswered user msg / tool_result, dangling tool_use, max_tokens cutoff, Esc interrupt).
-function Test-EndsClean([string]$raw) {
-  $lines = $raw -split "`n"
+function Test-EndsClean([Collections.Generic.List[string]]$lines, [bool]$previous) {
   for ($i = $lines.Count - 1; $i -ge 0; $i--) {
     $l = $lines[$i]
-    if ($l -notmatch '"type":\s*"(user|assistant)"') { continue }
     if ($l -match '"isMeta":\s*true') { continue }
     $o = $null
     try { $o = $l | ConvertFrom-Json } catch { continue }
@@ -368,14 +363,12 @@ function Test-EndsClean([string]$raw) {
       return $true
     }
   }
-  return $true   # no real messages at all -> nothing worth resuming
+  return $previous   # no real message in this batch: keep the result from the preceding batch
 }
 
-# Whole-file read, shared like Get-Content's (ReadWrite, Delete: a file the CLI or app has open still reads, and the app can still rename or delete it) but about 25x faster on
-# records of ~100 KB: Get-Content -Raw made pass 1 take most of a seat switch. An empty file reads as '' (Get-Content: $null).
-function Read-Raw([string]$path) {
-  $sr = [IO.StreamReader]::new([IO.FileStream]::new($path, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete'))
-  try { $sr.ReadToEnd() } finally { $sr.Dispose() }
+# Keep the CLI/app free to read, write, rename or delete the file while it is open.
+function Open-Transcript([string]$path) {
+  [IO.StreamReader]::new([IO.FileStream]::new($path, 'Open', 'Read', [IO.FileShare]'ReadWrite, Delete'))
 }
 
 # ---- classification cache (size+mtime keyed) --------------------------------
@@ -392,16 +385,33 @@ function Get-Class($file) {
   $key = 'v3|{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
   $hit = $cache[$file.BaseName]
   if ($hit -and $hit.k -eq $key) { return $hit }
-  $raw = Read-Raw $file.FullName
-  if ($null -eq $raw) { $raw = '' }   # an empty transcript is readable: 0 turns, not kept
-  $fi = Get-FirstInstruction $raw 40
+  $fi = $null; $n = 0; $asst = 0; $merged = $false; $clean = $true
+  # Scan small batches backwards for the last actual turn. Parsing every message as JSON would be
+  # slow; keeping only the last line would lose the answer behind malformed rows, wrappers or metadata.
+  $tail = [Collections.Generic.List[string]]::new(); $chars = 0
+  $sr = Open-Transcript $file.FullName
+  try {
+    while ($null -ne ($line = $sr.ReadLine())) {
+      $n++
+      if ($n -le 40 -and $null -eq $fi) { $fi = Get-Instruction $line }
+      $asst += [regex]::Count($line, '"type":"assistant"')
+      if (-not $merged -and $line -match '(?i)merged pull request|"merged"\s*:\s*true') { $merged = $true }
+      if ($line -match '"type":\s*"(user|assistant)"') {
+        $tail.Add($line); $chars += $line.Length
+        if ($chars -ge 256KB) {
+          $clean = Test-EndsClean $tail $clean
+          $tail.Clear(); $chars = 0
+        }
+      }
+    }
+  } finally { $sr.Dispose() }
   $entry = [pscustomobject]@{
     k      = $key
-    asst   = ([regex]::Matches($raw, '"type":"assistant"')).Count
+    asst   = $asst
     sig    = [bool]($fi -match $AutoSignature)
     mpr    = [bool]($fi -match $MergePrSignature)
-    merged = [bool]($raw -match '(?i)merged pull request|"merged"\s*:\s*true')
-    clean  = [bool](Test-EndsClean $raw)
+    merged = $merged
+    clean  = (Test-EndsClean $tail $clean)
   }
   $script:cache[$file.BaseName] = $entry
   $script:cacheDirty = $true
@@ -421,13 +431,29 @@ if (Test-Path -LiteralPath $hp) {
   }
 }
 
-function Get-BestTitle([string]$raw, [string]$cliId) {
-  $m = [regex]::Matches($raw, '"(?:customTitle|aiTitle)"\s*:\s*"((?:[^"\\]|\\.)*)"')
-  if ($m.Count -gt 0) { try { return (ConvertFrom-Json ('"' + $m[$m.Count - 1].Groups[1].Value + '"')) } catch {} }
-  if ($histTitle.ContainsKey($cliId)) { return $histTitle[$cliId] }
-  $s = [regex]::Match($raw, '\{"type":"summary","summary":"((?:[^"\\]|\\.)*)"')
-  if ($s.Success) { try { return (ConvertFrom-Json ('"' + $s.Groups[1].Value + '"')) } catch {} }
-  return (Get-FirstInstruction $raw 200)
+function Get-BestTitle([string]$path, [string]$cliId) {
+  $title = $null; $summary = $null; $fi = $null; $n = 0
+  $hasHistory = $histTitle.ContainsKey($cliId)
+  $sr = Open-Transcript $path
+  try {
+    while ($null -ne ($line = $sr.ReadLine())) {
+      $n++
+      # The last explicit title wins, even when it follows an earlier rename on the same line.
+      if ($line.Contains('"customTitle"') -or $line.Contains('"aiTitle"')) {
+        foreach ($m in [regex]::Matches($line, '"(?:customTitle|aiTitle)"\s*:\s*"((?:[^"\\]|\\.)*)"')) {
+          $title = $m.Groups[1].Value
+        }
+      }
+      if ($hasHistory) { continue }
+      if ($null -eq $summary -and $line -cmatch '\{"type":"summary","summary":"((?:[^"\\]|\\.)*)"') { $summary = $Matches[1] }
+      if ($n -le 200 -and $null -eq $fi) { $fi = Get-Instruction $line }
+    }
+  } finally { $sr.Dispose() }
+  if ($null -ne $title) { try { return (ConvertFrom-Json ('"' + $title + '"')) } catch {} }
+  if ($hasHistory) { return $histTitle[$cliId] }
+  if ($null -ne $summary) { try { return (ConvertFrom-Json ('"' + $summary + '"')) } catch {} }
+  if ($null -eq $fi) { return '' }
+  return $fi
 }
 
 $tFile = @{}; foreach ($m in $transcripts) { $tFile[$m.BaseName] = $m }
@@ -437,7 +463,7 @@ function Get-TitleFor([string]$cliId) {
   $t = ''
   $tf = $tFile[$cliId]
   if ($tf) {
-    try { $t = Get-BestTitle (Read-Raw $tf.FullName) $cliId } catch { $t = '' }
+    try { $t = Get-BestTitle $tf.FullName $cliId } catch { $t = '' }
   }
   if ($t) { $t = ($t -replace '\s+', ' ').Trim(); if ($t.Length -gt 60) { $t = $t.Substring(0, 60) } }
   $titleCache[$cliId] = $t
