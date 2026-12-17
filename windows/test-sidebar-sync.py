@@ -112,12 +112,14 @@ def trailer(data, ctype=0):
     return bytes([ctype]) + struct.pack('<I', L.mask_crc(L.crc32c(data + bytes([ctype]))))
 
 
-def table_bytes(entries):
+def table_bytes(entries, snappy=False):
     """entries [(user_key, seq, value)] -> a one-data-block .ldb with valid block trailers."""
     ents = sorted(entries, key=lambda e: (e[0], -e[1]))
     ik = [(k + struct.pack('<Q', (seq << 8) | 1), v) for k, seq, v in ents]
     data = block(ik)
-    out = bytearray(data + trailer(data))
+    if snappy:                 # one literal, using Snappy's two-byte (length - 1) form
+        data = L.uvarint(len(data)) + b'\xf4' + struct.pack('<H', len(data) - 1) + data
+    out = bytearray(data + trailer(data, int(snappy)))
     meta = block([])
     moff = len(out)
     out += meta + trailer(meta)
@@ -417,6 +419,108 @@ def test_v8_versions():
     except L.LdbError as e:
         why = str(e)
     check('any other V8 version is refused and named in the reason (idb_json and idb_replace)', '0x11' in why and raises(lambda: L.idb_replace(val_x, '{}'), L.LdbError), why)
+
+
+def test_stage_guard(tmp):
+    def fixture(label, packed=False):
+        w = two(os.path.join(tmp, 'guard-' + label))
+        w.state({'cli1': True})
+        d = os.path.join(w.seats, 'D', *SS.IDB_DIR)
+        # The pin is in a table, not in a log. An unrelated key sets the highest sequence.
+        pin = L.read_db(d)[IDB_KEY]
+        entries = [(IDB_KEY, 10, pin), (b'other', 83, b'x' * 256)]
+        make_db(d, tables=[(5, entries)], logs={3: []})
+        path = os.path.join(d, '000005.ldb')
+        with open(path, 'wb') as f:
+            f.write(table_bytes(entries, packed))
+        return w, path
+
+    original = L.read_table
+    for label, packed in (('raw', False), ('snappy', True)):
+        w, table = fixture(label, packed)
+        reads = []
+
+        def count(path, *args):
+            reads.append(path)
+            return original(path, *args)
+        L.read_table = count
+        try:
+            g = w.stage('C', 'D')
+        finally:
+            L.read_table = original
+        check('#92: %s table decoded once across target, append and pair readback' % label,
+              reads == [table] and g.result['status'] == 'synced' and g.pins() == ['local_d1'], str(reads) + g.out)
+        if g.staged:
+            d = os.path.join(g.dir, *SS.IDB_DIR)
+            snap = L.read_snapshot(d)
+            check('#92: %s non-pin sequence counted and value preserved' % label,
+                  snap.entries[IDB_KEY][0] == 84 and snap.entries[b'other'] == (83, b'x' * 256))
+    # A failed initial pass must not authorize stale cached rows if the caller retries.
+    d = os.path.join(tmp, 'guard-partial')
+    make_db(d, tables=[(4, [(b'key', 1, b'old')]), (5, [(b'other', 2, b'x')])])
+    os.unlink(os.path.join(d, '000005.ldb'))
+    guard = L.StageGuard(lambda k: k == b'key')
+    refused = raises(lambda: L.read_snapshot(d, guard), L.LdbError)
+    make_db(d, tables=[(4, [(b'key', 1, b'new')]), (5, [(b'other', 2, b'x')])])
+    check('#92: incomplete first read cannot pair old rows with a new fingerprint',
+          refused and raises(lambda: L.read_snapshot(d, guard), L.LdbError) and L.read_db(d)[b'key'] == b'new')
+
+    d = os.path.join(tmp, 'guard-projection')
+    make_db(d, tables=[(4, [(b'key', 3, b'old'), (b'other', 12, b'value')])], logs={3: [batch(5, [], dels=[b'key'])]})
+    guard = L.StageGuard(lambda k: k == b'key')
+    guard.MAX_TABLE = 1        # force streaming fallback on a small fixture
+    snap = L.read_snapshot(d, guard)
+    check('#92: streaming fallback preserves max sequence, deletion and append readback',
+          snap.max_seq == 12 and not snap.entries and not guard.tables and L.append_batch(d, [(b'key', b'new')], guard) == 13
+          and L.read_db(d) == {b'key': b'new', b'other': b'value'})
+
+    # Swap or edit the staged input after copy or after append. Even a valid, same-size
+    # replacement with the original timestamp cannot authorize a stale stage.
+    append = L.append_batch
+    for fault in ('changed-table', 'missing-table', 'renamed-table', 'changed-log', 'second-log', 'manifest', 'after-write', 'other-store'):
+        w, table = fixture(fault)
+        original_table = open(table, 'rb').read()
+        hits = []
+
+        def inject(d, puts, guard):
+            if os.path.basename(d) != SS.IDB_DIR[-1]:
+                return append(d, puts, guard)
+            hits.append(fault)
+            path = os.path.join(d, '000005.ldb')
+            if fault in ('after-write', 'other-store'):
+                seq = append(d, puts, guard)
+                if fault == 'other-store':
+                    path = os.path.join(w.seats, SS.WORK, 'g1', *SS.LS_DIR, '000003.log')
+                with open(path, 'ab') as f:
+                    f.write(b'\x00')
+                return seq
+            if fault == 'changed-table':
+                st = os.stat(path)
+                changed = [(IDB_KEY, 10, L.read_db(d)[IDB_KEY]), (b'other', 83, b'y' * 256)]
+                with open(path + '.new', 'wb') as f:
+                    f.write(table_bytes(changed))
+                os.replace(path + '.new', path)
+                os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            elif fault == 'missing-table':
+                os.unlink(path)
+            elif fault == 'renamed-table':
+                os.rename(path, path[:-3] + 'sst')
+            elif fault == 'manifest':
+                with open(os.path.join(d, 'MANIFEST-000001'), 'ab') as f:
+                    f.write(frame([version_edit(last_seq=90)]))
+            else:
+                with open(os.path.join(d, '000003.log' if fault == 'changed-log' else '000004.log'), 'ab') as f:
+                    f.write(frame([batch(90, [(b'other', b'new')])]))
+            return append(d, puts, guard)
+        L.append_batch = inject
+        try:
+            g = w.stage('C', 'D')
+        finally:
+            L.append_batch = append
+        check('#92: %s refuses staging; intact stash, baseline and committed intent survive' % fault,
+              hits == [fault] and g.result['status'] == 'skipped' and g.result['pair'] == 'stash'
+              and not g.staged and not os.path.exists(os.path.join(g.dir, 'IndexedDB')) and g.f('baseline-stash.json')['pins'] == []
+              and w.committed()['pins']['cli1'] and seat_pins(w, 'D') == [] and open(table, 'rb').read() == original_table, g.out)
 
 
 def test_logic(tmp):
@@ -1083,9 +1187,9 @@ def test_logic(tmp):
     reads = []
     real_rp = SS.read_pins
 
-    def counting_rp(ls, idb):
+    def counting_rp(ls, idb, *args, **kwargs):
         reads.append(ls)
-        return real_rp(ls, idb)
+        return real_rp(ls, idb, *args, **kwargs)
     SS.read_pins = counting_rp
     try:
         g = w.stage('C', 'D', 'gr1')
@@ -2087,6 +2191,7 @@ def main():
     tmp = tempfile.mkdtemp(prefix='sidebar-sync-test-')
     try:
         test_ldb(tmp)
+        test_stage_guard(tmp)
         test_v8_versions()
         test_logic(tmp)
     finally:
