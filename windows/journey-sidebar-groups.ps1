@@ -94,8 +94,20 @@ function Wait-Verify([string]$seat, [string]$gen) {
     if (Test-Path $v) {
       $t = Get-Content $v -Raw
       if ($t -notmatch 'differences=') { Start-Sleep -Seconds 2; continue }
-      $cm = [regex]::Match($t, 'groups: confirmed (\d+) of (\d+)')          # ALL workspaces confirmed: "confirmed 0 of N" is no evidence
-      $ok = ($t -match "seat $seat\b") -and ($t -match "gen $([regex]::Escape($gen))\b") -and ($t -match 'differences=\d') -and $cm.Success -and ($cm.Groups[1].Value -eq $cm.Groups[2].Value) -and ([int]$cm.Groups[1].Value -gt 0) -and ($t -notmatch 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped')
+      # Match the actual header, never a substring of the report or of a different generation.
+      $lines = $t -split '\r?\n'
+      $cm = [regex]::Matches($t, '(?m)^groups: confirmed (\d+) of (\d+) workspaces\r?$')
+      $ok = ($lines[0] -ceq "seat $seat") -and ($lines[1] -ceq "gen $gen") -and ($lines[2] -ceq 'differences=0') -and
+            ($cm.Count -eq 1) -and ($cm[0].Groups[1].Value -eq $cm[0].Groups[2].Value) -and ([int]$cm[0].Groups[1].Value -gt 0) -and
+            ($t -notmatch 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped|disputed|did not reach the server|not confirmed|log position (did not move|could not be saved)')
+      # Even a skipped or failed stage can leave a stash baseline that the app later confirms.
+      # In particular an unchanged log in step 6 proves nothing unless all three stages ran.
+      $stage = try { Get-Content -LiteralPath (Join-Path $d 'result.json') -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { $null }
+      if (-not ($stage -is [System.Collections.IDictionary] -and $stage['gen'] -ceq $gen -and $stage['target'] -ceq $seat -and
+                $stage['status'] -cin @('synced', 'nothing') -and -not $stage['gerror'] -and -not $stage['not_synced'])) {
+        $ok = $false
+        $t += ' (stage result missing, mismatched, skipped or incomplete; see report.txt)'
+      }
       return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
     }
     Start-Sleep -Seconds 5
@@ -119,16 +131,20 @@ function Wait-Taken([string]$seat) {
 # One row's verdict on one snapshot (also the retry's stop test)
 function Test-Row([object]$g, [string]$seat, [scriptblock]$t) { [bool]($g.seat -eq $seat -and $g.groups -and (& $t $g)) }
 function Check-Switch([string]$seat, [string]$gen, [object[]]$tests) {
+  $vf = Join-Path (Join-Path $work $gen) 'verify.txt'
   $launch = Wait-Taken $seat
+  if (Test-Path $vf) { Incomplete "a launch snapshot on seat $seat before the sync published its check" "gen $gen"; return $null }
   if (-not $launch) { Incomplete "the app took the staged upload on seat $seat (marker and base clear) within 3 minutes" "gen $gen"; return $null }
   # The launch snapshot can still be taken before an elsewhere edit has reached the store (nothing was staged, so there was no upload to wait for): re-take it every ~15 s, up to 3 minutes,
   # until every launch-phase row passes, and only then record. It stops as soon as the sync's own check for this gen has started writing (verify.txt), so it stays a LAUNCH snapshot.
   # A re-taken snapshot that is not clean (Get-Groups throws) or is not this seat's with the upload taken makes the run INCOMPLETE.
-  $vf = Join-Path (Join-Path $work $gen) 'verify.txt'
   $end = (Get-Date).AddMinutes(3)
   while (@($tests | Where-Object { -not (Test-Row $launch $seat $_.t) }).Count -gt 0 -and (Get-Date) -lt $end -and -not (Test-Path $vf)) {
     Start-Sleep -Seconds 15
-    $launch = Get-Groups
+    if (Test-Path $vf) { break }
+    $retry = Get-Groups
+    if (Test-Path $vf) { break }  # published during the read: keep the last genuine launch snapshot
+    $launch = $retry
     if ($launch.seat -ne $seat -or $launch.marker -or $launch.base_pending) { Incomplete "the launch snapshot re-taken on seat $seat was this seat's, with the upload taken" "gen $gen"; return $null }
   }
   $v = Wait-Verify $seat $gen
@@ -153,7 +169,7 @@ function Remind-Restore { Say 'Step 7 still applies: delete every group whose na
 
 try {
   $lj = try { Get-Content (Join-Path $here 'rotator.local.json') -Raw | ConvertFrom-Json } catch { $null }
-  if (-not ($lj -and $lj.sidebarGroups -eq $true)) { Say 'rotator.local.json does not say "sidebarGroups": true on this machine; set it first (the journey never edits that file).' 'Red'; return }
+  if (-not ($lj -and $lj.sidebarGroups -is [bool] -and $lj.sidebarGroups)) { Say 'rotator.local.json does not say "sidebarGroups": true on this machine; set it first (the journey never edits that file).' 'Red'; return }
   Say "Journey: groups must follow you from seat $From to seat $To and back. Seats come from $seats." 'White'
   Say 'Make sure nothing in the app is mid-task: it will be closed and reopened many times. Allow about an hour: every check waits for the sync''s own ~3 minute re-read.' 'Yellow'
   if (-not (Ask 'Start?')) { return }
@@ -240,25 +256,21 @@ try {
 
   Say 'Step 6. An UNCHANGED visit: I switch to the other seat and back; touch NOTHING in the app.' 'White'
   $n0 = (Get-OpLog).head
-  $gens = @()
-  $gen = Switch-To $To; $gens += $gen
+  $gen = Switch-To $To
   $v = Wait-Verify $To $gen
   if ($v.ok) { Record "step 6: the check for the first switch (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 6: the first switch's check (gen $gen)" $v.text; return }
-  $gen = Switch-To $From; $gens += $gen
+  $gen = Switch-To $From
   $v = Wait-Verify $From $gen
   if ($v.ok) { Record "step 6: the check for the second switch (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 6: the second switch's check (gen $gen)" $v.text; return }
-  $gen = Switch-To $To; $gens += $gen
+  $gen = Switch-To $To
   $v = Wait-Verify $To $gen
   if (-not $v.ok) { Incomplete "step 6: the last switch's check (gen $gen)" $v.text; return }
-  # a switch whose sync was skipped (a slow PC: the 60 s limit) logs nothing either, so it is no evidence of zero ops
-  $skipped = @($gens | Where-Object { -not (Test-Path (Join-Path (Join-Path $work $_) 'result.json')) })
-  if ($skipped.Count) { Incomplete 'step 6: the sync ran in all three switches' "skipped in: $($skipped -join ', ')"; return }
   $log = Get-OpLog
   Record 'step 6: a visit with nothing changed logged ZERO ops at departure (the app altered no untouched item at load)' ($log.head -eq $n0) "log head $n0 -> $($log.head)"
 
   Remind-Restore
   Say 'Step 7. Delete the Journey groups by hand on both seats, then answer.' 'White'
-  $null = Ask 'Restored?'
+  if (-not (Ask 'Restored?')) { return }
   $script:finished = $true
 }
 catch { Say "Journey stopped: $($_.Exception.Message)" 'Red'; $script:incomplete = $true; Remind-Restore }

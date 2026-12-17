@@ -4,7 +4,8 @@ test-sidebar-groups-rotator.ps1 — the rotator's part of the sidebar GROUPS syn
   pwsh -NoProfile -File windows/test-sidebar-groups-rotator.ps1
 
 Covers: the machine-local switch (rotator.local.json "sidebarGroups", default off), the `--groups` argument of the stage and the verify, and the rule that with the
-switch OFF a departure marker is acknowledged by the pin state alone (exactly the pin sync), with it ON by both state files.
+switch OFF a departure marker is acknowledged by the pin state alone (exactly the pin sync), with it ON by both state files. Also tests the journey's
+evidence gate against synthetic reports, never invoking a switch or the live journey.
 #>
 $ErrorActionPreference = 'Stop'
 (Get-Process -Id $PID).PriorityClass = 'Idle'      # first: every child inherits Idle
@@ -58,6 +59,79 @@ try {
   Check 'stage and verify add --groups only behind Get-SidebarGroupsOn' (([regex]::Matches($src, "if \(Get-SidebarGroupsOn\) \{ \`$argv \+= '--groups' \}")).Count -eq 2)
   $ex = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'rotator.local.example.json') -Raw | ConvertFrom-Json -AsHashtable
   Check 'rotator.local.example.json carries sidebarGroups, default false' ($ex.ContainsKey('sidebarGroups') -and $ex['sidebarGroups'] -eq $false)
+
+  # 4. Load the journey's checking functions only. Never dot-source the interactive journey itself.
+  $journey = Join-Path $PSScriptRoot 'journey-sidebar-groups.ps1'
+  $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($journey, [ref]$null, [ref]$errors)
+  if ($errors) { throw ($errors -join '; ') }
+  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText') {
+    $def = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fn }, $false)
+    . ([scriptblock]::Create($def.Extent.Text))
+  }
+  $work = Join-Path $root 'work'
+  $gen = 'g-1'
+  $report = Join-Path (New-Item -ItemType Directory -Path (Join-Path $work $gen) -Force).FullName 'verify.txt'
+  $clean = "seat C`ngen g-1`ndifferences=0`nLocal Storage: OK`nIndexedDB: OK`nconfig: OK`ngroups: confirmed 2 of 2 workspaces`n"
+  $stageFile = Join-Path $work $gen 'result.json'
+  $clean | Set-Content -LiteralPath $report -NoNewline
+  Check 'journey: a missing stage is not proof of zero edits' (-not (Wait-Verify C $gen).ok)
+  foreach ($result in @(
+    '{"target":"C","gen":"g-1","status":"skipped"}',
+    '{"target":"C","gen":"g-1","status":"synced","gerror":"group step failed"}',
+    '{"target":"C","gen":"g-1","status":"synced","not_synced":["D"]}',
+    '{"target":"C","gen":"g-2","status":"nothing"}'
+  )) {
+    $result | Set-Content -LiteralPath $stageFile
+    Check 'journey: no clean verdict on a failed or mismatched stage' (-not (Wait-Verify C $gen).ok) $result
+  }
+  '{"target":"C","gen":"g-1","status":"nothing","not_synced":[]}' | Set-Content -LiteralPath $stageFile
+  foreach ($sep in "`n", "`r`n") {
+    $clean.Replace("`n", $sep) | Set-Content -LiteralPath $report -NoNewline
+    Check 'journey: a clean report for this generation and seat passes' (Wait-Verify C $gen).ok
+  }
+  foreach ($bad in @(
+    $clean.Replace('differences=0', 'differences=2'),
+    $clean.Replace('differences=0', 'differences=01'),
+    $clean.Replace('differences=0', 'differences=-'),
+    $clean.Replace('differences=0', "differences=1`ndifferences=0"),
+    $clean.Replace('seat C', 'seat C-old'),
+    $clean.Replace('gen g-1', 'gen g-1-old'),
+    $clean.Replace('2 of 2', '1 of 2'),
+    $clean.Replace('2 of 2', '0 of 0'),
+    ($clean + 'groups, disputed (the app did not keep it; not sent again): group X'),
+    ($clean + 'groups, did not reach the server; redo it: group Y'),
+    ($clean + 'groups: workspace A is not in the live store yet; not confirmed'),
+    ($clean + 'groups: the stash pair was installed; the log position did not move'),
+    ($clean + 'groups: the log position could not be saved (busy)')
+  )) {
+    $bad | Set-Content -LiteralPath $report -NoNewline
+    Check 'journey: no clean verdict on a mismatched or dirty report' (-not (Wait-Verify C $gen).ok) $bad
+  }
+  & {
+    function Wait-Taken { @{ seat = 'C'; groups = @('before') } }
+    function Incomplete { $script:tooLate = $true }
+    $script:tooLate = $false
+    $clean | Set-Content -LiteralPath $report -NoNewline
+    $null = Check-Switch C $gen @()
+    Check 'journey: a report already published when the first snapshot arrives is too late' $script:tooLate
+
+    Remove-Item -LiteralPath $report
+    function Start-Sleep { $clean | Set-Content -LiteralPath $report -NoNewline }
+    function Get-Groups { @{ seat = 'C'; groups = @('after') } }
+    function Record($name, $ok) { if ($name -like '*at launch*') { $script:launch = $ok } }
+    $script:launch = $null
+    $null = Check-Switch C $gen @(@{ n = 'edited'; t = { param($g) $g.groups -contains 'after' } })
+    Check 'journey: no replacing a failed launch with a passing snapshot after publication' ($script:launch -eq $false)
+  }
+
+  # One process path query is enough. A later failure must not hide a running desktop app.
+  & {
+    $script:reads = 0
+    function Get-Process { [pscustomobject]@{ Id = 7; HasExited = $false } }
+    function Get-ProcPath { if (++$script:reads -eq 1) { 'C:\AnthropicClaude\app-1.2.3\claude.exe' } }
+    Check 'process guard: classify the same path that was checked' (@(Get-AppProcs).Count -eq 1 -and $script:reads -eq 1)
+  }
 }
 finally {
   Get-ChildItem Env: | Where-Object { -not $_.Name.StartsWith('=') -and -not $envSnap.ContainsKey($_.Name) } | ForEach-Object { Remove-Item "Env:\$($_.Name)" -ErrorAction SilentlyContinue }

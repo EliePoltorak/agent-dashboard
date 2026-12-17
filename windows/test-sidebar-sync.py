@@ -2533,6 +2533,22 @@ def test_groups(tmp):
     g = w.stage('C', 'D', 'g3', groups=True)
     check('G S4: a group holding a key the sync does not own (a cloud session) is kept, and reported', not g.staged and 'holds sessions this sync does not own' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
 
+    # The app may keep keys in its order or section which are absent from assignments.
+    for place in ('order', 'section'):
+        w = synced()
+        obj = seat_df(w, 'D')
+        gid = gid_of(obj, scD, 'Beta')
+        if place == 'order':
+            obj['state']['customGroupsByScope'][scD]['order'][gid].append('project:unowned')
+        else:
+            obj['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'members': ['code:local_missing']})
+        put_df(w, 'D', obj)
+        clear_touched(w, 'C')
+        leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+        g = w.stage('C', 'D', 'g3', groups=True)
+        check('G S4: a foreign key present only in the %s prevents group deletion' % place,
+              not g.staged and 'holds sessions this sync does not own' in g.f('report.txt'), g.out)
+
     # 9. revive: the leaving seat wins over a deletion elsewhere, with its full membership
     w = synced()
     clear_touched(w, 'C')
@@ -2602,6 +2618,13 @@ def test_groups(tmp):
     put_df(w, 'D', mk_df(scD, [], extra_state={'groupByByMode': {'k%d' % i: 'x' * 40 for i in range(2600)}}))
     g = w.stage('C', 'D', 'g1', groups=True)
     check('G S14: a three-way base over 99,000 characters skips the group part (reported), the pins still stage', not gen_df(g).marker and 'over 99000' in open(os.path.join(g.dir, 'report.txt')).read() and g.result['status'] in ('nothing', 'synced'), g.out)
+
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    put_df(w, 'D', mk_df(scD, [], extra_state={'groupByByMode': {'wide': '\U0001f4cc' * 50000}}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G S14: a base of 50k supplementary characters exceeds the app limit in UTF-16 units',
+          not g.staged and 'over 99000' in g.f('report.txt'), g.out)
 
     # 15. S25: kill between the two state commits; a failed group write stops the stage before the pin commit
     w = fresh()
@@ -2968,6 +2991,24 @@ def test_groups_fix1(tmp):
     depart_live(w2, 'D', 'd2', 4)
     w2.stage('D', 'C', 'g4', groups=True)
     check('F1 ...and at departure that value is no evidence: only the saved rename is logged', names_of(w2, 'D', 'rename') == ['Beta3'], str(ops_of(w2)))
+
+    # A prior clean read cannot make a missing workspace or an outstanding upload look confirmed.
+    for why in ('missing workspace', 'pending upload'):
+        w = synced()
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gscope'] = scD
+        json.dump(b0, open(bp, 'w'))
+        if why == 'missing workspace':
+            live_app(w, 'D', lambda o: o['state']['customGroupsByScope'].pop(scD))
+        else:
+            live_app(w, 'D')
+            L.append_batch(os.path.join(w.app, 'Local Storage', 'leveldb'), [(L.ls_key(SS.PEND_MARK), L.ls_encode(scD))])
+        v = run_verify_g(w, 'g0', 'D')
+        b1 = json.load(open(bp))
+        check('G re-read: %s clears the earlier confirmation and reports 0 of 1' % why,
+              b0['gconf'][scD] is True and b1['gconf'][scD] is False and b1['gconfirmed'] is False
+              and 'not confirmed' in v and 'groups: confirmed 0 of 1 workspaces' in v, v + str(b1['gconf']))
 
     # 3. confirmation: the every-assignment-gone guard (the same predicate as the departure's), clearing an already-confirmed scope
     def unassign_all(o):

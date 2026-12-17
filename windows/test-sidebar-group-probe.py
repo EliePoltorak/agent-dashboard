@@ -32,6 +32,10 @@ def build(root, live=OTHER):
     for sid, last, arch in (('local_old', 1, False), ('local_mid', 5, False), ('local_new', 9, False), ('local_arch', 99, True)):
         json.dump({'sessionId': sid, 'cliSessionId': 'c-' + sid, 'lastActivityAt': last, 'isArchived': arch, 'title': sid},
                   open(os.path.join(app, 'claude-code-sessions', ACCT, ORG, sid + '.json'), 'w'))
+    # Both single- and multi-session selection must ignore partial or malformed records.
+    for sid, text in (('local_corrupt', '{'), ('local_array', '[]'), ('local_remote', '{"sessionId":"remote","lastActivityAt":999}')):
+        with open(os.path.join(app, 'claude-code-sessions', ACCT, ORG, sid + '.json'), 'w') as f:
+            f.write(text)
     return seat
 
 
