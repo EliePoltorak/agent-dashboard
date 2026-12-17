@@ -17,6 +17,8 @@ unreachable: nothing is installed and the last line says why ("waiting for CI on
 CI for <sha>"); it never falls back to an older commit. The dashboard's Update now and its automatic updates both run --pull.
 """
 import argparse
+import base64
+import binascii
 import contextlib
 import fnmatch
 import io
@@ -436,39 +438,68 @@ LEGACY_DASHBOARD_TASK = "Claude usage history"      # installer uses this only w
 TASK_NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 
 
-def task_xml(name):
+def task_xml(name, diagnostics=None):
     """(xml, missing) from the read-only Scheduler API. Only ERROR_FILE_NOT_FOUND from GetTask proves absence."""
     if os.name != "nt":
         return None, False
+
+    def unknown(reason):
+        if diagnostics is not None:
+            diagnostics.append(reason)
+        return None, False
+
     # schtasks reports missing and access denied with the same exit code and localized messages.
-    # Use the in-box Windows PowerShell and the Scheduler COM API's HRESULT instead.
+    # The in-box PowerShell exposes Scheduler's HRESULT. Send one text reply rather than
+    # propagating custom exit codes through PowerShell's process-level error handling.
     powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
     script = r"""
 $ErrorActionPreference = 'Stop'
-$service = New-Object -ComObject Schedule.Service
-$service.Connect()
-$root = $service.GetFolder('\')
+$stage = 'create service'
 try {
+    $service = New-Object -ComObject Schedule.Service
+    $stage = 'connect'
+    [void]$service.Connect()
+    $stage = 'open root'
+    $root = $service.GetFolder('\')
+    $stage = 'lookup'
     $task = $root.GetTask(%s)
+    $stage = 'read XML'
+    $xmlBytes = [Text.Encoding]::UTF8.GetBytes([string]$task.Xml)
+    Write-Output ('XML ' + [Convert]::ToBase64String($xmlBytes))
 } catch {
-    $errorCause = $_.Exception
-    while ($null -ne $errorCause) {
-        if ($errorCause.HResult -eq -2147024894) { exit 3 }
-        $errorCause = $errorCause.InnerException
+    $codes = @()
+    for ($cause = $_.Exception; $null -ne $cause; $cause = $cause.InnerException) {
+        $codes += $cause.HResult
     }
-    throw
+    if ($stage -eq 'lookup' -and $codes -contains -2147024894) {
+        Write-Output 'MISSING'
+    } else {
+        Write-Output ('ERROR ' + $stage + ' HRESULT ' + ($codes -join ','))
+    }
 }
-$xmlBytes = [Text.Encoding]::UTF8.GetBytes([string]$task.Xml)
-[Console]::OpenStandardOutput().Write($xmlBytes, 0, $xmlBytes.Length)
 """ % ps_quote(name)
+    # EncodedCommand takes UTF-16LE, avoiding Windows command-line quoting of script
+    # newlines and embedded literals. The reply is ASCII regardless of console code page.
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     try:
-        r = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+        r = subprocess.run([powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-EncodedCommand", encoded],
                            capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
-        if r.returncode == 3:
-            return None, True
-        return (r.stdout.decode("utf-8-sig"), False) if r.returncode == 0 else (None, False)
-    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
-        return None, False
+    except (OSError, subprocess.SubprocessError) as e:
+        return unknown(type(e).__name__)
+    if r.returncode:
+        detail = short_error(r.stderr.decode("utf-8", "replace")) if diagnostics is not None else ""
+        return unknown("PowerShell exit %d: %s" % (r.returncode, detail))
+    reply = r.stdout.strip()
+    if reply == b"MISSING":
+        return None, True
+    if reply.startswith(b"XML "):
+        try:
+            return base64.b64decode(reply[4:], validate=True).decode("utf-8"), False
+        except (binascii.Error, UnicodeDecodeError):
+            return unknown("invalid Scheduler XML encoding")
+    if re.fullmatch(rb"ERROR (?:create service|connect|open root|lookup|read XML) HRESULT (?:-?\d+(?:,-?\d+)*)?", reply):
+        return unknown(reply.decode("ascii"))
+    return unknown("unexpected Scheduler reply (%d bytes)" % len(reply))
 
 
 def dashboard_script_dir(xml):
@@ -1416,10 +1447,26 @@ def selftest():
                 got_ = real_task_dir()
             check("dashboard lookup prefers the current name and falls back only on a missing result: " + repr((name_, calls_)),
                   got_ == (name_, dir_) and tried_ == calls_)
+        # Check the subprocess reply contract separately from Scheduler itself.
+        # A process error, malformed reply, or another GetTask HRESULT cannot be read as absence.
+        task_reply_cases = (
+            (0, b"MISSING\r\n", (None, True)),
+            (0, b"ERROR lookup HRESULT -2147024891\r\n", (None, False)),   # access denied
+            (0, b"ERROR connect HRESULT -2147024894\r\n", (None, False)),  # wrong stage, even with file-not-found
+            (1, b"MISSING\r\n", (None, False)),
+            (0, b"XML /w==\r\n", (None, False)),                         # invalid UTF-8
+            (0, b"XML " + base64.b64encode(primary_.encode("utf-8")), (primary_, False)),
+        )
+        for rc_, stdout_, expected_ in task_reply_cases:
+            with mock.patch.object(os, "name", "nt"), mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], rc_, stdout_, b"")):
+                observed_ = task_xml(DASHBOARD_TASK)
+            check("only a successful, explicit Scheduler reply supplies XML or proves absence: " + repr((rc_, stdout_[:18])), observed_ == expected_)
         if os.name == "nt":
             import uuid
-            check("Windows Scheduler reports a unique, unregistered task as missing (read-only)",
-                  task_xml("rotator-sync-selftest-" + uuid.uuid4().hex) == (None, True))
+            reason_ = []
+            got_ = task_xml("rotator-sync-selftest-" + uuid.uuid4().hex, diagnostics=reason_)
+            check("Windows Scheduler reports a unique, unregistered task as missing (read-only)"
+                  + ("; " + reason_[0] if reason_ else ""), got_ == (None, True))
         globals()["task_dir"] = lambda: (LEGACY_DASHBOARD_TASK, os.path.join(root, "elsewhere"))
         write(os.path.join(live2, INSTALL_FILE), b"old\n")
         buf = io.StringIO()
