@@ -205,8 +205,8 @@ def _str_list(x):
 UNCLEAN_WHY = "the pin store's log is damaged mid-file; the app rewrites it in time"
 
 
-def read_ls_pins(ls_dir):
-    snap = L.read_snapshot(ls_dir)
+def read_ls_pins(ls_dir, guard=None):
+    snap = L.read_snapshot(ls_dir, guard)
     e = snap.entries.get(L.ls_key(LS_PIN_NAME))
     if not e:
         raise L.LdbError('Local Storage has no pin list')
@@ -216,8 +216,8 @@ def read_ls_pins(ls_dir):
     return j, snap
 
 
-def read_idb_pins(idb_dir):
-    snap = L.read_snapshot(idb_dir)
+def read_idb_pins(idb_dir, guard=None):
+    snap = L.read_snapshot(idb_dir, guard)
     db = {k: v for k, (s, v) in snap.entries.items()}
     k = L.idb_pin_key(db)
     if k is None:
@@ -232,11 +232,11 @@ def read_idb_pins(idb_dir):
     return j, k, db[k], snap
 
 
-def read_pins(ls_dir, idb_dir):
+def read_pins(ls_dir, idb_dir, guards=(None, None)):
     """The seat's pin list from its two databases; ok only when both are readable and agree (as sets)."""
     try:
-        ls, lsnap = read_ls_pins(ls_dir)
-        idb, ik, iraw, isnap = read_idb_pins(idb_dir)
+        ls, lsnap = read_ls_pins(ls_dir, guards[0])
+        idb, ik, iraw, isnap = read_idb_pins(idb_dir, guards[1])
     except (L.LdbError, OSError, ValueError) as e:
         return Pins(False, 'pin stores unreadable (%s)' % e)
     # a snapshot with damage MID-FILE (a CRC-valid record in a later block) stopped at the first damaged log record: what it holds is what PRECEDES the damage, and leveldb itself goes on
@@ -591,9 +591,9 @@ class Df:
         self.ok, self.why, self.obj, self.raw, self.clean, self.marker, self.base, self.mirror = ok, why, obj, raw, clean, marker, base, mirror
 
 
-def read_df(ls_dir):
+def read_df(ls_dir, guard=None):
     try:
-        snap = L.read_snapshot(ls_dir)
+        snap = L.read_snapshot(ls_dir, guard)
     except (L.LdbError, OSError, ValueError) as e:
         return Df(False, 'Local Storage unreadable (%s)' % e)
     if snap.damaged_mid:
@@ -1482,9 +1482,10 @@ def report_text(plan, target, leaving, dry=False):
 
 # ---- stage -------------------------------------------------------------------------------------------------------------------
 
-def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None, group_puts=None):
+def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None, group_puts=None, guards=(None, None)):
     """Copy the target's two sidebar dirs into the gen dir and write the new pin list into the COPIES. Returns the manifest numbers; on any
     failure removes what it made and raises Skip."""
+    guards = tuple(g and g.fork() for g in guards)                        # the pins-only retry copies the seat again, so it must not expect this attempt's append
     src = os.path.join(seats_root, target)
     made = []
     try:
@@ -1510,14 +1511,14 @@ def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None, group
             new_iv = L.idb_replace(iv, json.dumps(ij, separators=(',', ':'), ensure_ascii=True))      # IndexedDB values are one-byte V8 strings: escape anything non-ASCII (the reader decodes \u escapes)
             ls_puts.append((L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj))))
         ls_puts += list(group_puts or [])                                 # ONE batch: pins, the group store, the plain pending marker and the three-way base land together
-        L.append_batch(ls_dir, ls_puts)
+        L.append_batch(ls_dir, ls_puts, guards[0])
         if pins_changed:
-            L.append_batch(idb_dir, [(ik, new_iv)])
-        back = read_pins(ls_dir, idb_dir)
+            L.append_batch(idb_dir, [(ik, new_iv)], guards[1])
+        back = read_pins(ls_dir, idb_dir, guards)
         if not back.ok or back.pins != list(new_list):
             raise L.LdbError('the staged stores do not read back as written (%s)' % (back.why or 'differs'))
         if group_puts:
-            rd = read_df(ls_dir)
+            rd = read_df(ls_dir, guards[0])
             want = {k: v for k, v in group_puts}
             if not rd.ok or rd.raw != want[L.ls_key(DF_NAME)] or rd.marker != L.ls_decode(want[L.ls_key(PEND_MARK)]) or rd.base != L.ls_decode(want[L.ls_key(PEND_BASE)]):
                 raise L.LdbError('the staged group store does not read back as written (%s)' % (rd.why or 'differs'))
@@ -1614,9 +1615,11 @@ def run_stage(a):
         # FIRST, before anything that can Skip, wait or run long: the stash pair's baseline and its config outcome. They need only the target's own pin
         # list (read once here and reused below), no records and no locks, so a stash-pair install gets its baseline whatever happens later, even when
         # this stage is Skipped or killed (the rotator reads stash-result.json for exactly that case).
-        tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)))
+        ls_keys = {L.ls_key(n) for n in (LS_PIN_NAME, DF_NAME, PEND_MARK, PEND_BASE, LS_GROUPS)}      # every Local Storage key the stage reads or writes
+        guards = (L.StageGuard(ls_keys.__contains__), L.StageGuard(L.is_idb_pin_key))
+        tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)), guards=guards)
         bs = os.path.join(gdir, 'baseline-stash.json')
-        tdf = read_df(seat_dirs(os.path.join(seats_root, a.target))[0]) if a.groups else None
+        tdf = read_df(seat_dirs(os.path.join(seats_root, a.target))[0], guards[0]) if a.groups else None
         gfields, gerr0 = None, ''
         if tdf is not None and tdf.ok:
             try:
@@ -1702,14 +1705,14 @@ def run_stage(a):
                 if changed or gputs:
                     try:
                         try:
-                            man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, group_puts=gputs)
+                            man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, group_puts=gputs, guards=guards)
                         except Skip as e:
                             if not (gputs and changed):
                                 raise
                             gp.skips.append('groups on %s: %s' % (a.target, e))                # S9/S21: a group failure skips only the group part; the pins stage as before
                             gp.puts = gp.baseline = gp.plan_file = gputs = None
                             n = len(plan.adds) + len(plan.removes)
-                            man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp)
+                            man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, guards=guards)
                         bobj = baseline_obj(gen, plan.new_list, man)
                         if gp is not None and (gp.baseline or gp.stash_baseline):
                             bobj.update(gp.baseline or gp.stash_baseline)

@@ -503,7 +503,11 @@ def parse_usage(raw):
             detail = data.get(field)
             if isinstance(detail, str) and (detail := " ".join(detail.split())):
                 details.append(_redact(detail)[:limit])
-        if details or ("allowance" in data and allowance is None):
+        if allowance is None and data.get("reason") == "server_sent_no_usage":
+            # Idle: no window is open, so there is no usage yet. Not a failure and not 0%.
+            result["allowance_reason"] = "server_sent_no_usage"
+            result["parse_notes"].append("Muse reports no usage yet (idle).")
+        elif details or ("allowance" in data and allowance is None):
             result.update(ok=False, error=" ".join(["Muse usage unavailable.", *details]))
         else:
             result["parse_notes"].append("Muse did not report a recognised allowance.")
@@ -959,6 +963,10 @@ def self_test():
         finally:
             os.environ["PATH"] = keep
             shutil.rmtree(d, ignore_errors=True)
+    idle = parse_usage('{"schemaVersion": 1, "allowance": null, "reason": "server_sent_no_usage"}')
+    assert idle["ok"] and idle["allowance_reason"] == "server_sent_no_usage" and idle["five_hour_used_percent"] is None and idle["weekly_used_percent"] is None
+    assert not parse_usage('{"schemaVersion": 1, "allowance": null, "reason": "not_logged_in"}')["ok"]
+    print("PASS idle allowance is a distinct ok result; other null allowances stay errors")
     result = parse_usage('Muse launcher notice\n\ufeff'
                          '{"allowance": {"window": {"usedPercent": 0, "resetsAtMs": 1793961242000}, '
                          '"weekly": {"usedPercent": 101, "resetsAtMs": 999999999999999999999}}}')

@@ -517,6 +517,10 @@ def muse_seat(j, now):
                 seat[key + "r"] = reset // 1000
             elif type(secs) is int and 0 < secs <= (6 * 3600 if key == "s" else 8 * DAY):
                 seat[key + "r"] = int(now) + secs
+    if "s" not in seat and "w" not in seat and j.get("allowance_reason") == "server_sent_no_usage":
+        seat["note"] = "Idle: no usage reported yet (server_sent_no_usage)"      # an idle account, not a failure: the page shows its 5-hour card as "—"
+        seat["idle"] = True
+        return seat
     if "s" not in seat and "w" not in seat:
         first = muse_redact(next((ln.strip() for ln in str(j.get("raw") or "").splitlines() if ln.strip()), ""))[:120]     # what the CLI actually said, so a format change or a login prompt is visible
         return {"ok": False, "note": muse_redact("Muse usage not recognised: " + " ".join(str(x) for x in j.get("parse_notes") or []))[:300] + (" | " + first if first else "")}
@@ -1913,7 +1917,7 @@ def _live_muse(rec, cache, now, force):
         rec["muse"] = {"muse": seat}
         if seat.get("plan"):
             cache.setdefault("pnote", {})["muse"] = "Plan: " + seat["plan"]
-        elif seat.get("ok") is not False:
+        elif seat.get("ok") is not False and not seat.get("idle"):
             cache.get("pnote", {}).pop("muse", None)        # a good read that names no plan: the old plan is gone, not still true
     else:
         rec["muse"] = {}        # no `muse` on PATH: an empty map, like Codex's once its homes are gone, so latest_of lets this newest snapshot retire the old account (no tab)
@@ -2228,6 +2232,7 @@ def latest_of(hist, pid):
                     break  # a failed probe after logout must not resurrect the old account
                 if x and x.get("ok") is not False and x.get("ts"):
                     seats[label] = dict(x, note=s.get("note"))
+                    seats[label].pop("idle", None)          # a failure after an idle read is not "idle" (only Muse seats carry the key)
                     break
     return dict(rec, **{"s" if pid == "claude" else pid: seats}) if seats else rec
 
@@ -2302,7 +2307,30 @@ def cap_note(s):
     return s[:1].upper() + s[1:] if isinstance(s, str) and re.match(r"[a-z][a-z-]*(?=[\s:;,]|$)", s) else s
 
 
+def muse_fill_idle(hist):
+    """An idle Muse read (no 5-hour window open, so no usage figures) gets the weekly value of the last real read: idle means no requests, so weekly cannot have moved
+    (live history 2026-12-13: weekly identical before and after both idle stretches). Only weekly is carried, never the 5-hour value. Done when the page is built; the stored
+    history keeps only what was measured. Carried from the last real read however long ago (owner chose this 2026-12-13: a closed laptop must not hide Weekly).
+    shortcut: weekly is assumed unchanged while idle, so use after the last real read, or a shared quota that moves without a 5-hour window, is missed until the next real read; upgrade only if that proves real."""
+    last, out = {}, []
+    for h in hist:
+        seats, fill = h.get("muse") or {}, {}
+        if isinstance(seats, dict):
+            for label, s in seats.items():
+                if s.get("note") in SIGNED_OUT_NOTES:
+                    last.pop(label, None)
+                elif s.get("idle"):
+                    if label in last:
+                        fill[label] = dict({k: last[label][k] for k in ("w", "wr", "wp") if k in last[label]}, **s)
+                elif s.get("ok") is not False and s.get("ts"):
+                    last[label] = s
+        out.append(dict(h, muse=dict(seats, **fill)) if fill else h)
+    return out
+
+
 def build_provider(hist, pid, emails, now, extra):
+    if pid == "muse":
+        hist = muse_fill_idle(hist)
     latest = latest_of(hist, pid)
     seats = seats_of(latest, pid)
     if not seats:
@@ -2335,7 +2363,7 @@ def build_provider(hist, pid, emails, now, extra):
             if wid == "f" and s.get("fts"):
                 w["readAt"] = int(s["fts"])         # Fable's own read time: it can be days older than the seat's readAt, which follows the session/weekly row
             a["windows"].append(w)
-        a["ok"] = a["ok"] and bool(a["windows"])
+        a["ok"] = a["ok"] and (bool(a["windows"]) or bool(s.get("idle")))      # an idle Muse has no figures yet but is a good read
         a["badges"] = [BADGE[k] for k, v in use.items() if v == label]
         bs = next((x for x in (seats_of(h, pid).get(label) or {} for h in reversed(hist)) if x.get("banked") is not None), {})   # imported log records carry no credits
         w, wsrc = wt(pid, label)
@@ -2383,6 +2411,8 @@ def build_provider(hist, pid, emails, now, extra):
     dflt = {w: p for w, _, p in wins}
     ch = carry_good(hist, pid)                 # a failed read keeps the seat in the pool, as the headline (latest_of) already has it
     limits = [x for x in (build_limit(ch, latest, pid, wid, lbl, now, dflt) for wid, lbl in lims) if x]
+    if pid == "muse" and not any(x["id"] == "s" for x in limits) and any(s.get("idle") for s in seats_of(latest, pid).values()):
+        limits.insert(0, {"id": "s", "label": "5-hour", "idle": True, "cap": 100, "now": 0, "hist": [], "burn": {}, "drain": {}, "seats": []})      # idle Muse: a card with no value, never a made-up 0%
     out = {"id": pid, "name": name, "total": len(accounts), "loaded": sum(a["ok"] for a in accounts),
            "signed": sum(1 for a in accounts if a["ok"] or a["windows"] or a["email"]),        # what the tabs count: a placeholder row for a signed-out program (no reading, no address) is not an account
            "accounts": accounts, "limits": limits}
@@ -2424,6 +2454,9 @@ def build(hist, now, emails=None, app=False, extra=None):
         out["drift"] = {"n": len(d["differing"]), "names": [str(x) for x in d["differing"]], "checked": int(_f(d.get("checked")) or 0) or None}
     if isinstance(extra.get("pcacheError"), str) and extra["pcacheError"]:
         out["pcacheError"] = extra["pcacheError"]
+    guard = extra.get("guardWarning")
+    if isinstance(guard, str) and guard in GUARD_WARNINGS:
+        out["guardWarning"] = GUARD_WARNINGS[guard]   # fixed copy only, even in a saved dashboard
     return out
 
 
@@ -2524,8 +2557,46 @@ def pending_claims(c):
     return {k: v.get("id") for k, v in (c.get("credits_claims") or {}).items() if isinstance(v, dict) and v.get("gid") and k.split(":", 1)[-1] in RESET_KINDS}
 
 
+# app-subagent-guard.py:note_entrypoint names each marker with a readable prefix and the CRC of
+# the exact value. All known values are short, lower-case ASCII. A case-only rename changes the CRC.
+KNOWN_GUARD_MARKERS = frozenset("%s-%08x" % (v, zlib.crc32(v.encode("ascii"))) for v in
+                                ("cli", "sdk-cli", "claude-vscode", "claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"))
+GUARD_WARNINGS = {
+    "unknown": "App subagent guard: unfamiliar launcher recorded. Check the local entrypoint inventory for a renamed app.",
+    "desktop": "App subagent guard: a CLI reported the desktop terminal. Check whether the app still runs the guard.",
+    "both": "App subagent guard: unfamiliar launcher and desktop-marked CLI recorded. Check the local entrypoint inventory.",
+    "unchecked": "App subagent guard: could not check the local entrypoint inventory. Review it manually.",
+}
+
+
+def guard_warning():
+    """One advisory for the local inventory. Never open marker files, report their names, or read the deny log."""
+    if not os.path.isabs(HOME):
+        return None
+    folder = os.path.join(HOME, ".claude-shared", "state", "app-subagent-guard", "entrypoints-seen")
+    unknown = desktop = False
+    try:
+        with os.scandir(folder) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 32:                    # even a directory full of unrelated files takes bounded work
+                    return "unchecked"
+                if entry.name in KNOWN_GUARD_MARKERS or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.name == "desktop-cli.signal":
+                    desktop = True
+                elif re.fullmatch(r"[\w-]{1,40}-[0-9a-f]{8}", entry.name):
+                    unknown = True
+                if unknown and desktop:
+                    return "both"
+    except FileNotFoundError:                  # the guard need not be installed or have run yet
+        return None
+    except OSError:
+        return "unchecked"
+    return "unknown" if unknown else "desktop" if desktop else None
+
+
 def load_extra():
-    """What build() takes besides history and emails: account/provider notes from the provider cache, the rotator drift file."""
+    """What build() takes besides history and emails: provider cache notes, rotator drift and guard status."""
     drift, perr = None, None
     for n in range(3):
         try:
@@ -2545,7 +2616,7 @@ def load_extra():
         pass
     bid, stale = build_id(), server_stale()      # one snapshot: the page files first, then whether the server files still match what it loaded (a swap between the two reads can only make this say stale)
     return {"notes": c.get("notes"), "pnote": c.get("pnote"), "credits": c.get("credits") if credits_enabled() else None, "claims": pending_claims(c), "claudeReset": credits_enabled(), "drift": drift if isinstance(drift, dict) else None, "canReset": redeem_script() is not None, "inUse": in_use(), "switch": switch_targets(),
-            "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
+            "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs}, "guardWarning": guard_warning(),
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
             "build": bid, "serverBuild": server_build_id(), "serverStale": stale, "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "attempt": UPDATE["attempt"], "restart": UPDATE["restart"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None, "held": held_state(drift, c)}}
@@ -4640,6 +4711,11 @@ def make_icons():
 
 # ---------------------------------------------------------------- selftest
 
+def tpl_idle():
+    """The page template's idle-card text (the chip and the panel)."""
+    return "".join(re.findall(r"l\.idle \? '—'|<span class=\"big\">—</span>", open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()))
+
+
 def muse_selftest():
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
@@ -4953,6 +5029,34 @@ def selftest():
     assert all(x.get("noProj") for x in mb["limits"]), "a Muse limit whose reset is unknown is not projected (no made-up Empty time)"
     assert "sr" not in muse_seat({"ok": True, "five_hour_used_percent": 12.0, "five_hour_resets_in_s": 183600}, 1000) and muse_seat({"ok": True, "weekly_used_percent": 12.0, "weekly_resets_in_s": 183600}, 1000)["wr"] == 184600, "a 5-hour reset days away belongs to another window: unknown"
     assert muse_seat({"ok": True, "weekly_used_percent": 1.0, "tier": "Pro · renews in 3 days"}, 1)["plan"] == "Pro", "a relative renewal in the plan text would go stale in the kept plan note"
+    mi_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000)}}], 1100)["providers"][0]
+    assert [(x["label"], x.get("idle")) for x in mi_["limits"]] == [("5-hour", True)] and tpl_idle().count("—") == 2, "an idle Muse shows its 5-hour card as an em dash, never 0%"
+    idle_ = muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1300)
+    real_ = {"ts": 1000, "s": 0.5, "sr": 1000 + 3600, "w": 0.79, "wr": 1000 + 5 * DAY}
+    def mp_(recs, now):
+        return build([{"t": t, "muse": {"muse": s}} for t, s in recs], now)["providers"][0]
+    mc_ = mp_([(1000, real_), (1300, idle_)], 1400)      # idle after a real read: weekly, its history, the counts and the plan note all stay; only the 5-hour card is "—"
+    assert [(x["id"], bool(x.get("idle"))) for x in mc_["limits"]] == [("s", True), ("w", False)] and round(mc_["limits"][1]["now"]) == 21 and mc_["limits"][1]["hist"], mc_["limits"]
+    assert (mc_["total"], mc_["loaded"], mc_["signed"]) == (1, 1, 1), mc_
+    md_ = mp_([(1000, real_), (1300, idle_), (1600, {"ok": False, "note": "timed out"})], 1700)      # a real failure after idle is not "idle": no idle card, weekly kept, the failure is the note
+    assert [x["id"] for x in md_["limits"]] == ["w"] and "timed out" in md_["accounts"][0]["note"].lower(), md_["limits"]
+    me_ = mp_([(1300, idle_)], 1400)      # idle with no earlier read: the idle card, and a loaded account
+    assert [(x["id"], bool(x.get("idle"))) for x in me_["limits"]] == [("s", True)] and (me_["total"], me_["loaded"], me_["signed"]) == (1, 1, 1), me_
+    mf_ = mp_([(1000, dict(real_, wr=1500)), (1300, idle_)], 2000)      # weekly reset passed while idle: 100% left again, not the old 79% used
+    assert next(x for x in mf_["limits"] if x["id"] == "w")["now"] == 100.0, mf_["limits"]
+    mg_ = mp_([(1000, real_), (1000 + 7200, idle_), (1000 + 50000, idle_)], 51100)      # a long gap (closed laptop) and a long idle chain: weekly still carried from the last real read
+    assert [x["id"] for x in mg_["limits"]] == ["s", "w"] and round(mg_["limits"][1]["now"]) == 21, mg_["limits"]
+    mj_ = mp_([(1000, real_), (1000 + 3 * DAY, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000 + 3 * DAY)), (1000 + 3 * DAY + 300, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000 + 3 * DAY + 300))], 1000 + 3 * DAY + 400)      # a multi-day gap, each idle read stamped at its own time: weekly still carried (a re-added time cap would hide it)
+    assert [x["id"] for x in mj_["limits"]] == ["s", "w"] and round(mj_["limits"][1]["now"]) == 21, mj_["limits"]
+    mk_ = mp_([(1000, real_), (1000 + 7200, muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, 1000 + 7200)), (1000 + 7500, {"ok": False, "note": "timed out"})], 1000 + 7600)      # real read, idle 2 h later, then a failure: counts stay 1/1/1 and weekly is shown, the failure is the note
+    assert (mk_["total"], mk_["loaded"], mk_["signed"]) == (1, 1, 1) and [x["id"] for x in mk_["limits"]] == ["w"] and round(mk_["limits"][0]["now"]) == 21 and "timed out" in mk_["accounts"][0]["note"].lower(), mk_
+    mh_ = mp_([(1000, real_), (1100, {"ok": False, "note": sorted(SIGNED_OUT_NOTES)[0]}), (1300, idle_)], 1400)      # signed out between the real read and the idle one: nothing carried
+    assert [x["id"] for x in mh_["limits"]] == ["s"], mh_["limits"]
+    cache_ = {"pnote": {"muse": "Plan: Pro"}}
+    from unittest.mock import patch
+    with patch.dict(globals(), fetch_muse=lambda n_: (muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, n_), None)):
+        _live_muse({}, cache_, 5000, True)
+    assert cache_["pnote"]["muse"] == "Plan: Pro", "an idle read keeps the cached plan note"
     mr_ = build([{"t": 1000, "muse": {"muse": muse_seat({"ok": True, "five_hour_used_percent": 25.0, "five_hour_resets_in_s": 7200, "weekly_used_percent": 50.0}, 1000)}}], 1100)["providers"][0]
     assert [bool(x.get("noProj")) for x in mr_["limits"]] == [False, True], "a known reset is projected; only the unknown one is not"
     tpl_ = open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()

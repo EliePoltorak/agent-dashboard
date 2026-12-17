@@ -226,6 +226,8 @@ def test_transcript_reader():
         handle.write(json.dumps(denied) + "\n" + json.dumps(user(notice_xml)) + "\n")
     check("oauth_org_not_allowed behind a task notice -> ''", hook.transcript_api_error(path) == "")
     check("... and the hook event does not rotate on it", hook.should_rotate({"transcript_path": path}) is None)
+    held = []
+    check("... but it is handed back as held, for a check without a marker (#94)", hook.should_rotate({"transcript_path": path}, held) is None and held == ["oauth_org_not_allowed"], repr(held))
     with open(path, "w", encoding="utf-8") as handle:
         handle.write(json.dumps(dict(generic, message={"content": [{"type": "text", "text": "API Error: 403 " + refusals[0]["body"]}]})) + "\n" + json.dumps(user(notice_xml)) + "\n")
     check("a generic token showing a refusal behind a task notice -> ''", hook.transcript_api_error(path) == "")
@@ -317,17 +319,35 @@ def test_refusal_marks_the_sessions_seat():
     check("the token files are untouched", open(os.path.join(root, "B", "token.txt"), encoding="utf-8").read() == "tok-B\n")
     # through the rotate proxy the inherited token is not the seat that refused (the proxy swaps tokens): the proxy owns attribution
     os.remove(mb)
-    if os.path.exists(sink):
-        os.remove(sink)
+
+    def fired(name):
+        # Each case gets its own sink: earlier runs' detached checks land late and would satisfy a shared one.
+        env["CLAUDE_ROTATOR_TEST_SINK"] = path = os.path.join(root, name)
+        return path
+
+    def landed(path):
+        deadline = time.time() + 15
+        while time.time() < deadline and not os.path.exists(path):
+            time.sleep(0.05)
+        return os.path.exists(path)
     env["ANTHROPIC_BASE_URL"] = "http://127.0.0.1:18484"
+    sink = fired("fired-proxy.txt")
     run({"error": "oauth_org_not_allowed"})
-    deadline = time.time() + 15
-    while time.time() < deadline and not os.path.exists(sink):
-        time.sleep(0.05)
-    check("a proxied session marks no seat, and the check still runs", not os.path.exists(mb) and os.path.exists(sink))
+    check("a proxied session marks no seat, and the check still runs", not os.path.exists(mb) and landed(sink))
     env["ANTHROPIC_BASE_URL"] = "https://api.anthropic.com"
     run({"error": "oauth_org_not_allowed"})
     check("a direct session with an explicit API URL is still marked", os.path.exists(mb))
+    # #94: a refusal behind a harness line (no error field) runs the check at once, but marks no seat: the token may be an earlier stop's.
+    os.remove(mb)
+    sink = fired("fired-94.txt")
+    env.pop("ANTHROPIC_BASE_URL", None)
+    tr = os.path.join(root, "t94.jsonl")
+    with open(tr, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "assistant", "isApiErrorMessage": True, "error": "oauth_org_not_allowed", "message": {"content": [{"type": "text", "text": "refused"}]}}) + "\n")
+        handle.write(json.dumps({"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "<task-notification>\n</task-notification>"}}) + "\n")
+    run({"transcript_path": tr})
+    check("#94 a refusal behind a task notice still spawns the check", landed(sink))
+    check("#94 ... and marks no seat", not any(os.path.exists(os.path.join(root, l, "access-disabled.json")) for l in "AB"))
 
 
 def test_seat_dirs_not_letters():

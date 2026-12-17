@@ -8,9 +8,13 @@ cannot prove safe.
 
 Never open a live database with this module's writer: the caller works on a copy only.
 """
+import contextlib
+import hashlib
+import io
 import os
 import re
 import struct
+import tempfile
 
 BLOCK = 32768
 TABLE_MAGIC = bytes.fromhex('57fb808b247547db')
@@ -150,10 +154,11 @@ def _block_entries(data):
         i += vlen
 
 
-def read_table(path):
-    """Yield (user_key, seq, type, value) for every entry of one .ldb/.sst table."""
+def read_table(path, data=None, source=None):
+    """Yield (user_key, seq, type, value) from a table, a small immutable image, or a verified seekable stream."""
     try:
-        with open(path, 'rb') as f:
+        with (contextlib.nullcontext(source) if source is not None else
+              open(path, 'rb') if data is None else io.BytesIO(data)) as f:
             f.seek(-48, 2)
             foot = f.read(48)
             if foot[-8:] != TABLE_MAGIC:
@@ -212,7 +217,7 @@ def _valid_record_from(data, start):
     return False
 
 
-def _scan_log_ex(path):
+def _scan_log_ex(path, guard=None):
     """-> (records, clean, end, damaged_mid): the log's complete logical records, `end` (the file offset just after the last complete logical record, where THIS reader stops),
     and whether the damage is MID-FILE. The scanner stops at the FIRST damaged or incomplete record. leveldb's own recovery skips the rest of that 32 KB block and goes on
     reading, so records written after the damage are seen by leveldb and NOT by this scanner. `clean` False and `damaged_mid` False is a torn or garbage TAIL (nothing valid
@@ -220,6 +225,8 @@ def _scan_log_ex(path):
     precede the damage and the snapshot may be stale."""
     with open(path, 'rb') as f:
         data = f.read()
+    if guard is not None:
+        guard.check(path, hashlib.sha256(data))
     recs, pos, frag, clean, end = [], 0, None, True, 0
     while pos < len(data):
         left = BLOCK - pos % BLOCK
@@ -310,9 +317,14 @@ class Manifest:
         self.files = {}        # table number -> level
 
 
-def read_manifest(d):
+def read_manifest(d, guard=None):
     try:
-        cur = open(os.path.join(d, 'CURRENT'), 'rb').read().decode('ascii').strip()
+        path = os.path.join(d, 'CURRENT')
+        with open(path, 'rb') as f:
+            data = f.read()
+        if guard is not None:
+            guard.check(path, hashlib.sha256(data))
+        cur = data.decode('ascii').strip()
     except (OSError, UnicodeDecodeError) as e:
         raise LdbError('CURRENT unreadable: %s' % e)
     m = re.fullmatch(r'MANIFEST-(\d+)', cur)
@@ -321,7 +333,7 @@ def read_manifest(d):
     mf = Manifest()
     mf.number = int(m.group(1))
     try:
-        recs, mf.clean, _, damaged_mid = _scan_log_ex(os.path.join(d, cur))
+        recs, mf.clean, _, damaged_mid = _scan_log_ex(os.path.join(d, cur), guard)
         if damaged_mid:
             raise LdbError('manifest damaged before its end')
     except OSError as e:
@@ -385,6 +397,119 @@ def table_path(d, n):
     raise LdbError('live table %06d is missing' % n)
 
 
+class _VerifiedTableStream:
+    """Serve random reads from the very chunks fingerprinted in the full-file pass.
+    Keep one chunk in RAM. The temporary index contains hashes only, never table data.
+    """
+    CHUNK = 1024 * 1024
+
+    def __init__(self, f, sums, size):
+        self.f, self.sums, self.size = f, sums, size
+        self.pos, self.index, self.chunk = 0, None, b''
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_END:
+            offset += self.size
+        elif whence != os.SEEK_SET:
+            raise ValueError('unsupported seek mode')
+        if offset < 0:
+            raise LdbError('short table')
+        self.pos = offset
+        return offset
+
+    def read(self, size):
+        end = min(self.size, self.pos + size)
+        parts = []
+        while self.pos < end:
+            idx, offset = divmod(self.pos, self.CHUNK)
+            if idx != self.index:
+                self.f.seek(idx * self.CHUNK)
+                chunk = self.f.read(self.CHUNK)
+                self.sums.seek(idx * 32)
+                want = min(self.CHUNK, self.size - idx * self.CHUNK)
+                if len(chunk) != want or hashlib.sha256(chunk).digest() != self.sums.read(32):
+                    raise LdbError('%s changed during staging' % os.path.basename(self.f.name))
+                self.index, self.chunk = idx, chunk
+            take = min(end - self.pos, len(self.chunk) - offset)
+            parts.append(self.chunk[offset:offset + take])
+            self.pos += take
+        return b''.join(parts)
+
+
+class StageGuard:
+    """One store, one stage, never persisted. Keep the pin rows (including tombstones) and the
+    maximum sequence of ALL rows of CRC-checked tables. Reuse only for byte-identical files.
+    A fresh manifest and recovery logs are decoded on every pass; the only permitted change is
+    the exact batch appended to the staging log. Never trust filenames, timestamps or size alone.
+    """
+    # Bound the extra memory for reading and hashing the *same* immutable bytes. Oversize
+    # tables keep the streaming CRC/decode path on every pass instead of being cached.
+    MAX_TABLE = 8 * 1024 * 1024
+
+    def __init__(self, keep):
+        self.keep = keep
+        self.hashes = {}
+        self.tables = {}
+        self.logs = None
+
+    def fork(self):
+        """A guard with the same proofs for ONE staging copy: what is appended to that copy is not expected of the next one."""
+        g = StageGuard(self.keep)
+        g.hashes, g.tables, g.logs = {n: h.copy() for n, h in self.hashes.items()}, self.tables, self.logs
+        return g
+
+    def check(self, path, digest):
+        name = os.path.basename(path)
+        if self.logs is None:                    # never overwrite a proof, even on retry after a failed first read
+            self.hashes.setdefault(name, digest)
+        if name not in self.hashes or self.hashes[name].digest() != digest.digest():
+            raise LdbError('%s changed during staging' % name)
+
+    def appended(self, path, out):
+        self.hashes[os.path.basename(path)].update(out)
+
+    def table(self, path):
+        name = os.path.basename(path)
+        with open(path, 'rb') as f:
+            # Size only selects the bounded reader; it is never an integrity proof.
+            if os.fstat(f.fileno()).st_size > self.MAX_TABLE:
+                return 0, self._stream(path)
+            data = f.read(self.MAX_TABLE + 1)
+            if len(data) > self.MAX_TABLE:        # grew between fstat and read
+                return 0, self._stream(path)
+        self.check(path, hashlib.sha256(data))
+        if name not in self.tables:
+            high, rows = 0, []
+            for k, seq, t, v in read_table(path, data):
+                high = max(high, seq)
+                if self.keep(k):
+                    rows.append((k, seq, t, v))
+            self.tables[name] = high, rows
+        return self.tables[name]
+
+    def _stream(self, path):
+        # The table reader seeks (footer, index, blocks). Plain before/after hashes
+        # miss an in-place change restored between them. Check each chunk *before*
+        # decoding it against the same bytes used for the full-file fingerprint.
+        chunk_size = _VerifiedTableStream.CHUNK
+        # At 32 bytes/MiB, the 1 MiB index budget covers a 32 GiB table before a spill.
+        with open(path, 'rb') as f, tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as sums:
+            digest, size = hashlib.sha256(), 0
+            for chunk in iter(lambda: f.read(chunk_size), b''):
+                digest.update(chunk)
+                sums.write(hashlib.sha256(chunk).digest())
+                size += len(chunk)
+            self.check(path, digest)
+            yield from read_table(path, None, _VerifiedTableStream(f, sums, size))
+        # The path that will be installed must still match, even after a rename
+        # or a change to a chunk the decoder already consumed or never reads.
+        digest = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(chunk_size), b''):
+                digest.update(chunk)
+        self.check(path, digest)
+
+
 class Snapshot:
     """The tables plus the records of the recovery log(s) that PRECEDE the first damaged record: .entries {user_key: (seq, value)} (deletions removed), .max_seq,
     .manifest, .logs [(n, path)], .clean, .damaged_mid. .clean True: this is what leveldb sees on open. .clean False and .damaged_mid False: a torn or garbage TAIL (nothing
@@ -400,9 +525,10 @@ class Snapshot:
         self.damaged_mid = False
 
 
-def read_snapshot(d):
+def read_snapshot(d, guard=None):
     """-> Snapshot (see its docstring). Check `.damaged_mid` before trusting `.entries` for a decision (and `.clean` before writing): a mid-file damage means later writes may be missing."""
-    mf = read_manifest(d)
+    # With a StageGuard, entries are projected onto its keys; max_seq still covers every key.
+    mf = read_manifest(d, guard)
     snap = Snapshot()
     snap.manifest = mf
     snap.clean = mf.clean
@@ -411,26 +537,41 @@ def read_snapshot(d):
     def take(k, seq, t, v):
         if seq > snap.max_seq:
             snap.max_seq = seq
+        if guard is not None and not guard.keep(k):
+            return
         if k not in best or seq > best[k][0]:
             best[k] = (seq, t, v)
 
     for n in sorted(mf.files):
-        for k, seq, t, v in read_table(table_path(d, n)):
+        path = table_path(d, n)
+        cached = guard.table(path) if guard is not None else None
+        if cached is not None:
+            high, rows = cached
+            snap.max_seq = max(snap.max_seq, high)
+        else:
+            rows = read_table(path)
+        for k, seq, t, v in rows:
             take(k, seq, t, v)
     snap.logs = recovery_logs(d, mf)
+    if guard is not None:
+        names = [os.path.basename(p) for _, p in snap.logs]
+        if guard.logs is not None and guard.logs != names:
+            raise LdbError('recovery logs changed during staging')
     for n, p in snap.logs:
         try:
-            recs, clean = log_records(p)
+            recs, clean, _, damaged_mid = _scan_log_ex(p, guard)
         except OSError as e:
             raise LdbError('log %06d unreadable: %s' % (n, e))
         if not clean:
             snap.clean = False
-            if log_damaged_mid(p):
+            if damaged_mid:
                 snap.damaged_mid = True
         for rec in recs:
             seq, ops = decode_batch(rec)
             for j, (t, k, v) in enumerate(ops):
                 take(k, seq + j, t, v)
+    if guard is not None:
+        guard.logs = names
     snap.entries = {k: (s, v) for k, (s, t, v) in best.items() if t == 1}
     return snap
 
@@ -483,13 +624,15 @@ def create_db(d, puts):
 
 # ---- guarded writer (staging copies only) ----------------------------------------------------------------------------------
 
-def append_batch(d, puts):
+def append_batch(d, puts, guard=None):
     """Append ONE write batch of `puts` [(key, value)] to the only recovery log of leveldb directory `d` (a staging copy) and return its
     sequence number. Refuses (LdbError, nothing written) unless exactly one recovery log exists (the only log leveldb replays), it has
     no torn tail, and its end is where a reader stops: a zero-filled tail other than valid block-trailer padding would hide the new batch, so it is refused. Sequence = max(manifest last sequence, highest live entry) + 1; one write, fsync, then CRCs and the keys are re-read."""
     if not puts:
         raise LdbError('nothing to write')
-    snap = read_snapshot(d)
+    if guard is not None and any(not guard.keep(k) for k, _ in puts):
+        raise LdbError('key outside the staged projection')
+    snap = read_snapshot(d, guard)
     mf = snap.manifest
     if len(snap.logs) != 1:
         raise LdbError('expected exactly one recovery log, found %d' % len(snap.logs))
@@ -508,7 +651,7 @@ def append_batch(d, puts):
     # reader stops: the end of the last good record, or valid block-trailer padding after it (fewer than 7 bytes to the block boundary). A zero-filled tail
     # of any other kind would hide the new batch, so refuse BEFORE writing.
     size = os.path.getsize(path)
-    _, _, end = _scan_log(path)
+    _, _, end, _ = _scan_log_ex(path, guard)
     left = BLOCK - end % BLOCK
     if end != size and not (left < 7 and size - end <= left):
         raise LdbError('the recovery log ends in %d bytes of padding that would hide a new batch' % (size - end))
@@ -517,7 +660,9 @@ def append_batch(d, puts):
         f.write(out)
         f.flush()
         os.fsync(f.fileno())
-    after = read_snapshot(d)                              # CRCs re-verified by the read; every key read back
+    if guard is not None:
+        guard.appended(path, out)
+    after = read_snapshot(d, guard)              # fresh log CRCs and key readback; byte-check the tables again
     if not after.clean or after.max_seq < seq + len(puts) - 1:
         raise LdbError('the log does not re-read cleanly after the write')
     for k, v in puts:
@@ -553,13 +698,16 @@ def ls_encode(s):
 
 
 _IDB_NAME = 'store:pin-state:dframe-starred-code'
+_IDB_TAIL = b'\x01' + bytes([len(_IDB_NAME)]) + _IDB_NAME.encode('utf-16-be')
+
+
+def is_idb_pin_key(k):
+    return len(k) == 4 + len(_IDB_TAIL) and k[0] == 0 and k[3] == 1 and k[4:] == _IDB_TAIL
 
 
 def idb_pin_key(db):
     """The IndexedDB object-store data key of the pin state in `db` ({key: value}), or None unless exactly one key matches."""
-    n16 = _IDB_NAME.encode('utf-16-be')
-    tail = b'\x01' + bytes([len(_IDB_NAME)]) + n16
-    hits = [k for k in db if len(k) == 4 + len(tail) and k[0] == 0 and k[3] == 1 and k[4:] == tail]
+    hits = [k for k in db if is_idb_pin_key(k)]
     return hits[0] if len(hits) == 1 else None
 
 
