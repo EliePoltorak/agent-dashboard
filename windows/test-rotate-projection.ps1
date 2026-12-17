@@ -795,7 +795,7 @@ Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap or an 
 
 # 14. #97: a repeat check right after NO USABLE TARGET is skipped only while nothing ranking reads has changed and no reset has passed.
 #     The real Get-RankingInputs / Test-NoTargetRepeat / Get-UsableReset over a temp seat store.
-foreach ($n in 'Get-RankingInputs', 'Test-NoTargetRepeat', 'Get-UsableReset') {
+foreach ($n in 'Get-RankingTextHash', 'Get-RankingInputs', 'Test-NoTargetInputsStable', 'Test-NoTargetRepeat', 'Get-UsableReset') {
   . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
 }
 $NoTargetRepeatSec = 30
@@ -897,6 +897,86 @@ Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --
       } else {
         Check '#106 ordinary prefetch does not prevent a stable no-target memo' ($rc1 -eq 3 -and [bool]$saved)
         Check '#106 unchanged --now reuses the memo without another ranking' ($rc2 -eq 3 -and $script:p97RankCount -eq 1 -and -not $script:p97Switched)
+      }
+    }
+  } finally {
+    $resolved = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
+    if ($resolved -and [IO.Path]::GetDirectoryName($resolved.ProviderPath) -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+      Remove-Item -LiteralPath $resolved.ProviderPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# Apply the real cache writer to a stable Fable rejection, then distinguish a later publisher's allowance.
+& {
+  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts', 'Get-UsageCached', 'Write-UsageCacheFile',
+                'Read-UsageCacheFile', 'Get-CacheObservationMs', 'Get-FableObservationMs', 'Set-CacheClaimInference', 'Set-FableClaimInference') {
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+  }
+  $Root = Join-Path ([IO.Path]::GetTempPath()) ("rot113-fable-" + [guid]::NewGuid().ToString('N'))
+  $RotateLastCheck = Join-Path $Root 'last-check'
+  $RotateState = Join-Path $Root 'state.json'
+  $RotateCapCount = 3; $RotateCapWindow = 600; $MinHeadroom = 5; $UsageTTL = 300
+  $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 600
+  $fable = Join-Path $Root 'B/usage-cache-fable.json'
+  function Get-ActiveLabel { 'A' }
+  function Get-Candidates { 'A'; 'B' }
+  function Get-AppSeatLabels {}
+  function Read-AccessDisabled {}
+  function Clear-AccessDisabled {}
+  function Write-RotateLog {}
+  function Write-SeatHealth {}
+  function Ping-ActiveSessions {}
+  function Profile-Email { 'test@example.invalid' }
+  function Test-MissingWindow { $false }
+  function Apply-Active { param($Label) $script:p113Switched = $Label; 0 }
+  function Get-ProxySample { [pscustomobject]@{ ok = $true; s5_stat = 'rejected'; s5_util = 1 } }
+  function Save-RotateState { param($State) $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $RotateState }
+  function Prefetch-Usage {
+    param($Labels, $Refresh, $WithFable)
+    if ($Refresh) { $script:p113Ranks++ }
+    elseif ($script:p113Publish) {
+      # Replace the Fable file after the selector has received and published a rejection, before memoization.
+      $stamp = [DateTimeOffset]::UtcNow
+      Write-UsageCacheFile $fable 'B' @{ts=$stamp.ToUnixTimeSeconds(); observed_ms=$stamp.ToUnixTimeMilliseconds() + 1;
+        data=[pscustomobject]@{ok=$true; http=200; oi7_stat='allowed'; oi7_util=0.1; oi7_reset=$reset}} $true
+      $script:p113Publish = $false
+      $script:p113Allowed = $true
+    }
+  }
+  function Probe-Usage {
+    param($Label, $Model)
+    if ($Label -ne 'B' -or $Model -ne 'fable') { throw "Unexpected fixture probe: $Label/$Model" }
+    $script:p113Probes++
+    if ($script:p113Allowed) {
+      return [pscustomobject]@{ label='B'; ok=$true; http=200; oi7_stat='allowed'; oi7_util=0.1; oi7_reset=$reset }
+    }
+    return [pscustomobject]@{ label='B'; ok=$true; http=429; oi7_stat='rejected'; oi7_util=1; oi7_reset=$reset }
+  }
+  try {
+    foreach ($label in 'A', 'B') {
+      $seat = Join-Path $Root $label
+      New-Item -ItemType Directory -Path $seat | Out-Null
+      $d = if ($label -eq 'A') { @{s5_stat='rejected'; s5_util=1} } else { @{s5_stat='allowed'; s5_util=0.2} }
+      $d.ok = $true; $d.http = 200
+      @{ts=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); data=$d} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $seat 'usage-cache.json')
+    }
+    foreach ($publish in $false, $true) {
+      Set-Content -LiteralPath $RotateState -Value '{}'
+      @{ts=([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-2); data=@{ok=$true; http=429; oi7_stat='rejected'; oi7_util=1; oi7_reset=$reset}} |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $fable
+      $script:UnknownProbeMemo = @{}
+      $script:p113Ranks = 0; $script:p113Probes = 0; $script:p113Publish = $publish; $script:p113Allowed = $false; $script:p113Switched = $null
+      $rc1 = Invoke-CheckRotateCore -ForceNow $true
+      $saved = (Get-Content -LiteralPath $RotateState -Raw | ConvertFrom-Json).noTarget
+      $cache = Read-UsageCacheFile $fable
+      $rc2 = Invoke-CheckRotateCore -ForceNow $true
+      if ($publish) {
+        Check '#113 a later Fable allowance invalidates the selector-owned rejection' ($rc1 -eq 3 -and -not $saved -and $cache.data.oi7_stat -eq 'allowed')
+        Check '#113 next --now ranks again and selects the now Fable-usable seat' ($rc2 -eq 0 -and $script:p113Ranks -eq 2 -and $script:p113Probes -eq 2 -and $script:p113Switched -eq 'B')
+      } else {
+        Check '#113 an unchanged Fable rejection writes a fresh cache and preserves the memo' ($rc1 -eq 3 -and [bool]$saved -and [int64]$cache.observed_ms -gt 0)
+        Check '#113 stable Fable rejection skips the next ranking and probe' ($rc2 -eq 3 -and $script:p113Ranks -eq 1 -and $script:p113Probes -eq 1 -and -not $script:p113Switched)
       }
     }
   } finally {
