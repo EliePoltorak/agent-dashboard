@@ -68,6 +68,14 @@ try {
   $forked = Record $seatA $tree $fork $side
   $null = Record $seatB $tree $fork $tip 2
 
+  # An array containing assistant is not a scalar transcript event kind.
+  $bad, $badRoot, $badTip = 1..3 | ForEach-Object { Id }
+  $badEvent = Event $badTip $badRoot $tree
+  $badEvent.type = @('assistant')
+  Transcript $tree $bad @((Event $badRoot $null $tree), $badEvent)
+  $badStale = Record $seatA $tree $bad $badRoot
+  $null = Record $seatB $tree $bad $badTip 2
+
   # An old, worktree-only session is not auto-archived even after it is reconciled.
   $old, $o1, $o2 = 1..3 | ForEach-Object { Id }
   Transcript $otherTree $old @((Event $o1 $null $otherTree), (Event $o2 $o1 $otherTree)) (20 * 1440)
@@ -91,9 +99,10 @@ try {
   Check 'other worktree for the same session uses its own tip' ((Read-RecordFixture $otherStale).lastAssistantUuid -eq $otherTip)
   Check 'encoding collision does not establish cwd identity' ((Read-RecordFixture $aliased).lastAssistantUuid -eq $a1)
   Check 'a sibling branch is not an earlier turn of the tip chain' ((Read-RecordFixture $forked).lastAssistantUuid -eq $side)
+  Check 'a malformed event kind is not evidence of an assistant tip' ((Read-RecordFixture $badStale).lastAssistantUuid -eq $badRoot)
   $oldAfter = Read-RecordFixture $oldStale
   Check 'old worktree-only session refreshed without bringing it into auto-archive' ($oldAfter.lastAssistantUuid -eq $o2 -and -not $oldAfter.isArchived)
-  Check 'no new record was needed' (@(Get-ChildItem -LiteralPath $index -Recurse -Filter 'local_*.json').Count -eq 12)
+  Check 'no new record was needed' (@(Get-ChildItem -LiteralPath $index -Recurse -Filter 'local_*.json').Count -eq 14)
   $ok = $true
 } finally {
   $env:USERPROFILE, $env:APPDATA = $priorHome, $priorApp

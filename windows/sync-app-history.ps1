@@ -1075,14 +1075,15 @@ $reconciled = 0
 function Read-WorktreeResume([IO.StreamReader]$reader, [string]$cwd) {
   $nodes = @{}
   $ambiguous = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-  $uuidRx = '^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+  $uuidRx = '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z'
   $tip = $null
   while ($null -ne ($line = $reader.ReadLine())) {
     if (-not ($line.Contains('"uuid"') -or $line.Contains('"assistant"'))) { continue }
     try { $event = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -DateKind String }
     catch { $tip = $null; continue }
     if ($event -isnot [Collections.IDictionary]) { continue }
-    $assistant = $event['type'] -ceq 'assistant'
+    $kind = $event['type']
+    $assistant = $kind -is [string] -and $kind -ceq 'assistant'
     $id = $event['uuid']
     if ($id -isnot [string] -or $id -notmatch $uuidRx) { if ($assistant) { $tip = $null }; continue }
     $here = $assistant -and $event['cwd'] -is [string] -and [string]::Equals($event['cwd'], $cwd, [StringComparison]::OrdinalIgnoreCase)
