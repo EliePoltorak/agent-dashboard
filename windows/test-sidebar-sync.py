@@ -3796,6 +3796,54 @@ def test_groups_fix3(tmp):
         else:
             check('F3-5 stash baseline, the app KEPT the edit: no line, differences=0', 'disputed' not in v and 'differences=0' in v, v)
 
+    # 6. the app's two mirrors of the groups (Local Storage, shared config): at launch it ADDS every assignment a mirror still holds, so a stale one undoes an un-grouping (live run 2026-12-17)
+    def put_mirrors(w, seat, scopes):
+        ls = os.path.join(w.seats, seat, 'Local Storage', 'leveldb')
+        L.append_batch(ls, [(L.ls_key(SS.LS_GROUPS), L.ls_encode(json.dumps({'value': scopes, 'tabId': 't', 'timestamp': 1})))])
+        cfg = {'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': [], SS.CFG_GROUPS: scopes, 'other': 1}}}
+        open(os.path.join(w.app, 'claude_desktop_config.json'), 'wb').write(json.dumps(cfg, indent=2, ensure_ascii=False).encode('utf-8'))
+
+    def cfg_mirror(g, name):
+        c = g.f(name)
+        return c and json.loads(__import__('base64').b64decode(c['b64']))['preferences']['epitaxyPrefs']
+
+    def members_of(o, scope):
+        return dict(o['state']['customGroupsByScope'][scope]['assignments'])
+
+    w = synced()
+    old = copy_obj(seat_df(w, 'C')['state']['customGroupsByScope'])
+    old['other/' + ORG] = {'groups': [], 'assignments': {'code:local_zz': 'cg-z'}, 'order': {}}
+    put_mirrors(w, 'C', old)
+
+    def ungroup1(o):
+        del o['state']['customGroupsByScope'][scD]['assignments']['code:local_d1']
+    leave(w, 'D', ungroup1, dep='d1', at=2)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    want = {'code:local_c2': old[scC]['assignments']['code:local_c2']}
+    snap = L.read_snapshot(os.path.join(g.dir, 'Local Storage', 'leveldb'))
+    m = json.loads(L.ls_decode(snap.entries[L.ls_key(SS.LS_GROUPS)][1]))
+    check('F3-6 a delivered un-grouping leaves the Local Storage mirror too', g.staged and members_of(gen_df(g).obj, scC) == want and m['value'][scC]['assignments'] == want, g.out + str(m))
+    cm = cfg_mirror(g, 'config.json')
+    check('F3-6 ... and the shared config mirror; other accounts and other keys stay', cm is not None and cm[SS.CFG_GROUPS][scC]['assignments'] == want and cm['other'] == 1
+          and cm[SS.CFG_GROUPS]['other/' + ORG] == old['other/' + ORG] and m['value']['other/' + ORG] == old['other/' + ORG], str(cm))
+
+    w = synced()                                                        # the seat's OWN un-grouping, undone by the config mirror another seat's app wrote meanwhile; nothing to deliver
+    stale = copy_obj(seat_df(w, 'C')['state']['customGroupsByScope'])
+    o = seat_df(w, 'C')
+    del o['state']['customGroupsByScope'][scC]['assignments']['code:local_c1']
+    put_df(w, 'C', o)
+    put_mirrors(w, 'C', stale)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    cm = cfg_mirror(g, 'config-stash.json')
+    check('F3-6 nothing to deliver: the config mirror still loses what the seat itself no longer holds', not g.staged and g.result['config'] == 'prepared' and cm is not None
+          and list(cm[SS.CFG_GROUPS][scC]['assignments']) == ['code:local_c2'], str(g.result) + str(cm))
+    g = w.stage('D', 'C', 'g3')
+    check('F3-6 groups off: the config mirror is not touched', g.result['config'] == 'match', str(g.result))
+    for bad in ([], {scC: None}, {scC: {'assignments': []}}):
+        put_mirrors(w, 'C', bad)
+        g = w.stage('D', 'C', 'g4' + str(len(str(bad))), groups=True)
+        check('F3-6 a mirror of an unknown shape is left alone: %r' % (bad,), g.result['config'] == 'match', str(g.result))
+
     # 7. an installed delete with no verify observation: the line says so, not "joins the group of the same name already synced"
     w = synced()
     deleted_and_kept(w, member='local_d2', verify=False)

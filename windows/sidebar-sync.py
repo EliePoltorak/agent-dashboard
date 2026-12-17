@@ -61,6 +61,8 @@ GSTATE_VERSION = 1
 DF_NAME = 'dframe-store'
 PEND_MARK = 'ccd-sync-pending:ccd/' + DF_NAME
 PEND_BASE = 'ccd-sync-pending-base:ccd/' + DF_NAME
+CFG_GROUPS = 'dframe-group-scopes'         # the app's mirror of every account's groups, in the shared config and (LS_GROUPS) in Local Storage
+LS_GROUPS = 'LSS-persisted.' + CFG_GROUPS
 BASE_LIMIT = 99000           # the app caps a pending base at 100,000 characters
 GPLAN = 'groups-plan.json'   # <gen>\groups-plan.json: what the stage delivered, read by --verify to advance the cursor
 # the app's wire names for a scope's group fields and the top-level prefs it syncs (from $F / Lj, claude.ai bundle of 2026-12-13); fixtures/dframe-wire-keys.json pins both lists
@@ -585,8 +587,8 @@ def write_gstate(path, gs):
 class Df:
     """A seat's `dframe-store` read from its Local Storage (ok False + why when it cannot be used), with the app's own pending-upload marker and base."""
 
-    def __init__(self, ok, why='', obj=None, raw=None, clean=True, marker=None, base=None):
-        self.ok, self.why, self.obj, self.raw, self.clean, self.marker, self.base = ok, why, obj, raw, clean, marker, base
+    def __init__(self, ok, why='', obj=None, raw=None, clean=True, marker=None, base=None, mirror=None):
+        self.ok, self.why, self.obj, self.raw, self.clean, self.marker, self.base, self.mirror = ok, why, obj, raw, clean, marker, base, mirror
 
 
 def read_df(ls_dir):
@@ -607,7 +609,7 @@ def read_df(ls_dir):
         def val(name):
             v = snap.entries.get(L.ls_key(name))
             return (L.ls_decode(v[1]) or None) if v else None
-        return Df(True, '', obj, e[1], bool(snap.clean), val(PEND_MARK), val(PEND_BASE))
+        return Df(True, '', obj, e[1], bool(snap.clean), val(PEND_MARK), val(PEND_BASE), (snap.entries.get(L.ls_key(LS_GROUPS)) or (0, None))[1])
     except (L.LdbError, ValueError) as ex:
         return Df(False, '%s is unreadable (%s)' % (DF_NAME, ex))
 
@@ -640,6 +642,32 @@ def gview(obj, scope):
 
 def own_scopes(obj, acct):
     return sorted(s for s in (obj['state'].get('customGroupsByScope') or {}) if isinstance(s, str) and s.casefold().startswith(acct.casefold() + '/'))
+
+
+def prune_mirror(mirror, obj, acct):
+    """Drop from the app's groups `mirror` ({scope: {groups, assignments, order}}, in place) every assignment the account's own scopes in the store `obj` no longer hold.
+    At launch the app ADDS what a mirror still holds to the store (it never takes a group from it), so a mirror older than the store undoes an un-grouping. -> changed"""
+    changed = False
+    for scope in own_scopes(obj, acct):
+        held = (obj['state']['customGroupsByScope'][scope] or {}).get('assignments')
+        m = mirror.get(scope) if isinstance(mirror, dict) else None
+        asg = m.get('assignments') if isinstance(m, dict) else None
+        if isinstance(held, dict) and isinstance(asg, dict) and not asg.keys() <= held.keys():
+            m['assignments'] = {k: v for k, v in asg.items() if k in held}
+            changed = True
+    return changed
+
+
+def mirror_put(df, obj, acct):
+    """[the Local Storage put that brings the seat's own mirror in line with the new store `obj`], or [] when it already is, is absent or is unreadable."""
+    try:
+        j = json.loads(L.ls_decode(df.mirror)) if df.mirror else None
+        if not isinstance(j, dict) or not prune_mirror(j.get('value'), obj, acct):
+            return []
+    except (L.LdbError, ValueError):
+        return []
+    j['timestamp'] = now_ms()
+    return [(L.ls_key(LS_GROUPS), encode_like(df.mirror, json.dumps(j, separators=(',', ':'), ensure_ascii=False)))]
 
 
 def group_snapshot(obj, acct):
@@ -1256,7 +1284,7 @@ def g_stage_target(gs, gp, target, acct, df, tview, gen, dep, installed=()):
         gp.skips.append('groups on %s: the three-way base is %d characters (over %d); the group part is skipped' % (target, units, BASE_LIMIT))
         return
     text = json.dumps(new, separators=(',', ':'), ensure_ascii=False)
-    gp.puts = [(L.ls_key(DF_NAME), encode_like(df.raw, text)), (L.ls_key(PEND_MARK), L.ls_encode(scope)), (L.ls_key(PEND_BASE), L.ls_encode(base))]
+    gp.puts = [(L.ls_key(DF_NAME), encode_like(df.raw, text)), (L.ls_key(PEND_MARK), L.ls_encode(scope)), (L.ls_key(PEND_BASE), L.ls_encode(base))] + mirror_put(df, new, acct)
     gp.projected = (scope, new)
     gp.baseline = g_fields(new, acct, scope, {scope: touched})
     gp.plan_file['staged'] = True
@@ -1405,8 +1433,8 @@ def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known
     return views, stash
 
 
-def new_config_bytes(app_dir, pins):
-    """-> None when the config's list already holds these pins, else (sha256 of the config read, new file bytes). Skip when the file's
+def new_config_bytes(app_dir, pins, obj=None, acct=''):
+    """`obj`: the group store that goes in with it (None: groups off), for the config's groups mirror. -> None when the config already matches, else (sha256 of the config read, new file bytes). Skip when the file's
     shape cannot be verified (it must round-trip byte for byte through json with indent 2)."""
     p = os.path.join(app_dir, 'claude_desktop_config.json')
     try:
@@ -1420,9 +1448,12 @@ def new_config_bytes(app_dir, pins):
             raise ValueError('pin list has an unknown shape')
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Skip('config not changed (%s)' % e)
+    pruned = obj is not None and prune_mirror(prefs.get(CFG_GROUPS), obj, acct)
     if set(cur) == set(pins):
-        return None
-    prefs[CFG_PIN] = list(pins)
+        if not pruned:
+            return None
+    else:
+        prefs[CFG_PIN] = list(pins)
     return hashlib.sha256(raw).hexdigest(), json.dumps(cfg, indent=2, ensure_ascii=False).encode('utf-8')
 
 
@@ -1501,15 +1532,15 @@ def baseline_obj(gen, pins, manifest):
     return {'gen': gen, 'pins': list(pins), 'manifest': manifest}
 
 
-def prepare_config(app_dir, pins, gdir, name, pair):
-    """The shared config's outcome for a pin list: 'match', 'prepared' (<gen>\\<name> written, naming `pair`) or 'refused: <why>'. Any older file of that name goes."""
+def prepare_config(app_dir, pins, gdir, name, pair, obj=None, acct=''):
+    """The shared config's outcome for a pin list and the group store `obj`: 'match', 'prepared' (<gen>\\<name> written, naming `pair`) or 'refused: <why>'. Any older file of that name goes."""
     path = os.path.join(gdir, name)
     try:
         os.unlink(path)
     except OSError:
         pass
     try:
-        cfg = new_config_bytes(app_dir, pins)
+        cfg = new_config_bytes(app_dir, pins, obj, acct)
     except Skip as e:
         return 'refused: %s' % e
     if cfg is None:
@@ -1602,7 +1633,8 @@ def run_stage(a):
                 os.unlink(bs)
             except OSError:
                 pass
-        stash_cfg = (prepare_config(app_dir, tp.pins, gdir, 'config-stash.json', 'stash') if tp.ok else 'refused: the target seat was not read', 'stash')
+        gobj = tdf.obj if gfields is not None else None
+        stash_cfg = (prepare_config(app_dir, tp.pins, gdir, 'config-stash.json', 'stash', gobj, seats[a.target]) if tp.ok else 'refused: the target seat was not read', 'stash')
         config_outcome, config_pair = stash_cfg
         # marker_ok: the target's own departure marker reads cleanly against the stash that a stash install puts in. Only then may the rotator continue that
         # seat's baseline lineage instead of using baseline-stash.json (a marker whose manifests are newer than the stash's belongs to other databases).
@@ -1683,7 +1715,7 @@ def run_stage(a):
                         write_text(os.path.join(gdir, 'baseline.json'), jdump(bobj))
                         if gp is not None and gp.plan_file:
                             write_text(os.path.join(gdir, GPLAN), jdump(gp.plan_file))
-                        config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged'), 'staged'
+                        config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged', gp.projected[1] if gputs else gobj, seats[a.target]), 'staged'
                     except Skip as e:
                         plan.skips.append(str(e))
                         n = 0
