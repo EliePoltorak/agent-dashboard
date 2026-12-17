@@ -14,7 +14,7 @@ After every relaunch the journey reads the LIVE app's groups (read-only snapshot
 are clear; up to 3 minutes, else INCOMPLETE), before the sync's own check has
 published (.sidebar-sync-work\<gen>\verify.txt is written only after the check's second read, ~3 minutes in), and a POST-RE-READ snapshot once verify.txt for THAT switch
 (same gen) exists and says its group re-read was clean. Every expectation is checked at both phases. Evidence that is not clean or not for this gen makes the run INCOMPLETE,
-never a passed row. The result block at the end is what goes into the PR comment: JOURNEY: PASS only when all 33 required checks ran and passed; JOURNEY: INCOMPLETE when
+never a passed row. The result block at the end is what goes into the PR comment: JOURNEY: PASS only when all 31 required checks ran and passed; JOURNEY: INCOMPLETE when
 the run stopped, was declined, or lacked clean evidence; JOURNEY: FAIL when a check failed.
 
 Steps (seats From = C, To = D):
@@ -24,9 +24,9 @@ Steps (seats From = C, To = D):
   1b a LATER visit: switch to From and back to To touching nothing, so the two journey groups are delivered, confirmed and untouched
   2  on To (that later visit): rename "Journey A" to "journey a" (case only), MOVE the session of B into A, REORDER (B above A)   -> switch to From: all three arrived,
      and the relative order is B above A
-  3  ELSEWHERE EDIT: while the app is on From, on ANOTHER device or client of To's account make a change that touches the server's groups AND sections (create
-     "Journey E" and COLLAPSE another group; you name it), then switch to To (its stash is older than that edit): the elsewhere edit AND the collapse must survive on To
-     and Journey E must reach From
+  3  ELSEWHERE EDIT: while the app is on From, on ANOTHER device or client of To's account create "Journey E" (it changes the
+     server's groups AND sections), then switch to To (its stash is older than that edit): Journey E must survive on To and reach From. Not checked: whether a group is
+     collapsed; the app keeps that per device (its merge of the server copy puts the local value back)
   4  on From: DELETE "Journey B" and UN-GROUP a session of A (you name it)   -> switch to To: both arrived, that session is no longer a member (a reorder made elsewhere
      in step 3 may be lost here: expected)
   5  ELSEWHERE DELETE: delete "Journey E" elsewhere, switch to From, then To: it is gone on both
@@ -47,7 +47,7 @@ $script:failed = 0          # rows that ran and FAILED
 $script:passed = 0          # required rows that ran and passed
 $script:incomplete = $false # a row lacked clean, generation-matched evidence, or the run stopped / was declined
 $script:finished = $false   # set only by the last statement of the run
-$REQUIRED = 33           # every Record/Check row below that must pass: step 0 (1), 1 (5), 1b (2), 2 (5), 3 (8), 4 (3), 5 (6), 6 (3)
+$REQUIRED = 31           # every Record/Check row below that must pass: step 0 (1), 1 (5), 1b (2), 2 (5), 3 (6), 4 (3), 5 (6), 6 (3)
 
 function Say([string]$m, [string]$c = 'Cyan') { Write-Host $m -ForegroundColor $c }
 function Ask([string]$q) { (Read-Host "$q [y/n]") -match '^(y|yes)$' }
@@ -202,14 +202,10 @@ try {
   # The app hides a group with no visible session on that device (its "Empty groups" option is off by default), and the journey's sessions exist only on this PC.
   Say "First, on the OTHER device: look at the ACCOUNT the app shows. It must be seat ${To}'s own account; a seat switch there can report success and leave the app on another account. If it is not, sign the app in to it." 'Yellow'
   Say "Then show empty groups there: on the heading above the ungrouped sessions, the ""Group and sort"" button > Show > ""Empty groups"" (or ask Claude in a Code session there: ""use the sidebar set_view tool to set show_empty_groups to true""). You must see ""journey a"" and ""Journey B"" before you go on. Leave it on until the end." 'White'
-  Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"" and COLLAPSE another group (note its name). Wait ~3 minutes." 'White'
-  $names = @((Get-Groups).groups | ForEach-Object { $_.name })
-  while ($names -cnotcontains ($collapsed = Read-Host 'Name of the group you collapsed')) { Say "No group has exactly that name. The groups are: $($names -join ', ')" 'Yellow' }
+  Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"". Wait ~3 minutes." 'White'
   if (-not (Ask 'Done?')) { Remind-Restore; return }
   $gen = Switch-To $To
-  $step3 = @(
-    @{ n = 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there)'; t = { param($g) (G $g 'Journey E') -ne $null } },
-    @{ n = "step 3: the elsewhere COLLAPSE survived on the target ($collapsed is collapsed)"; t = { param($g) $c = G $g $collapsed; $c -and ($c.collapsed -eq $true) } })
+  $step3 = @(@{ n = 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there)'; t = { param($g) (G $g 'Journey E') -ne $null } })
   $null = Check-Switch $To $gen $step3
   $gen = Switch-To $From
   $null = Check-Switch $From $gen @(@{ n = 'step 3: Journey E reached the other seat'; t = { param($g) (G $g 'Journey E') -ne $null } })
