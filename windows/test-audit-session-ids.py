@@ -26,7 +26,7 @@ class AuditTest(unittest.TestCase):
         p.write_text(json.dumps(record), encoding='utf-8-sig')
         return p
 
-    def run_audit(self, status):
+    def run_audit(self, status, *, contains=(), excludes=()):
         def snapshot():
             return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
                     for p in self.root.rglob('*') if not p.is_symlink()}
@@ -38,6 +38,10 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(run.returncode, status, run.stdout)
         for secret in (str(self.root), 'private', 'local_', 'account-x'):
             self.assertNotIn(secret, run.stdout.lower())
+        for phrase in contains:
+            self.assertIn(phrase, run.stdout)
+        for phrase in excludes:
+            self.assertNotIn(phrase, run.stdout)
         return json.loads(run.stdout.splitlines()[0])
 
     def test_counts_links_not_seat_pairs_and_never_rekeys(self):
@@ -53,7 +57,7 @@ class AuditTest(unittest.TestCase):
         (self.root / 'git-worktrees.json').write_text(json.dumps({A: [A, {'session': B}], 'extra': C}))
         (self.index / 'account-x' / 'org' / (C + '.jsonl')).write_bytes(b'not metadata')
         self.assertEqual(self.run_audit(1), {
-            'account_folders': 3, 'accounts_with_records': 3, 'anomalies': 0,
+            'account_folders': 3, 'accounts_with_records': 3, 'anomalies': 0, 'records_without_cli_id': 0,
             'cross_account_filenames': 2, 'shared_session_ids': 2, 'shared_with_one_cli_id': 1,
             'shared_with_notes_directory': 1, 'shared_mentioned_in_worktrees': 2,
             'spawned_from_references_to_shared': 1, 'start_chain_references_to_shared': 1,
@@ -69,6 +73,26 @@ class AuditTest(unittest.TestCase):
         self.assertIsNone(result['shared_with_notes_directory'])
         self.assertIsNone(result['shared_mentioned_in_worktrees'])
 
+    def test_missing_cli_id_does_not_hide_confirmed_sharing(self):
+        self.record('account-x', A)
+        self.record('account-y', A, cliSessionId=None)
+        self.record('account-y', B, cliSessionId='  ')
+        # An omitted field is valid too (the fixture helper normally supplies it).
+        self.record('account-x', C).write_text(json.dumps({'sessionId': C}))
+        result = self.run_audit(1, contains=('Review shared references',), excludes=('Incomplete:',))
+        self.assertEqual(result['shared_session_ids'], 1)
+        self.assertEqual(result['shared_with_one_cli_id'], 0)
+        self.assertEqual(result['records_without_cli_id'], 3)
+        self.assertEqual(result['anomalies'], 0)
+
+    def test_missing_cli_id_does_not_make_distinct_sessions_incomplete(self):
+        self.record('account-x', A, cliSessionId='')
+        self.record('account-y', B)
+        result = self.run_audit(0, excludes=('Incomplete:', 'Review shared references'))
+        self.assertEqual(result['shared_session_ids'], 0)
+        self.assertEqual(result['records_without_cli_id'], 1)
+        self.assertEqual(result['anomalies'], 0)
+
     def test_mismatched_missing_and_corrupt_records_are_not_clean(self):
         self.record('account-x', A)
         self.record('account-y', A).write_bytes(b'{"private":')
@@ -76,8 +100,10 @@ class AuditTest(unittest.TestCase):
         self.record('account-y', C, sessionId=None)
         self.record('account-y', D, cliSessionId=[])
         (self.root / 'git-worktrees.json').write_bytes(b'not json')
-        result = self.run_audit(2)
+        result = self.run_audit(2, contains=('Review shared references', 'Incomplete:'),
+                                excludes=('at least two accounts',))
         self.assertEqual(result['anomalies'], 5)
+        self.assertEqual(result['records_without_cli_id'], 0)
         self.assertEqual(result['cross_account_filenames'], 1)
         self.assertEqual(result['shared_session_ids'], 1)
         self.assertIsNone(result['shared_mentioned_in_worktrees'])
@@ -85,7 +111,7 @@ class AuditTest(unittest.TestCase):
     def test_missing_and_single_account_are_incomplete(self):
         self.assertGreater(self.run_audit(2)['anomalies'], 0)
         self.record('account-x', A)
-        self.assertEqual(self.run_audit(2)['accounts_with_records'], 1)
+        self.assertEqual(self.run_audit(2, contains=('at least two accounts',))['accounts_with_records'], 1)
 
     def test_linked_record_is_not_opened(self):
         actual = self.record('account-x', A)

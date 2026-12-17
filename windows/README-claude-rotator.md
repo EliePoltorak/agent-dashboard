@@ -976,8 +976,10 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   No transcripts, note contents, login files or app config are needed. Do not upload the snapshot.
   The command prints counts, not IDs: cross-account filenames vs. actual shared IDs, how many of those IDs share a CLI ID,
   references to those IDs in parent/chain fields, and IDs with a notes directory or an exact worktree JSON key/value mention
-  (not proof of a lease). A missing optional source is `null`, not zero. Exit 0: no shared IDs found in the supplied index;
-  1: shared IDs found; 2: incomplete (check for unreadable, inconsistent or linked entries, or too few accounts).
+  (not proof of a lease). A missing optional source is `null`, not zero. `records_without_cli_id` counts readable records with
+  a valid session ID but an absent, null or blank CLI ID. Those records still count toward shared session IDs, not toward confirmed
+  CLI agreement. Exit 0: no shared IDs found in the supplied index; 1: shared IDs found; 2: incomplete (unreadable, inconsistent
+  or linked entries, or too few accounts). Even on exit 2, the report calls out confirmed shared IDs.
   If IDs are shared, preserve the backup and check references before any repair. This does not establish which seat owns an
   original, inspect all app-managed references, or change anything.
 - **No record is moved or deleted.** Runs before 2026-11-16 moved pruned records to

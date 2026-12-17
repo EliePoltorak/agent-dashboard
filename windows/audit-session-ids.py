@@ -42,6 +42,7 @@ def mentions(obj):
 
 def audit(root):
     errors = 0
+    without_cli = 0
     names, ids, clis = defaultdict(set), defaultdict(set), defaultdict(set)
     parents, roots = [], []
     accounts, indexed = set(), set()
@@ -84,9 +85,17 @@ def audit(root):
                         ids[sid].add(acct)
                         indexed.add(acct)
                         cli = row.get('cliSessionId')
-                        cli = cli.lower() if isinstance(cli, str) and cli.strip() else None
+                        if cli is None or (isinstance(cli, str) and not cli.strip()):
+                            without_cli += 1
+                            cli = None
+                        elif isinstance(cli, str):
+                            cli = cli.lower()
+                        else:
+                            # An unexpected type is malformed, not merely an absent CLI ID.
+                            errors += 1
+                            cli = None
                         clis[sid].add(cli)
-                        if name != sid or not cli:
+                        if name != sid:
                             errors += 1
                         for obj, key, dest in (('spawnedFrom', 'sessionId', parents), ('startChain', 'firstSessionId', roots)):
                             ref = row.get(obj)
@@ -121,6 +130,7 @@ def audit(root):
     return {
         'account_folders': len(accounts),
         'accounts_with_records': len(indexed),
+        'records_without_cli_id': without_cli,
         'cross_account_filenames': sum(len(seats) > 1 for seats in names.values()),
         'shared_session_ids': len(shared),
         'shared_with_one_cli_id': sum(len(clis[s]) == 1 and None not in clis[s] for s in shared),
@@ -144,13 +154,15 @@ def main():
         print('Snapshot unavailable: supply a regular offline directory.')
         return 2
     print(json.dumps(result, sort_keys=True))
-    if result['anomalies'] or result['accounts_with_records'] < 2:
-        print('Incomplete: check the snapshot and include records from at least two accounts. Do not re-key.')
-        return 2
     if result['shared_session_ids']:
         print('Review shared references and backups before any repair. No IDs were changed.')
-        return 1
-    return 0
+    if result['anomalies']:
+        print('Incomplete: check the snapshot for unreadable, inconsistent or linked entries. Do not re-key.')
+    if result['accounts_with_records'] < 2:
+        print('Incomplete: include records from at least two accounts. Do not re-key.')
+    if result['anomalies'] or result['accounts_with_records'] < 2:
+        return 2
+    return 1 if result['shared_session_ids'] else 0
 
 
 if __name__ == '__main__':
