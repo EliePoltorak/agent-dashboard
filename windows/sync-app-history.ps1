@@ -18,6 +18,8 @@
   record that differs from what Write-Record writes in a field it fixes (permissionMode, effort, titleSource, completedTurns,
   chromePermissionMode, classifierSummaryEnabled, spawnSeed, the four lists), has any other key (pin and archive flags aside), or lacks one -- and a
   session a real record names as its parent or chain root, count as the app's). It never removes a record, so records earlier runs fabricated stay until deleted in the app.
+  An unreadable record counts as present only if the flag baseline recorded that exact seat/folder/file's
+  session ID; its linked copies wait, and an unknown file is not guessed from its name.
 
   AUTO-ARCHIVE
   ------------
@@ -733,6 +735,7 @@ function Test-CloneSrc($j) { if ($wtCli.Contains([string]$j.cliSessionId)) { $j.
 $hasRec = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # cliSessionIds with a record of this repo on some seat that is not in Write-Record's shape (Test-Fabricated false), plus the parents any real record names, of this repo or another (added in the FAMILIES section; read only by the pass-2 copy gate); letter case aside, like $recIndex
 $bucketRecs = @{}  # "acct|sub" -> list of @{ file; j; fab }
 $unreadableRecs = 0   # records skipped below because they could not be read or parsed
+$unreadableBySeat = @{}   # account -> actual unreadable files found in its index, never a path inferred from a session id
 $cwdSpelling = @{}    # sub and "acct|sub" -> the app's own spelling of this workspace (the match below ignores case)
 foreach ($acct in $accts) {
   $subCounts[$acct.Name] = @{}
@@ -741,8 +744,13 @@ foreach ($acct in $accts) {
     $list = New-Object System.Collections.Generic.List[object]
     foreach ($f in Get-ChildItem -LiteralPath $sub.FullName -File -Filter '*.json') {
       $j = $null
-      try { $j = Read-Record $f.FullName } catch { $unreadableRecs++; continue }
-      if ($null -eq $j -or $j -isnot [System.Management.Automation.PSCustomObject]) { $unreadableRecs++; continue }   # empty or "null" (e.g. truncated): unreadable, like a parse error
+      try { $j = Read-Record $f.FullName } catch { $j = $null }
+      if ($j -isnot [System.Management.Automation.PSCustomObject]) {
+        $unreadableRecs++
+        if (-not $unreadableBySeat.ContainsKey($acct.Name)) { $unreadableBySeat[$acct.Name] = [Collections.Generic.List[IO.FileInfo]]::new() }
+        $unreadableBySeat[$acct.Name].Add($f)
+        continue
+      }
       $isFab = [bool](Test-Fabricated $j)   # once per record; reused below and by the parent loop (FAMILIES)
       $list.Add(@{ file = $f; j = $j; fab = $isFab })
       if ($j.cliSessionId -and (Test-OfRepo $j)) {
@@ -818,7 +826,10 @@ if ($appUp) {
     $why = if ($AssumeAppRunning) { '-AssumeAppRunning' } else { "$(@($script:appBlockers)[0])$(if (@($script:appBlockers).Count -gt 1) { " and $(@($script:appBlockers).Count - 1) more" })" }
     "archive/pin flags not synced: the desktop app (or a claude process not at a known CLI path) is running ($why; they sync$(if ($MaxAgeDays -gt 0) { ', and old sessions are auto-archived,' }) at the next seat switch)"
   }
-} elseif (Test-Path -LiteralPath $flagStatePath) {
+}
+# Pass 2 also needs the exact record identities when the desktop app is open. Read only
+# if flags will sync or a skipped record could use the map; never write flags with the app open.
+if ((-not $appUp -or $unreadableRecs) -and (Test-Path -LiteralPath $flagStatePath)) {
   # A present-but-unreadable state file is NOT a first run: a first run unions every flag, which
   # would resurrect everything the user un-archived/unpinned since. Skip and say so.
   try {
@@ -827,11 +838,14 @@ if ($appUp) {
     foreach ($fk in 'isArchived', 'isStarred') { if ($flagPrevAll[$fk] -isnot [hashtable]) { throw "'$fk' is not an object" } }
     foreach ($fk in 'cli', 'autoArchived') { if ($flagPrevAll.ContainsKey($fk) -and $flagPrevAll[$fk] -isnot [hashtable]) { throw "'$fk' is not an object" } }
   } catch {
-    $flagSkip = $true
-    if ($_.Exception -is [IO.IOException] -and ($_.Exception.HResult -band 0xFFFF) -in 32, 33) {
-      Write-Warning "flag state file $flagStatePath is in use ($($_.Exception.Message)); archive/pin flags not synced this run. This clears on its own; do not delete it."
-    } else {
-      Write-Warning "flag state file $flagStatePath is unreadable ($($_.Exception.Message)); archive/pin flags not synced this run. If it is corrupt, delete it to start again (the next run then counts a flag set on any seat as set on all, and, with the app closed, archives every old unpinned session of this workspace with a local transcript and no autoArchiveExempt record once more, un-archived ones included, because deleting it also forgets which sessions were archived for age)"
+    $flagPrevAll = $null
+    if (-not $appUp) {
+      $flagSkip = $true
+      if ($_.Exception -is [IO.IOException] -and ($_.Exception.HResult -band 0xFFFF) -in 32, 33) {
+        Write-Warning "flag state file $flagStatePath is in use ($($_.Exception.Message)); archive/pin flags not synced this run. This clears on its own; do not delete it."
+      } else {
+        Write-Warning "flag state file $flagStatePath is unreadable ($($_.Exception.Message)); archive/pin flags not synced this run. If it is corrupt, delete it to start again (the next run then counts a flag set on any seat as set on all, and, with the app closed, archives every old unpinned session of this workspace with a local transcript and no autoArchiveExempt record once more, un-archived ones included, because deleting it also forgets which sessions were archived for age)"
+      }
     }
   }
 }
@@ -894,7 +908,12 @@ function Test-ChangedSinceRead($rec) {
 $flagHeld = New-Object 'System.Collections.Generic.HashSet[string]'   # "flag|cli|key" of unreadable known records
 $flagWarned = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)   # warn once per record
 $flagPrevCli = New-Object System.Collections.Hashtable ([StringComparer]::OrdinalIgnoreCase)   # key -> cliSessionId, last run
-if ($flagPrevAll -and $flagPrevAll['cli']) { foreach ($k in $flagPrevAll['cli'].Keys) { $flagPrevCli[$k] = [string]$flagPrevAll['cli'][$k] } }
+if ($flagPrevAll -and $flagPrevAll['cli']) {
+  foreach ($k in $flagPrevAll['cli'].Keys) {
+    $oldCli = $flagPrevAll['cli'][$k]
+    if ($oldCli -is [string] -and $oldCli) { $flagPrevCli[$k] = $oldCli }
+  }
+}
 $flagPrevCi = @{}
 $seenKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 if (-not $flagSkip) {
@@ -1267,12 +1286,30 @@ foreach ($acct in $accts) {
 
   # cli -> the session id this seat holds for it (first seen), plus what this pass adds: a carried child's links name these.
   $seatSid = @{}
-  # sessions whose clone this run skipped because its source was unreadable or had changed: a clone whose parent chain or chain
-  # root is one of them waits too, so the new skip never leaves a copy linked to an id this seat lacks (a copy is never refreshed)
+  # Sessions whose local record could not be read or whose clone was skipped because its source
+  # changed: linked copies wait rather than point across seats (a copy's links are not refreshed).
   $deferred = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
   # a record Write-Record just fabricated: its id (the file name it wrote) and presence, so a child cloned later links to it
   function Add-Made([string]$c) { $mr = $madeRecs[$madeRecs.Count - 1]; $seatSid[$c] = [IO.Path]::GetFileNameWithoutExtension($mr.path); [void]$present.Add($c) }
   foreach ($r in $recs) { $sc = [string]$r.j.cliSessionId; if ($sc -and $r.j.sessionId -and -not $seatSid.ContainsKey($sc)) { $seatSid[$sc] = [string]$r.j.sessionId } }
+
+  # Use only the saved identity for this exact path, not another seat's sessionId
+  # or the filename (which is not the CLI id). The unreadable file is left alone.
+  foreach ($f in $unreadableBySeat[$acct.Name]) {
+    $key = $f.FullName.Substring($ccs.Length).TrimStart('\')
+    $oldCli = $flagPrevCli[$key]
+    if ($oldCli) {
+      [void]$present.Add($oldCli)
+      if (-not $seatSid.ContainsKey($oldCli)) {
+        [void]$deferred.Add($oldCli)
+        # With the app open the flag pass did not report this file. Warn only for this
+        # workspace's eligible sessions, not for every unreadable record on the seat.
+        if ($appUp -and ($keep.Contains($oldCli) -or ($allT.Contains($oldCli) -and $pinnedCli.Contains($oldCli))) -and $flagWarned.Add($key)) {
+          Write-Warning "could not read $($f.FullName); this session's copy is held until the record can be read again"
+        }
+      }
+    }
+  }
 
   # Add kept transcripts missing from this sub: clone the best record from another bucket (a real title first, preserving
   # the app's own AI titles; a blank one as a last resort for repo sessions), else fabricate (never a worktree-only session).
@@ -1286,13 +1323,13 @@ foreach ($acct in $accts) {
     if ($wtCli.Contains($m.BaseName) -and -not ($src -and $src.good)) { [void]$wtSkip.Add($m.BaseName); continue }
     # Even a date-titled app record carries resume metadata a fabricated stub would lose.
     if ($src -and ($src.good -or (($src.rank -eq 1 -or -not $src.fab) -and -not $wtCli.Contains($m.BaseName)))) {
+      if ($deferred.Count) {   # an ancestor's local record or clone was unreadable; wait, including in a preview
+        $x = $m.BaseName; $seenA = @{}; $wait = $false
+        while ($cliParent.ContainsKey($x) -and -not $seenA.ContainsKey($x) -and $seenA.Count -lt 50) { $seenA[$x] = $true; $x = $cliParent[$x]; if ($deferred.Contains($x)) { $wait = $true; break } }
+        if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
+      }
       if ($DryRun) { $cloned++ }
       else {
-        if ($deferred.Count) {   # an ancestor's clone was skipped above (clones run parents first): wait for it
-          $x = $m.BaseName; $seenA = @{}; $wait = $false
-          while ($cliParent.ContainsKey($x) -and -not $seenA.ContainsKey($x) -and $seenA.Count -lt 50) { $seenA[$x] = $true; $x = $cliParent[$x]; if ($deferred.Contains($x)) { $wait = $true; break } }
-          if ($wait) { [void]$deferred.Add($m.BaseName); Write-Warning "$($m.BaseName) waits for its parent's copy on $bestSub; retried next run"; continue }
-        }
         # the source is read before the try below: one that cannot be read or parsed now is skipped (retried next run), never replaced by a fabricated stub
         try { $cj = Get-Content -LiteralPath $src.path -Raw | ConvertFrom-Json -NoEnumerate -DateKind String }   # the record pass 1 or pass 1.5 chose, read now
         catch { Write-Warning "could not read the record to clone for $($m.BaseName) ($($_.Exception.Message)); retried next run"; [void]$deferred.Add($m.BaseName); continue }
