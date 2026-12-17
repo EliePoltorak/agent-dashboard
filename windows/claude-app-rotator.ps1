@@ -996,13 +996,13 @@ function Get-NeutralDir {
   foreach ($d in @($env:SystemRoot, $env:TEMP)) { if ($d -and (Test-Path -LiteralPath $d)) { return $d } }
   $null
 }
-function Start-IdleProcess([hashtable]$Splat) {
-  # Owner rule 10e: the stage and verify children run at IDLE whatever launched this script (a manual `claude-account --switch` from an ordinary terminal
-  # included). A child starts at its parent's class, so this shell goes to Idle for the launch and back after (the app launch is the reverse, in
-  # Start-ClaudeApp, and stays as it is).
+function Start-IdleProcess([hashtable]$Splat, [string]$Class = 'Idle') {
+  # Owner rule 10e: these children run at IDLE whatever launched this script (a manual `claude-account --switch` from an ordinary terminal included). One exception, the owner's
+  # (2026-12-17, "Raise it one level"): the stage runs at BelowNormal. The app is closed while it runs, and at Idle other idle work (test runs) pushed it past its 60 s, so the sync was skipped.
+  # A child starts at its parent's class, so this shell goes to $Class for the launch and back after (the app launch is the reverse, in Start-ClaudeApp, and stays as it is).
   $me = Get-Process -Id $PID; $was = $me.PriorityClass
   try {
-    try { $me.PriorityClass = 'Idle' } catch {}
+    try { $me.PriorityClass = $Class } catch {}
     # the detached child must not hold the caller's folder (it would block deleting or moving it) nor the seat root: it starts in a neutral folder
     $nd = Get-NeutralDir
     if (-not $Splat.ContainsKey('WorkingDirectory') -and $nd) { $Splat['WorkingDirectory'] = $nd }
@@ -1019,7 +1019,7 @@ function Invoke-SidebarStage([string]$prev, [string]$label, [string]$gen) {
   $argv = @($cmd.args) + @('--stage', '--leaving', $prev, '--target', $label, '--gen', $gen, '--seats', $SeatRoot, '--app', $AppDir)
   if (Get-SidebarGroupsOn) { $argv += '--groups' }
   try {
-    $p = Start-IdleProcess @{ FilePath = $cmd.file; ArgumentList = (Join-Args $argv); PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $gdir 'stage.out'); RedirectStandardError = (Join-Path $gdir 'stage.err') }
+    $p = Start-IdleProcess @{ FilePath = $cmd.file; ArgumentList = (Join-Args $argv); PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $gdir 'stage.out'); RedirectStandardError = (Join-Path $gdir 'stage.err') } -Class BelowNormal
     if (-not $p.WaitForExit($script:StageTimeoutSec * 1000)) {
       try { Stop-Process -Id $p.Id -Force } catch {}
       return @{ ran = $false; reason = "the stage did not finish in $($script:StageTimeoutSec) s"; gdir = $gdir }

@@ -677,7 +677,7 @@ If the started marker cannot be written, the seat is not mirrored at all: its st
 **Whole-or-nothing install.** Each sidebar database dir (staged or the seat's own) is mirrored into an empty `<dir>.new` sibling, its file set is checked
 against the source exactly, and only then renamed into place; a staged file cannot survive a fallback to the stash, and the baseline is valid only after
 that check passed; the baseline is written only after it. Before anything is moved, a target that has an owner must show a readable `config.json` with that account's uuid, or the switch is refused. After the install, the live login must be that account's, or the switch fails
-(the previous login is in `.swap-backups\<gen>`). The login files (`config.json` and friends) are copied with errors stopping the switch. The stage and verify children are started at Idle priority; the app itself is launched as before. A refused switch reopens the old login
+(the previous login is in `.swap-backups\<gen>`). The login files (`config.json` and friends) are copied with errors stopping the switch. The stage child is started at BelowNormal priority (at Idle, other idle work such as test runs pushed it past its 60 s and the sync was skipped) and the verify child at Idle; the app itself is launched as before. A refused switch reopens the old login
 through the same history-locked launch as a successful one.
 
 **Baseline order.** The stage reports an explicit config outcome for the pair that is installed (`match`, `prepared` or `refused: <why>`). The rotator

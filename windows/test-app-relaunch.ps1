@@ -1905,10 +1905,10 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc $body @{}
   Check 'a refused switch reopens the old login WITH the history lock held, and says so' ($r.out -match 'HISTLOCK_AT_LAUNCH=True' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
-  # Idle: the stage child runs at Idle even when the rotator was started at Normal; this shell's class is restored afterwards
+  # priority: the stage child runs at BelowNormal, the other children at Idle, whatever the rotator was started at; this shell's class is restored afterwards
   $sc = New-Scenario 'r4h'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $prio = Join-Path $sc 'stub.prio'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_PRIO_FILE = $prio }
-  Check 'the stage child of a whole switch (the scenario itself at Idle) runs at Idle' ((Rdf $prio) -eq 'Idle') "prio=$(Rdf $prio) $($r.out)"
+  Check 'the stage child of a whole switch (the scenario itself at Idle) runs at BelowNormal, above other idle work' ((Rdf $prio) -eq 'BelowNormal') "prio=$(Rdf $prio) $($r.out)"
   $sc = New-Scenario 'r4i'
   $body = "(Get-Process -Id `$PID).PriorityClass = 'Normal'`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WorkingDirectory) Write-Host ('STUB-CHILD-STARTED-AT=' + (Get-Process -Id `$PID).PriorityClass) }`nStart-IdleProcess @{ FilePath = 'x'; ArgumentList = 'y' }; Write-Host ('SHELL-AFTER=' + (Get-Process -Id `$PID).PriorityClass)"
   $r = Invoke-Scenario $sc $body @{}
