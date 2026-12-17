@@ -112,6 +112,15 @@ function Get-ErrCode { 'fixture' }
     [IO.File]::WriteAllText((Join-Path $root 'claude-app-seat-keepalive.ps1'), 'exit 17')
     & cscript.exe //nologo $wrapper
     Check ($LASTEXITCODE -eq 17) 'scheduled task wrapper discarded the child exit code'
+
+    # Force a missing executable in the disposable copy; no system PATH or scheduler changes.
+    $launcher = [IO.File]::ReadAllText($wrapper)
+    $missing = 'missing-' + [guid]::NewGuid().ToString('N') + '.exe'
+    $missingLauncher = $launcher.Replace('shell.Run("pwsh ', ('shell.Run("' + $missing + ' '))
+    Check ($missingLauncher -cne $launcher) 'could not isolate the missing-executable path'
+    [IO.File]::WriteAllText($wrapper, $missingLauncher)
+    $diagnostic = & cscript.exe //nologo $wrapper 2>&1 | Out-String
+    Check ($LASTEXITCODE -eq 1 -and [string]::IsNullOrWhiteSpace($diagnostic)) 'failed launch was not reported quietly'
   }
   Write-Host 'app-seat keepalive offline tests passed'
 } finally {
