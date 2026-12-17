@@ -164,11 +164,15 @@ try {
   $v = Wait-Verify $From $g0
   if ($v.ok) { Record "step 0: the sync's own check for the initialization (gen $g0) ran, clean" $true $v.text } else { Incomplete "step 0: the initialization check (gen $g0)" $v.text; return }
 
-  Say "Step 1. In the app on seat ${From}: create the group ""Journey A"" and put ONE session in it; create the group ""Journey B"" and put ANOTHER session in it. Note the two session titles." 'White'
-  $tA = Read-Host 'Title of the session in Journey A'
-  $tB = Read-Host 'Title of the session in Journey B'
-  if (-not (Ask 'Both groups exist on this seat now?')) { Remind-Restore; return }
-  $gFrom = Get-Groups
+  Say "Step 1. In the app on seat ${From}: create the group ""Journey A"" and put ONE session in it; create the group ""Journey B"" and put ANOTHER session in it." 'White'
+  while ($true) {     # the titles are read from the app, never typed
+    if (-not (Ask 'Both groups exist on this seat now?')) { Remind-Restore; return }
+    $gFrom = Get-Groups; $a = G $gFrom 'Journey A'; $b = G $gFrom 'Journey B'
+    if ($a -and $b -and @($a.members).Count -eq 1 -and @($b.members).Count -eq 1) { break }
+    Say "The app does not show exactly that yet (it saves with a short delay). It shows: $(GroupsText $gFrom). Fix it or wait 10 seconds, then answer again." 'Yellow'
+  }
+  $tA = @($a.members)[0]; $tB = @($b.members)[0]
+  Say "Journey A holds ""$tA""; Journey B holds ""$tB""." 'DarkGray'
   $gen = Switch-To $To
   # the expected position of a new group on the target = its rank among the groups both seats have (the origin's own order, projected)
   $step1 = @(
@@ -196,7 +200,8 @@ try {
   $null = Check-Switch $From $gen $step2
 
   Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"" and COLLAPSE another group (note its name). Wait ~3 minutes." 'White'
-  $collapsed = Read-Host 'Name of the group you collapsed'
+  $names = @((Get-Groups).groups | ForEach-Object { $_.name })
+  while ($names -cnotcontains ($collapsed = Read-Host 'Name of the group you collapsed')) { Say "No group has exactly that name. The groups are: $($names -join ', ')" 'Yellow' }
   if (-not (Ask 'Done?')) { Remind-Restore; return }
   $gen = Switch-To $To
   $step3 = @(
@@ -206,9 +211,17 @@ try {
   $gen = Switch-To $From
   $null = Check-Switch $From $gen @(@{ n = 'step 3: Journey E reached the other seat'; t = { param($g) (G $g 'Journey E') -ne $null } })
 
-  Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it); note its title." 'White'
-  $tU = Read-Host 'Title of the session you un-grouped'
-  if (-not (Ask 'Done?')) { Remind-Restore; return }
+  Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it)." 'White'
+  $before = @((G (Get-Groups) 'journey a').members)
+  while ($true) {
+    if (-not (Ask 'Done?')) { Remind-Restore; return }
+    $now = Get-Groups; $j = G $now 'journey a'
+    $gone = @($before | Where-Object { $j -and $j.members -cnotcontains $_ })
+    if ($gone.Count -eq 1 -and -not (G $now 'Journey B')) { break }
+    Say "The app does not show exactly that yet (it saves with a short delay). It shows: $(GroupsText $now). Fix it or wait 10 seconds, then answer again." 'Yellow'
+  }
+  $tU = $gone[0]
+  Say "Un-grouped: ""$tU""." 'DarkGray'
   $gen = Switch-To $To
   $null = Check-Switch $To $gen @(@{ n = 'step 4: the deletion and the un-grouping arrived (Journey B gone, journey a exists without that session)'; t = { param($g) $j = G $g 'journey a'; (G $g 'Journey B') -eq $null -and $j -and -not ($j.members -contains $tU) } })
   Say 'Note: a reorder made elsewhere since the stash was taken may be lost here (expected, README: Sidebar groups, Sections).' 'DarkGray'

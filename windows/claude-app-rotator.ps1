@@ -72,11 +72,31 @@ $LoginFiles = @('config.json')
 $LoginDirs  = @('Local Storage','Session Storage','Network','Partitions','IndexedDB')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
+function Get-ProcPath($p) {
+  # .Path is empty for a process running as administrator (a CLI session in an admin terminal); the limited query still reads its exe.
+  if ($p.Path) { return $p.Path }
+  if (-not ('RotatorProcPath' -as [type])) {
+    Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class RotatorProcPath {
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder path, ref uint size);
+  public static string Get(int pid) {   // "" when it cannot be read
+    IntPtr h = OpenProcess(0x1000, false, pid); if (h == IntPtr.Zero) return "";
+    try { uint n = 32768; var s = new StringBuilder((int)n); return QueryFullProcessImageNameW(h, 0, s, ref n) ? s.ToString() : ""; } finally { CloseHandle(h); }
+  }
+}
+'@
+  }
+  [RotatorProcPath]::Get($p.Id)
+}
 function Test-AppProc($p) {
   # The desktop app's own exe (either install flavour), never the CLI, which is also named claude.exe.
   try {
-    $p.Path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
-    $p.Path -like '*\AnthropicClaude\*\claude.exe'
+    $path = Get-ProcPath $p
+    $path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
+    $path -like '*\AnthropicClaude\*\claude.exe'
   } catch { $false }
 }
 function Get-AppProcs {
@@ -88,7 +108,7 @@ function Get-AppProcs {
   # from under a RUNNING app. Keep both patterns so either install is detected.
   # Both executables are named claude(.exe): filter by name first, so the path (slow to read on a loaded machine) is read only for those.
   Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object {
-    if (-not $_.Path -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
+    if (-not (Get-ProcPath $_) -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
     Test-AppProc $_
   }
 }

@@ -38,6 +38,7 @@ try {
   Check '--help prints the whole header: through TYPICAL SETUP to its closing #>' ($LASTEXITCODE -eq 0 -and ($help -contains 'TYPICAL SETUP') -and ($help -match 'Thereafter: quit app, run --switch').Count -eq 1 -and $help[-1] -eq '#>') "rc=$LASTEXITCODE last=$($help[-1])"
 
   . $script_          # functions only (the dot-source guard returns before any mode runs)
+  $realProcs = ${function:Get-AppProcs}     # before the tests shadow it
   $realWait = $script:CloseWaitSec     # the rotator's real wait, before the tests shorten it
   Check 'dot-source parsed no --relaunch' (-not $Relaunch)
 
@@ -595,6 +596,14 @@ try {
   Check 'Test-AppProc: MSIX app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__abc\app\Claude.exe' }))
   Check 'Test-AppProc: the CLI is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\.local\bin\claude.exe' })))
   Check 'Test-AppProc: no path is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = $null })))
+  # a claude.exe running as administrator has no .Path here: its exe is read another way (this test's own PID stands in), so a CLI session in an admin
+  # terminal does not block a switch. One that still cannot be read (no such PID) stops the run.
+  function Get-Process { [pscustomobject]@{ Id = $script:adminPid; Path = $null; HasExited = $false } }
+  $script:adminPid = $PID; $got = try { "ok:$(@(& $realProcs).Count)" } catch { "$_" }
+  Check 'Get-AppProcs: a process with a hidden .Path that is not the app does not block' ($got -eq 'ok:0') "got=$got"
+  $script:adminPid = 2147483000; $got = try { "ok:$(@(& $realProcs).Count)" } catch { "$_" }
+  Check 'Get-AppProcs: a process that cannot be read at all still blocks' ($got -match 'Cannot verify Claude process 2147483000') "got=$got"
+  Remove-Item function:Get-Process
   $script:procs = @((New-FakeProc 101), (New-FakeProc 102))
   function Get-AppProcs { $script:procs }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
