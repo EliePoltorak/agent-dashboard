@@ -982,8 +982,10 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   they keep their worktree folder, its repo part respelled the way the destination seat spells the workspace), and are never fabricated (no well-titled worktree record on any seat: skipped, and counted
   when some seat has an app record of them). A session whose transcript is in
   the repo folder is copied as before, from a record whose cwd is `-Cwd` (a blank-titled one as a last resort, rather than
-  fabricating). Copies of worktree records are not caught up to the transcript tip afterwards (pass 1.5 covers cwd = `-Cwd`
-  records only; issue #31).
+  fabricating). Pass 1.5 catches up an existing worktree record only while the app is closed, when another seat has a
+  record at the tip of the transcript for the exact same worktree path and that tip descends from the record's current
+  turn. Unclear paths and divergent branches are left alone. This preserves the destination record's own cwd, session id,
+  links and worktree metadata, and does not widen the age-based archive rule.
   Every copy gets a new session id, as before: the same id on two seats would share state the app keys by session id for
   the whole machine (`git-worktrees.json` leases a worktree to one, `side-session-notes\<id>`, `claude_desktop_config.json`).
   A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is, unless this run skipped that session's own copy (its source could not be read, or changed since the scan chose it): then the child waits for the next run too, as the skipped one does (when the skipped one comes first in the clone order, which follows `spawnedFrom` only: a chain root that comes later is not waited on, #59). A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
