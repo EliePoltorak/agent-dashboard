@@ -199,6 +199,8 @@ try {
     @{ n = 'step 2: the relative order arrived (Journey B above journey a)'; t = { param($g) $a = G $g 'journey a'; $b = G $g 'Journey B'; $a -and $b -and $null -ne $a.pos -and $null -ne $b.pos -and ([int]$b.pos -lt [int]$a.pos) } })
   $null = Check-Switch $From $gen $step2
 
+  # The app hides a group with no visible session on that device (its "Empty groups" option is off by default), and the journey's sessions exist only on this PC.
+  Say "First, on the OTHER device: in the Code sidebar open ""Group and sort"" and tick Show > ""Empty groups"". Without it the app hides groups whose sessions are not on that device. Leave it on until the end." 'White'
   Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"" and COLLAPSE another group (note its name). Wait ~3 minutes." 'White'
   $names = @((Get-Groups).groups | ForEach-Object { $_.name })
   while ($names -cnotcontains ($collapsed = Read-Host 'Name of the group you collapsed')) { Say "No group has exactly that name. The groups are: $($names -join ', ')" 'Yellow' }
@@ -211,6 +213,7 @@ try {
   $gen = Switch-To $From
   $null = Check-Switch $From $gen @(@{ n = 'step 3: Journey E reached the other seat'; t = { param($g) (G $g 'Journey E') -ne $null } })
 
+  Say "If ""Journey B"" is not shown (it is empty now): open ""Group and sort"" in the Code sidebar and tick Show > ""Empty groups""." 'White'
   Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it)." 'White'
   $before = @((G (Get-Groups) 'journey a').members)
   while ($true) {
@@ -236,15 +239,19 @@ try {
 
   Say 'Step 6. An UNCHANGED visit: I switch to the other seat and back; touch NOTHING in the app.' 'White'
   $n0 = (Get-OpLog).head
-  $gen = Switch-To $To
+  $gens = @()
+  $gen = Switch-To $To; $gens += $gen
   $v = Wait-Verify $To $gen
   if ($v.ok) { Record "step 6: the check for the first switch (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 6: the first switch's check (gen $gen)" $v.text; return }
-  $gen = Switch-To $From
+  $gen = Switch-To $From; $gens += $gen
   $v = Wait-Verify $From $gen
   if ($v.ok) { Record "step 6: the check for the second switch (gen $gen) ran, clean" $true $v.text } else { Incomplete "step 6: the second switch's check (gen $gen)" $v.text; return }
-  $gen = Switch-To $To
+  $gen = Switch-To $To; $gens += $gen
   $v = Wait-Verify $To $gen
   if (-not $v.ok) { Incomplete "step 6: the last switch's check (gen $gen)" $v.text; return }
+  # a switch whose sync was skipped (a slow PC: the 60 s limit) logs nothing either, so it is no evidence of zero ops
+  $skipped = @($gens | Where-Object { -not (Test-Path (Join-Path (Join-Path $work $_) 'result.json')) })
+  if ($skipped.Count) { Incomplete 'step 6: the sync ran in all three switches' "skipped in: $($skipped -join ', ')"; return }
   $log = Get-OpLog
   Record 'step 6: a visit with nothing changed logged ZERO ops at departure (the app altered no untouched item at load)' ($log.head -eq $n0) "log head $n0 -> $($log.head)"
 

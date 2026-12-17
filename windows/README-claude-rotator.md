@@ -806,6 +806,7 @@ replaced or dismissed only when **both** state files acknowledge it. A group sta
 
 **Known limits (residuals).**
 - **Sections.** The app takes every section position from the staged list whenever the upload touches sections. A reorder made elsewhere since the seat's stash was taken is therefore lost when an order op or a delete is delivered with it; a created group lands at the app's default spot when no order op places it (reported as disputed, not sent again).
+- **A synced group can be there and not be shown.** The app hides a group with no visible session on that seat or device unless "Group and sort" > Show > "Empty groups" is ticked in the Code sidebar (off by default). The sync does not change that option.
 - The only or last group of a workspace cannot be deleted through the sync (that looks the same as the store having lost its groups); delete it on each seat.
 - An edit made in the few seconds before the first confirmation read counts as an edit made elsewhere.
 - If the app rejects the base, or its merge throws, it uploads the full staged store unmerged (the verify cannot see that). A store key a future app build adds is missing from the base (local wins for it): `fixtures/dframe-wire-keys.json` pins the list; re-run the journey after an app update. The section list goes into the base as stored (the app's own normalisation of it could not be read); the journey proves its order live.
