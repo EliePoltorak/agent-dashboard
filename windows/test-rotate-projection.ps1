@@ -838,8 +838,74 @@ try {
 } finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
 Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --now, never for a dry run or --threshold' `
   (($src -match '\$in0 = if \(\$ForceNow -and -not \$DryRun -and \$Threshold -le 0\) \{ Get-RankingInputs \$act \}') -and ($src -match 'if \(\$in0 -and \(Test-NoTargetRepeat \$st\.noTarget \$act \$now \$in0\)\)') -and ($src -match '\$st\.noTarget = \$null')) 'the call sites changed'
-Check '#97 NO USABLE TARGET is recorded only with the over-bar fallback (active seat already blocked) and when no seat, sign-in or marker changed during the check' `
-  ($src -match '(?s)NO USABLE TARGET - staying on.{0,1600}\$in = if \(\$in0 -and \$overBar\) \{ Get-RankingInputs \$act \}\s+if \(\$in -and \$in\.ids -eq \$in0\.ids\) \{') 'the record site changed'
+# Exercise --now's actual core, selector, and ranking without real accounts or probes.
+& {
+  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts') {
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+  }
+  $Root = Join-Path ([IO.Path]::GetTempPath()) ("rot97-race-" + [guid]::NewGuid().ToString('N'))
+  $RotateLastCheck = Join-Path $Root 'last-check'
+  $RotateState = Join-Path $Root 'state.json'
+  $RotateCapCount = 3; $RotateCapWindow = 600; $MinHeadroom = 5
+  function Get-ActiveLabel { 'A' }
+  function Get-Candidates { 'A'; 'B' }
+  function Get-AppSeatLabels {}
+  function Read-AccessDisabled {}
+  function Write-RotateLog {}
+  function Write-SeatHealth {}
+  function Ping-ActiveSessions {}
+  function Profile-Email { 'test@example.invalid' }
+  function Test-MissingWindow { $false }
+  function Apply-Active { param($Label) $script:p97Switched = $Label; 0 }
+  function Get-ProxySample { [pscustomobject]@{ ok = $true; s5_stat = 'rejected'; s5_util = 1 } }
+  function Save-RotateState { param($State) $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $RotateState }
+  function Prefetch-Usage {
+    param($Labels, $Refresh, $WithFable)
+    if ($Refresh) {
+      $script:p97RankCount++
+      if ($script:p97RankCount -eq 1) {
+        # A normal first-pass refresh changes the candidate file before ranking reads it.
+        Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"s5_stat":"rejected","s5_util":1,"ok":true,"refresh":1}'
+      }
+    }
+  }
+  function Get-UsageCached {
+    param($Label, $Refresh, $Model, $Suffix)
+    if ($Model -eq 'fable') { return [pscustomobject]@{ ok = $true; http = 200; oi7_stat = 'allowed' } }
+    if ($Label -eq 'A') { return (Get-ProxySample) }
+    $pathB = Join-Path $Root 'B/usage-cache.json'
+    $reading = Get-Content -LiteralPath $pathB -Raw | ConvertFrom-Json
+    if ($script:p97Publish -and $reading.s5_stat -eq 'rejected') {
+      # Publish after the selector has read B, before its no-target answer can be saved.
+      Set-Content -LiteralPath $pathB -Value '{"s5_stat":"allowed","s5_util":0.1,"ok":true}'
+      $script:p97Publish = $false
+    }
+    return $reading
+  }
+  try {
+    foreach ($label in 'A', 'B') { New-Item -ItemType Directory -Path (Join-Path $Root $label) | Out-Null }
+    foreach ($publish in $false, $true) {
+      Set-Content -LiteralPath $RotateState -Value '{}'
+      Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"s5_stat":"rejected","s5_util":1,"ok":true}'
+      $script:p97RankCount = 0; $script:p97Publish = $publish; $script:p97Switched = $null
+      $rc1 = Invoke-CheckRotateCore -ForceNow $true
+      $saved = (Get-Content -LiteralPath $RotateState -Raw | ConvertFrom-Json).noTarget
+      $rc2 = Invoke-CheckRotateCore -ForceNow $true
+      if ($publish) {
+        Check '#106 concurrent allowed reading prevents a stale no-target memo' ($rc1 -eq 3 -and -not $saved)
+        Check '#106 next --now ranks again and selects newly usable B' ($rc2 -eq 0 -and $script:p97RankCount -eq 2 -and $script:p97Switched -eq 'B')
+      } else {
+        Check '#106 ordinary prefetch does not prevent a stable no-target memo' ($rc1 -eq 3 -and [bool]$saved)
+        Check '#106 unchanged --now reuses the memo without another ranking' ($rc2 -eq 3 -and $script:p97RankCount -eq 1 -and -not $script:p97Switched)
+      }
+    }
+  } finally {
+    $resolved = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
+    if ($resolved -and [IO.Path]::GetDirectoryName($resolved.ProviderPath) -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+      Remove-Item -LiteralPath $resolved.ProviderPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
 
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }

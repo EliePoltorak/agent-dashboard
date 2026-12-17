@@ -873,11 +873,13 @@ function Test-MissingWindow($u) {
 }
 
 function Rank-Accounts {
-  param([bool]$Refresh = $true, [bool]$WithFable = $true)
+  param([bool]$Refresh = $true, [bool]$WithFable = $true, [hashtable]$NoTargetObservation)
   $cands = Get-Candidates
   if (-not $cands) { return @() }
   $appSeats = @(Get-AppSeatLabels)
   Prefetch-Usage $cands $Refresh $WithFable
+  # Prefetch can write fresh caches itself. Start the stability check after it, before ranking reads them.
+  if ($NoTargetObservation) { $NoTargetObservation.inputs = Get-RankingInputs $NoTargetObservation.act }
   $rows = foreach ($l in $cands) {
     $u  = Get-UsageCached $l $false
     $fu = if ($WithFable) { Get-UsageCached $l $false 'fable' '-fable' }
@@ -1421,7 +1423,8 @@ function Invoke-CheckRotateCore {
   # Being on an app seat relaxes it too (coordinator, from the owner's 02:28 words that a CLI on the app seat burnt the app's usage):
   # a 85-99% seat beats sharing the app seat, so the CLI never stays on it however busy the others are.
   $overBar = ([bool]$capped -and $capped -ne 'fable') -or [bool]$appNow
-  $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar
+  $observation = if ($in0 -and $overBar) { @{ act = $act; inputs = $null } }
+  $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar -NoTargetObservation $observation
   if ($win -and $overBar -and [int][math]::Round($win.s5 * 100) -ge $sessBar) {
     Write-RotateLog "'$act' is $(if ($appNow) { 'the desktop-app seat' } else { 'capped' }) and no usable seat is under the $sessBar% bar - taking the least-used usable seat, '$($win.label)'" DarkYellow
   }
@@ -1442,12 +1445,12 @@ function Invoke-CheckRotateCore {
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
     Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
-    # Recorded (so a repeat may be skipped) only when the answer cannot turn on the active seat's own readings, which the fingerprint leaves out:
-    # $overBar, the active seat already blocked (a cap, a refusal or the app seat), when getting more blocked changes nothing; a bar-kept or
-    # Fable-only answer is not, as a session cap arriving next relaxes the bar. Taken after the ranking, so its own cache writes are part of what
-    # a repeat compares, and only when no seat, sign-in, refusal marker or app seat changed during the check ($in0, taken before it).
-    $in = if ($in0 -and $overBar) { Get-RankingInputs $act }
-    if ($in -and $in.ids -eq $in0.ids) {
+    # Only memoize the over-bar decision: it does not depend on the active seat's omitted usage caches.
+    # An update from selection through the diagnostic read makes the negative result unsafe to reuse.
+    # A process-local failed probe can also hide a cache reading that the next process would see.
+    $ranked = if ($observation) { $observation.inputs }
+    $in = if ($ranked -and -not $script:UnknownProbeMemo.Count) { Get-RankingInputs $act }
+    if ($in -and $ranked.ids -eq $in0.ids -and $in.fp -eq $ranked.fp -and $in.until -eq $ranked.until) {
       $st.noTarget = [ordered]@{ act = $act; ts = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); fp = $in.fp; until = $in.until }
       Save-RotateState $st
     }
@@ -1557,7 +1560,7 @@ function Test-FableCapCached {
 # enough to look broken, and long enough to burn several more points at ~2%/min. Fable is only
 # needed to REJECT a capped target, so buy it one candidate at a time — normally exactly one.
 function Select-RotationTarget {
-  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback)   # -OverBarFallback: the active seat is capped or an app seat, so after every under-bar seat try the rest, least used first
+  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback, [hashtable]$NoTargetObservation)   # -OverBarFallback: the active seat is capped or an app seat, so after every under-bar seat try the rest, least used first
   if ($PSBoundParameters.ContainsKey('UnknownExcept')) {
     # The access-refusal fallback: usage unknown (network), so no session bar, but every other exclusion
     # still holds - the active seat, the desktop-app seat, a seat marked disabled, and a seat whose cached
@@ -1574,7 +1577,7 @@ function Select-RotationTarget {
     }
     return $null
   }
-  $usable = @(Rank-Accounts $true $false | Where-Object { $_.usable })
+  $usable = @(Rank-Accounts $true $false -NoTargetObservation $NoTargetObservation | Where-Object { $_.usable })
   $viable = @($usable | Where-Object { ([int][math]::Round($_.s5 * 100)) -lt $Bar })
   if (-not $viable -and -not $OverBarFallback) { return $null }
   # Among viable seats, prefer the one whose WEEKLY window renews SOONEST (owner, 2026-08-16):
