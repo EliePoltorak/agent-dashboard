@@ -37,7 +37,8 @@ start one (at its cap, say), the deny tells the session to stop and tell the own
 Every deny, and every dispatch only a live owner marker allowed, appends one JSON line to
 ~/.claude-shared/state/app-subagent-guard/denies.jsonl. Every distinct CLAUDE_CODE_ENTRYPOINT value the
 hook sees is recorded once under entrypoints-seen/, so a renamed app value (which would switch the
-guard off) leaves a trace.
+guard off) leaves a trace. A desktop-marked CLI also leaves a fixed, empty signal file. The dashboard
+flags these for review; neither the inventory nor TERM_PROGRAM decides whether to deny.
 Fail-closed in an app session: malformed input or an internal error denies, unless a live owner marker
 allows it (logged as "allowed by owner override" for malformed input, "allowed by owner override; internal error"
 for an internal error). A failed log write never turns a deny
@@ -49,7 +50,7 @@ import os
 import sys
 # json, re and time are imported inside the functions that use them: a terminal session never pays for them. Outside the
 # app the hook only drains stdin (unless it is a console) and checks (once per new value, writes) its entrypoints-seen
-# marker; neither can raise.
+# markers (including an empty desktop-CLI signal when applicable); neither can raise.
 
 APP_ENTRYPOINTS = frozenset({"claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"})
 # shortcut: trusts the NAME, not the definition a project ships under it (a project agent reusing one of these names passes,
@@ -306,6 +307,18 @@ def log_deny(event, env, now=None, reason=None):
 
 def note_entrypoint(env):
     """Record each distinct CLAUDE_CODE_ENTRYPOINT once. Never raises: it must not turn an allow into a deny."""
+    # An ordinary CLI marker may already exist. Record this combination separately, without storing
+    # any environment or session data. A failed signal must not suppress the normal inventory either.
+    try:
+        if (env.get("CLAUDE_CODE_ENTRYPOINT") in ("cli", "sdk-cli") and env.get("TERM_PROGRAM") == "claude-desktop"
+                and os.path.isabs(SEEN_DIR)):
+            signal = os.path.join(SEEN_DIR, "desktop-cli.signal")
+            if not os.path.exists(signal):
+                os.makedirs(SEEN_DIR, exist_ok=True)
+                with open(signal, "xb"):
+                    pass
+    except Exception:
+        pass
     try:
         import zlib                        # built in: no import cost worth measuring
         value = env.get("CLAUDE_CODE_ENTRYPOINT") or "(unset)"

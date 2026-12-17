@@ -2454,6 +2454,9 @@ def build(hist, now, emails=None, app=False, extra=None):
         out["drift"] = {"n": len(d["differing"]), "names": [str(x) for x in d["differing"]], "checked": int(_f(d.get("checked")) or 0) or None}
     if isinstance(extra.get("pcacheError"), str) and extra["pcacheError"]:
         out["pcacheError"] = extra["pcacheError"]
+    guard = extra.get("guardWarning")
+    if isinstance(guard, str) and guard in GUARD_WARNINGS:
+        out["guardWarning"] = GUARD_WARNINGS[guard]   # fixed copy only, even in a saved dashboard
     return out
 
 
@@ -2554,8 +2557,46 @@ def pending_claims(c):
     return {k: v.get("id") for k, v in (c.get("credits_claims") or {}).items() if isinstance(v, dict) and v.get("gid") and k.split(":", 1)[-1] in RESET_KINDS}
 
 
+# app-subagent-guard.py:note_entrypoint names each marker with a readable prefix and the CRC of
+# the exact value. All known values are short, lower-case ASCII. A case-only rename changes the CRC.
+KNOWN_GUARD_MARKERS = frozenset("%s-%08x" % (v, zlib.crc32(v.encode("ascii"))) for v in
+                                ("cli", "sdk-cli", "claude-vscode", "claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"))
+GUARD_WARNINGS = {
+    "unknown": "App subagent guard: unfamiliar launcher recorded. Check the local entrypoint inventory for a renamed app.",
+    "desktop": "App subagent guard: a CLI reported the desktop terminal. Check whether the app still runs the guard.",
+    "both": "App subagent guard: unfamiliar launcher and desktop-marked CLI recorded. Check the local entrypoint inventory.",
+    "unchecked": "App subagent guard: could not check the local entrypoint inventory. Review it manually.",
+}
+
+
+def guard_warning():
+    """One advisory for the local inventory. Never open marker files, report their names, or read the deny log."""
+    if not os.path.isabs(HOME):
+        return None
+    folder = os.path.join(HOME, ".claude-shared", "state", "app-subagent-guard", "entrypoints-seen")
+    unknown = desktop = False
+    try:
+        with os.scandir(folder) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 32:                    # even a directory full of unrelated files takes bounded work
+                    return "unchecked"
+                if entry.name in KNOWN_GUARD_MARKERS or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.name == "desktop-cli.signal":
+                    desktop = True
+                elif re.fullmatch(r"[\w-]{1,40}-[0-9a-f]{8}", entry.name):
+                    unknown = True
+                if unknown and desktop:
+                    return "both"
+    except FileNotFoundError:                  # the guard need not be installed or have run yet
+        return None
+    except OSError:
+        return "unchecked"
+    return "unknown" if unknown else "desktop" if desktop else None
+
+
 def load_extra():
-    """What build() takes besides history and emails: account/provider notes from the provider cache, the rotator drift file."""
+    """What build() takes besides history and emails: provider cache notes, rotator drift and guard status."""
     drift, perr = None, None
     for n in range(3):
         try:
@@ -2575,7 +2616,7 @@ def load_extra():
         pass
     bid, stale = build_id(), server_stale()      # one snapshot: the page files first, then whether the server files still match what it loaded (a swap between the two reads can only make this say stale)
     return {"notes": c.get("notes"), "pnote": c.get("pnote"), "credits": c.get("credits") if credits_enabled() else None, "claims": pending_claims(c), "claudeReset": credits_enabled(), "drift": drift if isinstance(drift, dict) else None, "canReset": redeem_script() is not None, "inUse": in_use(), "switch": switch_targets(),
-            "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
+            "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs}, "guardWarning": guard_warning(),
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
             "build": bid, "serverBuild": server_build_id(), "serverStale": stale, "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "attempt": UPDATE["attempt"], "restart": UPDATE["restart"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None, "held": held_state(drift, c)}}

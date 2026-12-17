@@ -356,6 +356,9 @@ assert.strictEqual(quotaShare(600, 600), 100);
   const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
   const bannerSrc = tpl.slice(tpl.indexOf('function pcacheShow('), tpl.indexOf('function driftRow('));
   const pcacheShow = new Function(bannerSrc + '\nreturn pcacheShow;')();
+  assert.ok(tpl.includes('<div id="guardwarn" class="pcerr" role="status" hidden></div>') &&
+    tpl.indexOf('id="guardwarn"') < tpl.indexOf('<main id="app">'), 'guard status persists outside #app');
+  assert.ok(tpl.includes("pcacheShow(document.getElementById('guardwarn'), D.guardWarning);"), 'the guard uses its own non-repeating banner');
   assert.ok(/<div id="pcerr" class="pcerr" role="alert" hidden><\/div>\r?\n<main id="app"><\/main>/.test(tpl), 'the banner sits outside #app');
   assert.ok(tpl.includes("pcacheShow(document.getElementById('pcerr'), D.pcacheError);") && !tpl.includes('pcacheBanner('), 'render() only sets the banner, never rebuilds it');
   // the alert's text changes only when the message does, so an unchanged message is not read out again on every render; textContent, never markup
