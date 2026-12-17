@@ -873,7 +873,7 @@ $autoDone = 0; $autoFlipped = 0; $autoRevived = 0; $autoKept = 0   # $autoKept: 
 # write (pass 1.4) is rolled back in memory, so the in-memory copy the later steps decide from matches the value on disk.
 $changedOnDisk = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 # Write a record through a temp file and an atomic replace, so a killed run can't leave it truncated.
-function Write-RecordFile([string]$path, [string]$text, $original = $null) {
+function Write-RecordFile([string]$path, [string]$text, $original = $null, [scriptblock]$mayReplace = $null) {
   $tmp = "$path.sync-tmp"
   try {
     Set-Content -LiteralPath $tmp -Value $text -Encoding UTF8 -NoNewline -ErrorAction Stop
@@ -881,6 +881,7 @@ function Write-RecordFile([string]$path, [string]$text, $original = $null) {
     # the original before each replacement so an app edit during the wait wins.
     for ($attempt = 0; ; $attempt++) {
       if ($original -and (Test-ChangedSinceRead $original)) { throw 'it changed since it was read' }
+      if ($mayReplace -and -not (& $mayReplace)) { throw 'worktree source or transcript changed, or the app opened before the write' }
       try { [IO.File]::Move($tmp, $path, $true); break }
       catch {
         $cause = $_.Exception.GetBaseException()
@@ -1076,19 +1077,32 @@ function Read-WorktreeResume([IO.StreamReader]$reader, [string]$cwd) {
   $nodes = @{}
   $ambiguous = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
   $uuidRx = '\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z'
+  # Parse one line at a time. Only the four scalar identity fields are needed:
+  # never deserialize nested prompts/tool results into PowerShell objects or use
+  # a text match to infer identity from a nested or escaped property.
+  $keys = [Collections.Generic.HashSet[string]]::new([string[]]('type','uuid','parentUuid','cwd'), [StringComparer]::Ordinal)
+  $fields = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+  $options = [Text.Json.JsonDocumentOptions]@{ MaxDepth = 1024 }
   $tip = $null
   while ($null -ne ($line = $reader.ReadLine())) {
-    if (-not ($line.Contains('"uuid"') -or $line.Contains('"assistant"'))) { continue }
-    try { $event = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -DateKind String }
-    catch { $tip = $null; continue }
-    if ($event -isnot [Collections.IDictionary]) { continue }
-    $kind = $event['type']
-    $assistant = $kind -is [string] -and $kind -ceq 'assistant'
-    $id = $event['uuid']
-    if ($id -isnot [string] -or $id -notmatch $uuidRx) { if ($assistant) { $tip = $null }; continue }
-    $here = $assistant -and $event['cwd'] -is [string] -and [string]::Equals($event['cwd'], $cwd, [StringComparison]::OrdinalIgnoreCase)
-    $parent = $event['parentUuid']
-    if ($parent -isnot [string] -or $parent -notmatch $uuidRx) { $parent = $null }
+    $doc = $null
+    try {
+      $doc = [Text.Json.JsonDocument]::Parse($line, $options)
+      if ($doc.RootElement.ValueKind -ne 'Object') { continue }
+      $fields.Clear()
+      foreach ($p in $doc.RootElement.EnumerateObject()) {
+        if (-not $keys.Contains($p.Name)) { continue }
+        $v = if ($p.Value.ValueKind -eq 'String') { $p.Value.GetString() }
+        if (-not $fields.TryAdd($p.Name, $v)) { return @{tip = $null; ancestors = @{}} }  # duplicate identity field: no proof
+      }
+    } catch { $tip = $null; continue }
+    finally { if ($null -ne $doc) { $doc.Dispose() } }
+    $assistant = [string]::Equals($fields['type'], 'assistant', [StringComparison]::Ordinal)
+    $id = $fields['uuid']
+    if ($id -notmatch $uuidRx) { if ($assistant) { $tip = $null }; continue }
+    $here = $assistant -and [string]::Equals($fields['cwd'], $cwd, [StringComparison]::OrdinalIgnoreCase)
+    $parent = $fields['parentUuid']
+    if ($parent -notmatch $uuidRx) { $parent = $null }
     if ($nodes.ContainsKey($id) -and ($nodes[$id].parent -ne $parent -or $nodes[$id].here -ne $here)) { [void]$ambiguous.Add($id) }
     $nodes[$id] = @{ parent = $parent; here = $here }
     if ($assistant) { $tip = if ($here) { $id } }   # the last assistant must itself belong to this exact cwd
@@ -1113,6 +1127,9 @@ foreach ($kv in $bucketRecs.GetEnumerator()) {
       if (-not $wtCli.Contains($cli)) { $tf = $tFile[$cli] }
     } elseif (-not $appUp -and (Test-IsWorkspace $r.j.originCwd) -and $r.j.cwd -is [string] -and
               $r.j.cwd.StartsWith($wtRoot, [StringComparison]::OrdinalIgnoreCase)) {
+      # Never coerce an array-valued record ID into a string, then copy its
+      # malformed original value as a verified resume pointer onto another seat.
+      if ($r.j.cliSessionId -isnot [string] -or $r.j.lastAssistantUuid -isnot [string]) { continue }
       $leaf = $r.j.cwd.Substring($wtRoot.Length)
       if (-not $leaf -or $leaf -in '.', '..' -or $leaf -match '[\\/:*?"<>|\x00-\x1F]|[. ]$') { continue }
       $encoded = $r.j.cwd -creplace '[^A-Za-z0-9]', '-'
@@ -1157,6 +1174,13 @@ foreach ($g in $byTranscript.Values) {
   $srcRec = $rs | Where-Object { [string]$_.j.lastAssistantUuid -eq $tip } | Sort-Object { [double]$_.j.completedTurns } -Descending | Select-Object -First 1
   if (-not $srcRec) { continue }
   if ($g.cwd -and ((Test-ChangedSinceRead $srcRec) -or (Test-AppUp))) { continue }
+  # A group may update several seats. Check again at actual replacement,
+  # including each sharing-violation retry, not just once per group.
+  $mayReplace = if ($g.cwd) { {
+    $tf.Refresh()
+    $tf.Exists -and $tf.LastWriteTimeUtc -eq $originalTime -and $tf.Length -eq $originalLength -and
+      -not (Test-ChangedSinceRead $srcRec) -and -not (Test-AppUp)
+  } }
   foreach ($r in $rs) {
     $u = [string]$r.j.lastAssistantUuid
     if ($u -eq $tip -or -not $pos.ContainsKey($u)) { continue }
@@ -1182,7 +1206,7 @@ foreach ($g in $byTranscript.Values) {
           $set[$f] = $v
         }
         foreach ($f in $set.Keys) { $upd | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
-        Write-RecordFile $r.file.FullName ($upd | ConvertTo-Json -Compress -Depth 100) $r
+        Write-RecordFile $r.file.FullName ($upd | ConvertTo-Json -Compress -Depth 100) $r $mayReplace
         foreach ($f in $set.Keys) { $r.j | Add-Member -NotePropertyName $f -NotePropertyValue $set[$f] -Force }
         $r.file = Get-Item -LiteralPath $r.file.FullName   # our own write: the retitle compares with this
       } catch {
