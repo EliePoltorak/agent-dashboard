@@ -190,8 +190,8 @@ def _str_list(x):
 UNCLEAN_WHY = "the pin store's log is damaged mid-file; the app rewrites it in time"
 
 
-def read_ls_pins(ls_dir):
-    snap = L.read_snapshot(ls_dir)
+def read_ls_pins(ls_dir, guard=None):
+    snap = L.read_snapshot(ls_dir, guard)
     e = snap.entries.get(L.ls_key(LS_PIN_NAME))
     if not e:
         raise L.LdbError('Local Storage has no pin list')
@@ -201,8 +201,8 @@ def read_ls_pins(ls_dir):
     return j, snap
 
 
-def read_idb_pins(idb_dir):
-    snap = L.read_snapshot(idb_dir)
+def read_idb_pins(idb_dir, guard=None):
+    snap = L.read_snapshot(idb_dir, guard)
     db = {k: v for k, (s, v) in snap.entries.items()}
     k = L.idb_pin_key(db)
     if k is None:
@@ -217,11 +217,11 @@ def read_idb_pins(idb_dir):
     return j, k, db[k], snap
 
 
-def read_pins(ls_dir, idb_dir):
+def read_pins(ls_dir, idb_dir, guards=(None, None)):
     """The seat's pin list from its two databases; ok only when both are readable and agree (as sets)."""
     try:
-        ls, lsnap = read_ls_pins(ls_dir)
-        idb, ik, iraw, isnap = read_idb_pins(idb_dir)
+        ls, lsnap = read_ls_pins(ls_dir, guards[0])
+        idb, ik, iraw, isnap = read_idb_pins(idb_dir, guards[1])
     except (L.LdbError, OSError, ValueError) as e:
         return Pins(False, 'pin stores unreadable (%s)' % e)
     # a snapshot with damage MID-FILE (a CRC-valid record in a later block) stopped at the first damaged log record: what it holds is what PRECEDES the damage, and leveldb itself goes on
@@ -580,7 +580,7 @@ def report_text(plan, target, leaving, dry=False):
 
 # ---- stage -------------------------------------------------------------------------------------------------------------------
 
-def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
+def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None, guards=(None, None)):
     """Copy the target's two sidebar dirs into the gen dir and write the new pin list into the COPIES. Returns the manifest numbers; on any
     failure removes what it made and raises Skip."""
     src = os.path.join(seats_root, target)
@@ -603,9 +603,9 @@ def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
         ij['state']['starredIds'] = list(new_list)
         ij['updatedAt'] = ts
         new_iv = L.idb_replace(iv, json.dumps(ij, separators=(',', ':'), ensure_ascii=True))      # IndexedDB values are one-byte V8 strings: escape anything non-ASCII (the reader decodes \u escapes)
-        L.append_batch(ls_dir, [(L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj)))])
-        L.append_batch(idb_dir, [(ik, new_iv)])
-        back = read_pins(ls_dir, idb_dir)
+        L.append_batch(ls_dir, [(L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj)))], guards[0])
+        L.append_batch(idb_dir, [(ik, new_iv)], guards[1])
+        back = read_pins(ls_dir, idb_dir, guards)
         if not back.ok or back.pins != list(new_list):
             raise L.LdbError('the staged stores do not read back as written (%s)' % (back.why or 'differs'))
         return back.manifest
@@ -655,7 +655,9 @@ def run_stage(a):
         # FIRST, before anything that can Skip, wait or run long: the stash pair's baseline and its config outcome. They need only the target's own pin
         # list (read once here and reused below), no records and no locks, so a stash-pair install gets its baseline whatever happens later, even when
         # this stage is Skipped or killed (the rotator reads stash-result.json for exactly that case).
-        tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)))
+        ls_key = L.ls_key(LS_PIN_NAME)
+        guards = (L.StageGuard(lambda key: key == ls_key), L.StageGuard(L.is_idb_pin_key))
+        tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)), guards=guards)
         bs = os.path.join(gdir, 'baseline-stash.json')
         if tp.ok:
             write_text(bs, jdump(baseline_obj(gen, tp.pins, tp.manifest)))
@@ -698,7 +700,7 @@ def run_stage(a):
                 changed = set(plan.new_list) != set(plan.old_list)
                 if changed:
                     try:
-                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp)
+                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, guards)
                         write_text(os.path.join(gdir, 'baseline.json'), jdump(baseline_obj(gen, plan.new_list, man)))
                         config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged'), 'staged'
                     except Skip as e:
