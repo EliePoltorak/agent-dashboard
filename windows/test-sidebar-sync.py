@@ -3844,6 +3844,18 @@ def test_groups_fix3(tmp):
         g = w.stage('D', 'C', 'g4' + str(len(str(bad))), groups=True)
         check('F3-6 a mirror of an unknown shape is left alone: %r' % (bad,), g.result['config'] == 'match', str(g.result))
 
+    put_mirrors(w, 'C', stale)
+    o = seat_df(w, 'C')
+    o['state']['customGroupsByScope']['ac/org9'] = 'junk'
+    put_df(w, 'C', o)
+    g = w.stage('D', 'C', 'g5', groups=True)
+    check('F3-6 a store workspace of an unknown shape does not stop the stage', g.rc == 0 and g.result is not None and g.f('stash-result.json') is not None, str(g.rc) + g.out)
+    ls = os.path.join(w.seats, 'C', 'Local Storage', 'leveldb')
+    with open(next(os.path.join(ls, f) for f in os.listdir(ls) if f.endswith('.log')), 'ab') as fh:
+        fh.write(b'\x01\x02\x03\x04\x05\x06\x07\x08\x09')
+    g = w.stage('D', 'C', 'g6', groups=True)
+    check('F3-6 a torn store read never removes anything from the config mirror', not SS.read_df(ls).clean and g.result['config'] == 'match', str(g.result))
+
     # 7. an installed delete with no verify observation: the line says so, not "joins the group of the same name already synced"
     w = synced()
     deleted_and_kept(w, member='local_d2', verify=False)

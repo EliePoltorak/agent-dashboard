@@ -649,9 +649,10 @@ def prune_mirror(mirror, obj, acct):
     At launch the app ADDS what a mirror still holds to the store (it never takes a group from it), so a mirror older than the store undoes an un-grouping. -> changed"""
     changed = False
     for scope in own_scopes(obj, acct):
-        held = (obj['state']['customGroupsByScope'][scope] or {}).get('assignments')
+        s = obj['state']['customGroupsByScope'][scope]
         m = mirror.get(scope) if isinstance(mirror, dict) else None
         asg = m.get('assignments') if isinstance(m, dict) else None
+        held = s.get('assignments') if isinstance(s, dict) else None
         if isinstance(held, dict) and isinstance(asg, dict) and not asg.keys() <= held.keys():
             m['assignments'] = {k: v for k, v in asg.items() if k in held}
             changed = True
@@ -1633,7 +1634,7 @@ def run_stage(a):
                 os.unlink(bs)
             except OSError:
                 pass
-        gobj = tdf.obj if gfields is not None else None
+        gobj = tdf.obj if gfields is not None and tdf.clean else None      # a torn read is no evidence that a membership is gone
         stash_cfg = (prepare_config(app_dir, tp.pins, gdir, 'config-stash.json', 'stash', gobj, seats[a.target]) if tp.ok else 'refused: the target seat was not read', 'stash')
         config_outcome, config_pair = stash_cfg
         # marker_ok: the target's own departure marker reads cleanly against the stash that a stash install puts in. Only then may the rotator continue that
