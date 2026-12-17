@@ -200,7 +200,8 @@ try {
   $null = Check-Switch $From $gen $step2
 
   # The app hides a group with no visible session on that device (its "Empty groups" option is off by default), and the journey's sessions exist only on this PC.
-  Say "First, on the OTHER device: in the Code sidebar open ""Group and sort"" and tick Show > ""Empty groups"". Without it the app hides groups whose sessions are not on that device. Leave it on until the end." 'White'
+  Say "First, on the OTHER device: look at the ACCOUNT the app shows. It must be seat ${To}'s own account; a seat switch there can report success and leave the app on another account. If it is not, sign the app in to it." 'Yellow'
+  Say "Then show empty groups there: on the heading above the ungrouped sessions, the ""Group and sort"" button > Show > ""Empty groups"" (or ask Claude in a Code session there: ""use the sidebar set_view tool to set show_empty_groups to true""). You must see ""journey a"" and ""Journey B"" before you go on. Leave it on until the end." 'White'
   Say "Step 3. ELSEWHERE EDIT. Seat ${To}'s stash is now older than the server. On ANOTHER device or client logged in to seat ${To}'s account (this workspace), CREATE the group ""Journey E"" and COLLAPSE another group (note its name). Wait ~3 minutes." 'White'
   $names = @((Get-Groups).groups | ForEach-Object { $_.name })
   while ($names -cnotcontains ($collapsed = Read-Host 'Name of the group you collapsed')) { Say "No group has exactly that name. The groups are: $($names -join ', ')" 'Yellow' }
