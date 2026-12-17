@@ -618,7 +618,7 @@ def pull_locked(repo, live, ref, state, jpath):
     try:
         record(repo, live, ref, state, at)              # before any output (#58): a print that fails must not leave a finished pull unrecorded
         rec_err = None
-    except Exception as e:
+    except (Exception, SystemExit) as e:                 # git() reports a failed read with SystemExit
         rec_err = e                                     # the files are swapped: still say so (and what to restart) before failing
     for rel, _ in staged:
         print("%s %s" % ("added   " if rel in missing else "replaced", rel))
@@ -635,12 +635,18 @@ def pull_locked(repo, live, ref, state, jpath):
     if installer or server:
         here, where, name = task_here(live)
         notice = "the dashboard installer changed" if installer else "the usage dashboard's files changed"
+        # Report task-action paths as one line of diagnostic text, never as a command.
+        shown = None if where is None else "".join(c if c.isprintable() else ascii(c)[1:-1] for c in where)
+        combined = ("; re-running the installer from the verified, updated folder restarts the dashboard on the new server files; "
+                    "then reload any open dashboard windows") if installer and server else ""
         if here is False:
             print('rotator-sync: %s in this folder; the logon task "%s" runs from %s, not this folder, so leave this folder\'s installer alone '
-                  '(running it would move the task here); update that folder instead' % (notice, name, where))
+                  '(running it would move the task here); update that folder instead%s' % (notice, name, shown, combined))
         elif here is None:
-            print('rotator-sync: %s; the registered folder could not be verified. Before re-running the installer, check the usage-history.py path in the '
-                  'logon task "%s" in Task Scheduler and use that folder%s' % (notice, name, "; reload any open dashboard windows after restarting" if server or page else ""))
+            reported = ' The reported folder "%s" is unverified.' % shown if shown is not None else ""
+            followup = combined or ("; reload any open dashboard windows after restarting" if server or page else "")
+            print('rotator-sync: %s; the registered folder could not be verified.%s Before re-running the installer, check the usage-history.py path in the '
+                  'logon task "%s" in Task Scheduler and use that folder%s' % (notice, reported, name, followup))
         elif installer:
             print('rotator-sync: %s; the logon task "%s" keeps the settings it was registered with until you re-run, from a PowerShell prompt, '
                   'pwsh -File %s (a re-run keeps the task\'s port and state folder; give -Port, or set QUOTA_STATE_DIR, only to change them)%s'
@@ -658,7 +664,7 @@ def pull_locked(repo, live, ref, state, jpath):
         # the rotate proxy imported rotator_access.py at start; its task relaunches it within a minute once it is stopped
         print("rotator-sync: the rotate proxy's files changed; stop the running proxy (Task Scheduler task \"%s\") and it is "
               "relaunched with the new code within a minute" % PROXY_TASK)
-    if rec_err:
+    if rec_err is not None:
         raise rec_err
     return 0
 
@@ -1389,7 +1395,12 @@ def selftest():
               "restart it now" not in out_ and not [x for x in out_.splitlines() if x.startswith("rotator-sync: the usage dashboard's files changed")] and "also restarts the dashboard" in out_ and "reload any open dashboard windows" in out_)
         # #58 item 3: the task runs from this folder -> as before, no condition; from another -> no re-run instruction for this folder
         os.makedirs(os.path.join(root, "elsewhere"), exist_ok=True)
-        for where_, want_ in ((live2, "here"), (os.path.join(root, "elsewhere"), "elsewhere"), (os.path.join(root, "gone"), "unknown"), ("C:\\Agent ?ashboard", "unknown")):
+        gone_ = os.path.join(root, "gone")
+        odd_ = "C:\\Agent ?ashboard"
+        multiline_ = odd_ + "\u2028another fragment"
+        for where_, want_, shown_ in ((live2, "here", live2), (os.path.join(root, "elsewhere"), "elsewhere", None),
+                                      (None, "unknown", None), (gone_, "unknown", gone_), (odd_, "unknown", odd_),
+                                      (multiline_, "unknown", odd_ + r"\u2028another fragment")):
             globals()["task_dir"] = lambda w=where_: (DASHBOARD_TASK, w)
             write(os.path.join(live2, INSTALL_FILE), b"old\n")
             write(os.path.join(live2, "dashboard_settings.py"), b"old\n")
@@ -1400,14 +1411,18 @@ def selftest():
             check("#58 server and installer (%s): exactly one installer notice, no separate server notice" % want_,
                   out_.count("rotator-sync: the dashboard installer changed") == 1 and "rotator-sync: the usage dashboard's files changed" not in out_)
             if want_ == "unknown":
-                check("#58 a task folder that is missing or mis-decoded (%s) is unknown, never \"another folder\"" % where_,
-                      "not this folder" not in out_ and "registered folder could not be verified" in out_ and DASHBOARD_TASK in out_ and "pwsh -File" not in out_)
+                expected_ = 'The reported folder "%s" is unverified.' % shown_ if shown_ is not None else None
+                check("#58 a missing or mis-decoded task folder is named only as unverified when available, never as another folder",
+                      "not this folder" not in out_ and "registered folder could not be verified" in out_ and DASHBOARD_TASK in out_ and "pwsh -File" not in out_
+                      and (expected_ in out_ if expected_ is not None else "The reported folder" not in out_)
+                      and "verified, updated folder restarts the dashboard on the new server files; then reload any open dashboard windows" in out_)
             elif want_ == "here":
                 check("#58 the task runs from this folder: re-run named, no condition", "re-run" in out_ and "could not be read" not in out_ and "not this folder" not in out_)
             else:
-                check("#58 the task runs from another folder: no re-run of this folder's installer, and that folder is named",
-                      "re-run" not in out_ and "pwsh -File" not in out_ and "runs from %s, not this folder" % where_ in out_
-                      and [x for x in out_.splitlines() if x.startswith("rotator-sync: the dashboard installer changed")])
+                check("#58 the task runs from another folder: keep the local installer off limits and explain restart/reload in that folder",
+                      "pwsh -File" not in out_ and "runs from %s, not this folder" % where_ in out_
+                      and "leave this folder's installer alone" in out_ and "update that folder instead" in out_
+                      and "verified, updated folder restarts the dashboard on the new server files; then reload any open dashboard windows" in out_)
         from unittest import mock
         with mock.patch.dict(os.environ, {"ROTATOR_TEST_FOLDER": "elsewhere"}):
             literal_ = os.path.join(root, "$ROTATOR_TEST_FOLDER")
@@ -1525,6 +1540,31 @@ def selftest():
         check("#58 a record that fails after the swap still prints the installed files, then raises", "replaced other.ps1" in buf.getvalue())
         check("... and the failure is not swallowed", str(raised_) == "state locked")
         check("#58 a pull that changes neither the installer nor the server files never queries the task", asked_ == [])
+        # The real git() raises SystemExit when a post-swap repo read fails.
+        affected_ = os.path.join(live2, "usage-history.py")
+        expected_ = repo_bytes(repo2, "HEAD", "usage-history.py")
+        write(affected_, b"old server before post-swap read fixture\n")
+        real_run_, buf, raised_ = subprocess.run, io.StringIO(), None
+        globals()["task_dir"] = lambda: (DASHBOARD_TASK, live2)
+
+        def fail_post_swap_read_(argv, *a_, **kw_):
+            if argv[:6] == ["git", "-C", repo2, "ls-tree", "-r", "--name-only"]:
+                with open(affected_, "rb") as fh:
+                    if fh.read() == expected_:
+                        return subprocess.CompletedProcess(argv, 128, b"", b"simulated post-swap read failure")
+            return real_run_(argv, *a_, **kw_)
+
+        with mock.patch.object(subprocess, "run", side_effect=fail_post_swap_read_), contextlib.redirect_stdout(buf):
+            try:
+                cmd_pull(repo2, live2, "HEAD", st2)
+            except SystemExit as e_:
+                raised_ = e_
+        check("#58 a post-swap Git read failure still reports the installed server and the restart, then exits with the original error",
+              "replaced usage-history.py" in buf.getvalue() and "restart it now" in buf.getvalue()
+              and raised_ is not None and str(raised_.code).startswith("git ls-tree -r --name-only ")
+              and str(raised_.code).endswith(" failed: simulated post-swap read failure"))
+        with open(affected_, "rb") as fh:
+            check("#58 the post-swap Git read failure does not restore a server file that was already installed", fh.read() == expected_)
         globals()["task_dir"] = lambda: (DASHBOARD_TASK, None)
         check("#58 main() makes stdout and stderr replace what the console cannot encode", 'stream.reconfigure(errors="backslashreplace")' in __import__("inspect").getsource(main))
         # the drift state carries the git blob ids of the server files at the commit it was compared with (the dashboard keys its hold on a commit whose server code would not start on them)
