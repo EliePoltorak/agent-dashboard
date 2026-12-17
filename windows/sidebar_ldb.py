@@ -8,11 +8,13 @@ cannot prove safe.
 
 Never open a live database with this module's writer: the caller works on a copy only.
 """
+import contextlib
 import hashlib
 import io
 import os
 import re
 import struct
+import tempfile
 
 BLOCK = 32768
 TABLE_MAGIC = bytes.fromhex('57fb808b247547db')
@@ -152,10 +154,11 @@ def _block_entries(data):
         i += vlen
 
 
-def read_table(path, data=None):
-    """Yield (user_key, seq, type, value) from a .ldb/.sst table or its exact in-memory image."""
+def read_table(path, data=None, source=None):
+    """Yield (user_key, seq, type, value) from a table, a small immutable image, or a verified seekable stream."""
     try:
-        with (open(path, 'rb') if data is None else io.BytesIO(data)) as f:
+        with (contextlib.nullcontext(source) if source is not None else
+              open(path, 'rb') if data is None else io.BytesIO(data)) as f:
             f.seek(-48, 2)
             foot = f.read(48)
             if foot[-8:] != TABLE_MAGIC:
@@ -394,6 +397,45 @@ def table_path(d, n):
     raise LdbError('live table %06d is missing' % n)
 
 
+class _VerifiedTableStream:
+    """Serve random reads from the very chunks fingerprinted in the full-file pass.
+    Keep one chunk in RAM. The temporary index contains hashes only, never table data.
+    """
+    CHUNK = 1024 * 1024
+
+    def __init__(self, f, sums, size):
+        self.f, self.sums, self.size = f, sums, size
+        self.pos, self.index, self.chunk = 0, None, b''
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_END:
+            offset += self.size
+        elif whence != os.SEEK_SET:
+            raise ValueError('unsupported seek mode')
+        if offset < 0:
+            raise LdbError('short table')
+        self.pos = offset
+        return offset
+
+    def read(self, size):
+        end = min(self.size, self.pos + size)
+        parts = []
+        while self.pos < end:
+            idx, offset = divmod(self.pos, self.CHUNK)
+            if idx != self.index:
+                self.f.seek(idx * self.CHUNK)
+                chunk = self.f.read(self.CHUNK)
+                self.sums.seek(idx * 32)
+                want = min(self.CHUNK, self.size - idx * self.CHUNK)
+                if len(chunk) != want or hashlib.sha256(chunk).digest() != self.sums.read(32):
+                    raise LdbError('%s changed during staging' % os.path.basename(self.f.name))
+                self.index, self.chunk = idx, chunk
+            take = min(end - self.pos, len(self.chunk) - offset)
+            parts.append(self.chunk[offset:offset + take])
+            self.pos += take
+        return b''.join(parts)
+
+
 class StageGuard:
     """One store, one stage, never persisted. Keep the pin rows (including tombstones) and the
     maximum sequence of ALL rows of CRC-checked tables. Reuse only for byte-identical files.
@@ -423,14 +465,13 @@ class StageGuard:
     def table(self, path):
         name = os.path.basename(path)
         with open(path, 'rb') as f:
+            # Size only selects the bounded reader; it is never an integrity proof.
+            if os.fstat(f.fileno()).st_size > self.MAX_TABLE:
+                return 0, self._stream(path)
             data = f.read(self.MAX_TABLE + 1)
-            digest = hashlib.sha256(data)
-            if len(data) > self.MAX_TABLE:
-                for chunk in iter(lambda: f.read(1024 * 1024), b''):
-                    digest.update(chunk)
-                self.check(path, digest)
-                return None                 # full streaming CRC/decode below, no reuse
-        self.check(path, digest)
+            if len(data) > self.MAX_TABLE:        # grew between fstat and read
+                return 0, self._stream(path)
+        self.check(path, hashlib.sha256(data))
         if name not in self.tables:
             high, rows = 0, []
             for k, seq, t, v in read_table(path, data):
@@ -439,6 +480,28 @@ class StageGuard:
                     rows.append((k, seq, t, v))
             self.tables[name] = high, rows
         return self.tables[name]
+
+    def _stream(self, path):
+        # The table reader seeks (footer, index, blocks). Plain before/after hashes
+        # miss an in-place change restored between them. Check each chunk *before*
+        # decoding it against the same bytes used for the full-file fingerprint.
+        chunk_size = _VerifiedTableStream.CHUNK
+        # At 32 bytes/MiB, the 1 MiB index budget covers a 32 GiB table before a spill.
+        with open(path, 'rb') as f, tempfile.SpooledTemporaryFile(max_size=1024 * 1024) as sums:
+            digest, size = hashlib.sha256(), 0
+            for chunk in iter(lambda: f.read(chunk_size), b''):
+                digest.update(chunk)
+                sums.write(hashlib.sha256(chunk).digest())
+                size += len(chunk)
+            self.check(path, digest)
+            yield from read_table(path, None, _VerifiedTableStream(f, sums, size))
+        # The path that will be installed must still match, even after a rename
+        # or a change to a chunk the decoder already consumed or never reads.
+        digest = hashlib.sha256()
+        with open(path, 'rb') as f:
+            for chunk in iter(lambda: f.read(chunk_size), b''):
+                digest.update(chunk)
+        self.check(path, digest)
 
 
 class Snapshot:

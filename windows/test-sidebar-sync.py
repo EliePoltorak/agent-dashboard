@@ -474,6 +474,59 @@ def test_stage_guard(tmp):
           snap.max_seq == 12 and not snap.entries and not guard.tables and L.append_batch(d, [(b'key', b'new')], guard) == 13
           and L.read_db(d) == {b'key': b'new', b'other': b'value'})
 
+    # One valid raw data block crosses a chunk boundary; footer and index sit in the tail.
+    d = os.path.join(tmp, 'guard-multichunk')
+    make_db(d, tables=[(4, [(b'key', 5, b'pin'), (b'other', 19, b'x' * (1024 * 1024 + 37))])])
+    guard = L.StageGuard(lambda k: k == b'key')
+    guard.MAX_TABLE = 1
+    snap = L.read_snapshot(d, guard)
+    check('#92: streaming reads across chunks preserve pin and unrelated high sequence',
+          snap.entries == {b'key': (5, b'pin')} and snap.max_seq == 19 and not guard.tables)
+
+    # Force the oversized path. On the final staged pair read, only *unrelated* data
+    # changes, so comparing the pins alone would approve the wrong table. Exercise a
+    # transient change restored before the post-hash, and one after decoding finishes.
+    for fault in ('transient-during-decode', 'changed-after-decode'):
+        w, table = fixture(fault)
+        pin = L.read_db(os.path.dirname(table))[IDB_KEY]
+        old = open(table, 'rb').read()
+        new = table_bytes([(IDB_KEY, 10, pin), (b'other', 83, b'y' * 256)])
+        calls, injected = [], []
+
+        def replace_bytes(path, data):
+            with open(path, 'r+b') as f:
+                f.write(data)                          # same length, CRC-valid, same pin
+        def intercept(path, *args):
+            if os.path.basename(path) != '000005.ldb' or path == table:
+                yield from original(path, *args)
+                return
+            calls.append(path)
+            if len(calls) != 3:                       # append pre-check, append post-check, final pair read
+                yield from original(path, *args)
+                return
+            injected.append(fault)
+            if fault == 'transient-during-decode':
+                replace_bytes(path, new)
+                try:
+                    yield from original(path, *args)
+                finally:
+                    replace_bytes(path, old)
+            else:
+                yield from original(path, *args)
+                replace_bytes(path, new)
+
+        limit = L.StageGuard.MAX_TABLE
+        L.StageGuard.MAX_TABLE, L.read_table = 1, intercept
+        try:
+            g = w.stage('C', 'D')
+        finally:
+            L.StageGuard.MAX_TABLE, L.read_table = limit, original
+        check('#92: oversized final read refuses ' + fault,
+              len(old) == len(new) and injected == [fault] and 'changed during staging' in g.result['reason']
+              and g.result['status'] == 'skipped' and g.result['pair'] == 'stash' and not g.staged
+              and g.f('baseline-stash.json')['pins'] == [] and w.committed()['pins']['cli1']
+              and seat_pins(w, 'D') == [] and open(table, 'rb').read() == old, g.out)
+
     # Swap or edit the staged input after copy or after append. Even a valid, same-size
     # replacement with the original timestamp cannot authorize a stale stage.
     append = L.append_batch
