@@ -1101,13 +1101,21 @@ def _merge(fresh, before, after):
             fresh[k] = a
 
 
-def pcache_merge(before, after):
-    """Save what this caller changed (`before` -> `after`, both from one earlier load_pcache()) into the cache as it is now, under
-    the lock, so a key another process wrote meanwhile (a pending reset claim) is never dropped by a writer that did not touch it."""
-    with pcache_lock():
-        c = load_pcache(strict=True)
+def pcache_merge(before, after, *, refreshed=None):
+    """Merge a slow reader's changes into the current cache without touching unrelated entries (a pending reset claim, for example).
+    A forced refresh owns its provider as a unit, not just the fields that differed from the snapshot it started with."""
+    with pcache_txn() as c:
+        if refreshed is not None:
+            current = provider_view(c, refreshed)
+            before, after = provider_view(before, refreshed), provider_view(after, refreshed)
+            if current != before:
+                # A sample landed first: keep a later reading or a removal. Otherwise apply the complete forced result, not a
+                # blend of the two (an idle flag or old address from the sample must not survive a refresh that did not set it).
+                key = "gemini_read" if refreshed == "gemini" else refreshed
+                if before == after or key not in current or key not in after or current[key]["at"] > after[key]["at"]:
+                    return
+                before = current
         _merge(c, before, after)
-        save_pcache(c)
 
 
 def read_live(pid, label, fetch, every, now, force, cache):
@@ -1979,37 +1987,65 @@ def run_live(pids, rec, cache, now, force):
         t.join()
 
 
+def provider_view(cache, pid):
+    """One live provider's reading and its own metadata, never a sibling's. Keep empty parent maps, so _merge adds a first
+    address or note without replacing another provider's newly added one."""
+    key = "gemini_read" if pid == "gemini" else pid
+    view = {key: cache[key]} if key in cache else {}
+    for section in ("emails", "notes", "pnote"):
+        values = cache.get(section) or {}
+        view[section] = {pid: values[pid]} if isinstance(values, dict) and pid in values else {}
+    return view
+
+
 def refresh_live(pid, now):
     """One live provider read, forced, into the provider cache (the slow part of refreshing that provider); sample() then finds it fresh and does not read it again."""
     before = load_pcache()
     cache = json.loads(json.dumps(before))
     LIVE[pid]({}, cache, now, True)
     try:
-        pcache_merge(before, cache)
+        pcache_merge(before, cache, refreshed=pid)
     except PcacheError as e:
         applog("refresh: provider cache not updated: %s" % e)
 
 
-def sample(now, force=False, only=None):
+def sample_live(now, force, only):
+    """Stage the slow network and child-process reads privately, holding neither the Store lock nor the provider-cache lock."""
+    pids = [p for p in LIVE if only is None or p in only]
+    before = load_pcache()
+    cache, readings = json.loads(json.dumps(before)), {}
+    run_live(pids, readings, cache, now, force)
+    return pids, before, cache, readings
+
+
+def sample(now, force=False, only=None, *, staged=None):
     """One reading of every provider -> the record to save. `only` (a set of provider ids) limits the live reads (Grok, Muse, Kimi, Gemini) to those: the others are not read
-    and not recorded this time, and keep their cached values. None reads them all."""
+    and not recorded this time, and keep their cached values. None reads them all. The server stages the live reads before taking its lock."""
     rec = {"t": int(now), "s": read_claude()}
     cache = load_pcache()
-    before = json.loads(json.dumps(cache))      # the provider reads below are slow: only what they change is merged back, under the lock
     codex, cemails = read_codex()
     for label, fresh in (cache.get("codex_fresh") or {}).items():     # a reading taken after an applied reset, until the cache catches up
         if label in codex and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
             codex[label] = fresh
-    lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: `cache` is left as read, so the merge below neither re-adds nor drops a mark
+    lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: the merge below neither re-adds nor drops a mark
     if codex or codex_homes_gone():     # recorded even when empty once the last saved home is removed: that snapshot must win in latest_of over the older seats
         rec["codex"] = codex
-    if codex:
-        cache.setdefault("emails", {})["codex"] = cemails
-    run_live([p for p in LIVE if only is None or p in only], rec, cache, now, force)
+    pids, before, after, readings = sample_live(now, force, only) if staged is None else staged
     try:
-        pcache_merge(before, cache)
+        with pcache_txn() as current:
+            if codex:
+                _merge(current.setdefault("emails", {}).setdefault("codex", {}), (cache.get("emails") or {}).get("codex") or {}, cemails)
+            for pid in pids:
+                old = provider_view(before, pid)
+                if provider_view(current, pid) != old:
+                    # A refresh or another sample landed during these reads. Even two reads in the same second can differ.
+                    # Keep that writer's whole provider (including its identity and plan), and do not append a stale history point.
+                    readings.pop(pid, None)
+                    continue
+                _merge(current, old, provider_view(after, pid))
     except PcacheError as e:                    # the provider cache is unreadable and was left alone: this sample's Claude reading is still worth recording
         applog("sample: provider cache not updated: %s" % e)
+    rec.update(readings)
     return rec
 
 
@@ -3934,9 +3970,10 @@ class Store:
 
     def take(self, force=False, only=None):
         """Sample, merge with the session logs, save, rebuild. `only`: the providers whose live reads this take may do (a refresh of some providers); None reads them all."""
+        staged = sample_live(time.time(), force, only)
         with self.lock:
-            now = time.time()
-            rec = sample(now, force, only) if only is not None else sample(now, force)
+            now = time.time()       # local seat reads, reset marks and history belong to the locked snapshot, after any intervening action
+            rec = sample(now, staged=staged)
             new = self.read_rollouts(now, mark=False)       # first, and every point of them, so the sample is merged with all the logs saw
             rec = newest_codex(rec, self.hist, new or [])
             self.hist = save(self.hist, rec, now)
@@ -5606,9 +5643,9 @@ def selftest():
             st.lock, st.rebuild = threading.RLock(), lambda now: None
             st.read_rollouts = lambda now, cdir=None, rec=None, **kw: orig_rr(now, td, rec, **kw)
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": {"ts": N - 7000, "w": 0.1, "wr": WA, "wp": WEEK}}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": {"ts": N - 7000, "w": 0.1, "wr": WA, "wp": WEEK}}}
                 time.time = lambda: N + 1000
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
             zs = [h for h in st.hist if "codex" in h]
@@ -5618,9 +5655,9 @@ def selftest():
             T_ = (N + 3000) // BUCKET5 * BUCKET5 + 200
             roll(os.path.join(td, "homes", "A", "sessions", "rollout-same.jsonl"), [tc(T_ - 100, wk=(60, WA))], T_ - 90)
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": {"ts": T_ - 150, "w": 0.2, "wr": WA, "wp": WEEK}}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": {"ts": T_ - 150, "w": 0.2, "wr": WA, "wp": WEEK}}}
                 time.time = lambda: T_
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
             zs = [h for h in st.hist if "codex" in h]
@@ -5630,12 +5667,12 @@ def selftest():
             K_ = (T_ + 900) // BUCKET5 * BUCKET5 + 20
             stale_ = {"ts": K_ - 500, "w": 0.2, "wr": WA, "wp": WEEK}
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 time.time = lambda: K_
-                st.take()
+                st.take(only=set())
                 roll(os.path.join(td, "homes", "A", "sessions", "rollout-between.jsonl"), [tc(K_ + 60, wk=(65, WA))], K_ + 61)
                 time.time = lambda: K_ + BUCKET5
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
             zs = [h for h in st.hist if "codex" in h]
@@ -5646,11 +5683,11 @@ def selftest():
             wm_ = load_pcache()["codex_import"]
             keep_save = save
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 globals()["save"] = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("history lock"))
                 time.time = lambda: K_ + 2 * BUCKET5
                 try:
-                    st.take()
+                    st.take(only=set())
                     assert False, "save did not raise"
                 except TimeoutError:
                     pass
@@ -5659,10 +5696,10 @@ def selftest():
             assert load_pcache()["codex_import"] == wm_, "the watermark moved past a sample that was not saved"
             keep_ir = import_rollouts
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 globals()["import_rollouts"] = lambda *a, **k: (_ for _ in ()).throw(OverflowError("cannot convert float infinity to integer"))
                 time.time = lambda: K_ + 3 * BUCKET5
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], globals()["import_rollouts"], time.time = keep_s, keep_ir, real_time
             assert st.hist[-1]["t"] == K_ + 3 * BUCKET5 and load_pcache()["codex_import"] == wm_, "a failed import moved the watermark"
@@ -5748,10 +5785,10 @@ def selftest():
                 fh.write(json.dumps(dup_) + chr(10))
             keep_rr2 = st.read_rollouts
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 st.read_rollouts = lambda now, cdir=None, rec=None, **kw: [dict(dup_)]
                 time.time = lambda: K_ + 4 * BUCKET5
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
                 st.read_rollouts = keep_rr2
@@ -6141,10 +6178,10 @@ def selftest():
             psrv.server_close()
         # a refresh of one provider: the real take() and sample() read only that provider's live source; a stale other one is not read (and a refresh of all reads them all)
         with tempfile.TemporaryDirectory() as ot_:
-            keep_ot_ = {k: globals()[k] for k in ("HIST", "PCACHE", "_SIG", "read_claude", "read_codex", "fetch_grok", "fetch_muse", "fetch_kimi", "read_gemini_any", "refresh_live", "probe_claude")}
+            keep_ot_ = {k: globals()[k] for k in ("HIST", "PCACHE", "_SIG", "read_claude", "read_codex", "codex_homes_gone", "fetch_grok", "fetch_muse", "fetch_kimi", "read_gemini_any", "refresh_live", "probe_claude")}
             read_ = []
             try:
-                globals().update(HIST=os.path.join(ot_, "h.jsonl"), PCACHE=os.path.join(ot_, "p.json"), _SIG=None, read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}),
+                globals().update(HIST=os.path.join(ot_, "h.jsonl"), PCACHE=os.path.join(ot_, "p.json"), _SIG=None, read_claude=lambda: {}, codex_homes_gone=lambda: False, read_codex=lambda *a_, **k_: ({}, {}),
                                  fetch_grok=lambda now_: (read_.append("grok"), ({"ts": int(now_), "w": 0.1}, None))[1], fetch_muse=lambda now_: (read_.append("muse"), (None, None))[1],
                                  fetch_kimi=lambda now_: (read_.append("kimi"), (None, None))[1], read_gemini_any=lambda now_: (read_.append("gemini"), (None, "x"))[1],
                                  refresh_live=lambda pid, now_: None, probe_claude=lambda: 0)
@@ -6154,6 +6191,52 @@ def selftest():
                 assert ost_.refresh(["grok"]) is not None and read_ == ["grok"], read_         # muse, kimi and gemini are stale (never read) and were left alone
                 read_.clear()
                 assert ost_.refresh(list(PROVIDERS)) is not None and sorted(read_) == ["gemini", "kimi", "muse"], read_      # every provider: the stale ones are read now (grok, read a moment ago, is fresh)
+                # A scheduled sample waiting for Muse never owns either lock or blocks an interactive refresh. A refresh
+                # that lands first keeps its whole reading. The slow sample still saves its other providers and the new local state.
+                save_pcache({})
+                started_, resume_, finished_ = threading.Event(), threading.Event(), []
+                def slow_muse_(now_):
+                    if not started_.is_set():
+                        started_.set()
+                        if not resume_.wait(10):
+                            raise TimeoutError("test failed to release Muse")
+                        return {"ts": int(now_), "w": 0.2, "plan": "Old"}, "old@x.example"
+                    return {"ts": int(now_), "w": 0.7, "plan": "New"}, "new@x.example"
+                globals().update(fetch_muse=slow_muse_, refresh_live=keep_ot_["refresh_live"])
+                worker_ = threading.Thread(target=lambda: finished_.append(ost_.take()), daemon=True)
+                worker_.start()
+                try:
+                    assert started_.wait(5) and not ost_.refresh_running()
+                    assert ost_.lock.acquire(timeout=1), "a slow Muse read held the Store lock"
+                    try:
+                        with pcache_txn(wait=1) as cur_:
+                            cur_["credits_claims"] = {"test": {"id": "kept"}}
+                        globals()["read_claude"] = lambda: {"after": {"ts": 123}}
+                    finally:
+                        ost_.lock.release()
+                    assert ost_.refresh(["muse"]) is not None
+                finally:
+                    resume_.set()
+                    worker_.join(10)
+                assert finished_ and not worker_.is_alive()
+                final_ = load_pcache()
+                assert final_["muse"]["seat"]["w"] == 0.7 and final_["emails"]["muse"] == {"muse": "new@x.example"}
+                assert final_["pnote"]["muse"] == "Plan: New" and final_["credits_claims"]["test"]["id"] == "kept"
+                assert latest_of(ost_.hist, "muse")["muse"]["muse"]["w"] == 0.7
+                assert "muse" not in ost_.hist[-1] and "grok" in ost_.hist[-1] and "after" in ost_.hist[-1]["s"]
+                # Reverse completion order. A scheduled result landing during a forced read must not donate its idle flag,
+                # plan or address to the forced result, even if that plan and address match the ones before both reads.
+                def intervening_(now_):
+                    with pcache_txn() as cur_:
+                        cur_["muse"] = {"at": int(now_), "seat": {"ts": int(now_), "idle": True}}
+                        cur_["pnote"]["muse"] = "Plan: Old"
+                        cur_["emails"]["muse"] = {"muse": "old@x.example"}
+                    return {"ts": int(now_), "w": 0.8, "plan": "New"}, "new@x.example"
+                globals()["fetch_muse"] = intervening_
+                refresh_live("muse", int(time.time()) + 1)
+                final_ = load_pcache()
+                assert final_["muse"]["seat"]["w"] == 0.8 and "idle" not in final_["muse"]["seat"]
+                assert final_["pnote"]["muse"] == "Plan: New" and final_["emails"]["muse"] == {"muse": "new@x.example"}
             finally:
                 globals().update(keep_ot_)
         # refresh_live() reads one live provider, forced, into the provider cache; a sample right after reads nothing again
@@ -7122,10 +7205,10 @@ def selftest():
                 assert ar_["outcome"] == "alreadyRedeemed" and load_pcache()["codex_pending"]["A"].get("await") is True, load_pcache()["codex_pending"]
                 # take(): a cache with no newer reading, but the session logs carry one: the merged reading lifts the mark
                 am_ = load_pcache()["codex_pending"]["A"]["at"]
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": {"ts": am_ - 50, "w": 0.1, "banked": 3}}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": {"ts": am_ - 50, "w": 0.1, "banked": 3}}}
                 cst.hist, cst.append_rollouts, cst.mark_import = [], lambda new_: None, lambda now_: None
                 cst.read_rollouts = lambda now_, cdir=None, rec=None, **kw: [{"t": am_ + 30, "codex": {"A": {"ts": am_ + 30, "w": 0.02}}}]
-                cst.take()
+                cst.take(only=set())
                 assert "A" not in load_pcache()["codex_pending"], load_pcache()["codex_pending"]
             finally:
                 globals().update(stub)
