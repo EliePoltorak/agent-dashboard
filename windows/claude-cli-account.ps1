@@ -501,7 +501,13 @@ function Read-FableUsageCache($Seat) {
   return $reading
 }
 
-function Write-UsageCacheFile($Path, $Label, $Entry, [bool]$IsFable) {
+function Get-RankingTextHash([string]$Text) {
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try { return (([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))) -replace '-','').ToLowerInvariant() }
+  finally { $sha.Dispose() }
+}
+
+function Write-UsageCacheFile($Path, $Label, $Entry, [bool]$IsFable, [hashtable]$FableWrites) {
   $guard = $null
   $failure = $null
   $locked = $false
@@ -545,11 +551,17 @@ function Write-UsageCacheFile($Path, $Label, $Entry, [bool]$IsFable) {
       if ($legacy -and -not $d.oi7_stat -and $null -eq $d.oi7_util -and
           (Get-CacheObservationMs $legacy) -le [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()) { $Entry.fable_cap = $legacy }   # newer than this reading is fine
     }
-    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $Entry -Depth 6))
+    $json = ConvertTo-Json -InputObject $Entry -Depth 6
+    [IO.File]::WriteAllText($tmp, $json)
     try { [IO.File]::Move($tmp, $Path, $true) }
     catch [IO.IOException], [UnauthorizedAccessException] {
       Start-Sleep -Milliseconds 25
       [IO.File]::Move($tmp, $Path, $true)
+    }
+    # Record only a rejection that this process actually published. A newer competing write that won before this move
+    # returns above; one that wins later won't match these exact contents at the no-target save.
+    if ($IsFable -and $d.oi7_stat -eq 'rejected' -and $null -ne $FableWrites) {
+      $FableWrites[$Label] = Get-RankingTextHash $json
     }
   } catch { $failure = $_.Exception.Message } finally {
     if ($locked) { try { $guard.Unlock(0, 1) } catch {} }
@@ -561,7 +573,7 @@ function Write-UsageCacheFile($Path, $Label, $Entry, [bool]$IsFable) {
 }
 
 function Get-UsageCached {
-  param([string]$Label, [bool]$Refresh, [string]$Model = 'haiku', [string]$CacheSuffix = '', [bool]$CacheOnly = $false, [bool]$HonorAccessCooldown = $true)
+  param([string]$Label, [bool]$Refresh, [string]$Model = 'haiku', [string]$CacheSuffix = '', [bool]$CacheOnly = $false, [bool]$HonorAccessCooldown = $true, [hashtable]$FableWrites)
   if (-not $script:UnknownProbeMemo) { $script:UnknownProbeMemo = @{} }
   $memoKey = "$Label|$CacheSuffix"
   # A network failure is remembered for this process only, so the detail line and the
@@ -606,7 +618,7 @@ function Get-UsageCached {
     $proved = ([int]$d.http -ge 200 -and [int]$d.http -lt 300 -and ($d.status -or $d.s5_util -or $d.oi7_util))
     if ($isFable -and $proved) { Clear-AccessDisabled $Label }
     if ($script:UnknownProbeMemo.ContainsKey($memoKey)) { [void]$script:UnknownProbeMemo.Remove($memoKey) }
-    Write-UsageCacheFile $cf $Label @{ ts = $observedAt.ToUnixTimeSeconds(); observed_ms = $observedAt.ToUnixTimeMilliseconds(); data = $d } $isFable
+    Write-UsageCacheFile $cf $Label @{ ts = $observedAt.ToUnixTimeSeconds(); observed_ms = $observedAt.ToUnixTimeMilliseconds(); data = $d } $isFable $FableWrites
   } elseif ($HonorAccessCooldown -and $d.access -eq 'unknown') {
     $script:UnknownProbeMemo[$memoKey] = $d
   }
@@ -641,7 +653,7 @@ function Prefetch-Usage {
     foreach ($l in $Labels) { foreach ($mm in $models) { $null = Get-UsageCached $l $Refresh $mm.m $mm.s $false $HonorAccessCooldown } }
     return
   }
-  $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
+  $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Get-RankingTextHash','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
     ForEach-Object { "function $_ {" + (Get-Command $_ -CommandType Function).Definition + "}" }) -join "`n"
   $work = @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)
   $cliVer = Get-CliVersion      # once, here: each clean runspace below would otherwise start its own `claude --version`
@@ -873,11 +885,13 @@ function Test-MissingWindow($u) {
 }
 
 function Rank-Accounts {
-  param([bool]$Refresh = $true, [bool]$WithFable = $true)
+  param([bool]$Refresh = $true, [bool]$WithFable = $true, [hashtable]$NoTargetObservation)
   $cands = Get-Candidates
   if (-not $cands) { return @() }
   $appSeats = @(Get-AppSeatLabels)
   Prefetch-Usage $cands $Refresh $WithFable
+  # Prefetch can write fresh caches itself. Start the stability check after it, before ranking reads them.
+  if ($NoTargetObservation) { $NoTargetObservation.inputs = Get-RankingInputs $NoTargetObservation.act -ObserveFableWrites }
   $rows = foreach ($l in $cands) {
     $u  = Get-UsageCached $l $false
     $fu = if ($WithFable) { Get-UsageCached $l $false 'fable' '-fable' }
@@ -1072,9 +1086,11 @@ $NoTargetRepeatSec = 30
 # the desktop-app seats, and each seat's token.txt, access-disabled.json and usage caches (size and write time). The ACTIVE seat's usage
 # caches are left out: the proxy rewrites them on every refused request, and the active seat is never the target while capped; its own
 # reset is in `until`, so it is re-checked once that passes.
-function Get-RankingInputs([string]$Act) {
+function Get-RankingInputs([string]$Act, [switch]$ObserveFableWrites) {
   $now = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $parts = [System.Collections.Generic.List[string]]::new(); $idParts = [System.Collections.Generic.List[string]]::new()
+  $defaultParts = [System.Collections.Generic.List[string]]::new()
+  $fable = @{}
   $idParts.Add('app=' + ((@(Get-AppSeatLabels) | Sort-Object) -join ','))
   $until = [int64]0
   foreach ($l in @(Get-Candidates)) {
@@ -1083,8 +1099,8 @@ function Get-RankingInputs([string]$Act) {
       $i = Get-Item -LiteralPath $f -ErrorAction SilentlyContinue
       $one = "$l/$n=" + $(if (-not $i) { '-' } elseif ($l -eq $Act -and $n -like 'usage-cache*') { 'active' } else { "$($i.Length)/$($i.LastWriteTimeUtc.Ticks)" })
       if ($n -like 'usage-cache*') { $parts.Add($one) } else { $idParts.Add($one) }
+      $raw = ''
       if ($i -and $n -ne 'token.txt') {
-        $raw = ''
         try { $raw = [IO.File]::ReadAllText($f) } catch {}
         # every *_reset (the proxy stores raw header strings, a probe numbers) and a refusal marker's `until`
         foreach ($m in [regex]::Matches($raw, '"(?:\w+_reset|until)"\s*:\s*"?(\d+)')) {
@@ -1092,11 +1108,33 @@ function Get-RankingInputs([string]$Act) {
           if ($e -gt $now -and ($until -eq 0 -or $e -lt $until)) { $until = $e }
         }
       }
+      if ($ObserveFableWrites) {
+        if ($n -eq 'usage-cache.json') { $defaultParts.Add($one) }
+        if ($n -eq 'usage-cache-fable.json' -and $l -ne $Act) {
+          $fable[$l] = @{ stamp = $one; digest = $(if ($raw) { Get-RankingTextHash $raw }) }
+        }
+      }
     }
   }
-  $hash = { param($t) (([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($t)) | ForEach-Object { $_.ToString('x2') }) -join '') }
-  $ids = & $hash ($idParts -join "`n")
-  @{ ids = $ids; fp = (& $hash ("$ids`n" + ($parts -join "`n"))); until = $until }
+  $ids = Get-RankingTextHash ($idParts -join "`n")
+  $out = @{ ids = $ids; fp = (Get-RankingTextHash ("$ids`n" + ($parts -join "`n"))); until = $until }
+  if ($ObserveFableWrites) {
+    $out.defaultFp = Get-RankingTextHash ("$ids`n" + ($defaultParts -join "`n"))
+    $out.fable = $fable
+  }
+  return $out
+}
+# Accept unchanged files or the exact Fable rejections published by this selection. A later refresh from the proxy,
+# or an unknown result that left somebody else's earlier write on disk, is not evidence for this negative decision.
+function Test-NoTargetInputsStable($RankedInputs, $CurrentInputs, [hashtable]$FableWrites) {
+  if ($RankedInputs.defaultFp -ne $CurrentInputs.defaultFp -or $RankedInputs.until -ne $CurrentInputs.until) { return $false }
+  foreach ($label in $RankedInputs.fable.Keys) {
+    $before = $RankedInputs.fable[$label]
+    $after = $CurrentInputs.fable[$label]
+    if ($before.stamp -eq $after.stamp -and $before.digest -eq $after.digest) { continue }
+    if (-not $after.digest -or $FableWrites[$label] -ne $after.digest) { return $false }
+  }
+  return $true
 }
 # True when this check may be skipped as a repeat of $Prev (the state's noTarget: act, ts, fp, until) for active seat $Act at $Now; $Cur is
 # Get-RankingInputs taken now.
@@ -1421,7 +1459,8 @@ function Invoke-CheckRotateCore {
   # Being on an app seat relaxes it too (coordinator, from the owner's 02:28 words that a CLI on the app seat burnt the app's usage):
   # a 85-99% seat beats sharing the app seat, so the CLI never stays on it however busy the others are.
   $overBar = ([bool]$capped -and $capped -ne 'fable') -or [bool]$appNow
-  $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar
+  $observation = if ($in0 -and $overBar) { @{ act = $act; inputs = $null; fableWrites = @{} } }
+  $win = Select-RotationTarget $sessBar -OverBarFallback:$overBar -NoTargetObservation $observation
   if ($win -and $overBar -and [int][math]::Round($win.s5 * 100) -ge $sessBar) {
     Write-RotateLog "'$act' is $(if ($appNow) { 'the desktop-app seat' } else { 'capped' }) and no usable seat is under the $sessBar% bar - taking the least-used usable seat, '$($win.label)'" DarkYellow
   }
@@ -1442,12 +1481,11 @@ function Invoke-CheckRotateCore {
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
     Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
-    # Recorded (so a repeat may be skipped) only when the answer cannot turn on the active seat's own readings, which the fingerprint leaves out:
-    # $overBar, the active seat already blocked (a cap, a refusal or the app seat), when getting more blocked changes nothing; a bar-kept or
-    # Fable-only answer is not, as a session cap arriving next relaxes the bar. Taken after the ranking, so its own cache writes are part of what
-    # a repeat compares, and only when no seat, sign-in, refusal marker or app seat changed during the check ($in0, taken before it).
-    $in = if ($in0 -and $overBar) { Get-RankingInputs $act }
-    if ($in -and $in.ids -eq $in0.ids) {
+    # Only memoize the over-bar decision: it does not depend on the active seat's omitted usage caches.
+    # A process-local failed probe can hide a cache reading that the next process would see.
+    $rankedInputs = if ($observation) { $observation.inputs }
+    $in = if ($rankedInputs -and -not $script:UnknownProbeMemo.Count) { Get-RankingInputs $act -ObserveFableWrites }
+    if ($in -and $rankedInputs.ids -eq $in0.ids -and (Test-NoTargetInputsStable $rankedInputs $in $observation.fableWrites)) {
       $st.noTarget = [ordered]@{ act = $act; ts = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); fp = $in.fp; until = $in.until }
       Save-RotateState $st
     }
@@ -1557,7 +1595,7 @@ function Test-FableCapCached {
 # enough to look broken, and long enough to burn several more points at ~2%/min. Fable is only
 # needed to REJECT a capped target, so buy it one candidate at a time — normally exactly one.
 function Select-RotationTarget {
-  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback)   # -OverBarFallback: the active seat is capped or an app seat, so after every under-bar seat try the rest, least used first
+  param([int]$Bar, [string]$UnknownExcept, [switch]$OverBarFallback, [hashtable]$NoTargetObservation)   # -OverBarFallback: the active seat is capped or an app seat, so after every under-bar seat try the rest, least used first
   if ($PSBoundParameters.ContainsKey('UnknownExcept')) {
     # The access-refusal fallback: usage unknown (network), so no session bar, but every other exclusion
     # still holds - the active seat, the desktop-app seat, a seat marked disabled, and a seat whose cached
@@ -1574,7 +1612,7 @@ function Select-RotationTarget {
     }
     return $null
   }
-  $usable = @(Rank-Accounts $true $false | Where-Object { $_.usable })
+  $usable = @(Rank-Accounts $true $false -NoTargetObservation $NoTargetObservation | Where-Object { $_.usable })
   $viable = @($usable | Where-Object { ([int][math]::Round($_.s5 * 100)) -lt $Bar })
   if (-not $viable -and -not $OverBarFallback) { return $null }
   # Among viable seats, prefer the one whose WEEKLY window renews SOONEST (owner, 2026-08-16):
@@ -1588,7 +1626,7 @@ function Select-RotationTarget {
   # One ranking, one pass, each seat probed once: a seat the loop below rejects (Fable-capped) is never tried again.
   if ($OverBarFallback) { $ordered = @($ordered) + @($usable | Where-Object { @($ordered).label -notcontains $_.label -and ([int][math]::Round($_.s5 * 100)) -lt 100 } | Sort-Object s5) }
   foreach ($c in $ordered) {
-    $fu = Get-UsageCached $c.label $true 'fable' '-fable'
+    $fu = Get-UsageCached $c.label $true 'fable' '-fable' -FableWrites $NoTargetObservation.fableWrites
     if ($fu.access -eq 'disabled') { continue }                       # the Fable probe was an explicit access refusal: never a target
     if ($fu.ok -and $fu.oi7_stat -eq 'rejected') { continue }         # Gate C needs Fable
     $fNoWin = ($fu.ok -and -not ([int]$fu.http -ge 200 -and [int]$fu.http -lt 300) -and -not $fu.oi7_stat -and $null -eq $fu.oi7_util)
