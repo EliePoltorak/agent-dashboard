@@ -74,7 +74,8 @@ $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
 function Get-ProcPath($p) {
   # .Path is empty for a process running as administrator (a CLI session in an admin terminal); the limited query still reads its exe.
-  if ($p.Path) { return $p.Path }
+  $path = $p.Path
+  if ($path) { return $path }
   if (-not ('RotatorProcPath' -as [type])) {
     Add-Type @'
 using System; using System.Runtime.InteropServices; using System.Text;
@@ -91,13 +92,13 @@ public static class RotatorProcPath {
   }
   [RotatorProcPath]::Get($p.Id)
 }
-function Test-AppProc($p) {
+function Test-AppPath([string]$path) {
   # The desktop app's own exe (either install flavour), never the CLI, which is also named claude.exe.
-  try {
-    $path = Get-ProcPath $p
-    $path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
-    $path -like '*\AnthropicClaude\*\claude.exe'
-  } catch { $false }
+  $path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
+  $path -like '*\AnthropicClaude\*\claude.exe'
+}
+function Test-AppProc($p) {
+  try { Test-AppPath (Get-ProcPath $p) } catch { $false }
 }
 function Get-AppProcs {
   # Match BOTH desktop-app install flavours. The MSIX (WindowsApps) build was removed
@@ -108,8 +109,9 @@ function Get-AppProcs {
   # from under a RUNNING app. Keep both patterns so either install is detected.
   # Both executables are named claude(.exe): filter by name first, so the path (slow to read on a loaded machine) is read only for those.
   Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object {
-    if (-not (Get-ProcPath $_) -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
-    Test-AppProc $_
+    $path = Get-ProcPath $_
+    if (-not $path -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
+    Test-AppPath $path   # classify exactly the path we checked, even if a second query would fail
   }
 }
 function Get-LiveAccountEmail {
@@ -1784,9 +1786,9 @@ function Invoke-Switch([string]$label) {
                     if ($bs0 -is [System.Collections.IDictionary] -and $bs0.ContainsKey($gk)) { $b0[$gk] = $bs0[$gk] } else { $b0.Remove($gk) }      # no group part in the stash baseline: none here, read additively
                   }
                 }
+                # A stash install is unconfirmed until the group verify sees the app load. Pin-only visits must not clear flags they never confirm.
+                if ($b0['gconf'] -is [System.Collections.IDictionary]) { $gk0 = @($b0['gconf'].Keys); $b0['gconfirmed'] = $false; $b0['gconf'] = @{}; foreach ($gk in $gk0) { $b0['gconf'][$gk] = $false } }
               }
-              # the group part of a continued lineage is unconfirmed until the verify has seen the app load: the stash pair was not projected, and the app's launch fetch replaces what it holds
-              if ($b0['gconf'] -is [System.Collections.IDictionary]) { $gk0 = @($b0['gconf'].Keys); $b0['gconfirmed'] = $false; $b0['gconf'] = @{}; foreach ($gk in $gk0) { $b0['gconf'][$gk] = $false } }
               # `dropped` (pins the app dropped at an earlier launch) applies until a MERGED departure has consumed it. The state file is the truth, whatever
               # happened to the stage afterwards: was the departure marker that carries this baseline (same dep and baseline gen) merged into it? Merged: the
               # drop is consumed (the merged `observed` already lacks the pin), so both fields go. Not merged, or unknown (state missing, unreadable, stage

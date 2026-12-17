@@ -59,21 +59,30 @@ wire_base = S.wire_base          # moved into the sync module (PR 2); the probe'
 encode_like = S.encode_like
 
 
-def pick_sessions(app_dir, acct, org, n):
-    """The n newest unarchived session records of the account in that org: ['code:local_<sid>']."""
+def _session_records(app_dir, acct, org):
+    """Unarchived local sessions, newest first. Break ties identically for both probes."""
     recs = []
     for p in glob.glob(os.path.join(app_dir, 'claude-code-sessions', acct, org, 'local_*.json')):
         try:
             j = S.jread(p)
         except (OSError, ValueError):
             continue
+        if not isinstance(j, dict):
+            continue
         sid = j.get('sessionId')
-        if isinstance(sid, str) and sid.startswith('local_') and not j.get('isArchived'):
-            recs.append((j.get('lastActivityAt') if isinstance(j.get('lastActivityAt'), (int, float)) else 0, sid))
-    recs.sort(reverse=True)
+        if not isinstance(sid, str) or not sid.startswith('local_') or j.get('isArchived'):
+            continue
+        last = j.get('lastActivityAt')
+        recs.append((last if isinstance(last, (int, float)) else 0, sid, str(j.get('title') or sid)))
+    return sorted(recs, key=lambda rec: rec[:2], reverse=True)
+
+
+def pick_sessions(app_dir, acct, org, n):
+    """The n newest unarchived session records of the account in that org: ['code:local_<sid>']."""
+    recs = _session_records(app_dir, acct, org)
     if len(recs) < n:
         raise SystemExit('probe: the seat has fewer than %d unarchived sessions in %s' % (n, org))
-    return ['code:' + sid for _, sid in recs[:n]]
+    return ['code:' + sid for _, sid, _ in recs[:n]]
 
 
 def ls_get(entries, name):
@@ -94,21 +103,10 @@ def tree_sha(d):
 
 def pick_session(app_dir, acct, org):
     """The newest unarchived session record of the seat's account in that org: (sessionId, title)."""
-    best = None
-    for p in glob.glob(os.path.join(app_dir, 'claude-code-sessions', acct, org, 'local_*.json')):
-        try:
-            j = S.jread(p)
-        except (OSError, ValueError):
-            continue
-        sid = j.get('sessionId')
-        if not isinstance(sid, str) or not sid.startswith('local_') or j.get('isArchived'):
-            continue
-        last = j.get('lastActivityAt') if isinstance(j.get('lastActivityAt'), (int, float)) else 0
-        if best is None or last > best[0]:
-            best = (last, sid, str(j.get('title') or sid))
-    if best is None:
+    recs = _session_records(app_dir, acct, org)
+    if not recs:
         raise SystemExit('probe: seat has no unarchived session record in %s/%s' % (acct, org))
-    return best[1], best[2]
+    return recs[0][1:]
 
 
 def probe_puts(entries, scope, gid, member):
@@ -332,7 +330,7 @@ def run_stage3(a):
             st['codeSidebarByScope'][scope] = {**cs, 'sections': [x for x in cs['sections'] if x.get('id') != ids['D']]}
         text = json.dumps(cur, separators=(',', ':'), ensure_ascii=False)
         base = json.dumps({'stamp': scope, 'replaced': [], 'base': wire_base(base_state, scope)}, separators=(',', ':'), ensure_ascii=False)
-        if len(base) > 100000:
+        if S.wire_length(base) > 100000:
             raise SystemExit('probe: the base is over the app\'s 100,000-character limit')
         record = {**r, 'phase': 'stage3', 'z3': {**z, 'T': tid}, 'pins_before': read_state(os.path.join(seat_ls, 'leveldb'), None)['pins']}
         backup = stage_and_swap(a, seat_ls, [(L.ls_key(STORE), encode_like(old, text)), (L.ls_key(MARKER), L.ls_encode(scope)), (L.ls_key(BASE_KEY), L.ls_encode(base))],

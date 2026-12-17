@@ -1999,6 +1999,16 @@ Invoke-Switch 'D'
   $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
   Check 'groups OFF: a continued lineage carries no group field at all (exactly the pin sync)' ($bl['gen'] -eq 'bX' -and -not $bl.ContainsKey('g') -and -not $bl.ContainsKey('gconf')) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
 
+  # The switch was on earlier. A pin-only continued lineage neither erases nor invalidates the earlier group confirmation.
+  $sc = New-Scenario 'r5g6-off'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $st = Join-Path $sc '.claude-app-seats'
+  $prior = '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6},"g":{"S":{"groups":{},"assign":{}}},"gconf":{"S":true},"gconfirmed":true}'
+  $prior | Set-Content "$st\D\sidebar-baseline.json"
+  ('{"dep":"d0","at":1,"baseline":' + $prior + ',"created":{"ls":5,"idb":6}}') | Set-Content "$st\D\sidebar-departure.json"
+  '{"sidebarGroups":false}' | Set-Content "$sc\rotator.local.json"
+  $r = Invoke-Scenario $sc ("`$script:RotatorLocalJson = '$sc\rotator.local.json'`nInvoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
+  $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
+  Check 'groups OFF: a continued lineage preserves prior confirmations' ($r.rc -eq 0 -and $bl['gen'] -eq 'bX' -and $bl['created']['ls'] -ne 5 -and $bl['gconf']['S'] -eq $true -and $bl['gconfirmed'] -eq $true) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
+
   # a group error the stage survived (result.gerror): the pins synced, the last line is a WARNING, not the clean "synced N pins."
   $sc = New-Scenario 'r5g5'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GERROR = '1' }

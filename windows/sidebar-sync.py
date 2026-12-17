@@ -418,7 +418,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                         gs = None
                         gp.fail(e)
                 else:
-                    gp.lines.append('groups of %s: its first departure could not be read cleanly (%s); tried again at the next stage' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
+                    gp.skips.append('groups of %s: its first departure could not be read cleanly (%s); tried again at the next stage' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
             if not pin_p:
                 continue
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again
@@ -515,6 +515,11 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
 # The design is the plan "sidebar-sync-issue10-groups-plan" (wiki handoffs). A group is carried between seats as an EDIT LOG of ops on canonical group ids (cid),
 # kept in .sidebar-groups-state.json; each seat's own group ids (gid) map to cids in `gids`. Only the group part of `dframe-store` is touched; the staged store goes
 # in with the app's own offline-edit path (plain pending marker + three-way base), so the app merges it per item into what the server holds.
+
+def wire_length(text):
+    """The desktop app checks JavaScript String.length (UTF-16 code units), not Python code points."""
+    return len(text.encode('utf-16-le')) // 2
+
 
 def wire_base(state, scope, sections=False):
     """The app's wire form of `state` for `scope`, as the three-way merge's ancestor. `sections` adds `sidebarSections` (members filtered to the assignment keys,
@@ -1062,6 +1067,22 @@ def _apply_order(secs, groups, rev, op_cids, created, names):
     return out
 
 
+def _owns_group_members(held, order, secs, gid, view, org):
+    """Deleting a group also drops its order and manual section. Protect keys present only there too."""
+    refs = [held, order.get(gid, [])]
+    refs.extend(x.get('members', []) for x in (secs or []) if x.get('id') == gid)
+    for keys in refs:
+        if not isinstance(keys, list):
+            return False
+        for key in keys:
+            if not isinstance(key, str) or not key.startswith('code:local_'):
+                return False
+            rec = view.recs.get(key[len('code:'):])
+            if not rec or rec.org.casefold() != org.casefold():
+                return False
+    return True
+
+
 def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
     """Apply the deliverable `ops` to a copy of the target's store `obj`, in `scope`. -> (new obj, touched, delivered seqs, deferred seqs, changed). Keys the sync does not own
     (code:session_*, project:*, a code:local_ key with no record on the target) are never touched; section settings never change."""
@@ -1071,8 +1092,10 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
     sc = st['customGroupsByScope'][scope]
     groups = sc['groups']
     for kk in ('assignments', 'order'):
-        if not isinstance(sc.get(kk), dict):
+        if sc.get(kk) is None:
             sc[kk] = {}
+        elif not isinstance(sc[kk], dict):
+            raise ValueError('unknown group %s shape' % kk)
     asg, order = sc['assignments'], sc['order']
     cs = (st.get('codeSidebarByScope') or {}).get(scope)
     secs = cs['sections'] if isinstance(cs, dict) and isinstance(cs.get('sections'), list) else None
@@ -1154,8 +1177,7 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
                 gp.stat('disputed', 'group %s on %s was delivered for deletion and is still there (the app kept it, or the check did not see it); not deleted again' % (grp.get('name'), target))
             elif grp:
                 held = [kk for kk, vv in asg.items() if vv == gid]
-                owned = [kk for kk in held if kk.startswith('code:local_') and kk[len('code:'):] in tview.recs]
-                if len(owned) != len(held):
+                if not _owns_group_members(held, order, secs, gid, tview, org):
                     gp.stat('kept', 'group %s on %s holds sessions this sync does not own: not deleted' % (grp.get('name'), target))
                 else:
                     for kk in held:
@@ -1208,7 +1230,7 @@ def g_stage_target(gs, gp, target, acct, df, tview, gen, dep, installed=()):
     scope = df.obj['state'].get('lastSidebarScopeKey')
     scopes = own_scopes(df.obj, acct)
     if scope not in scopes or gview(df.obj, scope) is None:
-        gp.lines.append('groups on %s: it has no active workspace of its own account (lastSidebarScopeKey %r); nothing delivered' % (target, scope))
+        gp.skips.append('groups on %s: it has no active workspace of its own account (lastSidebarScopeKey %r); nothing delivered' % (target, scope))
         return
     others = [s for s in scopes if s != scope and deliverable(gs, target, scope_org(s))]
     if others:
@@ -1227,10 +1249,11 @@ def g_stage_target(gs, gp, target, acct, df, tview, gen, dep, installed=()):
         gs['gids'], gs['gdel'] = saved_gids, saved_gdel
         return
     base = jdump({'stamp': scope, 'replaced': [], 'base': wire_base(df.obj['state'], scope, sections=True)})
-    if len(base) > BASE_LIMIT:
+    units = wire_length(base)
+    if units > BASE_LIMIT:
         gs['gids'], gs['gdel'] = saved_gids, saved_gdel
         gp.plan_file = None
-        gp.skips.append('groups on %s: the three-way base is %d characters (over %d); the group part is skipped' % (target, len(base), BASE_LIMIT))
+        gp.skips.append('groups on %s: the three-way base is %d characters (over %d); the group part is skipped' % (target, units, BASE_LIMIT))
         return
     text = json.dumps(new, separators=(',', ':'), ensure_ascii=False)
     gp.puts = [(L.ls_key(DF_NAME), encode_like(df.raw, text)), (L.ls_key(PEND_MARK), L.ls_encode(scope)), (L.ls_key(PEND_BASE), L.ls_encode(base))]
@@ -1686,6 +1709,12 @@ def run_stage(a):
         if plan is None:
             plan = Plan()
         plan.skips.append(str(e))
+    if a.groups:
+        # Pin status "synced" or "nothing" does not prove that the group half ran. A clean
+        # no-op is complete; a skipped group stage is not, even if a later verify confirms the stash.
+        gp = plan.g if plan else None
+        res['groups_status'] = ('complete' if res['status'] in ('synced', 'nothing') and gp is not None
+                                and not gp.skips and not res.get('gerror') else 'skipped')
     text = report_text(plan, a.target, a.leaving) if plan else ''
     write_text(os.path.join(gdir, 'report.txt'), text)
     # the rotator installs a staged pair only when this names ITS target, ITS generation and the pair that exists
@@ -2153,7 +2182,9 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
     groups all vanished at once, stays unconfirmed."""
     acct = seats[a.target]
     lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': []}
-    gdisp, gconf, posfix = {}, dict(b.get('gconf') or {}), {}
+    # A second read must earn its own confirmation. A missing workspace or a pending upload
+    # cannot inherit "confirmed" from the first read, even when every other workspace is clean.
+    gdisp, gconf, posfix = {}, dict.fromkeys(b.get('g') or {}, False), {}
     own = _own_keys(gs, a.target)
     pend = pending_items(gs['gpending'].get(a.target, []), acct)
     for scope, bs in (b.get('g') or {}).items():
@@ -2173,11 +2204,9 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         untouched = [g for g in bg if g not in tg]
         if untouched and all(g not in lv['names'] for g in untouched):
             lines.append('groups: every group of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
-            gconf[scope] = False
             continue
         if all_assign_gone(ba, ts, lv['assign'], view.recs):
             lines.append('groups: every group assignment of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
-            gconf[scope] = False                        # explicitly: an already-confirmed scope is cleared too (the seed above and the merge in the baseline would keep it)
             continue
         gm = gs['gids'].get(org, {}).get(a.target, {})
         seen_names = {}
