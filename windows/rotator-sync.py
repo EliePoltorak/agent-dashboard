@@ -19,9 +19,9 @@ CI for <sha>"); it never falls back to an older commit. The dashboard's Update n
 import argparse
 import contextlib
 import fnmatch
-import html
 import io
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PREFIX = "windows/"
@@ -431,43 +432,86 @@ def cmd_pull(repo, live, ref, state):
 SERVER_FILES = ("usage-history.py", "dashboard_settings.py")      # the dashboard's server code (the second is imported once at start): a running server keeps the old version until it is restarted
 PAGE_FILES = ("usage-dashboard.template.html", "usage-sim.js", "settings.js")      # re-read on every request: new as soon as they are replaced
 DASHBOARD_TASK = "Claude usage dashboard"           # the logon task usage-app-install.ps1 registers
+LEGACY_DASHBOARD_TASK = "Claude usage history"      # installer uses this only when the current task doesn't exist
+TASK_NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
 
 
-def task_dir(name=DASHBOARD_TASK):
-    """The folder the registered task `name` runs from (its action's WorkingDirectory, else the folder of the script its arguments
-    name), or None when that cannot be known: no such task, not Windows, schtasks failing. Read-only (schtasks /query)."""
+def task_xml(name):
+    """(xml, missing) from the read-only Scheduler API. Only ERROR_FILE_NOT_FOUND from GetTask proves absence."""
     if os.name != "nt":
-        return None
+        return None, False
+    # schtasks reports missing and access denied with the same exit code and localized messages.
+    # Use the in-box Windows PowerShell and the Scheduler COM API's HRESULT instead.
+    powershell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$service = New-Object -ComObject Schedule.Service
+$service.Connect()
+$root = $service.GetFolder('\')
+try {
+    $task = $root.GetTask(%s)
+} catch {
+    $errorCause = $_.Exception
+    while ($null -ne $errorCause) {
+        if ($errorCause.HResult -eq -2147024894) { exit 3 }
+        $errorCause = $errorCause.InnerException
+    }
+    throw
+}
+$xmlBytes = [Text.Encoding]::UTF8.GetBytes([string]$task.Xml)
+[Console]::OpenStandardOutput().Write($xmlBytes, 0, $xmlBytes.Length)
+""" % ps_quote(name)
     try:
-        r = subprocess.run(["schtasks", "/query", "/tn", name, "/xml"], capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if r.returncode:
-        return None
-    try:
-        xml = r.stdout.decode("utf-8")
-    except UnicodeDecodeError:
-        xml = r.stdout.decode("oem", "replace")      # a piped console program writes its own code page, whatever the XML declares
-    m = re.search(r"<WorkingDirectory>([^<]+)</WorkingDirectory>", xml)
-    if m:
-        return html.unescape(m.group(1)).strip()
-    m = re.search(r'<Arguments>\s*"([^"]+)"', xml)
-    return os.path.dirname(html.unescape(m.group(1))) if m else None
+        r = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+                           capture_output=True, timeout=20, stdin=subprocess.DEVNULL)
+        if r.returncode == 3:
+            return None, True
+        return (r.stdout.decode("utf-8-sig"), False) if r.returncode == 0 else (None, False)
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return None, False
 
 
-def task_here(live, name=DASHBOARD_TASK):
-    """(here, folder): here is True when the task `name` runs from the live folder, False when it runs from another existing one, None when unknown
-    (task_dir gave nothing, or a folder that is mis-decoded or missing: never "elsewhere" on a path that may be this folder misread)."""
-    d = task_dir(name)
-    if d is None:
-        return None, None
-    # Windows task folders may contain a literal $NAME. Expanding it can point
-    # at a different existing folder, or print an environment value in a notice.
-    if "$" not in d:
-        d = os.path.expandvars(d)
-    if "?" in d or "\ufffd" in d or not os.path.isdir(d):
-        return None, d
-    return os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.realpath(live)), d
+def dashboard_script_dir(xml):
+    """Trust the dashboard action's absolute script path, not its unrelated current working directory."""
+    if not xml:
+        return None
+    try:
+        task = ET.fromstring(xml)
+    except (ET.ParseError, ValueError):
+        return None
+    actions = task.find(TASK_NS + "Actions")
+    if task.tag != TASK_NS + "Task" or actions is None or len(actions) != 1 or actions[0].tag != TASK_NS + "Exec":
+        return None
+    cmd = actions[0].findtext(TASK_NS + "Command", "").strip().strip('"')
+    if ntpath.basename(cmd).lower() not in ("python.exe", "pythonw.exe"):
+        return None
+    args = actions[0].findtext(TASK_NS + "Arguments", "")
+    m = re.match(r'^\s*(?:"([^"]+)"|([^\s"]+))\s+--serve(?:\s|$)', args)
+    script = (m.group(1) or m.group(2)) if m else ""
+    if (ntpath.basename(script).lower() != "usage-history.py" or not ntpath.isabs(script)
+            or not ntpath.splitdrive(script)[0] or re.search(r"%[^%]+%", script)):
+        return None             # relative/ambiguous/expandable paths are not proof of which copy runs
+    return ntpath.dirname(script)
+
+
+def task_dir():
+    """(task name, folder): the current dashboard task wins even if it cannot be read or recognized."""
+    xml, missing = task_xml(DASHBOARD_TASK)
+    if missing:
+        xml, missing = task_xml(LEGACY_DASHBOARD_TASK)
+        if not missing:
+            return LEGACY_DASHBOARD_TASK, dashboard_script_dir(xml)
+    return DASHBOARD_TASK, dashboard_script_dir(xml)
+
+
+def task_here(live):
+    """(here, folder, task name): True here, False in another existing folder, None if not verified."""
+    name, d = task_dir()
+    # Do not expand variables: $NAME is literal in Windows task actions, and
+    # Task Scheduler's cached %NAME% values may not match this process's.
+    if d is None or "?" in d or "\ufffd" in d or not os.path.isdir(d):
+        return None, d, name
+    return os.path.normcase(os.path.realpath(d)) == os.path.normcase(os.path.realpath(live)), d, name
 
 
 def ps_quote(s):
@@ -554,28 +598,28 @@ def pull_locked(repo, live, ref, state, jpath):
     installer = any(rel == INSTALL_FILE and rel not in missing for rel, _ in staged)      # replaced, not added: an installer new to this folder cannot have registered a task from it
     server = any(rel in SERVER_FILES for rel, _ in staged)
     # #58: the installer re-registers the task to the folder it is run from, so it is named only when the task runs from this one.
-    here, where = task_here(live) if (installer or server) else (None, None)
-    elsewhere = ("the logon task \"%s\" runs from %s, not this folder, so leave this folder's installer alone (running it would move the task here); "
-                 "update that folder instead" % (DASHBOARD_TASK, where))
-    cond = ("" if here else " (if the logon task \"%s\" runs from this folder: it could not be read)" % DASHBOARD_TASK if where is None else
-            " (only if this folder is the one the logon task \"%s\" is registered to run from, %s, which could not be checked now)" % (DASHBOARD_TASK, where))
     page = any(rel in PAGE_FILES for rel, _ in staged)
     # Only one dashboard notice. Re-running the installer already restarts the server,
     # and a page-only hint must not contradict the advice for a task registered elsewhere.
-    if installer and here is False:
-        print("rotator-sync: the dashboard installer changed in this folder; %s" % elsewhere)
-    elif installer:
-        print("rotator-sync: the dashboard installer changed; if you installed the Agent Dashboard, its task \"%s\" keeps the settings it was registered with until you re-run, from a PowerShell prompt, "
-              "pwsh -File %s%s (a re-run keeps the task's port and state folder; give -Port, or set QUOTA_STATE_DIR, only to change them)%s"
-              % (DASHBOARD_TASK, ps_quote(os.path.join(live, INSTALL_FILE)), cond,
-                 "; the usage dashboard's server files changed too, and the re-run also restarts the dashboard on them; then reload any open dashboard windows" if server else
-                 "; then reload any open dashboard windows" if page else ""))
-    elif server and here is False:
-        print("rotator-sync: the usage dashboard's files changed in this folder; %s" % elsewhere)
-    elif server:
-        print("rotator-sync: the usage dashboard's files changed; the page is already the new one, but the running server is still the old code: restart it now so the two match: "
-              "re-run, from a PowerShell prompt, pwsh -File %s%s (it keeps the task's port and state folder, stops the running dashboard, wherever it was started from, and starts it again; the logon task is \"%s\"), "
-              "and reload any open dashboard windows" % (ps_quote(os.path.join(live, INSTALL_FILE)), cond, DASHBOARD_TASK))
+    if installer or server:
+        here, where, name = task_here(live)
+        notice = "the dashboard installer changed" if installer else "the usage dashboard's files changed"
+        if here is False:
+            print('rotator-sync: %s in this folder; the logon task "%s" runs from %s, not this folder, so leave this folder\'s installer alone '
+                  '(running it would move the task here); update that folder instead' % (notice, name, where))
+        elif here is None:
+            print('rotator-sync: %s; the registered folder could not be verified. Before re-running the installer, check the usage-history.py path in the '
+                  'logon task "%s" in Task Scheduler and use that folder%s' % (notice, name, "; reload any open dashboard windows after restarting" if server or page else ""))
+        elif installer:
+            print('rotator-sync: %s; the logon task "%s" keeps the settings it was registered with until you re-run, from a PowerShell prompt, '
+                  'pwsh -File %s (a re-run keeps the task\'s port and state folder; give -Port, or set QUOTA_STATE_DIR, only to change them)%s'
+                  % (notice, name, ps_quote(os.path.join(live, INSTALL_FILE)),
+                     "; the usage dashboard's server files changed too, and the re-run also restarts the dashboard on them; then reload any open dashboard windows" if server else
+                     "; then reload any open dashboard windows" if page else ""))
+        else:
+            print("rotator-sync: %s; the page is already the new one, but the running server is still the old code: restart it now so the two match: "
+                  're-run, from a PowerShell prompt, pwsh -File %s (it keeps the task\'s port and state folder, stops the running dashboard, wherever it was started from, '
+                  'and starts it again; the logon task is "%s"), and reload any open dashboard windows' % (notice, ps_quote(os.path.join(live, INSTALL_FILE)), name))
     elif page:
         print("rotator-sync: the usage dashboard's page is updated (reload any open dashboard windows); if usage-history.py or dashboard_settings.py changed in an earlier pull and the dashboard "
               "was not restarted since, restart it from its registered folder")
@@ -603,7 +647,7 @@ def selftest():
 
     root = tempfile.mkdtemp(prefix="rotator-sync-selftest-")
     real_task_dir = task_dir
-    globals()["task_dir"] = lambda name=DASHBOARD_TASK: None      # never this machine's real task: unknown, unless a check below sets it
+    globals()["task_dir"] = lambda: (DASHBOARD_TASK, None)      # fixtures never read this machine's dashboard tasks
     real_ci_runs = ci_runs
     ci_ok = {"check_runs": [{"name": n, "status": "completed", "conclusion": "success", "app": {"slug": CI_APP}} for n in CI_CHECKS]}
     globals()["ci_runs"] = lambda sha: ci_ok      # offline: every pull below sees CI passed, except where the CI gate itself is tested
@@ -1257,6 +1301,7 @@ def selftest():
             cmd_pull(repo2, live2, "HEAD", st2)
         check("ps_quote makes a literal PowerShell string", ps_quote("C:\\a $b`c'd\u2018\u2019\u201a\u201be") == "'C:\\a $b`c''d\u2018\u2018\u2019\u2019\u201a\u201a\u201b\u201be'")
         check("a pull that only adds the installer does not say to re-run it", "added" in buf.getvalue() and "re-run" not in buf.getvalue())
+        globals()["task_dir"] = lambda: (DASHBOARD_TASK, live2)
         write(os.path.join(live2, INSTALL_FILE), b"old\n")
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -1311,11 +1356,10 @@ def selftest():
         out_ = buf.getvalue()
         check("#58 server files and the installer replaced together: only the installer line, which says the re-run restarts the dashboard too",
               "restart it now" not in out_ and not [x for x in out_.splitlines() if x.startswith("rotator-sync: the usage dashboard's files changed")] and "also restarts the dashboard" in out_ and "reload any open dashboard windows" in out_)
-        check("#58 a task that could not be read is named as the condition", "if the logon task \"%s\" runs from this folder" % DASHBOARD_TASK in out_)
         # #58 item 3: the task runs from this folder -> as before, no condition; from another -> no re-run instruction for this folder
         os.makedirs(os.path.join(root, "elsewhere"), exist_ok=True)
         for where_, want_ in ((live2, "here"), (os.path.join(root, "elsewhere"), "elsewhere"), (os.path.join(root, "gone"), "unknown"), ("C:\\Agent ?ashboard", "unknown")):
-            globals()["task_dir"] = lambda name=DASHBOARD_TASK, w=where_: w
+            globals()["task_dir"] = lambda w=where_: (DASHBOARD_TASK, w)
             write(os.path.join(live2, INSTALL_FILE), b"old\n")
             write(os.path.join(live2, "dashboard_settings.py"), b"old\n")
             buf = io.StringIO()
@@ -1326,7 +1370,7 @@ def selftest():
                   out_.count("rotator-sync: the dashboard installer changed") == 1 and "rotator-sync: the usage dashboard's files changed" not in out_)
             if want_ == "unknown":
                 check("#58 a task folder that is missing or mis-decoded (%s) is unknown, never \"another folder\"" % where_,
-                      "not this folder" not in out_ and "%s, which could not be checked now" % where_ in out_ and "pwsh -File" in out_)
+                      "not this folder" not in out_ and "registered folder could not be verified" in out_ and DASHBOARD_TASK in out_ and "pwsh -File" not in out_)
             elif want_ == "here":
                 check("#58 the task runs from this folder: re-run named, no condition", "re-run" in out_ and "could not be read" not in out_ and "not this folder" not in out_)
             else:
@@ -1336,12 +1380,56 @@ def selftest():
         from unittest import mock
         with mock.patch.dict(os.environ, {"ROTATOR_TEST_FOLDER": "elsewhere"}):
             literal_ = os.path.join(root, "$ROTATOR_TEST_FOLDER")
-            globals()["task_dir"] = lambda name=DASHBOARD_TASK: literal_
+            globals()["task_dir"] = lambda: (DASHBOARD_TASK, literal_)
             check("#58 a literal $NAME must not silently select an existing task folder from the environment",
-                  task_here(os.path.join(root, "elsewhere")) == (None, literal_))
+                  task_here(os.path.join(root, "elsewhere")) == (None, literal_, DASHBOARD_TASK))
+        def dashboard_xml(script, cwd, command="C:\\Python\\pythonw.exe", extra=""):
+            from xml.sax.saxutils import escape
+            return ('<Task xmlns="%s"><Actions><Exec><Command>%s</Command>'
+                    '<Arguments>&quot;%s&quot; --serve --port 8010</Arguments><WorkingDirectory>%s</WorkingDirectory>'
+                    '</Exec>%s</Actions></Task>' % (TASK_NS[1:-1], escape(command), escape(script), escape(cwd), extra))
+
+        # A copied/editable task may have different Action arguments and working directory. Only the former links it to an installer.
+        primary_ = dashboard_xml("C:\\Real & $Literal 雪\\usage-history.py", "C:\\Stale")
+        legacy_ = dashboard_xml("D:\\Legacy dashboard\\usage-history.py", "C:\\Stale")
+        check("the actual namespaced script path wins over a stale WorkingDirectory and survives Unicode and XML escaping",
+              dashboard_script_dir(primary_) == "C:\\Real & $Literal 雪")
+        check("the WorkingDirectory is not evidence if the script is relative, another script, variable-based, or there are multiple actions",
+              all(dashboard_script_dir(x) is None for x in (
+                  dashboard_xml("usage-history.py", "C:\\Stale"),
+                  dashboard_xml("C:\\Stale\\other.py", "C:\\Stale"),
+                  dashboard_xml("C:\\%USERPROFILE%\\usage-history.py", "C:\\Stale"),
+                  dashboard_xml("C:\\Stale\\usage-history.py", "C:\\Stale", extra="<Exec/>"),
+                  dashboard_xml("C:\\Stale\\usage-history.py", "C:\\Stale", command="cmd.exe"), "<Task>")))
+        for current_, name_, dir_, calls_ in (
+                ((primary_, False), DASHBOARD_TASK, "C:\\Real & $Literal 雪", [DASHBOARD_TASK]),
+                ((None, True), LEGACY_DASHBOARD_TASK, "D:\\Legacy dashboard", [DASHBOARD_TASK, LEGACY_DASHBOARD_TASK]),
+                ((None, False), DASHBOARD_TASK, None, [DASHBOARD_TASK]),
+                (("<Task>", False), DASHBOARD_TASK, None, [DASHBOARD_TASK])):
+            tried_ = []
+
+            def fake_task_xml(name):
+                tried_.append(name)
+                return current_ if name == DASHBOARD_TASK else (legacy_, False)
+
+            with mock.patch.dict(globals(), task_xml=fake_task_xml):
+                got_ = real_task_dir()
+            check("dashboard lookup prefers the current name and falls back only on a missing result: " + repr((name_, calls_)),
+                  got_ == (name_, dir_) and tried_ == calls_)
+        if os.name == "nt":
+            import uuid
+            check("Windows Scheduler reports a unique, unregistered task as missing (read-only)",
+                  task_xml("rotator-sync-selftest-" + uuid.uuid4().hex) == (None, True))
+        globals()["task_dir"] = lambda: (LEGACY_DASHBOARD_TASK, os.path.join(root, "elsewhere"))
+        write(os.path.join(live2, INSTALL_FILE), b"old\n")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_pull(repo2, live2, "HEAD", st2)
+        check("an elsewhere notice names the actual legacy task, without telling the reader to re-register it elsewhere",
+              LEGACY_DASHBOARD_TASK in buf.getvalue() and "not this folder" in buf.getvalue() and "pwsh -File" not in buf.getvalue())
         # A page notice must not revive a re-run instruction for the wrong task folder.
         for where_ in (live2, os.path.join(root, "elsewhere")):
-            globals()["task_dir"] = lambda name=DASHBOARD_TASK, w=where_: w
+            globals()["task_dir"] = lambda w=where_: (DASHBOARD_TASK, w)
             write(os.path.join(live2, INSTALL_FILE), b"old\n")
             write(os.path.join(live2, "settings.js"), b"old\n")
             buf = io.StringIO()
@@ -1361,7 +1449,7 @@ def selftest():
                 out_ = buf.getvalue()
                 check("#58 server alone outside the task folder still names the other folder",
                       "rotator-sync: the usage dashboard's files changed" in out_ and "runs from %s, not this folder" % where_ in out_ and "pwsh -File" not in out_)
-        globals()["task_dir"] = lambda name=DASHBOARD_TASK: None
+        globals()["task_dir"] = lambda: (DASHBOARD_TASK, None)
         # #58 item 2: the drift state is recorded before any output, so a print that fails leaves a finished pull recorded
         write(os.path.join(live2, "other.ps1"), b"changed again\n")
         os.remove(st2)
@@ -1379,7 +1467,7 @@ def selftest():
         write(os.path.join(live2, "other.ps1"), b"changed once more\n")
         real_record, buf, raised_, asked_ = record, io.StringIO(), None, []
         globals()["record"] = lambda *a_: (_ for _ in ()).throw(OSError("state locked"))
-        globals()["task_dir"] = lambda name=DASHBOARD_TASK: asked_.append(name)
+        globals()["task_dir"] = lambda: asked_.append(True)
         try:
             with contextlib.redirect_stdout(buf):
                 cmd_pull(repo2, live2, "HEAD", st2)
@@ -1390,7 +1478,7 @@ def selftest():
         check("#58 a record that fails after the swap still prints the installed files, then raises", "replaced other.ps1" in buf.getvalue())
         check("... and the failure is not swallowed", str(raised_) == "state locked")
         check("#58 a pull that changes neither the installer nor the server files never queries the task", asked_ == [])
-        globals()["task_dir"] = lambda name=DASHBOARD_TASK: None
+        globals()["task_dir"] = lambda: (DASHBOARD_TASK, None)
         check("#58 main() makes stdout and stderr replace what the console cannot encode", 'stream.reconfigure(errors="backslashreplace")' in __import__("inspect").getsource(main))
         # the drift state carries the git blob ids of the server files at the commit it was compared with (the dashboard keys its hold on a commit whose server code would not start on them)
         bl_ = {n_: git(repo2, "rev-parse", "HEAD:windows/" + n_).stdout.decode().strip() for n_ in SERVER_FILES}
