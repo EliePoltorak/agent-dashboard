@@ -969,6 +969,19 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   A carried child's `spawnedFrom` names the parent id, and its `startChain` the chain's first session id, that its own seat holds, when that seat holds it or gets it this run; otherwise they are copied as is, unless this run skipped that session's own copy (its source could not be read, or changed since the scan chose it): then the child waits for the next run too, as the skipped one does (when the skipped one comes first in the clone order, which follows `spawnedFrom` only: a chain root that comes later is not waited on, #59). A clone source with no link, or whose link names a parent id no seat holds, first takes the link another record of the session in this repo carries whose parent some seat holds; a source with no link takes any link when none resolves, and one whose own link is dead keeps it. `startChain` comes from the same record; when that record has none, the source's own `startChain` is kept only if the seat being written holds its first session (a grandparent, held or written this run). A record fabricated without a source also gets a different id on
   each seat. A family member deleted on one seat comes back on the next run while its family is kept and another seat has an
   app record of it, as a kept session always has.
+- **Read-only audit of old copies (#33).** The sync does not re-key old records. To check for IDs left shared by an earlier build,
+  run `py -3 -I -B windows\audit-session-ids.py --snapshot "D:\offline-index"` on a **private, offline copy** taken while the app
+  and sync are stopped. Include `claude-code-sessions\<account>\<workspace>\local_<guid>.json` for every account under that folder.
+  Optionally include the empty directory names under `side-session-notes` and a copy of `git-worktrees.json` at the snapshot root.
+  No transcripts, note contents, login files or app config are needed. Do not upload the snapshot.
+  The command prints counts, not IDs: cross-account filenames vs. actual shared IDs, how many of those IDs share a CLI ID,
+  references to those IDs in parent/chain fields, and IDs with a notes directory or an exact worktree JSON key/value mention
+  (not proof of a lease). A missing optional source is `null`, not zero. `records_without_cli_id` counts readable records with
+  a valid session ID but an absent, null or blank CLI ID. Those records still count toward shared session IDs, not toward confirmed
+  CLI agreement. Exit 0: no shared IDs found in the supplied index; 1: shared IDs found; 2: incomplete (unreadable, inconsistent
+  or linked entries, or too few accounts). Even on exit 2, the report calls out confirmed shared IDs.
+  If IDs are shared, preserve the backup and check references before any repair. This does not establish which seat owns an
+  original, inspect all app-managed references, or change anything.
 - **No record is moved or deleted.** Runs before 2026-11-16 moved pruned records to
   `~/.claude-app-seats\.pruned-history-backups\<timestamp>\`. Tune what's "substantive" via
   `-MinAssistant` and the `$AutoSignature` list at the top of the script; `-NoPrune` is still
