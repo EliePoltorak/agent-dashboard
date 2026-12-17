@@ -63,7 +63,7 @@ if _TEST_ROOT and os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROTATOR"):
 ACTIVE = os.path.join(ROOT, ".active")
 LOG = os.path.join(ROOT, ".proxy-log.txt")
 HOP = {"host", "connection", "keep-alive", "proxy-authorization", "proxy-connection", "te",
-       "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding"}
+       "trailer", "trailers", "transfer-encoding", "upgrade", "content-length", "accept-encoding"}
 RL = "anthropic-ratelimit-unified-"
 # usage-cache field -> response header. Same names Probe-Usage writes.
 FIELDS = {"status": RL + "status", "s5_util": RL + "5h-utilization", "s5_stat": RL + "5h-status",
@@ -525,6 +525,16 @@ def send_upstream(method, path, body, headers):
     raise RuntimeError("unreachable")
 
 
+_OVER_LIMIT = "request body over %d bytes" % MAX_BODY
+# RFC 9112 §7.1: size = 1*HEXDIG; extensions may contain a token or a quoted value.
+# Match the CRLF too: readline() also returns partial lines on EOF or at its byte limit.
+_TOKEN = rb"[!#$%&'*+\-.^_\x60|~0-9A-Za-z]+"
+_QUOTED = rb'"(?:[\t !#-\[\]-~\x80-\xff]|\\[\t -~\x80-\xff])*"'
+_CHUNK_LINE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[ \t]*" + _TOKEN +
+                         rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED + rb"))?)*\r\n")
+_TRAILER_LINE = re.compile(_TOKEN + rb":[\t -~\x80-\xff]*\r\n")
+
+
 class BadRequest(Exception):
     def __init__(self, code, reason):
         super().__init__(reason)
@@ -541,43 +551,53 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_body(self):
         """The request body, or raises BadRequest(code, reason): malformed framing, a short body, or one over MAX_BODY."""
-        if (self.headers.get("transfer-encoding") or "").lower() == "chunked":
-            out = bytearray()
-            while True:
-                line = self.rfile.readline(1026)
-                try:
-                    size = int(line.split(b";")[0].strip(), 16)
-                except ValueError:
-                    raise BadRequest(400, "malformed chunk size")
-                if size < 0:
-                    raise BadRequest(400, "malformed chunk size")
-                if size == 0:
-                    for _ in range(100):   # trailers: bounded, like the headers
-                        if self.rfile.readline(65537) in (b"\r\n", b"\n", b""):
-                            return bytes(out)
-                    raise BadRequest(400, "too many trailer lines")
-                if len(out) + size > MAX_BODY:
-                    raise BadRequest(413, "request body over %d bytes" % MAX_BODY)
-                part = self.rfile.read(size)
-                if len(part) != size:
-                    raise BadRequest(400, "chunked body ended early")
-                out += part
-                if self.rfile.readline(3) not in (b"\r\n", b"\n"):
-                    raise BadRequest(400, "chunk not followed by CRLF")
-        raw = (self.headers.get("content-length") or "").strip()
-        if not raw:
+        encodings = self.headers.get_all("transfer-encoding", [])
+        lengths = self.headers.get_all("content-length", [])
+        if encodings:
+            # Accept a single coding only. Never fall back to a missing or contradictory length.
+            if (len(encodings) != 1 or encodings[0].strip(" \t").lower() != "chunked"
+                    or lengths or self.request_version == "HTTP/1.0"):
+                raise BadRequest(400, "unsupported or conflicting transfer-encoding")
+            return self._read_chunked()
+        if not lengths:
             return None
-        if not raw.isdigit():   # also rejects "-1", "+5" and a repeated header joined with a comma
+        raw = lengths[0].strip(" \t")
+        # Bound decimal conversion below even Python's minimum configurable digit limit.
+        if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,128}", raw):
             raise BadRequest(400, "malformed content-length")
         n = int(raw)
         if n > MAX_BODY:
-            raise BadRequest(413, "request body over %d bytes" % MAX_BODY)
+            raise BadRequest(413, _OVER_LIMIT)
         if not n:
             return None
         body = self.rfile.read(n)
         if len(body) != n:
             raise BadRequest(400, "request body ended early")
         return body
+
+    def _read_chunked(self):
+        out = bytearray()
+        while True:
+            match = _CHUNK_LINE.fullmatch(self.rfile.readline(1026))
+            if not match:
+                raise BadRequest(400, "malformed chunk size")
+            size = int(match[1], 16)
+            if size == 0:
+                for _ in range(100):   # bounded trailer fields, followed by a mandatory empty line
+                    line = self.rfile.readline(65537)
+                    if line == b"\r\n":
+                        return bytes(out)
+                    if len(line) > 65536 or not _TRAILER_LINE.fullmatch(line):
+                        raise BadRequest(400, "malformed chunk trailer")
+                raise BadRequest(400, "too many trailer lines")
+            if len(out) + size > MAX_BODY:
+                raise BadRequest(413, _OVER_LIMIT)
+            part = self.rfile.read(size)
+            if len(part) != size:
+                raise BadRequest(400, "chunked body ended early")
+            out += part
+            if self.rfile.readline(3) != b"\r\n":
+                raise BadRequest(400, "chunk not followed by CRLF")
 
     def _health(self):
         ok, label, reason = health_state()

@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RL = "anthropic-ratelimit-unified-"
 SECRET = "sk-ant-oat01-SUPERSECRETTOKENVALUE"
 seen = []
+received = []  # request bytes and framing actually seen at the fake upstream
 RACE = {"token_file": None}      # tok-race's 403 arrives after `--replace` stored a healthy token on its seat (a request in flight)
 
 
@@ -31,7 +32,8 @@ class Fake(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("content-length") or 0))
+        request = self.rfile.read(int(self.headers.get("content-length") or 0))
+        received.append((request, self.headers.get("transfer-encoding"), self.headers.get("trailer")))
         tok = (self.headers.get("authorization") or "")[7:]
         seen.append(tok)
         if self.path.endswith("?fable-allowed"):
@@ -328,22 +330,49 @@ def main():
         with open(os.path.join(root, ".active"), "w") as f:
             f.write("B")
         seen.clear()
+        received.clear()
+        chunked = b"transfer-encoding: chunked\r\n"
         for head, body, want, why in (
             (b"content-length: 33554433\r\n", b"", 413, "over the limit by length"),
             (b"content-length: -1\r\n", b"", 400, "negative length"),
             (b"content-length: 1x\r\n", b"", 400, "non-numeric length"),
             (b"content-length: 100\r\n", b"0123456789", 400, "body shorter than its length"),
-            (b"transfer-encoding: chunked\r\n", b"zz\r\nab\r\n0\r\n\r\n", 400, "bad chunk size"),
-            (b"transfer-encoding: chunked\r\n", b"2000001\r\n", 413, "chunk over the limit"),
-            (b"transfer-encoding: chunked\r\n", b"a\r\nabc", 400, "chunk ended early"),
-            (b"transfer-encoding: chunked\r\n", b"2\r\nabXY0\r\n\r\n", 400, "chunk not followed by CRLF"),
+            (b"content-length: \r\n", b"", 400, "empty length"),
+            (b"content-length: \xb2\r\n", b"", 400, "non-ASCII digit"),
+            (b"content-length: " + b"9" * 5000 + b"\r\n", b"", 400, "overlong length"),
+            (b"content-length: 0\r\ncontent-length: 1\r\n", b"", 400, "duplicate length"),
+            (b"transfer-encoding: \r\n", b"", 400, "empty coding"),
+            (b"transfer-encoding: gzip, chunked\r\n", b"", 400, "unsupported coding"),
+            (chunked + chunked, b"", 400, "repeated coding"),
+            (chunked + b"content-length: 0\r\n", b"", 400, "conflicting framing"),
+            (chunked, b"0", 400, "truncated size"),
+            (chunked, b"0" * 1026, 400, "size line reached read limit"),
+            (chunked, b"+0\r\n\r\n", 400, "signed size"),
+            (chunked, b"0x0\r\n\r\n", 400, "prefixed size"),
+            (chunked, b"0;missing=\r\n\r\n", 400, "malformed extension"),
+            (chunked, b"0\r\n", 400, "missing trailer terminator"),
+            (chunked, b"0\r\nX-Test: incomplete", 400, "truncated trailer"),
+            (chunked, b"0\r\nnot a field\r\n\r\n", 400, "malformed trailer"),
+            (chunked, b"1\r\na\n0\r\n\r\n", 400, "missing CR after chunk"),
+            (chunked, b"1\r\na\r\n2000000\r\n", 413, "cumulative size over the limit"),
+            (chunked, b"zz\r\nab\r\n0\r\n\r\n", 400, "bad chunk size"),
+            (chunked, b"2000001\r\n", 413, "chunk over the limit"),
+            (chunked, b"a\r\nabc", 400, "chunk ended early"),
+            (chunked, b"2\r\nabXY0\r\n\r\n", 400, "chunk not followed by CRLF"),
         ):
             status, out = raw(port, head, body)
             assert status == want, (why, status, out)
             assert b"tok-" not in out and SECRET.encode() not in out, (why, out)
-        assert seen == [], seen
-        status, _ = raw(port, b"transfer-encoding: chunked\r\n", b"5\r\nhello\r\n0\r\n\r\n")
-        assert status == 200 and seen == ["tok-B"], (status, seen)      # well-formed chunked still forwards
+        assert seen == received == [], (seen, received)
+        for head, body, expected in (
+            (chunked, b"5\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"transfer-encoding: Chunked \t\r\nTrailer: X-Test\r\n",
+             b'2;tag="one;two"\r\nhe\r\n3;ok\r\nllo\r\n0\r\nX-Test: received\r\n\r\n', b"hello"),
+            (b"content-length: 5 \t\r\n", b"hello", b"hello"),
+        ):
+            status, _ = raw(port, head, body)
+            assert status == 200 and received[-1] == (expected, None, None), (status, received)
+        assert seen == ["tok-B"] * 3, seen
         assert health()["active"] == "B"                                # still serving after the refusals
         print("ok  malformed and oversized requests are refused locally and never forwarded")
 
