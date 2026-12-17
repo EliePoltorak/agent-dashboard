@@ -873,7 +873,7 @@ are made while the app is open, the state file is unreadable, their session is h
 records in `archived-sessions.idx`; the sync keeps that list in step with the records. **This step runs only while the
 app is closed** (checked before reading and again before writing; opening the app while the sync is writing can still undo a change) (the live app holds its records in memory and rewrites them), so in practice at a
 `claude-account --switch`/`--rotate`. A run while the app is open (the 30-minute task, when it is enabled, or a manual
-`claude-sync-history`) skips it; it says so only without `-Quiet`, and the scheduled task runs `-Quiet`. Originals are backed up
+`claude-sync-history`) skips it; it says so only without `-Quiet`. The scheduled launcher uses `-NoWait` and hides the output. Originals are backed up
 under `~/.claude-app-seats\.flag-sync-backups\<timestamp>\` (the newest 10 timestamp-named backup folders are kept). If the state
 file is unreadable the step is skipped with a warning and the file is left as it is, rather than treated
 as a first run; delete it to start again (the next run counts a flag set on any seat as set on all, and,
@@ -979,6 +979,15 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   `~/.claude-app-seats\.sync-classify-cache.json` so periodic runs only re-read changed
   transcripts). Manage: `Disable-ScheduledTask` / `Enable-ScheduledTask -TaskName 'Claude app-history sync'`.
   Manual runs still fine any time.
+
+**Hidden task results.** If you use this task, back up the existing launcher and copy
+`windows/sync-app-history-task.ps1` and `windows/sync-app-history-hidden.vbs` next to the current
+`%USERPROFILE%\.grok\bin\sync-app-history.ps1`. The task action must run this VBS file through
+`wscript.exe`. Copying files does not enable the task or change its action. The launcher waits for
+PowerShell 7.5+ and forwards its exit code to Task Scheduler's **Last Run Result**. A busy lock is a
+normal skip (0). Check the workspace setting for a script error (1), missing or ambiguous transcript
+folder (2), or no readable app record for the workspace (3). Run the preview above for details.
+The scheduled launcher does not save command output.
 
 ## Troubleshooting — app sidebar empty on ONE seat (others fine)
 
