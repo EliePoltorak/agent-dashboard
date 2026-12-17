@@ -1300,7 +1300,14 @@ foreach ($acct in $accts) {
     $oldCli = $flagPrevCli[$key]
     if ($oldCli) {
       [void]$present.Add($oldCli)
-      if (-not $seatSid.ContainsKey($oldCli)) { [void]$deferred.Add($oldCli) }
+      if (-not $seatSid.ContainsKey($oldCli)) {
+        [void]$deferred.Add($oldCli)
+        # With the app open the flag pass did not report this file. Warn only for this
+        # workspace's eligible sessions, not for every unreadable record on the seat.
+        if ($appUp -and ($keep.Contains($oldCli) -or ($allT.Contains($oldCli) -and $pinnedCli.Contains($oldCli))) -and $flagWarned.Add($key)) {
+          Write-Warning "could not read $($f.FullName); this session's copy is held until the record can be read again"
+        }
+      }
     }
   }
 

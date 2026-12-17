@@ -67,7 +67,8 @@ try {
   $stateHash = (Get-FileHash -LiteralPath $statePath).Hash
   Sync-Fixture -Open -Preview
   Check 'preview changed no seat records' (@(Get-ChildItem -LiteralPath $seatB -File -Filter '*.json').Count -eq 1)
-  Sync-Fixture -Open
+  $heldWarnings = @(Sync-Fixture -Open 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] -and $_.Message.Contains("this session's copy is held") })
+  Check 'app-open sync warns once at the known held path, not the same filename on another seat' ($heldWarnings.Count -eq 1 -and $heldWarnings[0].Message.Contains($bParent))
   Check 'flag baseline is unchanged while the app is open' ((Get-FileHash -LiteralPath $statePath).Hash -eq $stateHash)
   Check 'known empty file is left alone and no duplicate parent is made' ((Get-Item -LiteralPath $bParent).Length -eq 0 -and @(Read-Seat $seatB $parent).Count -eq 0)
   Check 'child waits for the unreadable parent to recover' (@(Read-Seat $seatB $child).Count -eq 0)
