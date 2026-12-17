@@ -1535,6 +1535,81 @@ Invoke-Switch 'D'
     $r.out -match 'Restored the saved copy' -and (Rdf "$st\C\$ls") -eq 'C-stash' -and (Rdf "$st\C\sidebar-departure.json") -eq '{"dep":"old"}' -and
     (Rdf "$app\$ls") -eq 'live-C' -and -not (Test-Path $work)) "rc=$($r.rc) $($r.out)"
 
+  # The occupied path is not proof of a publish, even if the candidate was moved out of the work tree.
+  $sc = New-Scenario 'unproven-publication'; $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  $r = Invoke-Scenario $sc $body @{}
+  $work = Join-Path $st '.recapture-work'; $parked = Join-Path $sc 'parked-candidate'
+  if ($r.rc -ne 73) { throw "Expected a process interruption before publication: $($r.rc) $($r.out)" }
+  [IO.Directory]::Move("$work\next", $parked)
+  New-Item -ItemType Directory -Path "$st\C" | Out-Null
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{}
+  Check '#91 recovery: a recreated seat without the candidate keeps the old stash and journal' ($r.rc -eq 1 -and
+    $r.out -match 'Cannot establish which re-capture copy is current' -and (Rdf "$work\prior\$ls") -eq 'C-stash' -and
+    (Rdf "$parked\$ls") -eq 'live-C' -and (Test-Path "$work\transaction.json") -and (Rdf "$app\$ls") -eq 'live-C' -and
+    (Rdf "$st\.active") -eq 'C' -and -not (Test-Path "$st\.install-failed.json")) "rc=$($r.rc) $($r.out)"
+
+  # Conversely an actual second rename preserves the candidate identity across process exit.
+  $sc = New-Scenario 'proven-publication'; $st = Join-Path $sc '.claude-app-seats'; $app = Join-Path $sc 'AppData\Claude'
+  $publish = @'
+$orig = ${function:Move-DirAtomic}
+function Move-DirAtomic($src,$dst) {
+  & $orig $src $dst
+  if ($src -like '*\.recapture-work\next') { [Environment]::Exit(76) }
+}
+Invoke-Switch 'D'
+'@
+  $r = Invoke-Scenario $sc $publish @{}
+  $work = Join-Path $st '.recapture-work'
+  Check '#91 published re-capture: process exit leaves both whole copies' ($r.rc -eq 76 -and
+    (Rdf "$st\C\$ls") -eq 'live-C' -and (Rdf "$work\prior\$ls") -eq 'C-stash' -and
+    (Test-Path "$work\transaction.json")) "rc=$($r.rc) $($r.out)"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'C'" @{}
+  Check '#91 published re-capture: verified identity keeps the published stash and finishes cleanup' ($r.rc -eq 0 -and
+    (Rdf "$st\C\$ls") -eq 'live-C' -and (Rdf "$app\$ls") -eq 'live-C' -and
+    -not (Test-Path -LiteralPath $work)) "rc=$($r.rc) $($r.out)"
+
+  # Even a directory with the right ID must still have the published file set.
+  $sc = New-Scenario 'incomplete-publication'; $st = Join-Path $sc '.claude-app-seats'
+  $r = Invoke-Scenario $sc $publish @{}
+  $work = Join-Path $st '.recapture-work'
+  if ($r.rc -ne 76) { throw "Expected an interruption after publication: $($r.rc) $($r.out)" }
+  Remove-Item -LiteralPath "$st\C\$ls"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{}
+  Check '#91 recovery: missing files in a published seat keep the previous saved copy' ($r.rc -eq 1 -and
+    $r.out -match 'no longer matches the recorded file set' -and (Rdf "$work\prior\$ls") -eq 'C-stash' -and
+    (Test-Path "$work\transaction.json") -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
+
+  # A journal left by an older build cannot establish which occupied folder is the candidate.
+  $sc = New-Scenario 'legacy-recapture-record'; $st = Join-Path $sc '.claude-app-seats'
+  $work = Join-Path $st '.recapture-work'
+  New-Item -ItemType Directory -Path "$work\prior" -Force | Out-Null
+  Set-Content -LiteralPath "$work\prior\marker.txt" -Value 'old stash' -NoNewline
+  Set-Content -LiteralPath "$work\transaction.json" -Value '{"seat":"C","gen":"20261125-120000","archive":false}' -NoNewline
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{}
+  Check '#91 recovery: older records without directory identity cannot authorize cleanup' ($r.rc -eq 1 -and
+    $r.out -match 'no reliable directory identities' -and (Rdf "$work\prior\marker.txt") -eq 'old stash' -and
+    (Test-Path "$work\transaction.json") -and (Rdf "$st\C\$ls") -eq 'C-stash') "rc=$($r.rc) $($r.out)"
+
+  # An interrupted transaction folder is not a license to delete unrelated files.
+  $sc = New-Scenario 'unknown-recapture-content'; $st = Join-Path $sc '.claude-app-seats'
+  $work = Join-Path $st '.recapture-work'
+  New-Item -ItemType Directory -Path "$work\next", "$work\manually-saved" -Force | Out-Null
+  Set-Content -LiteralPath "$work\manually-saved\note.txt" -Value 'keep me' -NoNewline
+  Set-Content -LiteralPath "$work\next\marker.txt" -Value 'candidate' -NoNewline
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{}
+  Check '#91 recovery: unfamiliar contents refuse without deleting the saved file or candidate' ($r.rc -eq 1 -and
+    $r.out -match 'Unexpected entry in the re-capture folder' -and (Rdf "$work\manually-saved\note.txt") -eq 'keep me' -and
+    (Rdf "$work\next\marker.txt") -eq 'candidate' -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
+
+  # A crash while writing transaction.json can leave the writer's known temp file.
+  $sc = New-Scenario 'temp-recapture-record'; $st = Join-Path $sc '.claude-app-seats'
+  $work = Join-Path $st '.recapture-work'
+  New-Item -ItemType Directory -Path "$work\next" -Force | Out-Null
+  Set-Content -LiteralPath "$work\transaction.json.tmp" -Value '{' -NoNewline
+  $r = Invoke-Scenario $sc "Invoke-Switch 'C'" @{}
+  Check '#91 recovery: interrupted record write discards only the unfinished candidate' ($r.rc -eq 0 -and
+    -not (Test-Path -LiteralPath $work) -and (Rdf "$st\C\$ls") -eq 'C-stash' -and (Rdf "$st\.active") -eq 'C') "rc=$($r.rc) $($r.out)"
+
   # Detected recreation: retain just the old sidebar pair under the existing backup retention.
   $sc = New-Scenario 'recreated-stores'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'

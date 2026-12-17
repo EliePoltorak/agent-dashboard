@@ -721,8 +721,10 @@ pins can belong to an older lineage that a stash-pair install continued; it is `
 - *A switch that cannot save the leaving seat* stops before moving the live login or merging pin edits. It copies the replacement into
   a temporary folder first, verifies the login-folder copies, then publishes the complete stash by rename. A failed copy leaves the old
   stash and departure marker untouched. If interrupted between the two stash renames, retry the switch: it restores the previous saved
-  seat under the seat lock before checking accounts. This does not roll back a failed **live** install. If the recovery record is unreadable
-  or the saved-seat path has been recreated, the switch refuses and tells you where the copies are; don't delete them.
+  seat under the seat lock before checking accounts. This does not roll back a failed **live** install. Recovery checks that the directories
+  are the ones recorded before the rename and that the copy it will keep still has the recorded file names and sizes. An occupied seat path
+  alone is not proof of publication. If either check fails or the record is unreadable, the switch refuses and tells you where the copies are;
+  don't delete them. Unrecognized entries directly inside `.recapture-work` also stop recovery without being removed.
 - When a departure's sidebar folder creation times no longer match its saved baseline, the old saved pair is moved into
   `.sidebar-sync-backups\<gen>\before-recreation` before it could be lost. This keeps only the old two sidebar folders, not another login
   copy, and uses the same ten-generation retention as the shared-config backups. No older copy is reinstalled automatically. Windows can

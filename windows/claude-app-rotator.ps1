@@ -1242,6 +1242,68 @@ function Assert-LoginCopy([string]$from, [string]$to) {
   }
 }
 function Get-RecaptureWork { Join-Path $SeatRoot '.recapture-work' }
+function Get-RecaptureDirectoryId([string]$path) {
+  # Creation time can be reused by Windows. A volume + filesystem directory ID
+  # survives our same-volume renames without changing or hashing the saved data.
+  $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+  if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Not a regular re-capture directory: '$path'." }
+  if (-not $IsWindows) {
+    # PowerShell's inode/device properties support the disposable Linux tests.
+    $stat = $item.UnixStat
+    if (-not $stat -or -not $stat.Inode) { throw "No stable directory ID for '$path'." }
+    return ('unix:{0:x16}:{1:x16}' -f ([uint64]$stat.DeviceId), ([uint64]$stat.Inode))
+  }
+  if (-not ('ClaudeRecaptureDirectoryId' -as [type])) {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+public static class ClaudeRecaptureDirectoryId {
+  [StructLayout(LayoutKind.Sequential)]
+  private struct FileIdInfo { public ulong VolumeSerial, Low, High; }
+  [StructLayout(LayoutKind.Sequential)]
+  private struct FileAttributeTagInfo { public uint Attributes, Tag; }
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+  private static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "GetFileInformationByHandleEx")]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  private static extern bool ReadId(SafeFileHandle handle, int infoClass, out FileIdInfo result, uint size);
+  [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "GetFileInformationByHandleEx")]
+  [return: MarshalAs(UnmanagedType.Bool)]
+  private static extern bool ReadAttributes(SafeFileHandle handle, int infoClass, out FileAttributeTagInfo result, uint size);
+
+  public static string Read(string path) {
+    // Query metadata only. Share read/write/delete, open existing, and never follow
+    // a reparse point. The handle is closed before any directory rename.
+    using (var h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+      if (h.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+      FileAttributeTagInfo attr;
+      if (!ReadAttributes(h, 9, out attr, (uint)Marshal.SizeOf<FileAttributeTagInfo>()))
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+      if ((attr.Attributes & 0x410) != 0x10) throw new InvalidOperationException("Not a regular re-capture directory.");
+      FileIdInfo id;
+      if (!ReadId(h, 18, out id, (uint)Marshal.SizeOf<FileIdInfo>()))
+        throw new Win32Exception(Marshal.GetLastWin32Error());
+      if (id.Low == 0 && id.High == 0) throw new InvalidOperationException("No stable directory ID.");
+      return $"win:{id.VolumeSerial:x16}:{id.High:x16}{id.Low:x16}";
+    }
+  }
+}
+'@
+  }
+  [ClaudeRecaptureDirectoryId]::Read($item.FullName)
+}
+function Get-RecaptureFileSetHash([string]$path) {
+  # Check that the directory we will keep still has its verified file set. This
+  # reads names and lengths, not file contents; a matching ID alone cannot
+  # detect files manually removed from an otherwise unchanged directory.
+  [string[]]$files = @(Get-FileSet $path -Strict)
+  [Array]::Sort($files, [StringComparer]::Ordinal)
+  [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($files -join "`n")))).ToLowerInvariant()
+}
 function Complete-Recapture {
   # Under the seat lock. The record precedes both same-volume renames. Before publication
   # the visible seat is either the old copy or absent; it can never hold a partial copy.
@@ -1249,6 +1311,17 @@ function Complete-Recapture {
   if (-not (Test-Path -LiteralPath $work)) { return }
   $item = Get-Item -LiteralPath $work -Force -ErrorAction Stop
   if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unexpected re-capture folder '$work'. Keep it unchanged." }
+  # Only these top-level objects belong to this transaction. If this path already
+  # contained other data, or someone saved a copy here while repairing, leave
+  # everything untouched instead of recursively deleting it during cleanup.
+  foreach ($child in @(Get-ChildItem -LiteralPath $work -Force -ErrorAction Stop)) {
+    $knownDir = $child.Name -cin @('next', 'prior', 'sidebar')
+    $knownFile = $child.Name -cin @('transaction.json', 'transaction.json.tmp')
+    if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        (-not ($knownDir -and $child.PSIsContainer) -and -not ($knownFile -and -not $child.PSIsContainer))) {
+      throw "Unexpected entry in the re-capture folder. Keep all copies in '$work'."
+    }
+  }
   $record = Join-Path $work 'transaction.json'
   $next = Join-Path $work 'next'
   $prior = Join-Path $work 'prior'
@@ -1262,27 +1335,55 @@ function Complete-Recapture {
         $r['gen'] -isnot [string] -or $r['gen'] -notmatch $GenPattern -or $r['gen'] -ne $r['gen'].Trim() -or $r['archive'] -isnot [bool]) {
       throw "Unreadable re-capture record. Keep all copies in '$work'."
     }
+    $identityShape = '\A(?:win:[0-9a-f]{16}:[0-9a-f]{32}|unix:[0-9a-f]{16}:[0-9a-f]{16})\z'
+    if ($r['priorId'] -isnot [string] -or $r['priorId'] -cnotmatch $identityShape -or
+        $r['nextId'] -isnot [string] -or $r['nextId'] -cnotmatch $identityShape -or $r['priorId'] -ceq $r['nextId']) {
+      throw "The re-capture record has no reliable directory identities. Keep all copies in '$work'."
+    }
+    foreach ($key in 'priorFiles', 'nextFiles') {
+      if ($r[$key] -isnot [string] -or $r[$key] -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw "The re-capture record has no reliable file sets. Keep all copies in '$work'."
+      }
+    }
     $seat = Join-Path $SeatRoot $r['seat']
     $hasSeat = Test-Path -LiteralPath $seat
     $hasNext = Test-Path -LiteralPath $next
     $hasPrior = Test-Path -LiteralPath $prior
+    $hasPair = Test-Path -LiteralPath $pair
+    $unknown = "Cannot establish which re-capture copy is current. Keep the saved seat and all copies in '$work'."
+    $changed = "The saved re-capture copy no longer matches the recorded file set. Keep the saved seat and all copies in '$work'."
+    if (($hasPrior -and (Get-RecaptureDirectoryId $prior) -cne $r['priorId']) -or
+        ($hasNext -and (Get-RecaptureDirectoryId $next) -cne $r['nextId'])) { throw $unknown }
+    $seatId = if ($hasSeat) { Get-RecaptureDirectoryId $seat } else { '' }
+    $published = $seatId -ceq $r['nextId']
     if (-not $hasSeat) {
-      if (-not ($hasPrior -and $hasNext -and (Test-Path -LiteralPath $prior -PathType Container) -and -not (Test-Path -LiteralPath $pair))) {
-        throw "Cannot establish which re-capture copy is current. Keep all copies in '$work'."
-      }
-      # Restore the old stash, not the live profile. The candidate was not committed.
+      if (-not ($hasPrior -and $hasNext) -or $hasPair) { throw $unknown }
+      if ((Get-RecaptureFileSetHash $prior) -cne $r['priorFiles']) { throw $changed }
+      # Restore the verified old stash, not the live profile. The candidate was not committed.
       Move-DirAtomic $prior $seat
+      if ((Get-RecaptureDirectoryId $seat) -cne $r['priorId']) { throw $unknown }
       Write-Host "Restored the saved copy of '$($r['seat'])' after an interrupted re-capture." -ForegroundColor Yellow
-    } elseif ($hasPrior) {
-      if ($hasNext -or -not (Test-Path -LiteralPath $seat -PathType Container)) {
-        throw "The saved seat path is already occupied. Keep all copies in '$work'."
-      }
-      if ($r['archive']) {
+    } elseif ($published) {
+      if ($hasNext -or ($hasPair -and (-not $hasPrior -or -not $r['archive']))) { throw $unknown }
+      if ($hasPrior -and (Get-RecaptureFileSetHash $seat) -cne $r['nextFiles']) { throw $changed }
+      if ($hasPrior -and $r['archive']) {
         # Archive just the old pair by rename, without copying DBs again or retaining
         # another set of login files. An interruption between moves resumes here.
         $bkd = Join-Path $SidebarBackups $r['gen']
         $archive = Join-Path $bkd 'before-recreation'
+        $archiveError = "Could not verify the re-capture archive. Keep all copies in '$work' and '$archive'."
         if (-not (Test-Path -LiteralPath $archive)) {
+          if ($hasPair -and @(Get-ChildItem -LiteralPath $pair -Force -ErrorAction Stop | Where-Object {
+            $_.Name -cnotin $SidebarDirs -or -not $_.PSIsContainer -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+          }).Count) { throw $archiveError }
+          foreach ($d in $SidebarDirs) {
+            $from = Join-Path $prior $d; $to = Join-Path $pair $d
+            # Exactly one copy of each old folder belongs in this archive, even on retry.
+            $inPrior = Test-Path -LiteralPath $from
+            if ($inPrior -eq (Test-Path -LiteralPath $to)) { throw $archiveError }
+            $folder = Get-Item -LiteralPath $(if ($inPrior) { $from } else { $to }) -Force -ErrorAction Stop
+            if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw $archiveError }
+          }
           $null = New-Item -ItemType Directory -Path $pair, $bkd -Force -ErrorAction Stop
           foreach ($d in $SidebarDirs) {
             $from = Join-Path $prior $d; $to = Join-Path $pair $d
@@ -1290,19 +1391,22 @@ function Complete-Recapture {
           }
           Move-DirAtomic $pair $archive
           Write-Host "Sidebar databases changed identity: previous saved pair kept in '$archive'." -ForegroundColor Yellow
-        } elseif ((Test-Path -LiteralPath $pair) -or @($SidebarDirs | Where-Object { -not (Test-Path -LiteralPath (Join-Path $archive $_) -PathType Container) }).Count) {
-          throw "Could not verify the re-capture archive. Keep all copies in '$work' and '$archive'."
-        }
+        } elseif ($hasPair -or @($SidebarDirs | Where-Object {
+          (Test-Path -LiteralPath (Join-Path $prior $_)) -or -not (Test-Path -LiteralPath (Join-Path $archive $_) -PathType Container)
+        }).Count) { throw $archiveError }
       }
-    }
+    } elseif ($seatId -cne $r['priorId'] -or $hasPrior -or $hasPair) { throw $unknown }
+    elseif ($hasNext -and (Get-RecaptureFileSetHash $seat) -cne $r['priorFiles']) { throw $changed }
   }
   # The record goes LAST so an interrupted cleanup cannot hide the position of the old copy.
   foreach ($d in @($next, $prior, $pair)) {
     if (-not (Remove-DirStrict $d)) { throw "Re-capture cleanup could not remove '$d'." }
   }
-  if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record -Force -ErrorAction Stop }
-  if (-not (Remove-DirStrict $work)) { throw "Re-capture cleanup could not remove '$work'." }
-  if ($r -and $r['archive'] -and $hasSeat -and $hasPrior) { Remove-OldGens $SidebarBackups }
+  if (Test-Path -LiteralPath "$record.tmp") { [IO.File]::Delete("$record.tmp") }
+  if (Test-Path -LiteralPath $record) { [IO.File]::Delete($record) }
+  # An unexpected file arriving after the inventory above must survive too.
+  [IO.Directory]::Delete($work, $false)
+  if ($r -and $r['archive'] -and $published -and $hasPrior) { Remove-OldGens $SidebarBackups }
 }
 function Assert-RecaptureRecovered {
   try { Complete-Recapture }
@@ -1352,7 +1456,13 @@ function Save-DepartureSeat([string]$seat, [string]$gen, [string]$uuid, [bool]$l
     "captured=$stamp account=$(Get-ProfileEmail $seat) uuid=$uuid label=$seat" | Set-Content -LiteralPath (Join-Path $next 'meta.txt') -Encoding UTF8 -ErrorAction Stop
     Assert-Closed
     if ((Get-AppAccountUuid) -ne $uuid) { throw 'The live account changed during the re-capture.' }
-    Write-JsonAtomic (Join-Path $work 'transaction.json') @{ seat = $seat; gen = $gen; archive = (Test-ArchiveRecreatedSidebar $saved $created) }
+    $priorId = Get-RecaptureDirectoryId $saved
+    $nextId = Get-RecaptureDirectoryId $next
+    if ($priorId -ceq $nextId) { throw 'The saved directory and the new copy are not distinct.' }
+    Write-JsonAtomic (Join-Path $work 'transaction.json') @{
+      seat = $seat; gen = $gen; archive = (Test-ArchiveRecreatedSidebar $saved $created); priorId = $priorId; nextId = $nextId
+      priorFiles = (Get-RecaptureFileSetHash $saved); nextFiles = (Get-RecaptureFileSetHash $next)
+    }
     Move-DirAtomic $saved (Join-Path $work 'prior')
     Move-DirAtomic $next $saved
   } finally {
