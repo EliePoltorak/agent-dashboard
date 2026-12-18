@@ -54,6 +54,15 @@ ACCESS_COOLDOWN = 1800
 # Honoured only together with a sandbox root, and the plain-HTTP upstream only on loopback, so a stray
 # variable can neither send real seat tokens off this machine unencrypted nor swap the rotator for real seats.
 _TEST_ROOT = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROOT")
+if _TEST_ROOT is not None or any(key in os.environ for key in (
+        "CLAUDE_ROTATE_PROXY_TEST_STORE_ID", "CLAUDE_ROTATE_PROXY_TEST_UPSTREAM", "CLAUDE_ROTATE_PROXY_TEST_ROTATOR")):
+    # The normal path has no test-helper dependency. Refuse a bad override rather
+    # than silently falling back to real account data or enabling test settings.
+    from rotator_test_storage import UnsafeTestStore, verified_test_store
+    try:
+        _TEST_ROOT = verified_test_store(_TEST_ROOT, ROOT, os.environ.get("CLAUDE_ROTATE_PROXY_TEST_STORE_ID"))
+    except UnsafeTestStore as exc:
+        raise SystemExit(str(exc)) from None
 TEST_UPSTREAM = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_UPSTREAM") if _TEST_ROOT else None   # host:port, plain http
 if TEST_UPSTREAM and TEST_UPSTREAM.rpartition(":")[0] not in ("127.0.0.1", "localhost", "[::1]"):
     sys.exit("claude-rotate-proxy: CLAUDE_ROTATE_PROXY_TEST_UPSTREAM must be a loopback host:port")
