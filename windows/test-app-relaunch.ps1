@@ -1359,6 +1359,18 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
   Check 'entering a seat on the repair path: its unmerged pending marker is DISMISSED ({dep, dismissed:true}, no baseline) and its edits are reported as not synced, not later as "merged"' ($r.rc -eq 0 -and $mk.dep -eq $gen -and -not $mk.baseline -and $mk.dismissed -eq $true -and $r.out -match 'Sidebar: edits on D not synced' -and (Rdf "$st\.sidebar-sync-work\$gen\report.txt") -match 'pending departure was dismissed') "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
+  # the same repair path with groups on and ONLY the group log lagging (the pin state merged that departure): the wording says the group edits may be pending, never that pins were lost
+  $sc = New-Scenario 'r9g2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  @{ state = 'failed'; seat = 'C'; leaving = 'D'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+  '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' | Set-Content "$st\D\sidebar-departure.json"
+  '{"version":2,"gen":"g0","pins":[],"seats":{"D":{"dep":"x1"}}}' | Set-Content "$st\.sidebar-sync-state.json"
+  '{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{},"gids":{},"names":{},"dead":{},"gpending":{}}' | Set-Content "$st\.sidebar-groups-state.json"
+  '{"sidebarGroups":true}' | Set-Content "$sc\rotator.local.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GROUPS = '1' }
+  $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
+  $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
+  Check 'repair path, only the group log lagging: the marker is dismissed as before, and the report says the group edits may be pending (pins merged), not that edits were not synced' ($r.rc -eq 0 -and $mk.dismissed -eq $true -and $rep -match 'group edits on D from before its last departure may still be pending' -and $rep -match 'its pins were merged' -and $rep -notmatch 'were not synced' -and $r.out -match 'Sidebar: group edits on D pending' -and $r.out -notmatch 'edits on D not synced') "rc=$($r.rc) report=[$rep] $($r.out)"
   # a sentinel that cannot be removed after a COMPLETE install: red line, and the relaunch's last line says so (200 characters at most)
   $sc = New-Scenario 'r9h'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'

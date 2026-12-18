@@ -4197,6 +4197,74 @@ def test_groups_r1(tmp):
     check('R-C an over-limit base skips the group part: the result carries a group note and the summary line says so',
           g.result['status'] == 'nothing' and g.result.get('gerror') and 'over' in g.result['gerror'] and 'groups skipped' in g.out and g.result.get('groups_status') == 'skipped', g.out + str(g.result))
 
+    # A (addendum): the visit RIGHT AFTER a delivery that created every group and moved every session (no clear_touched): a wipe there is no evidence of deletions or un-groupings
+    for variant in ('groups', 'assign'):
+        w = synced_world(os.path.join(tmp, 'r1-A-wipe-' + variant))
+        scC, scD = gscope('C'), gscope('D')
+        bD = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+
+        def wipe(o, variant=variant):
+            st = o['state']['customGroupsByScope'][scD]
+            if variant == 'groups':
+                st['groups'], st['assignments'], st['order'] = [], {}, {}
+                o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') != 'manual']
+            else:
+                st['assignments'], st['order'] = {}, {}
+        leave(w, 'D', wipe, dep='d1', at=3)
+        g = w.stage('D', 'C', 'g3', groups=True)
+        got = [o for o in ops_of(w) if o[1] == 'D' and o[0] in ('delete', 'ungroup')]
+        check('R-A5 (%s) straight after the delivery that touched everything, then wiped: no delete or ungroup from D, C keeps its groups' % variant,
+              all(bD['gtouched'][scD][k] for k in ('gids', 'sids')) and not got and (not g.staged or gnames(gen_df(g).obj, scC) == ['Alpha', 'Beta']), str(got) + str(ops_of(w)))
+
+    # B (addendum): a baseline without group fields reached by an ordinary route (a stage without --groups, an unreadable target store): D leaves untouched, its memberships are not new moves
+    for how in ('no-groups-stage', 'target-store-unreadable'):
+        w = synced_world(os.path.join(tmp, 'r1-B-gless-' + how))
+        scC, scD = gscope('C'), gscope('D')
+
+        def c_move(o):
+            o['state']['customGroupsByScope'][scC]['assignments']['code:local_c1'] = gid_of(o, scC, 'Beta')
+        leave(w, 'C', c_move, dep='c1', at=2)
+        if how == 'target-store-unreadable':
+            good = seat_df(w, 'D')
+            bad = copy_obj(good)
+            bad['state'] = ['not', 'a', 'dict']
+            put_df(w, 'D', bad)
+            g2 = w.stage('C', 'D', 'g2', groups=True)
+            w.install(g2, 'D')
+            put_df(w, 'D', good)
+        else:
+            g2 = w.stage('C', 'D', 'g2', groups=False)
+            w.install(g2, 'D')
+        bD = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        leave(w, 'D', None, dep='d2', at=3)
+        g3 = w.stage('D', 'C', 'g3', groups=True)
+        dmoves = [o for o in ops_of(w) if o[1] == 'D' and o[0] in ('move', 'ungroup')]
+        check('R-B (%s) a g-less baseline, D left untouched: no move from D reaches the log, C\'s edit stands' % how,
+              'g' not in bD and not dmoves and (not g3.staged or gmembers(gen_df(g3).obj, scC).get('local_c1') == 'Beta'), str(dmoves) + str(ops_of(w)))
+
+    # C (addendum): the pins-only retry after the staged group puts failed is a reported group skip, not a clean "synced 1 pins."
+    w = gworld(os.path.join(tmp, 'r1-C2'))
+    scC = gscope('C')
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    b = gbaseline(w, 'C', seat_df(w, 'C'))
+    put_df(w, 'C', mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    w.marker('C', b, dep='d1', at=1)
+    real_stage = SS.stage_databases
+
+    def failing(*a, **kw):
+        if kw.get('group_puts'):
+            raise SS.Skip('injected: the staged group puts cannot be written')
+        return real_stage(*a, **kw)
+    SS.stage_databases = failing
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.stage_databases = real_stage
+    check('R-C the pins-only retry after the group puts failed: pins staged, the summary and result carry the group warning',
+          g.rc == 0 and g.staged and g.pins() == ['local_d9'] and 'groups skipped' in g.out and 'injected' in (g.result.get('gerror') or ''), g.out + str(g.result))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""

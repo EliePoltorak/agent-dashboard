@@ -1949,14 +1949,19 @@ function Invoke-Switch([string]$label) {
         $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
         if ($tm0 -and $tm0['baseline']) {
           if (-not (Test-DepAcknowledged $label $tm0['dep'])) {
-            $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
+            # which half lags: with groups on, Test-DepAcknowledged is false when only the group state has not acknowledged it although the pins were merged. The wording says so (the dismissal itself is the same;
+            # the group reads the sync saved for that departure are applied at the next stage).
+            $stP = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+            $pinAck = try { [bool]($stP['seats'][$label]['dep'] -eq $tm0['dep']) } catch { $false }
+            $dl = if ($pinAck) { "group edits on $label from before its last departure may still be pending: its pins were merged, but the group log had not acknowledged that departure; an earlier install failed, so its pending departure was dismissed (any group edit the sync had saved is applied at the next switch)" }
+                  else { "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed" }
             try {
               Write-DepartureMarker $label @{ dep = $gen; dismissed = $true }
               $script:LostDepartures += $label; $script:LostWhy += $dl
               # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
               try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
-              $nn = Add-NotePrefix $script:SidebarNote "edits on $label not synced; "
-              if ($nn.Length -gt 80) { $nn = Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
+              $nn = Add-NotePrefix $script:SidebarNote $(if ($pinAck) { "group edits on $label pending; " } else { "edits on $label not synced; " })
+              if ($nn.Length -gt 80) { $nn = if ($pinAck) { "Sidebar: group edits on $(Get-ShortSeatName $label 10) pending; see report.txt" } else { Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo } }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
               $script:SidebarNote = $nn; $script:SidebarWarn = $true
             }
             catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -2004,7 +2009,7 @@ function Invoke-Switch([string]$label) {
                 if ($gack) {
                   $bs0 = if (Test-Path -LiteralPath $bsrc) { Read-JsonFile $bsrc } else { $null }
                   foreach ($gk in @('g', 'gscope', 'gconf', 'gconfirmed', 'gtouched', 'gdisp')) {
-                    if ($bs0 -is [System.Collections.IDictionary] -and $bs0.ContainsKey($gk)) { $b0[$gk] = $bs0[$gk] } else { $b0.Remove($gk) }      # no group part in the stash baseline: none here, read additively
+                    if ($bs0 -is [System.Collections.IDictionary] -and $bs0.ContainsKey($gk)) { $b0[$gk] = $bs0[$gk] } else { $b0.Remove($gk) }      # no group part in the stash baseline: none here; at its next departure the sync reads the seat's groups additively (a group or a session the log has no op for yet; a session the log already holds an op for keeps that op)
                   }
                 }
                 # A stash install is unconfirmed until the group verify sees the app load. Pin-only visits must not clear flags they never confirm.
