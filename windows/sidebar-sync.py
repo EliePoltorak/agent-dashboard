@@ -862,9 +862,12 @@ class GPlan:
 # ---- departure diff ------------------------------------------------------------------------------------------------------------------
 
 def all_assign_gone(ba, touched_sids, assign, recs):
-    """The guard against reading a wipe as un-grouping, shared by the departure and the confirmation: the baseline's untouched assignments that have a record here are a NON-EMPTY
-    set and every one of them is gone."""
-    before = [x for x in ba if x not in touched_sids and x in recs]
+    """The guard against reading a wipe as un-grouping, shared by the departure and the confirmation: every one of the baseline's assignments that have a record here is gone
+    (the set is NON-EMPTY; a delivery that touched all of them does not make the loss evidence), or the untouched ones are a non-empty set and every one of them is gone."""
+    mapped = [x for x in ba if x in recs]
+    if mapped and all(x not in assign for x in mapped):
+        return True
+    before = [x for x in mapped if x not in touched_sids]
     return bool(before) and all(x not in assign for x in before)
 
 
@@ -964,12 +967,12 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 elif cps and not dest:
                     add('ungroup', cli=r.cli)
             gp.stat('log:revived', '%s (%s edited a group a delivered delete should have removed)' % (v['names'][gid], seat))
-        # 2. deleted groups: only from a confirmed, clean read, and never when EVERY untouched baseline group is gone at once
+        # 2. deleted groups: only from a confirmed, clean read, and never when EVERY baseline group (or every untouched one) is gone at once
         deleted = set()
         untouched = [g for g in bg if g not in tgids]
         gone = [g for g in bg if g not in v['names'] and g not in set(disp.get('dropped', []))]
         if conf:
-            if untouched and all(g in gone for g in untouched):
+            if (bg and all(g not in v['names'] for g in bg)) or (untouched and all(g in gone for g in untouched)):
                 lines.append('every group of %s in workspace %s is gone at once: not read as deletions (deleting the only or last group of a workspace never syncs)' % (seat, org))
             else:
                 for gid in gone:
@@ -2270,7 +2273,7 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         tg, ts = tgd | pv['gids'], tsd | pv['sids']
         bg, ba = bs.get('groups', {}), bs.get('assign', {})
         untouched = [g for g in bg if g not in tg]
-        if untouched and all(g not in lv['names'] for g in untouched):
+        if (bg and all(g not in lv['names'] for g in bg)) or (untouched and all(g not in lv['names'] for g in untouched)):
             lines.append('groups: every group of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
             continue
         if all_assign_gone(ba, ts, lv['assign'], view.recs):

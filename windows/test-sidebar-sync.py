@@ -4057,6 +4057,75 @@ def test_groups_prepush(tmp):
               g2.result['status'] == 'synced' and 'g' in bD and not moves and got == want, '%s %s %s' % (g2.result, moves, got))
 
 
+# ---- PR #111 round-1 review fixes (unit-level: g_departure and friends are driven directly) --------------------------------------------------
+
+R_ACCT, R_ORG = 'acct-d', 'org1'
+R_SC = R_ACCT + '/' + R_ORG
+
+
+def r_store(groups, asg, order_ids=None):
+    secs = [{'id': g, 'kind': 'manual', 'order': i} for i, g in enumerate(order_ids or [g for g, _ in groups])]
+    return {'state': {'customGroupsByScope': {R_SC: {'groups': [{'id': g, 'name': n, 'mode': 'code'} for g, n in groups],
+            'assignments': {'code:' + s: g for s, g in asg.items()}, 'order': {}}},
+            'codeSidebarByScope': {R_SC: {'sections': secs}}}, 'version': 1}
+
+
+def r_view(n=2):
+    return SS.View({'local_d%d' % i: SS.Rec('local_d%d' % i, 'cli%d' % i, False, i, 't%d' % i, R_ORG) for i in range(1, n + 1)})
+
+
+def r_log_c():
+    """A log where seat C created Alpha and Beta and then UN-GROUPED cli1."""
+    g = SS.empty_gstate()
+    g['names'] = {R_ORG: {'cA': 'Alpha', 'cB': 'Beta'}}
+    for kw in ({'op': 'create', 'cid': 'cA', 'name': 'Alpha'}, {'op': 'create', 'cid': 'cB', 'name': 'Beta'}, {'op': 'ungroup', 'cli': 'cli1'}):
+        SS.g_add(g, R_ORG, kw.pop('op'), 'C', 'depC', **kw)
+    return g
+
+
+def test_groups_r1(tmp):
+    # A (CR23): a delivery that touched EVERY baseline item must not turn a total loss into deletions / un-groupings
+    base = {R_SC: {'groups': {'ga': {'name': 'Alpha', 'pos': 0}, 'gb': {'name': 'Beta', 'pos': 1}}, 'assign': {'local_d1': 'ga', 'local_d2': 'gb'}}}
+    touched = {R_SC: {'gids': ['ga', 'gb'], 'sids': ['local_d1', 'local_d2'], 'order': False}}
+
+    def dgs():
+        gs = SS.empty_gstate()
+        gs['gids'] = {R_ORG: {'D': {'ga': 'cA', 'gb': 'cB'}}}
+        gs['names'] = {R_ORG: {'cA': 'Alpha', 'cB': 'Beta'}}
+        return gs
+    gs, lines = dgs(), []
+    SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([], {}), None, True), r_view(), 'dep9', lines, SS.GPlan())
+    check('R-A1 every group delivered, then every group gone at once: no delete, no ungroup, reported as a wipe',
+          not any(o['op'] in ('delete', 'ungroup') for o in gs['ops']) and any('gone at once' in x for x in lines), str(gs['ops']) + str(lines))
+    gs, lines = dgs(), []
+    SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), None, True), r_view(), 'dep9', lines, SS.GPlan())
+    check('R-A2 every assignment delivered, then every assignment gone at once: no ungroup, reported as a wipe',
+          not any(o['op'] == 'ungroup' for o in gs['ops']) and any('assignment' in x and 'gone at once' in x for x in lines), str(gs['ops']) + str(lines))
+    gs = dgs()
+    SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), None, True), r_view(), 'dep9', [], SS.GPlan())
+    check('R-A3 one real un-grouping among delivered assignments still syncs', any(o['op'] == 'ungroup' and o.get('cli') == 'cli2' for o in gs['ops']), str(gs['ops']))
+    # A on the confirmation side: a baseline whose items a delivery all touched, then a live store that lost them all, is not confirmed
+    for what in ('assignments', 'groups'):
+        w = synced_world(os.path.join(tmp, 'r1-A-conf-' + what))
+        scD = gscope('D')
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gtouched'] = {scD: {'gids': sorted(b0['g'][scD]['groups']), 'sids': sorted(b0['g'][scD]['assign']), 'order': False}}
+        json.dump(b0, open(bp, 'w'))
+
+        def wipe(o, what=what, scD=scD):
+            st = o['state']['customGroupsByScope'][scD]
+            st['assignments'], st['order'] = {}, {}
+            if what == 'groups':
+                st['groups'] = []
+                o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') != 'manual']
+        live_app(w, 'D', wipe)
+        v = run_verify_g(w, 'g0', 'D')
+        b1 = json.load(open(bp))
+        check('R-A4 confirmation: every %s touched by the delivery, then all gone from the live store: not confirmed' % what,
+              b0['gconf'][scD] is True and b1['gconf'][scD] is False and 'gone from the live store at once' in v, v + str(b1['gconf']))
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -4071,6 +4140,8 @@ def main():
         if '--fix3-only' in sys.argv:            # just the fix-round-3 tests
             test_groups_fix3(tmp)
             test_groups_prepush(tmp)
+        elif '--r1-only' in sys.argv:            # just the PR #111 round-1 fix tests
+            test_groups_r1(tmp)
         elif '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
             test_groups_fix2(tmp)
         else:
@@ -4084,6 +4155,7 @@ def main():
             test_groups_fix2(tmp)
             test_groups_fix3(tmp)
             test_groups_prepush(tmp)
+            test_groups_r1(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)
