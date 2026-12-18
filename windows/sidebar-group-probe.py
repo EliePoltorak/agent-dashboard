@@ -77,11 +77,11 @@ def _session_records(app_dir, acct, org):
     return sorted(recs, key=lambda rec: rec[:2], reverse=True)
 
 
-def pick_sessions(app_dir, acct, org, n):
-    """The n newest unarchived session records of the account in that org: ['code:local_<sid>']."""
-    recs = _session_records(app_dir, acct, org)
+def pick_sessions(app_dir, acct, org, n, grouped=()):
+    """The n newest unarchived session records of the account in that org that are in NO group (`grouped`: the 'code:local_<sid>' keys that already are): ['code:local_<sid>']."""
+    recs = [r for r in _session_records(app_dir, acct, org) if 'code:' + r[1] not in grouped]
     if len(recs) < n:
-        raise SystemExit('probe: the seat has fewer than %d unarchived sessions in %s' % (n, org))
+        raise SystemExit('probe: the seat has fewer than %d unarchived, ungrouped sessions in %s' % (n, org))
     return ['code:' + sid for _, sid, _ in recs[:n]]
 
 
@@ -101,11 +101,12 @@ def tree_sha(d):
     return h.hexdigest()
 
 
-def pick_session(app_dir, acct, org):
-    """The newest unarchived session record of the seat's account in that org: (sessionId, title)."""
-    recs = _session_records(app_dir, acct, org)
+def pick_session(app_dir, acct, org, grouped=()):
+    """The newest unarchived session record of the seat's account in that org that is in NO group (`grouped`: the 'code:local_<sid>' keys that already are): (sessionId, title).
+    The probe puts it in its own group and a removal ungroups it, so a session that was grouped would lose its membership."""
+    recs = [r for r in _session_records(app_dir, acct, org) if 'code:' + r[1] not in grouped]
     if not recs:
-        raise SystemExit('probe: seat has no unarchived session record in %s/%s' % (acct, org))
+        raise SystemExit('probe: seat has no unarchived, ungrouped session record in %s/%s (every unarchived session is already in a group); nothing prepared' % (acct, org))
     return recs[0][1:]
 
 
@@ -189,18 +190,31 @@ def stage_and_swap(a, seat_ls, puts, check, record, pf):
         os.makedirs(bdir)
         backup = os.path.join(bdir, 'Local Storage')
         record = {**record, 'backup': backup, 'staged_sha': tree_sha(staged), 'at': stamp}
+        try:
+            with open(pf, encoding='utf-8') as f:
+                prev = f.read()                       # the earlier probe's record (a re-stage replaces it); None for a first --prepare
+        except OSError:
+            prev = None
+
+        def undo_record():
+            """The swap did not happen: the record goes back to what it was before (an earlier probe's record is never lost), or goes when there was none."""
+            if prev is None:
+                os.unlink(pf)
+            else:
+                S.write_text(pf + '.tmp', prev)
+                os.replace(pf + '.tmp', pf)
         S.write_text(pf + '.tmp', S.jdump(record))
         os.replace(pf + '.tmp', pf)                   # recorded BEFORE the swap: --restore can always find the backup
         try:
             os.rename(seat_ls, backup)
         except OSError:
-            os.unlink(pf)
+            undo_record()
             raise
         try:
             os.rename(staged, seat_ls)
         except OSError:
             os.rename(backup, seat_ls)                # put the original back; the probe did not happen
-            os.unlink(pf)
+            undo_record()
             raise
         return backup
     finally:
@@ -217,15 +231,20 @@ def run_prepare(a):
     seat_ls = os.path.join(a.seats, a.seat, 'Local Storage')
     lk1, lk2 = locks(a.seats)
     with lk1, lk2:
+        if os.path.exists(pf):            # again under the locks: another probe may have been prepared since the first look
+            raise SystemExit('probe: %s exists (a probe was already prepared); --check it, or --restore' % pf)
         if live_is(a.app, acct):          # checked under the lock, right before the write: the live app must not be on this seat
             raise SystemExit('probe: the app is on seat %s; switch away first' % a.seat)
         before = read_state(os.path.join(seat_ls, 'leveldb'), None)
+        if before['marker'] or before['base']:        # the app has not taken its own queued upload yet: replacing the marker with `|migrate` would swallow it
+            raise SystemExit('probe: seat %s still has an upload the app has not taken (a pending marker or base is set); launch the app on it once, let it upload, then try again' % a.seat)
         snap = L.read_snapshot(os.path.join(seat_ls, 'leveldb'))
         v = ls_get(snap.entries, STORE)
         scope = json.loads(L.ls_decode(v))['state'].get('lastSidebarScopeKey') if v else None
         if not isinstance(scope, str) or not scope.startswith(acct + '/'):
             raise SystemExit('probe: the seat\'s last sidebar scope %r is not its own account\'s' % scope)
-        sid, title = pick_session(a.app, acct, scope.split('/', 1)[1])
+        grouped = set(((json.loads(L.ls_decode(v))['state'].get('customGroupsByScope') or {}).get(scope) or {}).get('assignments') or {})
+        sid, title = pick_session(a.app, acct, scope.split('/', 1)[1], grouped)
         gid, member = 'cg-' + str(uuid.uuid4()), 'code:' + sid
         record = {'seat': a.seat, 'account': acct, 'scope': scope, 'group_id': gid, 'group_name': GROUP_NAME, 'member': member,
                   'member_title': title, 'pins_before': before['pins'], 'phase': 'add'}
@@ -283,7 +302,7 @@ def run_setup3(a):
         sc = j['state']['customGroupsByScope'][scope]
         if any(g.get('name', '').startswith(Z3) for g in sc.get('groups', [])):
             raise SystemExit('probe: the seat already has zz3 groups')
-        s1, s2, s3 = pick_sessions(a.app, r['account'], scope.split('/', 1)[1], 3)
+        s1, s2, s3 = pick_sessions(a.app, r['account'], scope.split('/', 1)[1], 3, set(sc.get('assignments') or {}))
         ids = {k: 'cg-' + str(uuid.uuid4()) for k in 'ABCD'}
         sc = {**sc, 'groups': list(sc.get('groups', [])) + [{'id': ids[k], 'name': Z3 + k, 'mode': 'code'} for k in 'ABCD'],
               'assignments': {**sc.get('assignments', {}), s1: ids['A'], s2: ids['A'], s3: ids['B']},
@@ -350,13 +369,16 @@ def run_check(a):
     r = load_record(a)
     tmp = tempfile.mkdtemp(prefix='probe-check-')
     try:
-        if live_is(a.app, r['account']):
-            where = 'live'
-            ls_dir, _ = S.snapshot_live_locked(a.seats, a.app, tmp)
-        else:
-            where = 'stash'
-            ls_dir = os.path.join(a.seats, r['seat'], 'Local Storage', 'leveldb')
-        got = read_state(ls_dir, r['scope'])
+        # ONE hold of the seat lock covers choosing the source, copying it and reading it: the app cannot be switched to or from the probe seat between the choice and the copy.
+        # snapshot_live itself (not the _locked helper, which takes the same lock again and would wait on itself).
+        with S.Lock(os.path.join(a.seats, '.seat-write.lock'), wait=S.RECOPY_WAIT, why='a seat switch, capture or keep-alive holds the seat lock; try again'):
+            if live_is(a.app, r['account']):
+                where = 'live'
+                ls_dir, _ = S.snapshot_live(a.app, tmp)
+            else:
+                where = 'stash'
+                ls_dir = os.path.join(a.seats, r['seat'], 'Local Storage', 'leveldb')
+            got = read_state(ls_dir, r['scope'])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     groups = (got['groups'] or {}).get('groups', [])
@@ -387,7 +409,11 @@ def run_restore(a):
             raise SystemExit('probe: the seat\'s Local Storage changed since the probe (it was launched); delete the probe group in the app instead')
         aside = seat_ls + '.probe-undone'
         os.rename(seat_ls, aside)
-        os.rename(r['backup'], seat_ls)
+        try:
+            os.rename(r['backup'], seat_ls)
+        except OSError:
+            os.rename(aside, seat_ls)                 # the seat is never left without a Local Storage: the probe's copy goes back, and the record stays for a retry
+            raise
         shutil.rmtree(aside, ignore_errors=True)
         os.unlink(os.path.join(a.seats, PROBE_FILE))
     print('probe undone on seat %s: its Local Storage is the original again' % r['seat'])

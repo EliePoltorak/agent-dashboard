@@ -1,5 +1,6 @@
 """Self-test for sidebar-group-probe.py on a synthetic sandbox (no real profile data). Run: py -3 -I test-sidebar-group-probe.py"""
 import contextlib
+import importlib.util
 import io
 import json
 import os
@@ -47,6 +48,171 @@ def run(root, *args):
 def acl(path):
     out = subprocess.run(['icacls', path], capture_output=True, text=True, errors='replace').stdout
     return sorted(x.replace(path, '').strip().replace('(I)', '') for x in out.splitlines() if ':(' in x.replace(path, ''))
+
+
+def load_probe():
+    spec = importlib.util.spec_from_file_location('sidebar_group_probe', os.path.join(HERE, 'sidebar-group-probe.py'))
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def call(P, root, *args):
+    """The probe's main() in this process: -> (rc or the SystemExit text, printed text)."""
+    class Out(io.StringIO):
+        def reconfigure(self, **k):
+            pass
+    out = Out()
+    with contextlib.redirect_stdout(out):
+        try:
+            rc = P.main(['--root', root] + list(args))
+        except SystemExit as e:
+            rc = e.code
+    return rc, out.getvalue()
+
+
+def in_process(root0):
+    """PR #111 round-1 review fixes (items S, T, U, V, Z1, Z2), driven in this process so a rename / lock can be intercepted."""
+    P = load_probe()
+    real_rename, real_locks, real_live_is, real_snapshot = os.rename, P.locks, P.live_is, P.S.snapshot_live
+
+    def fresh(name, live=OTHER):
+        root = os.path.join(root0, name)
+        os.mkdir(root)
+        seat = build(root, live)
+        return root, seat, os.path.join(seat, 'Local Storage', 'leveldb')
+
+    def store_edit(ls, fn):
+        st = json.loads(L.ls_decode(L.read_db(ls)[L.ls_key('dframe-store')]))
+        fn(st)
+        L.append_batch(ls, [(L.ls_key('dframe-store'), L.ls_encode(json.dumps(st)))])
+
+    # Z1: the probe group takes the newest UNGROUPED unarchived session; none ungrouped -> refused, nothing written
+    root, seat, ls = fresh('z1')
+    store_edit(ls, lambda st: st['state']['customGroupsByScope'][SCOPE].update(assignments={'code:local_new': 'cg-x'}))
+    rc, out = call(P, root, '--prepare', '--seat', 'F')
+    st = json.loads(L.ls_decode(L.read_db(ls)[L.ls_key('dframe-store')]))['state']['customGroupsByScope'][SCOPE]
+    assert rc == 0 and st['assignments'].get('code:local_new') == 'cg-x' and [v for k, v in st['assignments'].items() if k == 'code:local_mid'] == [st['groups'][-1]['id']], (rc, out, st)
+    root, seat, ls = fresh('z1b')
+    store_edit(ls, lambda st: st['state']['customGroupsByScope'][SCOPE].update(assignments={'code:local_new': 'cg-x', 'code:local_mid': 'cg-x', 'code:local_old': 'cg-x'}))
+    before = L.read_db(ls)
+    rc, out = call(P, root, '--prepare', '--seat', 'F')
+    assert rc not in (0, None) and 'ungrouped session' in str(rc) and L.read_db(ls) == before and not os.path.exists(os.path.join(root, 'seats', '.sidebar-group-probe.json')), (rc, out)
+
+    # Z2: refused while the app has an upload queued (the pending marker or the base is set)
+    for key, val in (('ccd-sync-pending:ccd/dframe-store', SCOPE), ('ccd-sync-pending-base:ccd/dframe-store', '{"stamp":"x"}')):
+        root, seat, ls = fresh('z2-' + key.split(':')[0][-6:])
+        L.append_batch(ls, [(L.ls_key(key), L.ls_encode(val))])
+        before = L.read_db(ls)
+        rc, out = call(P, root, '--prepare', '--seat', 'F')
+        assert rc not in (0, None) and 'upload' in str(rc) and L.read_db(ls) == before and not os.path.exists(os.path.join(root, 'seats', '.sidebar-group-probe.json')), (key, rc, out)
+
+    # T: a record that appears after the first look but before the locks are taken is still refused, and is left alone
+    root, seat, ls = fresh('t')
+    pf = os.path.join(root, 'seats', '.sidebar-group-probe.json')
+
+    def locks_then_record(seats):
+        open(pf, 'w').write('{"other": "probe"}')
+        return real_locks(seats)
+    P.locks = locks_then_record
+    try:
+        before = L.read_db(ls)
+        rc, out = call(P, root, '--prepare', '--seat', 'F')
+    finally:
+        P.locks = real_locks
+    assert rc not in (0, None) and 'already prepared' in str(rc) and open(pf).read() == '{"other": "probe"}' and L.read_db(ls) == before, (rc, out)
+
+    # S: a failed re-stage (--remove) keeps the earlier record; a failed first --prepare leaves none
+    root, seat, ls = fresh('s')
+    pf = os.path.join(root, 'seats', '.sidebar-group-probe.json')
+    seat_ls = os.path.join(seat, 'Local Storage')
+
+    def failing_rename(src, dst, *a, **k):
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(seat_ls)) and '.sidebar-sync-backups' in dst:
+            raise OSError('injected: the seat folder is held open')
+        return real_rename(src, dst, *a, **k)
+    os.rename = failing_rename
+    try:
+        try:
+            call(P, root, '--prepare', '--seat', 'F')
+            raised = False
+        except OSError:
+            raised = True
+    finally:
+        os.rename = real_rename
+    assert raised and not os.path.exists(pf), 'a failed first --prepare leaves no record'
+    rc, out = call(P, root, '--prepare', '--seat', 'F')
+    assert rc == 0, (rc, out)
+    first_record = open(pf).read()
+    st = json.loads(L.ls_decode(L.read_db(ls)[L.ls_key('dframe-store')]))
+    gid = st['state']['customGroupsByScope'][SCOPE]['groups'][-1]['id']
+    st['state']['codeSidebarByScope'] = {SCOPE: {'sections': [{'id': gid, 'kind': 'manual', 'members': []}]}}
+    L.append_batch(ls, [(L.ls_key('dframe-store'), L.ls_encode(json.dumps(st))), (L.ls_key('ccd-sync-pending:ccd/dframe-store'), L.ls_encode(''))])      # the app's launch
+    os.rename = failing_rename
+    try:
+        try:
+            call(P, root, '--remove')
+        except OSError:
+            pass
+    finally:
+        os.rename = real_rename
+    check_ok = os.path.exists(pf) and open(pf).read() == first_record
+    assert check_ok, 'a failed --remove must keep the earlier probe record'
+
+    # V: --restore whose second rename fails puts the seat's Local Storage back (no seat without one), and the record stays for a retry
+    root, seat, ls = fresh('v')
+    pf = os.path.join(root, 'seats', '.sidebar-group-probe.json')
+    seat_ls = os.path.join(seat, 'Local Storage')
+    rc, out = call(P, root, '--prepare', '--seat', 'F')
+    assert rc == 0, (rc, out)
+    staged_tree = P.tree_sha(seat_ls)
+
+    def failing_second(src, dst, *a, **k):
+        if os.path.abspath(dst) == os.path.abspath(seat_ls) and '.sidebar-sync-backups' in src:
+            raise OSError('injected: the backup folder is held open')
+        return real_rename(src, dst, *a, **k)
+    os.rename = failing_second
+    try:
+        try:
+            call(P, root, '--restore')
+            raised = False
+        except OSError:
+            raised = True
+    finally:
+        os.rename = real_rename
+    assert raised and os.path.isdir(seat_ls) and P.tree_sha(seat_ls) == staged_tree and not os.path.exists(seat_ls + '.probe-undone') and os.path.exists(pf), 'the staged copy must be back in place'
+    rc, out = call(P, root, '--restore')
+    assert rc == 0 or rc is None, (rc, out)
+    assert not os.path.exists(pf)
+
+    # U: --check picks its source, and copies or reads it, under ONE hold of the seat lock
+    for live, label in ((ACCT, 'live'), (OTHER, 'stash')):
+        root, seat, ls = fresh('u-' + label, live=OTHER)
+        rc, out = call(P, root, '--prepare', '--seat', 'F')
+        assert rc == 0, (rc, out)
+        json.dump({'lastKnownAccountUuid': live}, open(os.path.join(root, 'app', 'config.json'), 'w'))          # the app is on seat F (live) or not (stash)
+        lock_path = os.path.join(root, 'seats', '.seat-write.lock')
+        held = {}
+
+        def spy_live(app_dir, acct, held=held, lock_path=lock_path):
+            held['live_is'] = os.path.exists(lock_path)
+            return real_live_is(app_dir, acct)
+
+        def spy_snap(app_dir, dest, held=held, lock_path=lock_path, ls=ls):
+            held['snapshot'] = os.path.exists(lock_path)
+            return ls, None
+        real_read_state = P.read_state
+
+        def spy_read(d, scope, held=held, lock_path=lock_path):
+            held['read'] = os.path.exists(lock_path)
+            return real_read_state(d, scope)
+        P.live_is, P.S.snapshot_live, P.read_state = spy_live, spy_snap, spy_read
+        try:
+            rc, out = call(P, root, '--check')
+        finally:
+            P.live_is, P.S.snapshot_live, P.read_state = real_live_is, real_snapshot, real_read_state
+        assert rc == 0 and held.get('live_is') and held.get('read') and (label == 'stash' or held.get('snapshot')), (label, rc, out, held)
+        assert not os.path.exists(lock_path)
 
 
 def main():
@@ -138,6 +304,9 @@ def main():
         rc, out = run(root, '--prepare', '--seat', 'F')
         assert rc != 0 and 'switch away' in out, out
         assert L.read_db(os.path.join(root, 'seats', 'F', 'Local Storage', 'leveldb')) == before
+        shutil.rmtree(root, ignore_errors=True)
+        os.mkdir(root)
+        in_process(root)
         print('probe self-test: ok')
         return 0
     finally:
