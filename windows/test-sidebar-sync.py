@@ -2477,7 +2477,10 @@ def test_groups(tmp):
     c_obj = seat_df(w, 'C')
     check('G journey: a case-only rename reaches C', 'alpha' in gnames(gen_df(g).obj, scC), str(gnames(gen_df(g).obj, scC)))
     check('G journey: a group created on D arrives on C with its session', 'Gamma' in gnames(gen_df(g).obj, scC) and gmembers(gen_df(g).obj, scC).get('local_c3') == 'Gamma', str(gmembers(gen_df(g).obj, scC)))
-    check('G journey: ops were never sent back to the seat that made them (C gets nothing of its own create)', ('create', 'C', 'Alpha') not in [(o['op'], o['from_seat'], o.get('name')) for o in gstate_of(w)['ops'] if o['from_seat'] == 'D'])
+    gplan_c = g.f(SS.GPLAN) or {}
+    by_seq = {o['seq']: o for o in gstate_of(w)['ops']}
+    delivered_to_c = [by_seq[q] for q in gplan_c.get('delivered', [])]
+    check('G journey: ops were never sent back to the seat that made them (what is delivered to C is all D\'s, none of C\'s own ops)', bool(delivered_to_c) and all(o['from_seat'] == 'D' for o in delivered_to_c) and any(o['from_seat'] == 'C' for o in gstate_of(w)['ops']), str(delivered_to_c))
 
     # 3. order: D moves Gamma first; C gets the order in its sections
     w = synced()
@@ -2891,8 +2894,11 @@ def test_groups(tmp):
     st = mk_df(scD, [('cg-a', 'Alpha')], {'local_d1': 'cg-a'})['state']
     st['codeSidebarByScope'][scD]['sections'][1]['members'] = ['code:local_d1', 'code:gone']
     wb = SS.wire_base(st, scD, sections=True)
+    exact = {'customGroups': [{'id': 'cg-a', 'name': 'Alpha', 'mode': 'code'}], 'customGroupAssignments': {'code:local_d1': 'cg-a'}, 'customGroupOrder': {'cg-a': ['code:local_d1']}, 'pinnedOrder': [], 'groupByByMode': {}}
     check('G wire_base: group fields + prefs + sidebarSections; members filtered to the assignment keys; without sections the probe form', set(wb) <= set(fx['groupFields']) | set(fx['prefs']) | {'sidebarSections'} and 'sidebarSections' in wb and
           [m for x in wb['sidebarSections'] for m in x.get('members', [])] == ['code:local_d1'] and 'sidebarSections' not in SS.wire_base(st, scD), str(wb)[:300])
+    check('R-K wire_base: EXACTLY these keys and values for this input (a missing customGroupOrder or a changed value fails), with and without sections',
+          {k: v for k, v in wb.items() if k != 'sidebarSections'} == exact and SS.wire_base(st, scD) == exact, str(wb)[:300])
 
     # 20. simulated three-way merge of the staged upload: the server's newer value of an untouched key survives, a touched key uploads
     w = fresh()
@@ -4264,6 +4270,142 @@ def test_groups_r1(tmp):
         SS.stage_databases = real_stage
     check('R-C the pins-only retry after the group puts failed: pins staged, the summary and result carry the group warning',
           g.rc == 0 and g.staged and g.pins() == ['local_d9'] and 'groups skipped' in g.out and 'injected' in (g.result.get('gerror') or ''), g.out + str(g.result))
+
+    # D (CR15): a stash-pair / pins-only baseline has no gscope, but the live store still carries the app's OWN pending marker for the workspace: not confirmed until the app took it
+    for how in ('marker', 'base'):
+        w = synced_world(os.path.join(tmp, 'r1-D-' + how))
+        scD = gscope('D')
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gscope'] = None
+        json.dump(b0, open(bp, 'w'))
+        live_app(w, 'D')
+        puts = [(L.ls_key(SS.PEND_MARK), L.ls_encode(scD))] if how == 'marker' else [(L.ls_key(SS.PEND_BASE), L.ls_encode(json.dumps({'stamp': scD, 'replaced': [], 'base': {}})))]
+        L.append_batch(os.path.join(w.app, 'Local Storage', 'leveldb'), puts)
+        v = run_verify_g(w, 'g0', 'D')
+        b1 = json.load(open(bp))
+        check('R-D a pending %s naming the workspace blocks its confirmation although the baseline has no gscope' % how,
+              b0['gconf'][scD] is True and b1['gconf'][scD] is False and 'pending upload' in v, v + str(b1['gconf']))
+
+    # E (CR16): a --reset or --forget that lands between the verify's confirmation write and its cursor advance is not undone by the advance
+    real_wgc = SS.write_group_confirmation
+    for how in ('reset', 'forget'):
+        w = synced_world(os.path.join(tmp, 'r1-E-' + how))
+        live_app(w, 'D')
+
+        def wrap(*a, how=how, w=w, **k):
+            r = real_wgc(*a, **k)
+            with contextlib.redirect_stdout(io.StringIO()):
+                (SS.run_reset(SS.argparse.Namespace(seats=w.seats)) if how == 'reset' else SS.run_forget(SS.argparse.Namespace(seats=w.seats, forget='D')))
+            return r
+        SS.write_group_confirmation = wrap
+        try:
+            v = run_verify_g(w, 'g0', 'D')
+        finally:
+            SS.write_group_confirmation = real_wgc
+        gs_after = gstate_of(w)
+        if how == 'reset':
+            ok = gs_after is None and not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE))
+        else:
+            ok = gs_after is not None and 'D' not in gs_after['cursor'] and 'D' not in gs_after['deferred']
+        check('R-E --%s between the confirmation write and the cursor advance: the verifier does not bring the old cursor back' % how, ok, v + str(gs_after and gs_after['cursor']))
+    w = synced_world(os.path.join(tmp, 'r1-E-lock'))
+    sl = os.open(os.path.join(w.seats, SS.SYNC_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = SS.run_reset(SS.argparse.Namespace(seats=w.seats))
+    finally:
+        os.close(sl)
+        os.unlink(os.path.join(w.seats, SS.SYNC_LOCK))
+    check('R-E --reset takes the sync lock too: while a stage / verify holds it, it refuses and deletes nothing',
+          rc == 1 and 'refused' in out.getvalue() and os.path.exists(os.path.join(w.seats, SS.GSTATE)) and os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and os.path.exists(os.path.join(w.seats, SS.STATE)), out.getvalue())
+
+    # F (CR17): a second group read that cannot be made withdraws the first confirmation and the check is incomplete, never "differences=0"
+    w = synced_world(os.path.join(tmp, 'r1-F'))
+    scD = gscope('D')
+    bp = os.path.join(w.seats, 'D', SS.BASELINE)
+    live_app(w, 'D')
+    real_read_df, calls = SS.read_df, [0]
+
+    def flaky(*a, **k):
+        calls[0] += 1
+        return real_read_df(*a, **k) if calls[0] == 1 else SS.Df(False, 'injected: unreadable')
+    SS.read_df = flaky
+    try:
+        v = run_verify_g(w, 'g0', 'D')
+    finally:
+        SS.read_df = real_read_df
+    b1 = json.load(open(bp))
+    check('R-F the second group read fails: the confirmation is withdrawn and verify.txt is incomplete (differences=-)',
+          b1['gconf'][scD] is False and b1['gconfirmed'] is False and 'differences=-' in v and 'incomplete' in v and 'differences=0' not in v, v + str(b1['gconf']))
+
+    # G (CR25): a failed verification WRITE is incomplete too; a superseded install stays silent
+    for what, patched, want in (('the baseline write fails', lambda *a, **k: 'injected: the baseline could not be written', True),
+                                ('the install is no longer the live one', lambda *a, **k: 'this install is no longer the live one', False)):
+        w = synced_world(os.path.join(tmp, 'r1-G-' + str(want)))
+        live_app(w, 'D')
+        SS.write_group_confirmation = patched
+        try:
+            v = run_verify_g(w, 'g0', 'D')
+        finally:
+            SS.write_group_confirmation = real_wgc
+        check('R-G %s: %s' % (what, 'incomplete (differences=-)' if want else 'silent (differences=0)'),
+              ('differences=-' in v and 'incomplete' in v) if want else ('differences=0' in v), v)
+    w = synced_world(os.path.join(tmp, 'r1-G-pos'))
+    live_app(w, 'D')
+    with gwrites(0):
+        v = run_verify_g(w, 'g0', 'D')
+    check('R-G the log position cannot be saved: incomplete (differences=-)', 'differences=-' in v and 'incomplete' in v and 'could not be saved' in v, v)
+
+    # H (CR18): --forget deletes nothing when the sync lock is busy or the group state is unreadable
+    w = synced_world(os.path.join(tmp, 'r1-H-busy'))
+    sl = os.open(os.path.join(w.seats, SS.SYNC_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = SS.run_forget(SS.argparse.Namespace(seats=w.seats, forget='D'))
+    finally:
+        os.close(sl)
+        os.unlink(os.path.join(w.seats, SS.SYNC_LOCK))
+    check('R-H --forget with the sync lock busy: refused and the baseline and marker are still there',
+          rc == 1 and 'refused' in out.getvalue() and os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)), out.getvalue())
+    w = synced_world(os.path.join(tmp, 'r1-H-bad'))
+    leave(w, 'D', None, dep='d1', at=3)
+    open(os.path.join(w.seats, SS.GSTATE), 'w').write('{ not json')
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = SS.run_forget(SS.argparse.Namespace(seats=w.seats, forget='D'))
+    check('R-H --forget with an unreadable group state: refused, nothing deleted, and it says why',
+          rc == 1 and 'refused' in out.getvalue() and 'unreadable' in out.getvalue() and os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and os.path.exists(os.path.join(w.seats, 'D', SS.DEPARTURE)), out.getvalue())
+
+    # W: prune_mirror never prunes a workspace whose store holds NO assignments at all while the mirror has some (that looks the same as a wiped store); a store that holds some still prunes
+    mir = {R_SC: {'groups': [], 'assignments': {'code:local_d1': 'ga', 'code:local_d2': 'gb'}, 'order': {}}}
+    ch = SS.prune_mirror(mir, r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), R_ACCT)
+    check('R-W an empty assignment set in the store leaves the mirror alone', ch is False and sorted(mir[R_SC]['assignments']) == ['code:local_d1', 'code:local_d2'], str(mir))
+    mir = {R_SC: {'groups': [], 'assignments': {'code:local_d1': 'ga', 'code:local_d2': 'gb'}, 'order': {}}}
+    ch = SS.prune_mirror(mir, r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), R_ACCT)
+    check('R-W (control) a store that still holds some assignments prunes the ones it lost', ch is True and sorted(mir[R_SC]['assignments']) == ['code:local_d1'], str(mir))
+
+    # P (CR5): `--journey groups` emits each member's session ids beside the titles (the journey compares ids, never titles)
+    w = synced_world(os.path.join(tmp, 'r1-P'))
+    scD = gscope('D')
+    live_app(w, 'D')
+    jout = io.StringIO()
+    real_live_account = SS.live_account
+    SS.live_account = lambda app_dir: GA['D']
+    try:
+        with contextlib.redirect_stdout(jout):
+            rcj = SS.main(['--journey', 'groups', '--seats', w.seats, '--app', w.app])
+    finally:
+        SS.live_account = real_live_account
+    try:
+        jg = json.loads(jout.getvalue())
+        alpha = next(x for x in jg['groups'] if x['name'] == 'Alpha')
+    except (ValueError, StopIteration, KeyError):
+        jg, alpha = {}, {}
+    check('R-P --journey groups: each group lists its members\' titles AND their session ids (local ids and the cross-seat cli ids)',
+          rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_sids') == ['local_d1'] and alpha.get('member_cli') == ['cli1'], jout.getvalue())
 
 
 def idle_priority():

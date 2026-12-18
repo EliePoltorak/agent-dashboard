@@ -679,14 +679,15 @@ def own_scopes(obj, acct):
 
 def prune_mirror(mirror, obj, acct):
     """Drop from the app's groups `mirror` ({scope: {groups, assignments, order}}, in place) every assignment the account's own scopes in the store `obj` no longer hold.
-    At launch the app ADDS what a mirror still holds to the store (it never takes a group from it), so a mirror older than the store undoes an un-grouping. -> changed"""
+    At launch the app ADDS what a mirror still holds to the store (it never takes a group from it), so a mirror older than the store undoes an un-grouping. A scope whose store holds
+    no assignment at all is left alone (a wipe looks the same). -> changed"""
     changed = False
     for scope in own_scopes(obj, acct):
         s = obj['state']['customGroupsByScope'][scope]
         m = mirror.get(scope) if isinstance(mirror, dict) else None
         asg = m.get('assignments') if isinstance(m, dict) else None
         held = s.get('assignments') if isinstance(s, dict) else None
-        if isinstance(held, dict) and isinstance(asg, dict) and not asg.keys() <= held.keys():
+        if isinstance(held, dict) and held and isinstance(asg, dict) and not asg.keys() <= held.keys():          # a store with NO assignments at all is not evidence of un-groupings (it looks like a wiped one)
             m['assignments'] = {k: v for k, v in asg.items() if k in held}
             changed = True
     return changed
@@ -2256,6 +2257,24 @@ def _same_rel_order(live, saved):
     return [g for g in live if g in set(saved)] == [g for g in saved if g in set(live)]
 
 
+def pending_blocks(df, scope):
+    """Does the live store's own pending upload (the app's marker, or the stamp of its base) concern `scope`? A marker or base that names no workspace (or cannot be read) blocks every one."""
+    if df.marker is None and df.base is None:
+        return False
+    named = set()
+    if df.marker is not None:
+        named.add(df.marker.split('|', 1)[0])
+    if df.base is not None:
+        try:
+            st = json.loads(df.base).get('stamp')
+        except (ValueError, AttributeError):
+            st = None
+        if not isinstance(st, str):
+            return True
+        named.add(st.split('|', 1)[0])
+    return scope in named or '' in named
+
+
 def confirm_groups(a, seats, inst, df, b, gs, view):
     """The Confirmation of the plan, for the seat's baseline `b` against the LIVE store `df` (a clean read). -> (new gdisp, new gconf, lines, stats) where stats are
     {'disputed': [..], 'elsewhere': [..], 'redo': [..]}. Per scope: a difference on an item a delivered op touched is DISPUTED (the app did not keep it: reported, not re-sent,
@@ -2275,7 +2294,7 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         if lv is None:
             lines.append('groups: workspace %s is not in the live store yet; not confirmed' % org)
             continue
-        if scope == b.get('gscope') and (df.marker is not None or df.base is not None):
+        if (scope == b.get('gscope') and (df.marker is not None or df.base is not None)) or pending_blocks(df, scope):          # the install's own workspace, or any workspace the app's pending marker / base names (a stash or pins-only pair has no gscope)
             lines.append('groups: the app has not taken the pending upload of workspace %s yet (marker or base still set); not confirmed' % org)
             continue
         tch = (b.get('gtouched') or {}).get(scope, {})
@@ -2379,12 +2398,15 @@ def group_report_lines(stats):
     return out
 
 
+GSUPERSEDED = 'this install is no longer the live one'
+
+
 def write_group_confirmation(a, seats, inst, gdisp, gconf, posfix):
     """The seat's baseline gains gdisp / gconf / gconfirmed (under the seat lock, only while this install is still the live one; an absent baseline is never created). -> None or why not."""
     try:
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'):
             if not _still_installed(a, seats, inst):
-                return 'this install is no longer the live one'
+                return GSUPERSEDED
             bp = os.path.join(a.seats, a.target, BASELINE)
             b = jread(bp)
             if not isinstance(b, dict) or not isinstance(b.get('g'), dict):
@@ -2418,22 +2440,26 @@ def record_launch(gs, a, gp, df, acct):
             e['name'], e['members'], e['obs'] = v['names'][gid], sorted(sid for sid, g_ in v['assign'].items() if g_ == gid), True
 
 
-def advance_cursor(a, inst, df, b, acct):
+def advance_cursor(a, inst, df, b, acct, seats):
     """The cursor moves to the log head recorded AT THE STAGE only when verify sees the marker and base consumed AND install.json shows the STAGED pair installed; the delivered
-    seqs leave `deferred` (those with no copy yet stay). A stash-pair fallback moves neither. -> a line for verify.txt, or ''."""
+    seqs leave `deferred` (those with no copy yet stay). A stash-pair fallback moves neither. Under the seat lock and then the sync lock (the maintenance order), and only while this
+    install is still the live one and the group state still exists: a --reset or --forget that landed meanwhile is never undone by the old cursor.
+    -> (a line for verify.txt or '', whether the position could not be saved)."""
     try:
         gp = jread(os.path.join(a.seats, WORK, a.gen, GPLAN))
     except (OSError, ValueError):
-        return ''
+        return '', False
     if not isinstance(gp, dict) or gp.get('gen') != a.gen or gp.get('target') != a.target:
-        return ''
+        return '', False
     if inst.get('pair') != 'staged':
-        return 'groups: the stash pair was installed; the log position did not move'
+        return 'groups: the stash pair was installed; the log position did not move', False
     if gp.get('staged') and (df.marker is not None or df.base is not None):
-        return 'groups: the pending upload was not taken yet; the log position did not move'
+        return 'groups: the pending upload was not taken yet; the log position did not move', False
     try:
-        with Lock(os.path.join(a.seats, SYNC_LOCK), wait=20):
+        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=NARROW_WAIT, why='a seat switch, capture or keep-alive holds the seat lock'), Lock(os.path.join(a.seats, SYNC_LOCK), wait=20):
             path = os.path.join(a.seats, GSTATE)
+            if not _still_installed(a, seats, inst) or not os.path.exists(path):
+                return 'groups: this install is no longer the live one (or the group state was reset); the log position did not move', False
             gs = load_gstate(path)
             org = gp['org']
             cur = gs['cursor'].setdefault(a.target, {})
@@ -2444,15 +2470,30 @@ def advance_cursor(a, inst, df, b, acct):
                 record_launch(gs, a, gp, df, acct)
             write_gstate(path, gs)
     except Skip as e:
-        return 'groups: the log position could not be saved (%s)' % e
-    return 'groups: the log position of %s in workspace %s is now %d' % (a.target, org, gp['head'])
+        return 'groups: the log position could not be saved (%s)' % e, True
+    return 'groups: the log position of %s in workspace %s is now %d' % (a.target, org, gp['head']), False
 
 
 def group_check(a, seats, inst, recopy, cur, sleep):
     """The verify's group half: read the live store, confirm (twice: after the first settle and again ~3 minutes in), write the confirmation to the baseline, advance the cursor.
-    -> (lines, differences)."""
-    lines, diffs = [], 0
+    -> (lines, differences, incomplete): `incomplete` lists what stopped the group check from being finished (a second read that failed, a confirmation or a log position that
+    could not be saved); a superseded install is not one of them."""
+    lines, diffs, incomplete = [], 0, []
     acct = seats[a.target]
+    confirmed = None                       # the baseline's group scopes a first round confirmed (a later round that cannot read must take that back)
+    read_failed = False                    # the LAST round could not read the live store: an unread look is not a clean one
+
+    def failed_round(text, fail=True):
+        """A round that could not be completed: its line replaces the earlier ones, and a confirmation an earlier round wrote is withdrawn."""
+        nonlocal lines, read_failed, confirmed
+        lines = [text]
+        read_failed = fail
+        if confirmed:
+            why_ = write_group_confirmation(a, seats, inst, {}, dict.fromkeys(confirmed, False), {})
+            lines[0] += '; the earlier confirmation was %s' % ('withdrawn' if why_ is None else 'NOT withdrawn (%s)' % why_)
+            confirmed = None
+            if why_ not in (None, GSUPERSEDED):
+                incomplete.append('the earlier group confirmation could not be withdrawn')
     for rnd in range(2):
         if rnd:
             sleep(getattr(a, 'regroup', 0))
@@ -2472,23 +2513,34 @@ def group_check(a, seats, inst, recopy, cur, sleep):
             if df is not None and df.ok and df.clean:
                 break
         if df is None or not df.ok or not df.clean:
-            lines = ['groups: the live store could not be read cleanly (%s); not confirmed' % (df.why if df is not None and not df.ok else 'torn while the app wrote')]
+            failed_round('groups: the live store could not be read cleanly (%s); not confirmed' % (df.why if df is not None and not df.ok else 'torn while the app wrote'))
             continue
         try:
             b = jread(os.path.join(a.seats, a.target, BASELINE))
             gs = load_gstate(os.path.join(a.seats, GSTATE))
         except (OSError, ValueError, Skip) as e:
-            lines = ['groups: could not check (%s)' % e]
+            failed_round('groups: could not check (%s)' % e)
             continue
         if not isinstance(b.get('g'), dict):
-            lines = ['groups: this install has no group baseline; nothing to confirm']
+            failed_round('groups: this install has no group baseline; nothing to confirm', False)
             continue
+        read_failed = False
         gdisp, gconf, posfix, gl, stats = confirm_groups(a, seats, inst, df, b, gs, read_view(a.app, acct))
         why = write_group_confirmation(a, seats, inst, gdisp, gconf, posfix)
+        if why is None:
+            confirmed = list(b['g'])
+        elif why != GSUPERSEDED:
+            incomplete.append('the confirmation could not be saved')
         lines = gl + group_report_lines(stats) + ['groups: the baseline was not updated (%s)' % why if why else 'groups: confirmed %d of %d workspaces' % (sum(1 for v in gconf.values() if v), len(b['g']))]
-        lines.append(advance_cursor(a, inst, df, b, acct))
+        if not why:                        # a confirmation that was not written (superseded, or a write that failed) moves nothing
+            cl, cfail = advance_cursor(a, inst, df, b, acct, seats)
+            lines.append(cl)
+            if cfail:
+                incomplete.append('the log position could not be saved')
         diffs = len(stats['disputed']) + len(stats['redo'])
-    return [x for x in lines if x], diffs
+    if read_failed:
+        incomplete.append('the group read failed')
+    return [x for x in lines if x], diffs, incomplete
 
 
 def run_verify(a, pids=app_pids, sleep=time.sleep):
@@ -2682,15 +2734,18 @@ def _verify(a, pids, sleep, done):
                 dropped |= base - reads[name]
         if dropped:
             lines.append(narrow_baseline(a, seats, inst, dropped))
+        ginc = []
         if getattr(a, 'groups', False):
             try:
-                gl, gd = group_check(a, seats, inst, recopy, cur, sleep)
+                gl, gd, ginc = group_check(a, seats, inst, recopy, cur, sleep)
             except Superseded as e:
                 return done([str(e)])
             lines += gl
             diffs += gd
-        if unread:        # a check that did not read every pin store is incomplete, never clean: differences=- (the next switch says "last check failed")
-            return done(['incomplete: %d of the 3 stores (Local Storage, IndexedDB, config) could not be read (%d differences in what was read)' % (unread, diffs)] + lines)
+        if unread or ginc:        # a check that did not read every pin store, or could not finish its group half, is incomplete, never clean: differences=- (the next switch says "last check failed")
+            parts = (['%d of the 3 stores (Local Storage, IndexedDB, config) could not be read (%d differences in what was read)' % (unread, diffs)] if unread else []) + \
+                    (['the group check could not be completed (%s)' % '; '.join(ginc)] if ginc else [])
+            return done(['incomplete: ' + '; '.join(parts)] + lines)
         return done(lines, diffs)
     except (OSError, ValueError, KeyError, L.LdbError, shutil.Error) as e:
         return done(['could not check (%s)' % e])
@@ -2748,24 +2803,26 @@ def run_forget(a):
         print('forget: %s is not a seat' % a.forget)
         return 1
     d = os.path.join(a.seats, a.forget)
+    deleted = False
     try:
-        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'):
+        # the seat lock, then the sync lock (the maintenance order), and the group state must be readable, BEFORE anything is deleted: a refusal changes nothing
+        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'), Lock(os.path.join(a.seats, SYNC_LOCK), wait=0):
+            gpath = os.path.join(a.seats, GSTATE)
+            gs = load_gstate(gpath) if os.path.exists(gpath) else None          # the seat's group baseline goes with its baseline file; its log position goes here (the next entry is a bootstrap)
+            deleted = True
             for f in (BASELINE, DEPARTURE):
                 try:
                     os.unlink(os.path.join(d, f))
                 except FileNotFoundError:
                     pass
-            gpath = os.path.join(a.seats, GSTATE)
-            if os.path.exists(gpath):
-                with Lock(os.path.join(a.seats, SYNC_LOCK), wait=0):
-                    gs = load_gstate(gpath)             # the seat's group baseline went with its baseline file; its log position goes here (the next entry is a bootstrap)
-                    for k in ('cursor', 'deferred', 'gdeps', 'gpending'):
-                        gs[k].pop(a.forget, None)
-                    for org in list(gs['gids'].values()) + list(gs['gdel'].values()):
-                        org.pop(a.forget, None)
-                    write_gstate(gpath, gs)
+            if gs is not None:
+                for k in ('cursor', 'deferred', 'gdeps', 'gpending'):
+                    gs[k].pop(a.forget, None)
+                for org in list(gs['gids'].values()) + list(gs['gdel'].values()):
+                    org.pop(a.forget, None)
+                write_gstate(gpath, gs)
     except Skip as e:
-        print('forget refused: %s; try again when it has finished' % e)
+        print('forget refused: %s; %s' % (e, 'the baseline and marker are already gone; run it again to finish the group state' if deleted else 'nothing was deleted; try again when any sync has finished'))
         return 1
     print('forgot the sidebar baseline and departure marker of seat %s (its next departure has nothing to compare and contributes nothing; its pins sync again after the next switch in)' % a.forget)
     return 0
@@ -2775,7 +2832,7 @@ def run_reset(a):
     '''--reset: every seat's baseline and departure marker go, then the state file and its .tmp LAST (a state file deleted alone replays every old marker). Under the
     seat lock (wait 0); every non-dot seat directory counts, not only those list_seats knows (a legacy seat captured without owner-uuid.txt gets no marker any more, but may still hold a baseline or marker from an earlier version).'''
     try:
-        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'):
+        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'), Lock(os.path.join(a.seats, SYNC_LOCK), wait=0):
             for name in sorted(os.listdir(a.seats)):
                 d = os.path.join(a.seats, name)
                 if name.startswith('.') or not os.path.isdir(d):
@@ -2821,7 +2878,7 @@ def run_journey(a):
     tmp = tempfile.mkdtemp(prefix='sidebar-journey-')
     try:
         if a.journey == 'groups':
-            # the LIVE app's groups for the workspace it shows: names, member session titles, section order (read from a snapshot copy, never the live files)
+            # the LIVE app's groups for the workspace it shows: names, member session titles (for display) and ids (`member_sids` this seat's local ids, `member_cli` the cross-seat CLI ids: a journey compares ids, never titles), section order (read from a snapshot copy, never the live files)
             live_u = live_account(a.app)
             seat = next((s for s, u in seats.items() if live_u and same_uuid(u, live_u)), '')
             ls, _ = snapshot_live_locked(a.seats, a.app, tmp)
@@ -2839,12 +2896,14 @@ def run_journey(a):
                 return 0
             view = read_view(a.app, seats[seat])
             titles = {r.sid: r.title for r in view.recs.values()}
-            members = {}
+            members, member_sids, member_cli = {}, {}, {}
             for sid, gid in v['assign'].items():
                 members.setdefault(gid, []).append(titles.get(sid, sid))
+                member_sids.setdefault(gid, []).append(sid)
+                member_cli.setdefault(gid, []).append(view.recs[sid].cli if sid in view.recs else sid)
             secs = {x.get('id'): x for x in (((df.obj['state'].get('codeSidebarByScope') or {}).get(scope) or {}).get('sections') or []) if isinstance(x, dict)}
             print(json.dumps({'seat': seat, 'scope': scope, 'marker': df.marker, 'base_pending': df.base is not None,
-                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None,
+                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'member_sids': sorted(member_sids.get(g, [])), 'member_cli': sorted(member_cli.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None,
                                           'collapsed': (secs.get(g) or {}).get('collapsed'), 'show': (secs.get(g) or {}).get('show')} for g, n in v['groups']]}))   # ASCII-only JSON: the console codepage cannot garble a Hebrew title
             return 0
         if a.journey == 'pick':
