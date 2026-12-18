@@ -956,7 +956,11 @@ function Write-DepartureMarker([string]$seat, $marker, [string]$directory = '') 
   Write-JsonAtomic (Join-Path $directory 'sidebar-departure.json') $marker
 }
 $script:RotatorLocalJson = Join-Path $PSScriptRoot 'rotator.local.json'
+$script:SwitchGroupsOn = $null          # the setting as read ONCE at the start of a switch (Invoke-Switch); $null outside one: Get-SidebarGroupsOn then reads the file
 function Get-SidebarGroupsOn {
+  # One switch uses ONE answer: the stage, the verify, the baseline, the marker acknowledgment and the repair-path wording all see the value read at the start of Invoke-Switch
+  # (a file edited or briefly unreadable mid-switch must not change it half-way; an unreadable file reads as off).
+  if ($null -ne $script:SwitchGroupsOn) { return [bool]$script:SwitchGroupsOn }
   # Machine-local switch (agent-dashboard #10 PR 2): rotator.local.json "sidebarGroups": true makes the stage, the verify and the dry run also sync the sidebar GROUPS (--groups).
   # Default false and any unreadable file = off = exactly the pin sync: no group state is read or written. It is true on ONE machine only (two edit logs would duplicate groups).
   try { $j = Get-Content -LiteralPath $script:RotatorLocalJson -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable; return [bool]($j -is [System.Collections.IDictionary] -and $j['sidebarGroups'] -is [bool] -and $j['sidebarGroups']) }
@@ -1678,6 +1682,7 @@ function Get-TargetSnapshot([string]$label, [string]$src) {
   @{ owner = $owner; snapUuid = $snapUuid }
 }
 function Invoke-Switch([string]$label) {
+  $script:SwitchGroupsOn = $null; $script:SwitchGroupsOn = Get-SidebarGroupsOn          # read the setting once for this whole switch
   if (-not (Test-Path -LiteralPath (Get-RecaptureWork)) -and -not (Test-SwitchTarget $label)) { exit 1 } # skip the cheap check only if the saved seat may be temporarily moved aside
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.

@@ -37,6 +37,18 @@ try {
   '{ "sidebarGroups": true }' | Set-Content -LiteralPath $script:RotatorLocalJson
   Check 'switch: true -> on' (Get-SidebarGroupsOn)
 
+  # 1b. one switch, ONE read of the setting: a value cached at the start of the switch is used even when the file changes (or becomes unreadable) meanwhile; outside a switch the file is read each time
+  $script:SwitchGroupsOn = $null; $script:SwitchGroupsOn = Get-SidebarGroupsOn
+  '{ "sidebarGroups": false }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'one switch, one read: the file turned off mid-switch does not change the switch (still on)' (Get-SidebarGroupsOn)
+  'not json' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'one switch, one read: the file turning unreadable mid-switch does not turn the switch off' (Get-SidebarGroupsOn)
+  $script:SwitchGroupsOn = $null
+  Check 'outside a switch the file is read again (unreadable -> off)' (-not (Get-SidebarGroupsOn))
+  '{ "sidebarGroups": true }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'outside a switch the file is read again (true -> on)' (Get-SidebarGroupsOn)
+  Check 'Invoke-Switch reads the setting once, first' ((Get-Content -LiteralPath $script_ -Raw) -match '(?s)function Invoke-Switch\(\[string\]\$label\) \{\s*\$script:SwitchGroupsOn = \$null; \$script:SwitchGroupsOn = Get-SidebarGroupsOn')
+
   # 2. marker acknowledgment: pin state alone with the switch off; both state files with it on
   $SeatRoot = Join-Path $root 'seats'
   New-Item -ItemType Directory -Path $SeatRoot -Force | Out-Null
@@ -65,10 +77,18 @@ try {
   $errors = $null
   $ast = [System.Management.Automation.Language.Parser]::ParseFile($journey, [ref]$null, [ref]$errors)
   if ($errors) { throw ($errors -join '; ') }
-  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText') {
+  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText', 'GroupsDetail', 'G', 'Rel-Order') {
     $def = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fn }, $false)
     . ([scriptblock]::Create($def.Extent.Text))
   }
+  # the result rows go into a PUBLIC PR comment: only the Journey test groups, and member counts, never other titles
+  $snap = [pscustomobject]@{ seat = 'C'; groups = @(
+      [pscustomobject]@{ name = 'Journey A'; members = @('my private title'); member_cli = @('cli-1'); pos = 0 },
+      [pscustomobject]@{ name = 'Taxes 2026'; members = @('secret session'); member_cli = @('cli-2', 'cli-3'); pos = 1 },
+      [pscustomobject]@{ name = 'journey a2'; members = @(); member_cli = @(); pos = 2 }) }
+  $det = GroupsDetail $snap
+  Check 'journey: a result row names the Journey groups with member COUNTS only (no unrelated group or session title)' ($det -ceq 'Journey A[1 sessions]; journey a2[0 sessions]' -and $det -notmatch 'private|secret|Taxes') $det
+  Check 'journey: Rel-Order reads the relative order of two groups (first above second, or the reverse; a missing group is $null)' ((Rel-Order $snap 'Journey A' 'journey a2') -eq 'first' -and (Rel-Order $snap 'journey a2' 'Journey A') -eq 'second' -and $null -eq (Rel-Order $snap 'Journey A' 'nope'))
   $work = Join-Path $root 'work'
   $gen = 'g-1'
   $report = Join-Path (New-Item -ItemType Directory -Path (Join-Path $work $gen) -Force).FullName 'verify.txt'
