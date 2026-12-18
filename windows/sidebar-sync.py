@@ -423,9 +423,11 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                     gs = ack_unread(s, m)
                 elif df is not None and df.ok and df.clean:
                     try:
+                        n_before = len(gs['ops'])
                         g_target_unknown(gs, s, seats[s], df, views[s], m['dep'], gp)
                         gs['gdeps'][s] = m['dep']
-                        gp.lines.append('groups of %s: its first departure has no baseline; read additively (new groups and memberships the log lacks)' % s)
+                        seeded_ = any(o['op'] == 'order' for o in gs['ops'][n_before:])
+                        gp.lines.append('groups of %s: its first departure has no baseline; read additively (new groups and memberships the log lacks%s)' % (s, ', and the initial group order' if seeded_ else ''))
                     except Exception as e:
                         gs = None
                         gp.fail(e)
@@ -901,7 +903,9 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             o = g_add(gs, org, op, seat, dep, **kw)
             new_ops.append(o)
             return o
+        add_line = None
         if not conf:
+            add_line = len(lines)
             lines.append('groups of %s in workspace %s: read additively (new groups and memberships only; the baseline is %s)' % (seat, org, 'missing' if not b else 'unconfirmed'))
             undone = [n for n in (['renamed groups'] if any(g in v['names'] and v['names'][g] != i.get('name') for g, i in bg.items()) else []) +
                       (['deleted groups'] if any(g not in v['names'] for g in bg) else []) +
@@ -1030,7 +1034,10 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('order', order=cur_o)
             gp.stat('log:reordered', 'groups of workspace %s (%s)' % (org, seat))
         elif not seeded and len(cur_o) >= 2:
-            add('order', order=cur_o)
+            add('order', order=cur_o)                      # the FIRST read of a workspace with two or more groups seeds the group order once, whatever the baseline says (groups a delivery creates then get a place)
+            lines.append('groups of %s in workspace %s: the initial group order was logged (the first read of a workspace seeds it once)' % (seat, org))
+            if add_line is not None:
+                lines[add_line] = lines[add_line].replace('new groups and memberships only', 'new groups and memberships, and the initial group order')
         # 5. the leaving seat wins: editing a dead cid revives it, with that seat's name and every member it holds now
         for cid in sorted({o['cid'] for o in new_ops if o['op'] in ('rename', 'move') and o['cid'] in dead} | left_dead):
             gid = next((g for g, c in gm.items() if c == cid and g in v['names']), None)
@@ -1072,7 +1079,7 @@ def g_target_unknown(gs, target, acct, df, tview, dep, gp):
                 g_add(gs, org, 'move', target, dep, cid=gm[gid], cli=cli)
         cur_o = [gm[g] for g in v['order'] if g in gm]
         if len(cur_o) >= 2 and not any(o['op'] == 'order' and o['org'] == org for o in gs['ops']):
-            g_add(gs, org, 'order', target, dep, order=cur_o)
+            g_add(gs, org, 'order', target, dep, order=cur_o)          # the one-time order seed (also in g_departure): the first read of a workspace with two or more groups
     return gs['head'] - n0
 
 
@@ -1213,6 +1220,10 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
                 grp['name'] = name
                 touched['gids'].append(gid)
                 changed = True
+                for x in (secs or []):                                         # the app keeps a group's manual section named like the group (every real store does): the section is renamed too, and the list is staged
+                    if isinstance(x, dict) and x.get('id') == gid and x.get('kind') == 'manual' and x.get('name') != name:
+                        x['name'] = name
+                        sec_changed = True
         elif k in ('move', 'ungroup'):
             cps = copies_in(tview, o['cli'], org)
             if not cps:
@@ -2904,6 +2915,7 @@ def run_journey(a):
             secs = {x.get('id'): x for x in (((df.obj['state'].get('codeSidebarByScope') or {}).get(scope) or {}).get('sections') or []) if isinstance(x, dict)}
             print(json.dumps({'seat': seat, 'scope': scope, 'marker': df.marker, 'base_pending': df.base is not None,
                               'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'member_sids': sorted(member_sids.get(g, [])), 'member_cli': sorted(member_cli.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None,
+                                          'section_name': (secs.get(g) or {}).get('name') if (secs.get(g) or {}).get('kind') == 'manual' else None,
                                           'collapsed': (secs.get(g) or {}).get('collapsed'), 'show': (secs.get(g) or {}).get('show')} for g, n in v['groups']]}))   # ASCII-only JSON: the console codepage cannot garble a Hebrew title
             return 0
         if a.journey == 'pick':

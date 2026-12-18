@@ -4404,8 +4404,38 @@ def test_groups_r1(tmp):
         alpha = next(x for x in jg['groups'] if x['name'] == 'Alpha')
     except (ValueError, StopIteration, KeyError):
         jg, alpha = {}, {}
-    check('R-P --journey groups: each group lists its members\' titles AND their session ids (local ids and the cross-seat cli ids)',
-          rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_sids') == ['local_d1'] and alpha.get('member_cli') == ['cli1'], jout.getvalue())
+    check('R-P --journey groups: each group lists its members\' titles AND their session ids (local ids and the cross-seat cli ids) and the group\'s section name',
+          rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_sids') == ['local_d1'] and alpha.get('member_cli') == ['cli1'] and alpha.get('section_name') == 'Alpha', jout.getvalue())
+
+    # BB: a delivered rename renames the group's manual section too (the app always keeps the two names equal), with and without an order op delivered beside it
+    for with_order in (False, True):
+        w = synced_world(os.path.join(tmp, 'r1-BB-%s' % with_order))
+        scC, scD = gscope('C'), gscope('D')
+
+        def c_rename(o, with_order=with_order):
+            st = o['state']['customGroupsByScope'][scC]
+            ga = gid_of(o, scC, 'Alpha')
+            next(x for x in st['groups'] if x['id'] == ga)['name'] = 'Alpha9'
+            secs = o['state']['codeSidebarByScope'][scC]['sections']
+            next(x for x in secs if x['id'] == ga)['name'] = 'Alpha9'                      # the app renames both at once
+            if with_order:
+                next(x for x in secs if x['id'] == gid_of(o, scC, 'Beta'))['order'] = 0.5          # Beta before Alpha
+        n_order0 = len([o for o in gstate_of(w)['ops'] if o['op'] == 'order'])
+        leave(w, 'C', c_rename, dep='c1', at=3)
+        g = w.stage('C', 'D', 'g3', groups=True)
+        od = gen_df(g).obj
+        secnames = {x['id']: x.get('name') for x in od['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') == 'manual'}
+        gnm = {x['id']: x['name'] for x in od['state']['customGroupsByScope'][scD]['groups']}
+        n_order = len([o for o in gstate_of(w)['ops'] if o['op'] == 'order']) - n_order0
+        check('R-BB a delivered rename%s: every manual section of the staged store carries its group\'s name' % (' with an order op' if with_order else ''),
+              g.staged and 'Alpha9' in gnm.values() and secnames == gnm and n_order == (1 if with_order else 0), str(secnames) + str(gnm) + str(n_order))
+
+    # DD: the "read additively" report line says so when that read also seeded the initial group order
+    gs, lines = SS.empty_gstate(), []
+    SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), None, True), r_view(1), 'depD', lines, SS.GPlan())
+    add_ln = next((x for x in lines if 'read additively' in x), '')
+    check('R-DD a first additive read that seeds the group order says so in its report line (and logs exactly one order op)',
+          'and the initial group order' in add_ln and 'memberships only' not in add_ln and len([o for o in gs['ops'] if o['op'] == 'order']) == 1, str(lines))
 
 
 def idle_priority():
