@@ -4022,6 +4022,41 @@ def test_groups_fix3(tmp):
     check('F3-7 installed delete, never observed: the line says the delete was installed but not observed, the group is kept, delete it again', "a delete of it was installed but not observed; the group is kept. Delete it again on D if you want it gone" in rep and 'joins the group of the same name' not in rep, rep)
 
 
+def test_groups_prepush(tmp):
+    # pre-push review (Fable, fbbf4c4): a seat entered while the stage's group half was skipped (the pins still staged) must still get the
+    # stash's group fields in its baseline, or its next untouched departure logs every membership it holds as the newest op and undoes edits made elsewhere
+    scC, scD = gscope('C'), gscope('D')
+    for variant in ('move', 'ungroup', 'delete'):
+        w = synced_world(os.path.join(tmp, 'pp-' + variant))
+        leave(w, 'D', None, dep='d1', at=2); w.stage('D', 'C', 'g1', groups=True)
+        gbaseline(w, 'C', seat_df(w, 'C'))
+        o = copy_obj(seat_df(w, 'C'))
+        st = o['state']['customGroupsByScope'][scC]
+        ga, gb = gid_of(o, scC, 'Alpha'), gid_of(o, scC, 'Beta')
+        if variant == 'move':
+            st['assignments']['code:local_c1'] = gb
+        elif variant == 'ungroup':
+            del st['assignments']['code:local_c1']
+        else:
+            st['groups'] = [x for x in st['groups'] if x['id'] != ga]
+            st['assignments'] = {k: v for k, v in st['assignments'].items() if v != ga}
+            o['state']['codeSidebarByScope'][scC]['sections'] = [x for x in o['state']['codeSidebarByScope'][scC]['sections'] if x['id'] != ga]
+        b = json.load(open(os.path.join(w.seats, 'C', SS.BASELINE)))
+        w.set_pins('C', ['local_c3']); put_df(w, 'C', o)
+        w.marker('C', b, dep='c2', at=3)
+        with gwrites(0):
+            g2 = w.stage('C', 'D', 'g2', groups=True)
+        w.install(g2, 'D')
+        bD = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        leave(w, 'D', None, dep='d3', at=5)
+        g3 = w.stage('D', 'C', 'g3', groups=True)
+        moves = [x for x in gstate_of(w)['ops'] if x['op'] == 'move' and x.get('from_seat') == 'D']
+        want = (gmembers(o, scC), sorted(gnames(o, scC)))
+        got = (gmembers(gen_df(g3).obj, scC), sorted(gnames(gen_df(g3).obj, scC))) if g3.staged else want
+        check('PP-1 (%s) group half skipped on entry, pins staged: the baseline keeps the stash groups, the untouched departure logs no move, the edit made elsewhere stays' % variant,
+              g2.result['status'] == 'synced' and 'g' in bD and not moves and got == want, '%s %s %s' % (g2.result, moves, got))
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -4035,6 +4070,7 @@ def main():
     try:
         if '--fix3-only' in sys.argv:            # just the fix-round-3 tests
             test_groups_fix3(tmp)
+            test_groups_prepush(tmp)
         elif '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
             test_groups_fix2(tmp)
         else:
@@ -4047,6 +4083,7 @@ def main():
             test_groups_fix1(tmp)
             test_groups_fix2(tmp)
             test_groups_fix3(tmp)
+            test_groups_prepush(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)

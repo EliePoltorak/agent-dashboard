@@ -1746,6 +1746,8 @@ def run_stage(a):
                         bobj = baseline_obj(gen, plan.new_list, man)
                         if gp is not None and (gp.baseline or gp.stash_baseline):
                             bobj.update(gp.baseline or gp.stash_baseline)
+                        elif gfields is not None:
+                            bobj.update(gfields)        # group half skipped, pins staged: the stash's groups go in as they are (unconfirmed), or the next departure re-asserts every membership
                         write_text(os.path.join(gdir, 'baseline.json'), jdump(bobj))
                         if gp is not None and gp.plan_file:
                             write_text(os.path.join(gdir, GPLAN), jdump(gp.plan_file))
