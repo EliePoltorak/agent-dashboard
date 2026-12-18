@@ -72,12 +72,33 @@ $LoginFiles = @('config.json')
 $LoginDirs  = @('Local Storage','Session Storage','Network','Partitions','IndexedDB')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 
-function Test-AppProc($p) {
+function Get-ProcPath($p) {
+  # .Path is empty for a process running as administrator (a CLI session in an admin terminal); the limited query still reads its exe.
+  $path = $p.Path
+  if ($path) { return $path }
+  if (-not ('RotatorProcPath' -as [type])) {
+    Add-Type @'
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class RotatorProcPath {
+  [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr h, uint flags, StringBuilder path, ref uint size);
+  public static string Get(int pid) {   // "" when it cannot be read
+    IntPtr h = OpenProcess(0x1000, false, pid); if (h == IntPtr.Zero) return "";
+    try { uint n = 32768; var s = new StringBuilder((int)n); return QueryFullProcessImageNameW(h, 0, s, ref n) ? s.ToString() : ""; } finally { CloseHandle(h); }
+  }
+}
+'@
+  }
+  [RotatorProcPath]::Get($p.Id)
+}
+function Test-AppPath([string]$path) {
   # The desktop app's own exe (either install flavour), never the CLI, which is also named claude.exe.
-  try {
-    $p.Path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
-    $p.Path -like '*\AnthropicClaude\*\claude.exe'
-  } catch { $false }
+  $path -like '*\WindowsApps\Claude_*\app\Claude.exe' -or
+  $path -like '*\AnthropicClaude\*\claude.exe'
+}
+function Test-AppProc($p) {
+  try { Test-AppPath (Get-ProcPath $p) } catch { $false }
 }
 function Get-AppProcs {
   # Match BOTH desktop-app install flavours. The MSIX (WindowsApps) build was removed
@@ -88,8 +109,9 @@ function Get-AppProcs {
   # from under a RUNNING app. Keep both patterns so either install is detected.
   # Both executables are named claude(.exe): filter by name first, so the path (slow to read on a loaded machine) is read only for those.
   Get-Process -Name claude -ErrorAction SilentlyContinue | Where-Object {
-    if (-not $_.Path -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
-    Test-AppProc $_
+    $path = Get-ProcPath $_
+    if (-not $path -and -not $_.HasExited) { throw "Cannot verify Claude process $($_.Id). Close it before switching seats." }
+    Test-AppPath $path   # classify exactly the path we checked, even if a second query would fail
   }
 }
 function Get-LiveAccountEmail {
@@ -933,6 +955,28 @@ function Write-DepartureMarker([string]$seat, $marker, [string]$directory = '') 
   if (-not $directory) { $directory = Join-Path $SeatRoot $seat }
   Write-JsonAtomic (Join-Path $directory 'sidebar-departure.json') $marker
 }
+$script:RotatorLocalJson = Join-Path $PSScriptRoot 'rotator.local.json'
+$script:SwitchGroupsOn = $null          # the setting as read ONCE at the start of a switch (Invoke-Switch); $null outside one: Get-SidebarGroupsOn then reads the file
+function Get-SidebarGroupsOn {
+  # One switch uses ONE answer: the stage, the verify, the baseline, the marker acknowledgment and the repair-path wording all see the value read at the start of Invoke-Switch
+  # (a file edited or briefly unreadable mid-switch must not change it half-way; an unreadable file reads as off).
+  if ($null -ne $script:SwitchGroupsOn) { return [bool]$script:SwitchGroupsOn }
+  # Machine-local switch (agent-dashboard #10 PR 2): rotator.local.json "sidebarGroups": true makes the stage, the verify and the dry run also sync the sidebar GROUPS (--groups).
+  # Default false and any unreadable file = off = exactly the pin sync: no group state is read or written. It is true on ONE machine only (two edit logs would duplicate groups).
+  try { $j = Get-Content -LiteralPath $script:RotatorLocalJson -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable; return [bool]($j -is [System.Collections.IDictionary] -and $j['sidebarGroups'] -is [bool] -and $j['sidebarGroups']) }
+  catch { return $false }
+}
+function Test-DepAcknowledged([string]$seat, [string]$dep) {
+  # Has the sync recorded this departure marker as merged? The pin state always; with groups on the group state too (a marker is replaced or dismissed only when BOTH acknowledge it).
+  if (-not $dep) { return $false }
+  $st = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+  $pin = try { $st['seats'][$seat]['dep'] -eq $dep } catch { $false }
+  if (-not $pin) { return $false }
+  if (-not (Get-SidebarGroupsOn)) { return $true }
+  $gst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-groups-state.json')
+  $g = try { $gst['gdeps'][$seat] -eq $dep } catch { $false }
+  return [bool]$g
+}
 function Get-SidebarSyncCommand {
   # @{ file; args } for sidebar-sync.py (the real python.exe, not the py launcher, so stopping the PID stops the work), or $null.
   $script = Join-Path $PSScriptRoot 'sidebar-sync.py'
@@ -947,13 +991,13 @@ function Get-NeutralDir {
   foreach ($d in @($env:SystemRoot, $env:TEMP)) { if ($d -and (Test-Path -LiteralPath $d)) { return $d } }
   $null
 }
-function Start-IdleProcess([hashtable]$Splat) {
-  # Owner rule 10e: the stage and verify children run at IDLE whatever launched this script (a manual `claude-account --switch` from an ordinary terminal
-  # included). A child starts at its parent's class, so this shell goes to Idle for the launch and back after (the app launch is the reverse, in
-  # Start-ClaudeApp, and stays as it is).
+function Start-IdleProcess([hashtable]$Splat, [string]$Class = 'Idle') {
+  # Owner rule 10e: these children run at IDLE whatever launched this script (a manual `claude-account --switch` from an ordinary terminal included). One exception, the owner's
+  # (2026-12-17, "Raise it one level"): the stage runs at BelowNormal. The app is closed while it runs, and at Idle other idle work (test runs) pushed it past its 60 s, so the sync was skipped.
+  # A child starts at its parent's class, so this shell goes to $Class for the launch and back after (the app launch is the reverse, in Start-ClaudeApp, and stays as it is).
   $me = Get-Process -Id $PID; $was = $me.PriorityClass
   try {
-    try { $me.PriorityClass = 'Idle' } catch {}
+    try { $me.PriorityClass = $Class } catch {}
     # the detached child must not hold the caller's folder (it would block deleting or moving it) nor the seat root: it starts in a neutral folder
     $nd = Get-NeutralDir
     if (-not $Splat.ContainsKey('WorkingDirectory') -and $nd) { $Splat['WorkingDirectory'] = $nd }
@@ -968,8 +1012,9 @@ function Invoke-SidebarStage([string]$prev, [string]$label, [string]$gen) {
   $cmd = Get-SidebarSyncCommand
   if (-not $cmd) { return @{ ran = $false; reason = 'python or sidebar-sync.py was not found'; gdir = $gdir } }
   $argv = @($cmd.args) + @('--stage', '--leaving', $prev, '--target', $label, '--gen', $gen, '--seats', $SeatRoot, '--app', $AppDir)
+  if (Get-SidebarGroupsOn) { $argv += '--groups' }
   try {
-    $p = Start-IdleProcess @{ FilePath = $cmd.file; ArgumentList = (Join-Args $argv); PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $gdir 'stage.out'); RedirectStandardError = (Join-Path $gdir 'stage.err') }
+    $p = Start-IdleProcess @{ FilePath = $cmd.file; ArgumentList = (Join-Args $argv); PassThru = $true; WindowStyle = 'Hidden'; RedirectStandardOutput = (Join-Path $gdir 'stage.out'); RedirectStandardError = (Join-Path $gdir 'stage.err') } -Class BelowNormal
     if (-not $p.WaitForExit($script:StageTimeoutSec * 1000)) {
       try { Stop-Process -Id $p.Id -Force } catch {}
       return @{ ran = $false; reason = "the stage did not finish in $($script:StageTimeoutSec) s"; gdir = $gdir }
@@ -1028,6 +1073,7 @@ function Start-SidebarVerify([string]$label, [string]$gen) {
     $gdir = Join-Path $SidebarWork $gen
     New-Item -ItemType Directory -Path $gdir -Force | Out-Null      # the redirects below need it
     $argv = @($cmd.args) + @('--verify', '--gen', $gen, '--target', $label, '--seats', $SeatRoot, '--app', $AppDir)
+    if (Get-SidebarGroupsOn) { $argv += '--groups' }
     $line = '/d /c "{0} {1} > "{2}" 2> "{3}""' -f (Join-Args @($cmd.file)), (Join-Args $argv), (Join-Path $gdir 'verify.out'), (Join-Path $gdir 'verify.err')
     Start-IdleProcess @{ FilePath = 'cmd.exe'; ArgumentList = $line; WindowStyle = 'Hidden' } | Out-Null
   } catch { Write-Host "  (sidebar verify not started: $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -1100,7 +1146,7 @@ function Set-SidebarNote([string]$text, [string]$gdir, [string]$reportLine) {
       }
     } catch {}
   }
-  $script:SidebarWarn = ($text -notmatch '^Sidebar: (synced \d+ pins\.|nothing to sync\.)$')
+  $script:SidebarWarn = ($text -notmatch '^Sidebar: (synced \d+ pins(, \d+ group edits)?\.|nothing to sync\.)$')
   if ($text.Length -gt 80) { $text = $text.Substring(0, 77) + '...' }          # the full reason is in report.txt; the last line must leave room for what to do next
   $script:SidebarNote = $text
   if ($script:SidebarWarn -and $gdir) { Write-Host "  sidebar report: $(Join-Path $gdir 'report.txt')" -ForegroundColor DarkGray }
@@ -1636,6 +1682,7 @@ function Get-TargetSnapshot([string]$label, [string]$src) {
   @{ owner = $owner; snapUuid = $snapUuid }
 }
 function Invoke-Switch([string]$label) {
+  $script:SwitchGroupsOn = $null; $script:SwitchGroupsOn = Get-SidebarGroupsOn          # read the setting once for this whole switch
   if (-not (Test-Path -LiteralPath (Get-RecaptureWork)) -and -not (Test-SwitchTarget $label)) { exit 1 } # skip the cheap check only if the saved seat may be temporarily moved aside
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
@@ -1697,9 +1744,7 @@ function Invoke-Switch([string]$label) {
         $ownerWhat = if (Test-Path -LiteralPath (Join-Path $pdst 'owner-uuid.txt')) { 'an empty owner-uuid.txt' } else { 'no owner-uuid.txt' }
         $twoVisitCand = $false; $fullWritten = $false
         if ($oldM -and $oldM['baseline']) {
-          $stt = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
-          $mergedDep = try { $stt['seats'][$prev]['dep'] } catch { $null }
-          if ($mergedDep -ne $oldM['dep']) { $twoVisitCand = $true }
+          if (-not (Test-DepAcknowledged $prev $oldM['dep'])) { $twoVisitCand = $true }
         }
         try { Save-DepartureSeat $prev $gen $liveUuid $legacyPrev $created }
         catch {
@@ -1908,17 +1953,20 @@ function Invoke-Switch([string]$label) {
         # then reported as "merged": it is DISMISSED instead ({dep, dismissed:true}; only after the install is COMPLETE: a refusal or failure before that leaves it as it was, and its report line reaches the last line), and said (the safer of the two honest options: nothing is later claimed merged that was not).
         $tm0 = Read-JsonFile (Join-Path (Join-Path $SeatRoot $label) 'sidebar-departure.json')
         if ($tm0 -and $tm0['baseline']) {
-          $stt0 = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
-          $md0 = try { $stt0['seats'][$label]['dep'] } catch { $null }
-          if ($md0 -ne $tm0['dep']) {
-            $dl = "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed"
+          if (-not (Test-DepAcknowledged $label $tm0['dep'])) {
+            # which half lags: with groups on, Test-DepAcknowledged is false when only the group state has not acknowledged it although the pins were merged. The wording says so (the dismissal itself is the same;
+            # the group reads the sync saved for that departure are applied at the next stage).
+            $stP = Read-JsonFile (Join-Path $SeatRoot '.sidebar-sync-state.json')
+            $pinAck = try { [bool]($stP['seats'][$label]['dep'] -eq $tm0['dep']) } catch { $false }
+            $dl = if ($pinAck) { "group edits on $label from before its last departure may still be pending: its pins were merged, but the group log had not acknowledged that departure; an earlier install failed, so its pending departure was dismissed (any group edit the sync had saved is applied at the next switch)" }
+                  else { "edits on $label from before its last departure were not synced: an earlier install failed, so its pending departure was dismissed" }
             try {
               Write-DepartureMarker $label @{ dep = $gen; dismissed = $true }
               $script:LostDepartures += $label; $script:LostWhy += $dl
               # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
               try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
-              $nn = Add-NotePrefix $script:SidebarNote "edits on $label not synced; "
-              if ($nn.Length -gt 80) { $nn = Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
+              $nn = Add-NotePrefix $script:SidebarNote $(if ($pinAck) { "group edits on $label pending; " } else { "edits on $label not synced; " })
+              if ($nn.Length -gt 80) { $nn = if ($pinAck) { "Sidebar: group edits on $(Get-ShortSeatName $label 10) pending; see report.txt" } else { Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo } }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
               $script:SidebarNote = $nn; $script:SidebarWarn = $true
             }
             catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }
@@ -1955,6 +2003,23 @@ function Invoke-Switch([string]$label) {
             $tmb = if ($tm) { $tm['baseline'] } else { $null }
             if ($sres['marker_ok'] -eq $true -and $tmb -and $cur -and $tmb['gen'] -eq $cur['gen'] -and $tmb['created'] -and $tm['created'] -and $tm['created']['ls'] -eq $tmb['created']['ls'] -and $tm['created']['idb'] -eq $tmb['created']['idb']) {
               $b0 = @{}; foreach ($k in $cur.Keys) { $b0[$k] = $cur[$k] }
+              # the group fields of a continued lineage (agent-dashboard #10, fix round 1): ONLY when the group state already acknowledged this departure (gdeps[seat] == dep, as
+              # Test-DepAcknowledged checks) the six group fields come from the stash baseline (the stash as it is installed: it holds the departure's edits, the next delta is measured
+              # from them). When it did NOT (a skipped or interrupted group stage) the PREVIOUS baseline's group fields stay, so that departure's edits are still found as a delta at the
+              # next departure (the stage saved its own group read in gpending); the stash snapshot then only confirms the new visit. Pins, manifest, dropped and gen are not touched here.
+              if (Get-SidebarGroupsOn) {
+                $gst = Read-JsonFile (Join-Path $SeatRoot '.sidebar-groups-state.json')
+                $gack = $false
+                try { $gack = [bool]($tm['dep'] -and $gst['gdeps'][$label] -eq $tm['dep']) } catch { }
+                if ($gack) {
+                  $bs0 = if (Test-Path -LiteralPath $bsrc) { Read-JsonFile $bsrc } else { $null }
+                  foreach ($gk in @('g', 'gscope', 'gconf', 'gconfirmed', 'gtouched', 'gdisp')) {
+                    if ($bs0 -is [System.Collections.IDictionary] -and $bs0.ContainsKey($gk)) { $b0[$gk] = $bs0[$gk] } else { $b0.Remove($gk) }      # no group part in the stash baseline: none here; at its next departure the sync reads the seat's groups additively (a group or a session the log has no op for yet; a session the log already holds an op for keeps that op)
+                  }
+                }
+                # A stash install is unconfirmed until the group verify sees the app load. Pin-only visits must not clear flags they never confirm.
+                if ($b0['gconf'] -is [System.Collections.IDictionary]) { $gk0 = @($b0['gconf'].Keys); $b0['gconfirmed'] = $false; $b0['gconf'] = @{}; foreach ($gk in $gk0) { $b0['gconf'][$gk] = $false } }
+              }
               # `dropped` (pins the app dropped at an earlier launch) applies until a MERGED departure has consumed it. The state file is the truth, whatever
               # happened to the stage afterwards: was the departure marker that carries this baseline (same dep and baseline gen) merged into it? Merged: the
               # drop is consumed (the merged `observed` already lacks the pin), so both fields go. Not merged, or unknown (state missing, unreadable, stage
@@ -2033,8 +2098,15 @@ function Invoke-Switch([string]$label) {
         elseif ($partial) { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: partial ($partial)" $res) $gdir '' }
         elseif ($res['status'] -eq 'skipped') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($res['reason']))" $res) $gdir '' }
         elseif ($res['status'] -eq 'synced' -and $pair -ne 'staged') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped (the staged copy could not be installed; seat $label's own pins were used)" $res) $gdir '' }
-        elseif ($res['status'] -eq 'synced') { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $($res['n']) pins." $res) $gdir '' }
-        else { Set-SidebarNote (Register-NotSyncedSeats 'Sidebar: nothing to sync.' $res) $gdir '' }
+        elseif ($res['status'] -eq 'synced') {
+          $gn = if ($res['gn']) { [int]$res['gn'] } else { 0 }
+          $gw = if ($res['gerror']) { '; groups skipped (see report)' } else { '' }          # a group error the stage survived: the note is a warning, report.txt names it
+          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: synced $([int]$res['n'] - $gn) pins$(if ($gn) { ", $gn group edits" })$gw." $res) $gdir ''
+        }
+        else {
+          $gw = if ($res['gerror']) { '; groups skipped (see report)' } else { '' }
+          Set-SidebarNote (Register-NotSyncedSeats "Sidebar: nothing to sync$gw." $res) $gdir ''
+        }
         Add-VerifyNote $gen
       }
     }
