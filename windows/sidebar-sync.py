@@ -448,6 +448,9 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                 plan.not_synced_seats.append(s)
                 plan.not_synced.append('group edits made on %s were not synced: %s; redo them' % (s, df.why if df else 'its store was not read'))
                 gs = ack_unread(s, m)
+            elif not df.clean:
+                # a readable but TORN store (the app was mid-write when it was copied) is no clean evidence: nothing of it reaches the log and the departure stays unacknowledged, so the next stage reads it again
+                gp.skips.append('groups of %s: its departure could not be read cleanly (torn while the app wrote); tried again at the next stage' % s)
             else:
                 # the baseline's own group fields, whenever it has them (a continued lineage keeps them: the rotator copies the stash baseline's only for an acknowledged departure)
                 bsnap = base.get('g') if isinstance(base.get('g'), dict) else {}
@@ -988,6 +991,9 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         if conf and all_gone:
             lines.append('every group assignment of %s in workspace %s is gone at once: not read as un-grouping' % (seat, org))
         left_dead = set()                     # dead cids a session was taken out of on this seat: an edit of that group too
+        # a workspace the baseline has no entry for (no group fields at all, or only this workspace missing) has no membership baseline: every membership it holds is UNKNOWN, read
+        # additively like the target's (a session the log already has an op for keeps that op), never as a new move that beats another seat's edit
+        logged = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org} if not b else set()
         for cli in sorted(view.by_cli):
             cps = copies_in(view, cli, org)
             if not cps:
@@ -1000,6 +1006,8 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                     continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
                 if sid in ((gd.get(ngid) or {}).get('members') or []):
                     continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit
+                if ('m', org, cli) in logged:
+                    continue                                    # no baseline for this workspace: the log's op for the session stands
                 add('move', cid=ncid, cli=cli)
                 if bcid in dead:
                     left_dead.add(bcid)
@@ -1286,6 +1294,9 @@ def g_stage_target(gs, gp, target, acct, df, tview, gen, dep, installed=()):
     deliver, the staged Local Storage puts (store + plain marker + three-way base), the baseline and groups-plan.json."""
     if not df.ok:
         gp.skips.append('groups on %s: %s' % (target, df.why))
+        return
+    if not df.clean:
+        gp.skips.append('groups on %s: its store was torn while the app wrote; nothing imported or delivered, tried again at the next stage' % target)
         return
     g_target_unknown(gs, target, acct, df, tview, dep, gp)
     gp.stash_baseline = g_fields(df.obj, acct)
@@ -1764,7 +1775,7 @@ def run_stage(a):
                 res = {'status': 'skipped', 'n': 0, 'reason': plan.skips[0]}
             else:
                 res = {'status': 'synced' if n else 'nothing', 'n': n, 'gn': gp.n if (gp is not None and gputs) else 0, 'reason': ''}
-            gerr = (gp.error if gp is not None else '') or ('groups skipped: ' + gskip if gskip else '')
+            gerr = (gp.error if gp is not None else '') or ('groups skipped: ' + gskip if gskip else '') or ('groups skipped: ' + '; '.join(gp.skips) if gp is not None and gp.skips else '')       # a skip the group half survived is a warning too, never a clean "nothing to sync"
             if gerr:
                 res['gerror'] = gerr                               # the rotator's last line is a warning, not "synced N pins." (report.txt names it)
     except Skip as e:

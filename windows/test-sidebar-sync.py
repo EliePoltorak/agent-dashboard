@@ -2498,6 +2498,14 @@ def test_groups(tmp):
 
     # 4. ungroup and delete
     w = synced()
+    # a third member stays in Alpha: with ONLY the two baseline assignments, un-grouping both would be every assignment gone at once (a wipe, never synced: round-1 item A)
+    o3 = copy_obj(seat_df(w, 'D'))
+    o3['state']['customGroupsByScope'][scD]['assignments']['code:local_d3'] = gid_of(o3, scD, 'Alpha')
+    put_df(w, 'D', o3)
+    bp3 = os.path.join(w.seats, 'D', SS.BASELINE)
+    b3 = json.load(open(bp3))
+    b3['g'][scD]['assign']['local_d3'] = gid_of(o3, scD, 'Alpha')
+    json.dump(b3, open(bp3, 'w'))
     def ungroup_delete(o):
         st = o['state']['customGroupsByScope'][scD]
         ga, gb = gid_of(o, scD, 'Alpha'), gid_of(o, scD, 'Beta')
@@ -3795,7 +3803,8 @@ def test_groups_fix2(tmp):
     check('F2r2-9a confirmation: where the app places a group a delivered op touched is no order difference (no line, no gdisp order)', 'Alpha2' in gnames(seat_df(w, 'D'), scD) and 'group order' not in v and not (bd.get('gdisp') or {}).get(scD, {}).get('order'), v + str(bd.get('gdisp')))
 
     # 9b. the pre-commit strict check is NOT redundant: a name that cannot be saved, read from a stash that is not clean (so it never reached gpending) and in a workspace the target
-    # does not deliver (so the staged store never meets it), degrades to pins-only; without it write_gstate's own check would Skip the whole stage and the pins would not sync
+    # does not deliver (so the staged store never meets it), degrades to pins-only; without it write_gstate's own check would Skip the whole stage and the pins would not sync.
+    # Since PR #111 round 1 a torn departure is skipped before anything is logged (B3), so here the group note comes from that skip; the pins-sync and nothing-committed outcome is the same.
     w = gworld(os.path.join(tmp, 's9'))
     w.rec('ac', 'local_c9', 'cli9')
     w.rec('ad', 'local_d9', 'cli9')
@@ -4124,6 +4133,69 @@ def test_groups_r1(tmp):
         b1 = json.load(open(bp))
         check('R-A4 confirmation: every %s touched by the delivery, then all gone from the live store: not confirmed' % what,
               b0['gconf'][scD] is True and b1['gconf'][scD] is False and 'gone from the live store at once' in v, v + str(b1['gconf']))
+
+    # B / B2 (CR12): a workspace the baseline has no entry for (no group fields at all, or only that workspace missing) is read ADDITIVELY: a membership the log already holds an op for is left alone
+    dstore = SS.Df(True, '', r_store([('gb', 'Beta')], {'local_d1': 'gb'}), None, True)
+
+    def newest_cli1(gs):
+        o = SS.newest_by_key(gs['ops']).get(('m', R_ORG, 'cli1'))
+        return (o['op'], o['from_seat']) if o else None
+    gs = r_log_c()
+    SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B pins-only baseline (no group fields): the log\'s newer un-grouping of the session stays the newest op', newest_cli1(gs) == ('ungroup', 'C'), str(gs['ops']))
+    gs = r_log_c()
+    other = {R_ACCT + '/orgX': {'groups': {}, 'assign': {}}}
+    SS.g_departure(gs, 'D', R_ACCT, other, {R_ACCT + '/orgX': True}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B2 group fields present but without this workspace: the same additive rule', newest_cli1(gs) == ('ungroup', 'C'), str(gs['ops']))
+    gs = r_log_c()
+    del gs['ops'][2]                                                   # the log holds no op for the session: the membership IS new and is logged
+    SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B2 (control) no op for the session in the log: the membership is logged from D', newest_cli1(gs) == ('move', 'D'), str(gs['ops']))
+    gs = r_log_c()
+    SS.g_departure(gs, 'D', R_ACCT, {R_SC: {'groups': {'gb': {'name': 'Beta', 'pos': 0}}, 'assign': {}}}, {R_SC: True}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B2 (control) a CONFIRMED baseline entry for the workspace: a real new membership still wins over the log', newest_cli1(gs) == ('move', 'D'), str(gs['ops']))
+
+    # B3: a TORN group read never reaches the durable log and is never acknowledged (the group half of that stage is skipped, the pins go on, the next stage tries again)
+    def tear(w, seat):
+        lp = sorted(f for f in os.listdir(os.path.join(w.seats, seat, 'Local Storage', 'leveldb')) if f.endswith('.log'))[-1]
+        with open(os.path.join(w.seats, seat, 'Local Storage', 'leveldb', lp), 'ab') as fh:
+            fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+        assert not SS.read_df(os.path.join(w.seats, seat, 'Local Storage', 'leveldb')).clean
+    w = synced_world(os.path.join(tmp, 'r1-B3-dep'))
+    scD = gscope('D')
+
+    def gamma(o):
+        o['state']['customGroupsByScope'][scD]['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+    leave(w, 'D', gamma, dep='d1', at=3)
+    tear(w, 'D')
+    ops0 = len(ops_of(w))
+    g = w.stage('D', 'E', 'g3', groups=True)
+    gs = gstate_of(w)
+    check('R-B3 a departure read from a TORN store: nothing logged, the departure stays unacknowledged, the skip is reported',
+          len(ops_of(w)) == ops0 and gs['gdeps'].get('D') != 'd1' and 'torn' in open(os.path.join(w.seats, SS.WORK, 'g3', 'report.txt')).read(), str(ops_of(w)) + str(gs['gdeps']))
+    w = synced_world(os.path.join(tmp, 'r1-B3-tgt'))
+    scC = gscope('C')
+    oC = copy_obj(seat_df(w, 'C'))
+    oC['state']['customGroupsByScope'][scC]['groups'].append({'id': 'cg-zeta', 'name': 'Zeta', 'mode': 'code'})
+    put_df(w, 'C', oC)
+    tear(w, 'C')
+    leave(w, 'D', None, dep='d1', at=3)
+    ops0 = len(ops_of(w))
+    w.stage('D', 'C', 'g3', groups=True)
+    check('R-B3 the target\'s unknown groups are not imported from a TORN store', len(ops_of(w)) == ops0 and not any(o[0] == 'create' and o[1] == 'C' and o[2] == 'Zeta' for o in ops_of(w)), str(ops_of(w)))
+
+    # C (CR14): a group skip that is not a raised error (here a three-way base over the limit) is not reported as a clean "nothing to sync"
+    w = gworld(os.path.join(tmp, 'r1-C'))
+    scC = gscope('C')
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    real_limit = SS.BASE_LIMIT
+    SS.BASE_LIMIT = 10
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.BASE_LIMIT = real_limit
+    check('R-C an over-limit base skips the group part: the result carries a group note and the summary line says so',
+          g.result['status'] == 'nothing' and g.result.get('gerror') and 'over' in g.result['gerror'] and 'groups skipped' in g.out and g.result.get('groups_status') == 'skipped', g.out + str(g.result))
 
 
 def idle_priority():
