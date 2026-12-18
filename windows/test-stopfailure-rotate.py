@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from unittest.mock import patch
 import time
 
 
@@ -32,6 +33,7 @@ _lower_priority()
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from rotator_access import classify_hook, is_subscription_disabled, token_fingerprint
+from rotator_test_storage import new_test_store
 
 def _load(name, filename):
     spec = importlib.util.spec_from_file_location(name, os.path.join(HERE, filename))
@@ -331,7 +333,7 @@ def test_refusal_marks_the_sessions_seat():
 
 
 def test_seat_dirs_not_letters():
-    root = tempfile.mkdtemp(prefix="seats-")
+    root, store_id = new_test_store(os.path.join(os.path.expanduser("~"), ".claude-cli-accounts"))
     for label, token in (("A", "tok-A"), ("B", SECRET)):
         os.makedirs(os.path.join(root, label))
         with open(os.path.join(root, label, "token.txt"), "w", encoding="utf-8") as handle:
@@ -342,11 +344,12 @@ def test_seat_dirs_not_letters():
     os.makedirs(os.path.join(root, "_old"))
     with open(os.path.join(root, "_old", "token.txt"), "w", encoding="utf-8") as handle:
         handle.write("tok-old")
-    os.environ["CLAUDE_ROTATE_PROXY_TEST_ROOT"] = root
-    spec = importlib.util.spec_from_file_location("claude_rotate_proxy_under_test", os.path.join(HERE, "claude-rotate-proxy.py"))
-    proxy = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(proxy)
-    tokens, by_label = proxy.load_tokens(force=True)
+    with patch.dict(os.environ, {"CLAUDE_ROTATE_PROXY_TEST_ROOT": root,
+                                 "CLAUDE_ROTATE_PROXY_TEST_STORE_ID": store_id}):
+        spec = importlib.util.spec_from_file_location("claude_rotate_proxy_under_test", os.path.join(HERE, "claude-rotate-proxy.py"))
+        proxy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(proxy)
+        tokens, by_label = proxy.load_tokens(force=True)
     check("A is a loaded seat", "A" in by_label and by_label["A"] == "tok-A", str(sorted(by_label)))
     check("B is a loaded seat", by_label.get("B") == SECRET)
     check(".inactive identity is not a seat", "L" not in by_label and "_old" not in by_label, str(sorted(by_label)))

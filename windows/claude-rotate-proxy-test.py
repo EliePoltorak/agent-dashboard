@@ -12,12 +12,14 @@ import os
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)  # CI starts scripts with python -I
+from rotator_test_storage import new_test_store
 RL = "anthropic-ratelimit-unified-"
 SECRET = "sk-ant-oat01-SUPERSECRETTOKENVALUE"
 seen = []
@@ -110,7 +112,7 @@ def raw(port, head, body=b"", half_close=True):
 
 
 def main():
-    root = tempfile.mkdtemp(prefix="crp-test-")
+    root, store_id = new_test_store(os.path.join(os.path.expanduser("~"), ".claude-cli-accounts"))
     for seat in ("A", "B"):
         os.makedirs(os.path.join(root, seat))
         with open(os.path.join(root, seat, "token.txt"), "w") as f:
@@ -132,7 +134,8 @@ def main():
     port = free_port()
     env = dict(os.environ, CLAUDE_ROTATE_PROXY_PORT=str(port),
                CLAUDE_ROTATE_PROXY_TEST_UPSTREAM="127.0.0.1:%d" % up.server_address[1],
-               CLAUDE_ROTATE_PROXY_TEST_ROOT=root, CLAUDE_ROTATE_PROXY_TEST_ROTATOR=rot)
+               CLAUDE_ROTATE_PROXY_TEST_ROOT=root, CLAUDE_ROTATE_PROXY_TEST_STORE_ID=store_id,
+               CLAUDE_ROTATE_PROXY_TEST_ROTATOR=rot)
     proxy = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "claude-rotate-proxy.py")], env=env)
     try:
         for _ in range(50):
