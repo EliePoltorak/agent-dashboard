@@ -1173,7 +1173,7 @@ def read_live(pid, label, fetch, every, now, force, cache, login=None):
     cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {})}
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
-    elif not (seat and stamp and stamp == c.get("login")):      # signed out or maybe another login: unknown, never the previous account's
+    elif not (seat and stamp and stamp == c.get("login") == login()):      # signed out or maybe another login: unknown, never the previous account's
         ((cache.get("emails") or {}).get(pid) or {}).pop(label, None)
     return seat
 
@@ -5426,6 +5426,10 @@ def selftest():
             fh.write("\n")                                                                  # the file changed: maybe another account
         kread_(1002, lambda r, t=10: (500, None))
         assert kc_["emails"] == {"kimi": {}}, kc_
+        kc_ = {"kimi": {"login": "s"}, "emails": {"kimi": {"kimi": "kimi@example.com"}}}
+        with patch.dict(globals(), fetch_kimi=lambda now: ({"ok": False}, None), kimi_login_stamp=lambda: "s"):
+            _live_kimi({}, kc_, 1003, True)                                                      # the sampler passes the stamp
+        assert kc_["emails"]["kimi"], kc_
         for f_ in glob.glob(os.path.join(cd_, "*.json")):
             os.remove(f_)
         assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in
