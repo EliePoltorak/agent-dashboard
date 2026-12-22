@@ -326,7 +326,7 @@ def read_claude():
 
 
 def parse_codex(c):
-    """One rate-limits cache -> (seat dict or None, email). 10080 min is the weekly window, 300 the 5-hour.
+    """One rate-limits cache -> seat dict or None. 10080 min is the weekly window, 300 the 5-hour.
     Banked resets, when the cache carries them (the statusband caches and rate-limits-survey.json share the shape):
     availableCount -> seat["banked"], credits [{title, expiresAt}] -> seat["bankedList"] (only those with an expiry; the count can be larger)."""
     seat = {"ts": int((_f(c.get("fetchedAt")) or 0) / 1000)}
@@ -345,7 +345,7 @@ def parse_codex(c):
             cr = c.get("credits")
             seat["bankedList"] = sorted(({"title": str(x.get("title") or "Reset"), "expiresAt": int(e)} for x in (cr if isinstance(cr, list) else [])
                                          if isinstance(x, dict) and (e := _f(x.get("expiresAt"))) is not None), key=lambda x: x["expiresAt"])
-    return (seat if len(seat) > 1 else None), c.get("accountEmail")
+    return seat if len(seat) > 1 else None
 
 
 def _codex_caches(d):
@@ -375,20 +375,8 @@ def codex_homes_gone(cdir=None):
         return False
 
 
-def codex_login_email(home):
-    """The address of the login in a Codex home as it is now: the email claim of auth.json's id_token, nothing else of the file kept; '' when unknown.
-    Never taken from a cache: an older one can name the account the home held before."""
-    if dashboard_settings is None:
-        return ""
-    try:
-        with open(os.path.join(home, "auth.json"), encoding="utf-8-sig") as fh:
-            return dashboard_settings.jwt_email(json.load(fh)["tokens"]["id_token"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return ""
-
-
 def read_codex(cdir=None, sink=None):
-    """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login (codex_login_email).
+    """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login as it is now, never a cache (an older one can name the account the home held before).
     `sink`, when given, collects (label, cache) for every cache that got a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
@@ -416,9 +404,9 @@ def read_codex(cdir=None, sink=None):
             best[label] = c
     seats, emails = {}, {}
     for label, c in best.items():
-        seat = parse_codex(c)[0] if c else None
+        seat = parse_codex(c) if c else None
         seats[label] = seat or {"ok": False, "note": "no usage cached yet" if login[label] else "no saved login on this PC"}
-        email = codex_login_email(os.path.join(cdir, "homes", label))
+        email = dashboard_settings.codex_email(os.path.join(cdir, "homes", label)) if dashboard_settings else ""
         if email:
             emails[label] = email
     return seats, emails
@@ -703,7 +691,7 @@ def fetch_kimi(now, home=None, post=http_json):
     code, j = post(urllib.request.Request(base + "/usages", headers=headers), 10)
     if code in (401, 403):
         return {"ok": False, "note": KIMI_EXPIRED}, None
-    email = kimi_email(base, headers, post)
+    email = kimi_email(base, headers, post) if code == 200 else None      # offline: no second 10 s wait
     seat = kimi_seat(j, now) if code == 200 else None
     if not seat:
         return {"ok": False, "note": "Kimi usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, email
@@ -3033,7 +3021,7 @@ def import_rollouts(hist, now, rebuilt, since=0, cdir=None, carry=False):
     sink, known = [], {}
     read_codex(cdir, sink)
     for label, c in sink:
-        seat, _ = parse_codex(c)
+        seat = parse_codex(c)
         for w in "sw":
             if seat and seat.get(w + "r"):
                 known.setdefault(w, {}).setdefault(int(seat[w + "r"]), set()).add(label)
@@ -3210,7 +3198,7 @@ def codex_measure(cdir=None, now=None):
     files, known, sink = rollout_files(cdir, now, 0), {}, []
     read_codex(cdir, sink)
     for label, c in sink:
-        seat, _ = parse_codex(c)
+        seat = parse_codex(c)
         if seat and seat.get("wr"):
             known.setdefault(int(seat["wr"]), set()).add(label)
     chunks = [(seat, rollout_cached(f)) for f, seat in files if seat]
@@ -5095,10 +5083,10 @@ def selftest():
     # banked resets: a cache with credits (sorted, those without an expiry left out), one without, a count above the list, an expired credit
     c = {"fetchedAt": 1793592327005, "primary": {"usedPercent": 13, "windowDurationMins": 10080, "resetsAt": 1794124925}, "secondary": None,
          "availableCount": 3, "credits": [{"title": "Full reset", "expiresAt": 1796166737}, {"title": "Full reset (Weekly + 5 hr)", "expiresAt": 1794009823}, {"title": "no expiry"}, "junk"]}
-    seat, _ = parse_codex(c)
+    seat = parse_codex(c)
     assert seat["banked"] == 3 and seat["bankedList"] == [{"title": "Full reset (Weekly + 5 hr)", "expiresAt": 1794009823}, {"title": "Full reset", "expiresAt": 1796166737}], seat
-    assert "banked" not in parse_codex(dict(c, availableCount=None))[0] and "bankedList" not in parse_codex({k: v for k, v in c.items() if k != "availableCount"})[0]
-    assert parse_codex(dict(c, availableCount=0, credits=None))[0]["bankedList"] == [] and parse_codex({"availableCount": 2, "credits": []})[0] is None
+    assert "banked" not in parse_codex(dict(c, availableCount=None)) and "bankedList" not in parse_codex({k: v for k, v in c.items() if k != "availableCount"})
+    assert parse_codex(dict(c, availableCount=0, credits=None))["bankedList"] == [] and parse_codex({"availableCount": 2, "credits": []}) is None
     bh = [{"t": 1794500000, "codex": {"A": dict(seat, ts=1794500000), "B": {"w": 0.1, "wr": 1794700000, "wp": WEEK, "ts": 1794500000}}},
           {"t": 1794500300, "codex": {"A": {"w": 0.2, "wr": 1794124925 + WEEK, "wp": WEEK, "ts": 1794500300}, "B": {"w": 0.1, "wr": 1794700000, "wp": WEEK, "ts": 1794500300}}}]       # newer, imported from a log: no credits
     ba = build(bh, 1794510000, {}, False, {})["providers"][0]["accounts"]
@@ -5106,14 +5094,14 @@ def selftest():
     assert "banked" not in ba[1]
     assert build([{"t": 1, "codex": {"A": dict(seat, banked=5, bankedList=seat["bankedList"][1:])}}], 1794510000, {}, False, {})["providers"][0]["accounts"][0]["banked"] == 5      # count above the list kept
     # codex cache: weekly only, then weekly + 5 hour, then nothing usable
-    c = {"fetchedAt": 1793592327005, "accountEmail": "x@y", "primary": {"usedPercent": 13, "windowDurationMins": 10080, "resetsAt": 1794124925}, "secondary": None}
-    seat, email = parse_codex(c)
-    assert seat == {"ts": 1793592327, "w": 0.13, "wr": 1794124925, "wp": 604800} and email == "x@y", seat
+    c = {"fetchedAt": 1793592327005, "primary": {"usedPercent": 13, "windowDurationMins": 10080, "resetsAt": 1794124925}, "secondary": None}
+    seat = parse_codex(c)
+    assert seat == {"ts": 1793592327, "w": 0.13, "wr": 1794124925, "wp": 604800}, seat
     c["primary"], c["secondary"] = ({"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 5}, {"usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 9})
-    seat, _ = parse_codex(c)
+    seat = parse_codex(c)
     assert seat["s"] == 0.4 and seat["sp"] == 18000 and seat["w"] == 0.07 and seat["wr"] == 9
     c["primary"], c["secondary"] = {"usedPercent": 1, "windowDurationMins": 60, "resetsAt": 5}, None
-    assert parse_codex(c)[0] is None                                       # an unknown window is ignored
+    assert parse_codex(c) is None                                       # an unknown window is ignored
 
     # read_codex: homes' own caches + the active login's, on a synthetic ~/.codex
     import tempfile
@@ -5413,6 +5401,7 @@ def selftest():
         for me_ in ((200, {"phone": {}}), (200, {"email": 5}), (500, None), (0, "URLError")):      # no address: the usage is still shown
             seat2_, em2_ = fetch_kimi(1000, kh_, lambda r, t=10: me_ if r.full_url.endswith("/me") else (200, KJ_))
             assert em2_ is None and seat2_["s"] == 0.25, me_
+        assert fetch_kimi(1000, kh_, lambda r, t=10: (500, None) if r.full_url.endswith("/usages") else 1 / 0)[1] is None      # /me is not asked
         assert fetch_kimi(1000, kh_, lambda r, t=10: (401, {}))[0] == {"ok": False, "note": KIMI_EXPIRED} and fetch_kimi(1000, kh_, lambda r, t=10: (500, None))[0]["note"] == "Kimi usage unavailable (HTTP 500)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (200, {"usages": {}}))[0]["note"] == "Kimi usage unavailable (unexpected response)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (0, "URLError"))[0]["note"] == "Kimi usage unavailable (network error (URLError))"
