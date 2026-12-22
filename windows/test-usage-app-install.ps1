@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$tokens, [ref]$errs)
 if ($errs) { Write-Host "FAIL  $Script does not parse: $($errs[0].Message)"; exit 1 }
-$want = 'Quote-Arg', 'Test-ServerCommandLine', 'Read-TaskArguments', 'Get-ServerPid', 'Get-ResponsePid'
+$want = 'Quote-Arg', 'Test-ServerCommandLine', 'Read-TaskArguments', 'Get-ServerPid', 'Get-ResponsePid', 'Set-ShortcutAppId'
 $defs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $want }, $true)
 if ($defs.Count -ne $want.Count) { Write-Host "FAIL  expected $($want.Count) helpers in $Script, found $($defs.Count): $($defs.Name -join ', ')"; exit 1 }
 foreach ($d in $defs) { . ([scriptblock]::Create($d.Extent.Text)) }
@@ -80,6 +80,12 @@ try {
     check 'a JSON value that is not an object gives nothing' (($null -eq (Get-ServerPid (put 'num' '5') 8787)) -and ($null -eq (Get-ServerPid (put 'arr' '[1,2]') 8787)))
     check 'a pid too big for an integer gives nothing, no error' ($null -eq (Get-ServerPid (put 'huge' '{"pid": 99999999999999999999, "port": 8787}') 8787))
     check 'keys that differ only by case (ConvertFrom-Json refuses them) give nothing, no error' ($null -eq (Get-ServerPid (put 'case' '{"pid": 1, "PID": 2, "port": 8787}') 8787))
+    # ---- Set-ShortcutAppId, on a real shortcut in the scratch folder
+    $link = Join-Path $tmp 'a.lnk'
+    $w = (New-Object -ComObject WScript.Shell).CreateShortcut($link); $w.TargetPath = "$env:WINDIR\System32\cmd.exe"; $w.Arguments = '--app=x'; $w.Save()
+    check 'a shortcut gets the identity it was given, read back from the file' ((Set-ShortcutAppId $link 'Chrome.127.0.0.1_/dashboard') -ceq 'Chrome.127.0.0.1_/dashboard')
+    $w = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    check '... and keeps its target and arguments' ($w.TargetPath -like '*\cmd.exe' -and $w.Arguments -ceq '--app=x')
 }
 finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 

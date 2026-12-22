@@ -37,6 +37,8 @@ the Codex CLI, the Grok CLI, the Antigravity app (Gemini), Kimi Code (the `kimi`
    ```
 7. **The Agent Dashboard (optional).** `pwsh -File usage-app-install.ps1` in the rotator folder installs it: a local page on
    `http://127.0.0.1:8787/` and a Start-menu entry, **Agent Dashboard**. `-Uninstall` removes it.
+   The window opens `/dashboard`, and its shortcut carries the matching taskbar identity, so Windows keeps its icon off other Chrome windows.
+   If you installed it before this change, run the installer again and re-pin it.
 
 **What each dashboard tab needs** (a tab you have not set up shows a note instead of numbers):
 

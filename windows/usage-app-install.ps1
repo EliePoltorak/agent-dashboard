@@ -65,6 +65,35 @@ function Get-ResponsePid($Headers) {
     return $null
 }
 
+# The taskbar identity (System.AppUserModel.ID) of a shortcut. Chrome names an --app window Chrome.<host>_<path>, without the port; a shortcut to plain chrome.exe with no identity is one
+# Windows can match to other Chrome windows, which then take its icon. Returns the identity read back from the saved file.
+function Set-ShortcutAppId([string]$Path, [string]$Id) {
+    if (-not ('ShortcutAppId' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class ShortcutAppId {
+    [StructLayout(LayoutKind.Sequential, Pack = 4)] struct Key { public Guid Fmt; public uint Pid; }
+    [StructLayout(LayoutKind.Sequential)] struct Var { public ushort Type; ushort a, b, c; public IntPtr Ptr; IntPtr d; }
+    [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IStore { void GetCount(out uint n); void GetAt(uint i, out Key k); void GetValue(ref Key k, out Var v); void SetValue(ref Key k, ref Var v); void Commit(); }
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)] static extern void SHGetPropertyStoreFromParsingName(string path, IntPtr ctx, int flags, ref Guid iid, out IStore store);
+    static IStore Open(string path, int flags) { var iid = typeof(IStore).GUID; IStore s; SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, flags, ref iid, out s); return s; }
+    static Key AppId() { return new Key { Fmt = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), Pid = 5 }; }
+    public static void Set(string path, string id) {
+        var s = Open(path, 2); var k = AppId(); var v = new Var { Type = 31, Ptr = Marshal.StringToCoTaskMemUni(id) };
+        try { s.SetValue(ref k, ref v); s.Commit(); } finally { Marshal.FreeCoTaskMem(v.Ptr); Marshal.FinalReleaseComObject(s); }
+    }
+    public static string Get(string path) {
+        var s = Open(path, 0); var k = AppId(); Var v;
+        try { s.GetValue(ref k, out v); return v.Type == 31 ? Marshal.PtrToStringUni(v.Ptr) : null; } finally { Marshal.FinalReleaseComObject(s); }
+    }
+}
+'@
+    }
+    [ShortcutAppId]::Set($Path, $Id)
+    return [ShortcutAppId]::Get($Path)
+}
+
 # ---- acting on the machine
 
 # Every dashboard server on these ports, found by command line, not by a pid file: that also finds one started before the pid file existed, a replacement a restart started a moment ago,
@@ -218,8 +247,12 @@ $edge = Join-Path ${env:ProgramFiles(x86)} 'Microsoft\Edge\Application\msedge.ex
 $browser = if (Test-Path $chrome) { $chrome } else { $edge }
 $sh = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
 $sh.TargetPath = $browser
-$sh.Arguments = "--app=$url"
+$sh.Arguments = "--app=${url}dashboard"
 $sh.IconLocation = Join-Path $state 'usage-app\icon.ico'
 $sh.Save()
+if ($browser -eq $chrome) {
+    try { [void](Set-ShortcutAppId $lnk 'Chrome.127.0.0.1_/dashboard') }
+    catch { Write-Warning "could not give the shortcut its own taskbar identity, so Windows may show its icon on Chrome windows: $($_.Exception.Message)" }
+}
 
 Write-Host 'Open Start, type Agent Dashboard, right-click it, Pin to taskbar.'
