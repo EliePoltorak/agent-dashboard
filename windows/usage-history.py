@@ -615,6 +615,15 @@ def kimi_installed(home=None, which=None):
     return bool((which or shutil.which)("kimi")) or os.path.isfile(os.path.join(home or kimi_home(), "bin", "kimi.exe" if os.name == "nt" else "kimi"))
 
 
+def kimi_login_stamp(home=None):
+    """The login file's time and size: unchanged means the same login, so the same account. None when there is no file."""
+    try:
+        st = os.stat(os.path.join(home or kimi_home(), "credentials", "kimi-code.json"))
+    except OSError:
+        return None
+    return "%d:%d" % (st.st_mtime_ns, st.st_size)
+
+
 def kimi_token(now, home=None):
     """-> ("ok", access token) | ("expired", None) | ("none", None): Kimi Code's own saved login, <home>/credentials/kimi-code.json (its file token store:
     access_token, refresh_token, expires_at in epoch seconds), read by that name and no other file in the folder (a newer *.json there could be another service's token,
@@ -1153,16 +1162,18 @@ def pcache_merge(before, after, *, refreshed=None):
         _merge(c, before, after)
 
 
-def read_live(pid, label, fetch, every, now, force, cache):
-    """A rate-limited live provider: reuse the last result inside `every` seconds unless forced."""
+def read_live(pid, label, fetch, every, now, force, cache, login=None):
+    """A rate-limited live provider: reuse the last result inside `every` seconds unless forced.
+    `login` stamps the login file, for an address that needs a request: a read that could not ask keeps it while that file is unchanged."""
     c = cache.get(pid) or {}
     if not force and c.get("at") and now - c["at"] < every:
         return c.get("seat")
+    stamp = login() if login else None      # taken before fetch reads the file: a rewrite in between drops the address next time
     seat, email = fetch(now)
-    cache[pid] = {"at": int(now), "seat": seat}
+    cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {})}
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
-    else:       # this read established no address (signed out, another login): shown as unknown, never the previous account's
+    elif not (seat and stamp and stamp == c.get("login")):      # signed out or maybe another login: unknown, never the previous account's
         ((cache.get("emails") or {}).get(pid) or {}).pop(label, None)
     return seat
 
@@ -1971,7 +1982,7 @@ def _live_muse(rec, cache, now, force):
 
 def _live_kimi(rec, cache, now, force):
     try:
-        seat = read_live("kimi", "kimi", fetch_kimi, KIMI_EVERY, now, force, cache)
+        seat = read_live("kimi", "kimi", fetch_kimi, KIMI_EVERY, now, force, cache, kimi_login_stamp)
     except Exception as e:
         applog("sample: kimi read failed: %s: %s" % (type(e).__name__, e))
         seat = {"ok": False, "note": "Kimi usage unavailable (%s)" % type(e).__name__}
@@ -5406,6 +5417,15 @@ def selftest():
         assert fetch_kimi(1000, kh_, lambda r, t=10: (200, {"usages": {}}))[0]["note"] == "Kimi usage unavailable (unexpected response)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (0, "URLError"))[0]["note"] == "Kimi usage unavailable (network error (URLError))"
         assert fetch_kimi(10**10, kh_, kpost)[0] == {"ok": False, "note": KIMI_EXPIRED} and len(kreq_) == 2                  # an expired login is not sent
+        kc_, kf_ = {}, os.path.join(cd_, "kimi-code.json")
+        kread_ = lambda now, post: read_live("kimi", "kimi", lambda n: fetch_kimi(n, kh_, post), 300, now, True, kc_, lambda: kimi_login_stamp(kh_))
+        for now_, post_ in ((1000, kpost), (1001, lambda r, t=10: (500, None)), (10**10, kpost)):      # read, then two reads that cannot ask
+            kread_(now_, post_)
+            assert kc_["emails"] == {"kimi": {"kimi": "kimi@example.com"}}, (now_, kc_)
+        with open(kf_, "a") as fh:
+            fh.write("\n")                                                                  # the file changed: maybe another account
+        kread_(1002, lambda r, t=10: (500, None))
+        assert kc_["emails"] == {"kimi": {}}, kc_
         for f_ in glob.glob(os.path.join(cd_, "*.json")):
             os.remove(f_)
         assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in

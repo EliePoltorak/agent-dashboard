@@ -363,7 +363,7 @@ class Settings:
         seats, in_use = [], self.in_use("codex")      # a seat is in use exactly when the guards (remove, switch) say so: the reading, the pointer and the live sign-in's home all count
         for l in self.codex_labels():
             a = self.bacct("codex", l)
-            seats.append({"label": l, "email": a.get("email") or self.codex_email(os.path.join(self.homes, l)),
+            seats.append({"label": l, "email": self.codex_email(os.path.join(self.homes, l)) or a.get("email") or "",
                           "plan": a.get("plan") or "", "weight": self.weight_of("codex", l, a), "active": {"app": l.lower() in in_use},
                           "headroom": self.headroom(a.get("windows")), "capped": self.capped(a.get("windows")), "health": {"ok": a.get("ok", True), "note": a.get("note", "")}})
         can = ["add", "weight", "remove", "best"] + (["switch"] if os.path.isfile(os.path.join(self.here, "codex-app-rotator.ps1")) else [])
