@@ -375,8 +375,20 @@ def codex_homes_gone(cdir=None):
         return False
 
 
+def codex_login_email(home):
+    """The address of the login in a Codex home as it is now: the email claim of auth.json's id_token, nothing else of the file kept; '' when unknown.
+    Never taken from a cache: an older one can name the account the home held before."""
+    if dashboard_settings is None:
+        return ""
+    try:
+        with open(os.path.join(home, "auth.json"), encoding="utf-8-sig") as fh:
+            return dashboard_settings.jwt_email(json.load(fh)["tokens"]["id_token"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+
+
 def read_codex(cdir=None, sink=None):
-    """({label: seat}, {label: email}) from the local caches only; never runs node or the network.
+    """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login (codex_login_email).
     `sink`, when given, collects (label, cache) for every cache that got a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
@@ -386,7 +398,7 @@ def read_codex(cdir=None, sink=None):
     login = {}
     for d in sorted(glob.glob(os.path.join(cdir, "homes", "*"))):
         label = os.path.basename(d)
-        login[label] = os.path.isfile(os.path.join(d, "auth.json"))    # existence only: auth.json is never read
+        login[label] = os.path.isfile(os.path.join(d, "auth.json"))
         best[label] = None
         for c in _codex_caches(d):
             if sink is not None:
@@ -404,8 +416,9 @@ def read_codex(cdir=None, sink=None):
             best[label] = c
     seats, emails = {}, {}
     for label, c in best.items():
-        seat, email = parse_codex(c) if c else (None, None)
+        seat = parse_codex(c)[0] if c else None
         seats[label] = seat or {"ok": False, "note": "no usage cached yet" if login[label] else "no saved login on this PC"}
+        email = codex_login_email(os.path.join(cdir, "homes", label))
         if email:
             emails[label] = email
     return seats, emails
@@ -569,6 +582,17 @@ def load_muse_collector():
         return _muse_helper[1]
 
 
+def muse_email():
+    """The address of the login Muse Code holds now (that one field of its own auth.json, read-only), or None. Never logged."""
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "muse", "auth.json")
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            e = json.load(fh)["providers"]["meta"]["user_email"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return e if isinstance(e, str) and e else None
+
+
 def fetch_muse(now):
     """Read Muse allowance with the dashboard's process timeout and child priority."""
     exe = (os.name == "nt" and (shutil.which("muse.exe") or shutil.which("muse.cmd"))) or shutil.which("muse")
@@ -585,7 +609,7 @@ def fetch_muse(now):
     if str(reading.get("error", "")).startswith("Muse usage unavailable. not_logged_in"):
         return {"ok": False, "note": MUSE_SIGNED_OUT}, None
     # Relative resets run from the CLI reading, which can be well after sample start.
-    return muse_seat(reading, time.time()), None
+    return muse_seat(reading, time.time()), muse_email()
 
 
 KIMI_EVERY = 300
@@ -656,8 +680,15 @@ def kimi_seat(j, now):
     return seat if any(wid in seat for _, wid, _, _ in KIMI_WINDOWS) else None
 
 
+def kimi_email(base, headers, post):
+    """The signed-in account's address from Kimi Code's own "who am I" call (its login file holds none), or None: a phone-only account has none."""
+    code, j = post(urllib.request.Request(base + "/me", headers=headers), 10)
+    e = j.get("email") if code == 200 and isinstance(j, dict) else None
+    return e if isinstance(e, str) and e else None
+
+
 def fetch_kimi(now, home=None, post=http_json):
-    """-> (seat, None) like fetch_muse: no seat at all (so no tab) when Kimi Code is not installed; installed but with no usable login, a note that says to log in."""
+    """-> (seat, email) like fetch_muse: no seat at all (so no tab) when Kimi Code is not installed; installed but with no usable login, a note that says to log in."""
     if not kimi_installed(home):
         return None, None
     state, tok = kimi_token(now, home)
@@ -668,13 +699,15 @@ def fetch_kimi(now, home=None, post=http_json):
     base = kimi_base(home)
     if base is None:
         return {"ok": False, "note": "Kimi usage not read: KIMI_CODE_BASE_URL is not an https address"}, None
-    code, j = post(urllib.request.Request(base + "/usages", headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}), 10)
+    headers = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+    code, j = post(urllib.request.Request(base + "/usages", headers=headers), 10)
     if code in (401, 403):
         return {"ok": False, "note": KIMI_EXPIRED}, None
+    email = kimi_email(base, headers, post)
     seat = kimi_seat(j, now) if code == 200 else None
     if not seat:
-        return {"ok": False, "note": "Kimi usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, None
-    return seat, None
+        return {"ok": False, "note": "Kimi usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, email
+    return seat, email
 
 
 LS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
@@ -1141,6 +1174,8 @@ def read_live(pid, label, fetch, every, now, force, cache):
     cache[pid] = {"at": int(now), "seat": seat}
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
+    else:       # this read established no address (signed out, another login): shown as unknown, never the previous account's
+        ((cache.get("emails") or {}).get(pid) or {}).pop(label, None)
     return seat
 
 
@@ -4775,7 +4810,7 @@ def muse_loader_selftest():
     # A server restart must not see the helper as argv[0], even during the load.
     argv, restart = sys.argv[:], new_server_argv()
     getenv = os.getenv
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_CONFIG_HOME=tmp):      # never the real Muse login
         path = Path(tmp) / "fake_muse.py"
         path.write_text("import os\nos.getenv('_usage_history_muse_test_', __name__)\n"
                         "def collect_usage(exe, timeout, *, run):\n"
@@ -4873,7 +4908,14 @@ def muse_selftest():
         assert argv[1:] == ["usage", "--json"] and timeout == 30, argv
         return subprocess.CompletedProcess(argv, usage_code, reading, "Weekly: 95% used")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_CONFIG_HOME=tmp):      # never the real Muse login
+        assert muse_email() is None                                         # no login file
+        login = Path(tmp) / "muse" / "auth.json"
+        login.parent.mkdir()
+        for bad in ('[]', '{"providers": {}}', '{"providers": {"meta": {"user_email": 5}}}', 'x'):
+            login.write_text(bad, encoding="utf-8")
+            assert muse_email() is None, bad
+        login.write_text('{"providers": {"meta": {"user_email": "muse@example.com"}}}', encoding="utf-8")
         exe = Path(tmp) / "muse.cmd"
         exe.touch()
         marker = exe.with_name(".muse-version")
@@ -4881,7 +4923,7 @@ def muse_selftest():
         with patch.object(shutil, "which", return_value=str(exe)), patch.dict(globals(), run_bounded=run):
             with patch.object(time, "time", return_value=now):
                 seat, email = fetch_muse(now)
-            assert email is None and seat == {
+            assert email == "muse@example.com" and seat == {
                 "ts": now, "s": 0.09, "sr": 1793961242, "w": 0.03, "wr": 1794182400,
                 "plan": "Muse Code Everyday Usage",
             }, seat
@@ -4901,13 +4943,13 @@ def muse_selftest():
             reading, usage_code = "{bad json", 0
             assert fetch_muse(now)[0]["ok"] is False
             reading = '{"allowance":null,"reason":"not_logged_in"}'
-            assert fetch_muse(now)[0]["note"] == MUSE_SIGNED_OUT
+            assert fetch_muse(now) == ({"ok": False, "note": MUSE_SIGNED_OUT}, None)      # signed out: no address, whatever the file still says
             calls.clear()
             version = "Muse Code 1.4.12"
             marker.write_text(version, encoding="utf-8")
             old, _ = fetch_muse(now + 2)
             assert not old["ok"] and "Update Muse to see its usage" in old["note"], old
-            assert fetch_muse(now + 3) == (old, None) and calls == [["--version"]], calls
+            assert fetch_muse(now + 3) == (old, "muse@example.com") and calls == [["--version"]], calls
 
             calls.clear()
             version = "Muse Code 1.4.13"
@@ -5085,7 +5127,10 @@ def selftest():
     with tempfile.TemporaryDirectory() as td:
         for lab in "ABCD":
             os.makedirs(os.path.join(td, "homes", lab))
-            open(os.path.join(td, "homes", lab, "auth.json"), "w").close()          # existence only: never read
+            open(os.path.join(td, "homes", lab, "auth.json"), "w").close()          # an unreadable login: no address, not the cache's
+        claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": "now@example.com"}).encode()).decode().rstrip("=")
+        with open(os.path.join(td, "homes", "B", "auth.json"), "w", encoding="utf-8") as fh:
+            json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
         for lab in "EF":
             os.makedirs(os.path.join(td, "homes", lab))                              # C: empty folders, no saved login
         put(os.path.join(td, "homes", "B"), "rate-limits-1.json", cx(2_000_000, 10, "seat:B", "b@x"))
@@ -5096,11 +5141,27 @@ def selftest():
         put(td, "rate-limits-c2.json", cx(500_000, 99, "seat:C", "c@x"))            # older than C's other reading -> loses
         put(td, "rate-limits-z.json", cx(9_000_000, 80, "seat:Z", "z@x"))            # unknown seat and email -> skipped
         put(td, "rate-limits-f.json", cx(5_000_000, 30, "seat:F", "f@x"))            # no auth.json but a reading -> shown
-        seats, em = read_codex(td)
+        from unittest.mock import patch
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)      # python -I leaves the script's folder off the path
+        with patch.dict(globals(), dashboard_settings=__import__("dashboard_settings")):
+            seats, em = read_codex(td)
     assert list(seats) == ["A", "B", "C", "D", "E", "F"] and seats["A"] == {"ok": False, "note": "no usage cached yet"}, seats
     assert seats["E"] == {"ok": False, "note": "no saved login on this PC"} and seats["F"]["w"] == 0.3, seats      # C
     assert seats["B"]["w"] == 0.6 and seats["C"]["w"] == 0.5 and seats["D"]["w"] == 0.7, seats
-    assert em == {"B": "b@x", "C": "c@x", "D": "d@x", "F": "f@x"}, em
+    assert em == {"B": "now@example.com"}, em      # the login there now, never a cache's older address (b@x, c@x, d@x, f@x)
+
+    # xAI: the address is the login file's own. read_live: a read that establishes none drops the previous one
+    with tempfile.TemporaryDirectory() as td, patch.dict(globals(), HOME=td, http_json=lambda req, timeout=10: (401, None)):
+        os.makedirs(os.path.join(td, ".grok"))
+        with open(os.path.join(td, ".grok", "auth.json"), "w", encoding="utf-8") as fh:
+            json.dump({"https://auth.example": {"key": "k", "email": "grok@example.com"}}, fh)
+        cache_ = {}
+        read_live("grok", "grok", fetch_grok, 300, 1000, True, cache_)
+        assert cache_["emails"] == {"grok": {"grok": "grok@example.com"}} and "grok@" not in json.dumps(cache_["grok"]), cache_
+        os.remove(os.path.join(td, ".grok", "auth.json"))
+        read_live("grok", "grok", fetch_grok, 300, 2000, True, cache_)
+        assert cache_["emails"] == {"grok": {}}, cache_
 
     # Claude emails: email.txt wins (trimmed), the backfill map fills in only when the file is missing or empty
     with tempfile.TemporaryDirectory() as td:
@@ -5346,13 +5407,16 @@ def selftest():
 
         def kpost(req, timeout=10):
             kreq_.append((req.full_url, req.get_header("Authorization")))
-            return 200, KJ_
+            return 200, {"email": "kimi@example.com"} if req.full_url.endswith("/me") else KJ_
         seat_, em_ = fetch_kimi(1000, kh_, kpost)
-        assert em_ is None and seat_["s"] == 0.25 and kreq_ == [("https://api.kimi.ai/coding/v1/usages", "Bearer T3")], kreq_
+        assert em_ == "kimi@example.com" and seat_["s"] == 0.25 and kreq_ == [("https://api.kimi.ai/coding/v1/usages", "Bearer T3"), ("https://api.kimi.ai/coding/v1/me", "Bearer T3")], kreq_
+        for me_ in ((200, {"phone": {}}), (200, {"email": 5}), (500, None), (0, "URLError")):      # no address: the usage is still shown
+            seat2_, em2_ = fetch_kimi(1000, kh_, lambda r, t=10: me_ if r.full_url.endswith("/me") else (200, KJ_))
+            assert em2_ is None and seat2_["s"] == 0.25, me_
         assert fetch_kimi(1000, kh_, lambda r, t=10: (401, {}))[0] == {"ok": False, "note": KIMI_EXPIRED} and fetch_kimi(1000, kh_, lambda r, t=10: (500, None))[0]["note"] == "Kimi usage unavailable (HTTP 500)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (200, {"usages": {}}))[0]["note"] == "Kimi usage unavailable (unexpected response)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (0, "URLError"))[0]["note"] == "Kimi usage unavailable (network error (URLError))"
-        assert fetch_kimi(10**10, kh_, kpost)[0] == {"ok": False, "note": KIMI_EXPIRED} and len(kreq_) == 1                  # an expired login is not sent
+        assert fetch_kimi(10**10, kh_, kpost)[0] == {"ok": False, "note": KIMI_EXPIRED} and len(kreq_) == 2                  # an expired login is not sent
         for f_ in glob.glob(os.path.join(cd_, "*.json")):
             os.remove(f_)
         assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in
