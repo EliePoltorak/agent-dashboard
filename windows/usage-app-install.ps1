@@ -85,7 +85,7 @@ public static class ShortcutAppId {
     }
     public static string Get(string path) {
         var s = Open(path, 0); var k = AppId(); Var v;
-        try { s.GetValue(ref k, out v); return v.Type == 31 ? Marshal.PtrToStringUni(v.Ptr) : null; } finally { Marshal.FinalReleaseComObject(s); }
+        try { s.GetValue(ref k, out v); if (v.Type != 31) return null; var r = Marshal.PtrToStringUni(v.Ptr); Marshal.FreeCoTaskMem(v.Ptr); return r; } finally { Marshal.FinalReleaseComObject(s); }
     }
 }
 '@
@@ -255,4 +255,4 @@ if ($browser -eq $chrome) {
     catch { Write-Warning "could not give the shortcut its own taskbar identity, so Windows may show its icon on Chrome windows: $($_.Exception.Message)" }
 }
 
-Write-Host 'Open Start, type Agent Dashboard, right-click it, Pin to taskbar.'
+Write-Host 'Open Start, type Agent Dashboard, right-click it, Pin to taskbar. If it was pinned before, unpin the old one first.'
