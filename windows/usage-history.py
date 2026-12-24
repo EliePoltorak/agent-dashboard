@@ -385,9 +385,10 @@ def read_codex(cdir=None, sink=None, logins=None):
     `sink`, when given, collects (label, cache) for every cache that counts for a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
-    identityKey "seat:X" when X is a home (not one signed in to another address), else the home whose login has the same address (for a home whose login gives none, whose caches do). Newest fetchedAt wins."""
+    identityKey "seat:X" when X is a home (not one signed in to, or last seen with, another address), else the home whose login has the same address (for a home whose login gives none:
+    the one last seen with it, or, never seen with any, whose caches name it). Newest fetchedAt wins."""
     if logins is None:
-        logins = {} if cdir else load_pcache().get("codex_login") or {}
+        logins = {} if cdir else codex_logins(load_pcache(), {}, time.time())
     cdir = cdir or os.path.join(HOME, ".codex")
     best, by_email = {}, {}
     login, emails, foreign = {}, {}, []        # foreign: caches in a home's folder that are of the account it held before
@@ -456,7 +457,8 @@ def codex_logins(cache, emails, now):
 
 def of_login(x, lg):
     """Whether reading `x` is of the login a seat has had since `lg` (None: it never changed): recorded under that login, or measured since.
-    `lg` is when the change was first seen, so a reading taken between the sign-in and the next sample is left out too: nothing in it says whose it is."""
+    `lg` is when the change was first seen, so a session-log point or saved record from between the sign-in and the next sample is left out too: nothing in it says whose it is.
+    (A usage cache is judged by the address it names instead, in read_codex, and sample() gives its reading the seat's `lg`.)"""
     return not lg or x.get("lg") == lg or (x.get("ts") or 0) >= lg
 
 
@@ -2989,17 +2991,19 @@ def rollout_events(path, strict=False):
         return
 
 
-def codex_events(cdir, now, since, known):
+def codex_events(cdir, now, since, known, changed=None):
     """[(t, seat, wins)] oldest first. `known` {window id: {reset: {seats}}} is seeded from the labelled caches; each home's own events add to it,
-    and an active-login event goes to the one seat whose known reset for that window is within SLOP s (no match, or several seats: skipped)."""
-    own, act = [], []
+    and an active-login event goes to the one seat whose known reset for that window is within SLOP s (no match, or several seats: skipped).
+    `changed` {seat: time its change of account was first seen}: a reset the home's log shows from before that is the old account's, so it matches only events from before it too."""
+    changed, own, act, before = changed or {}, [], [], {}
     for f, seat in rollout_files(cdir, now, since):
         (own if seat else act).extend((t, seat, w) for t, w in rollout_events(f, strict=True))
-    for _, seat, wins in own:
+    for t, seat, wins in own:
         for w, (_, r, _) in wins.items():
-            known.setdefault(w, {}).setdefault(r, set()).add(seat)
+            (before if t < changed.get(seat, 0) else known).setdefault(w, {}).setdefault(r, set()).add(seat)
     for t, _, wins in act:
-        seats = {x for w, (_, r, _) in wins.items() for kr, ss in known.get(w, {}).items() if abs(kr - r) <= SLOP for x in ss}
+        seats = {x for m in (known, before) for w, (_, r, _) in wins.items() for kr, ss in m.get(w, {}).items() if abs(kr - r) <= SLOP
+                 for x in ss if m is known or t < changed[x]}
         if len(seats) == 1:
             own.append((t, seats.pop(), wins))
     return sorted((e for e in own if e[0] >= now - KEEP_DAYS * DAY), key=lambda e: e[0])
@@ -3069,11 +3073,17 @@ def newest_codex(rec, hist, new=()):
     cur = rec.get("codex")
     if not isinstance(cur, dict):
         return rec
+    raised = set()
     for h in hist:
         for seat, v in (h.get("codex") or {}).items():
             c = cur.get(seat)
             if isinstance(c, dict) and isinstance(v, dict) and (v.get("lg") or 0) > (c.get("lg") or 0):
                 c["lg"] = v["lg"]
+                raised.add(seat)
+    for seat in raised:                     # nothing said whose cache this was when it was read: one from before the change counts only if a sample that knew took the same reading
+        c = cur[seat]
+        if c.get("ts") and c["ts"] < c["lg"] and not any(isinstance(v, dict) and v.get("lg") == c["lg"] and v.get("ts") == c["ts"] for v in ((h.get("codex") or {}).get(seat) for h in hist)):
+            cur[seat] = {"ok": False, "note": "no usage cached yet", "lg": c["lg"]}
 
     def measured(v):                        # a real reading: rollout_records carries every seat forward, an earlier note too (stamped with a ts but no window)
         return isinstance(v, dict) and bool(v.get("ts")) and v.get("ok") is not False and (v.get("w") is not None or v.get("s") is not None)
@@ -3104,7 +3114,12 @@ def import_rollouts(hist, now, rebuilt, since=0, cdir=None, carry=False):
         for w in "sw":
             if seat and seat.get(w + "r"):
                 known.setdefault(w, {}).setdefault(int(seat[w + "r"]), set()).add(label)
-    ev = codex_events(cdir, now, since, known)
+    changed = {}
+    for h in hist:
+        for seat, v in (h.get("codex") or {}).items():
+            if isinstance(v, dict) and v.get("lg"):
+                changed[seat] = max(changed.get(seat, 0), v["lg"])
+    ev = codex_events(cdir, now, since, known, changed)
     per = {}
     for t, seat, _ in ev:
         n, first = per.get(seat, (0, t))
@@ -5279,6 +5294,11 @@ def selftest():
     for now_ in (2300, 2600):
         ac_ = tick_(pc_, hs_, now_, none_)
         assert not ac_["windows"] and "banked" not in ac_ and hs_[-1]["codex"]["A"]["lg"] == 2000, (now_, ac_)
+    ac_ = tick_({}, hs_, 2900, old_, None)                                                           # and signed out as well, with the old account's cache still in the home
+    assert not ac_["windows"] and "banked" not in ac_ and "w" not in hs_[-1]["codex"]["A"], (ac_, hs_[-1])
+    assert not tick_({}, hs_, 3200, none_)["windows"]
+    hs_.append({"t": 3300, "codex": {"A": dict(own_, lg=2000)}})                                     # the account's own older cache, once told apart, stays
+    assert tick_({}, hs_, 3500, own_)["windows"][0]["used"] == 0.05 and hs_[-1]["codex"]["A"]["ts"] == 500, hs_[-1]
     assert _step({"A": {"w": 0.05, "wr": 900000}}, {"A": {"w": 0.8, "wr": 900000, "lg": 2000}}, "w", "codex") == 0, "a change of account is not use"
     assert abs(_step({"A": {"w": 0.05, "wr": 900000, "lg": 2000}}, {"A": {"w": 0.8, "wr": 900000, "lg": 2000}}, "w", "codex") - 0.75) < 1e-9
 
@@ -5302,8 +5322,15 @@ def selftest():
         assert seats["A"]["w"] == 0.15 and em == {"B": "old@x"}, (seats, em)                          # and its own usage still finds it
         os.remove(os.path.join(td, "cache-statusband-codex", "rate-limits-n.json"))
         os.rename(os.path.join(td, "a.json"), os.path.join(td, "homes", "A", "auth.json"))
-        with patch.dict(globals(), HOME=os.path.join(td, "none"), load_pcache=lambda: {"codex_login": {}}):
-            assert read_codex() == ({}, {})
+        hm_ = os.path.join(td, "home")                                                                # with no folder given, the provider cache's logins are used (the log import, the weights)
+        os.makedirs(os.path.join(hm_, ".codex", "homes", "A"))
+        put(os.path.join(hm_, ".codex", "homes", "A"), "rate-limits-1.json", cx(1_000_000, 90, "seat:A", "old@x"))
+        for kept_, want_ in (({"codex_login": {"A": {"email": "new@x"}}}, []), ({"emails": {"codex": {"A": "new@x"}}}, []), ({}, ["A"])):
+            for by_ in (lambda sk: read_codex(None, sk), lambda sk: import_rollouts([], 3000, False), lambda sk: codex_measure(None, 3000)):
+                sk_ = []
+                with patch.dict(globals(), HOME=hm_, load_pcache=lambda strict=False: json.loads(json.dumps(kept_)), read_codex=lambda c=None, s=None, l=None: (real_(c, s, l), sk_.extend(s))[0]):
+                    by_([])
+                assert [x[0] for x in sk_] == want_, (kept_, sk_)
         put(td, "rate-limits-x.json", cx(3_000_000, 77, "x", "Old@x"))
         seats, em = read_codex(td)
         assert "w" not in seats["A"] and seats["B"]["w"] == 0.77, seats
@@ -5860,6 +5887,13 @@ def selftest():
             tc(N - 2100, wk=(26, WA + 90_000 - 40), h5=(3, N - 2000))], N - 100)    # matches only the active-login cache for seat A below
         put(td, "rate-limits-1.json", {"fetchedAt": 1, "identityKey": "seat:A", "accountEmail": "a@x",
                                        "primary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": WA + 90_000}})
+        lg_ = [{"t": N - 2450, "codex": {"A": {"ok": False, "lg": N - 2450}}}]      # A changed account: the reset in its older log lines is no longer A's, so the active login's later use is not either
+        ta_ = os.path.join(td, "sessions", "2026", "11", "rollout-act2.jsonl")
+        roll(ta_, [tc(N - 1000, wk=(77, WA + 60))], N - 100)
+        assert import_rollouts([], N, False, 0, td)[0][-1]["codex"]["A"]["w"] == 0.77
+        assert import_rollouts(lg_, N, False, 0, td)[1]["A"] == (5, N - 7200)      # the event before the change (N - 2500) is still A's
+        assert not any(t == N - 1000 for t, _, _ in codex_events(td, N, 0, {}, {"A": N - 2450}))
+        os.remove(ta_)
         ev = codex_events(td, N, 0, {"w": {WA + 90_000: {"A"}}})
         got = [(t - N, s_) for t, s_, _ in ev]
         assert got == [(-7200, "A"), (-7100, "A"), (-3600, "A"), (-3000, "B"), (-2500, "A"), (-2400, "B"), (-2100, "A")], got
