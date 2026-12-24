@@ -48,7 +48,7 @@ import urllib.request
 import zlib
 
 try:
-    import dashboard_settings          # the Settings panel (dashboard_settings.py + settings.js); the page works without it
+    import dashboard_settings          # the Settings panel (dashboard_settings.py + settings.js); the page works without it, but shows no Codex addresses
 except ImportError:
     dashboard_settings = None
 
@@ -376,39 +376,49 @@ def codex_homes_gone(cdir=None):
 
 
 def read_codex(cdir=None, sink=None):
-    """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login as it is now, never a cache (an older one can name the account the home held before).
+    """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login as it is now, never a cache.
+    A cache that names another address than the home's login is the account the home held before: its usage is not shown for the home.
     `sink`, when given, collects (label, cache) for every cache that got a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
-    identityKey "seat:X" when X is a home, else the home whose caches carry the same accountEmail. Newest fetchedAt wins."""
+    identityKey "seat:X" when X is a home, else the home whose login has the same address (for a home whose login gives none, whose caches do). Newest fetchedAt wins."""
     cdir = cdir or os.path.join(HOME, ".codex")
     best, by_email = {}, {}
-    login = {}
-    for d in sorted(glob.glob(os.path.join(cdir, "homes", "*"))):
+    login, emails = {}, {}
+    read_email = getattr(dashboard_settings, "codex_email", None)      # None: no module, or an older copy beside this file
+    homes = sorted(glob.glob(os.path.join(cdir, "homes", "*")))
+    for d in homes:
+        email = read_email(d) if read_email else ""
+        if email:
+            emails[os.path.basename(d)] = email
+            by_email.setdefault(email.lower(), os.path.basename(d))
+
+    def other_account(c, label):
+        named = str(c.get("accountEmail") or "").lower()
+        return bool(named and label in emails and named != emails[label].lower())
+
+    for d in homes:
         label = os.path.basename(d)
         login[label] = os.path.isfile(os.path.join(d, "auth.json"))
         best[label] = None
         for c in _codex_caches(d):
             if sink is not None:
                 sink.append((label, c))
-            if c.get("accountEmail"):
-                by_email.setdefault(c["accountEmail"], label)
-            if _newer(c, best[label]):
+            if c.get("accountEmail") and label not in emails:
+                by_email.setdefault(str(c["accountEmail"]).lower(), label)
+            if _newer(c, best[label]) and not other_account(c, label):
                 best[label] = c
     for c in _codex_caches(cdir):
         m = re.fullmatch(r"seat:(.+)", str(c.get("identityKey") or ""))
-        label = m.group(1) if m and m.group(1) in best else by_email.get(c.get("accountEmail"))
+        label = m.group(1) if m and m.group(1) in best else by_email.get(str(c.get("accountEmail") or "").lower())
         if label and sink is not None:
             sink.append((label, c))
-        if label and _newer(c, best[label]):
+        if label and _newer(c, best[label]) and not other_account(c, label):
             best[label] = c
-    seats, emails = {}, {}
+    seats = {}
     for label, c in best.items():
         seat = parse_codex(c) if c else None
         seats[label] = seat or {"ok": False, "note": "no usage cached yet" if login[label] else "no saved login on this PC"}
-        email = dashboard_settings.codex_email(os.path.join(cdir, "homes", label)) if dashboard_settings else ""
-        if email:
-            emails[label] = email
     return seats, emails
 
 
@@ -678,10 +688,12 @@ def kimi_seat(j, now):
 
 
 def kimi_email(base, headers, post):
-    """The signed-in account's address from Kimi Code's own "who am I" call (its login file holds none), or None: a phone-only account has none."""
+    """The signed-in account's address from Kimi Code's own "who am I" call (its login file holds none): "" when it answers that there is none (a phone-only account), None when it could not be asked."""
     code, j = post(urllib.request.Request(base + "/me", headers=headers), 10)
-    e = j.get("email") if code == 200 and isinstance(j, dict) else None
-    return e if isinstance(e, str) and e else None
+    if code != 200 or not isinstance(j, dict):
+        return None
+    e = j.get("email")
+    return e if isinstance(e, str) else ""
 
 
 def fetch_kimi(now, home=None, post=http_json):
@@ -1164,7 +1176,7 @@ def pcache_merge(before, after, *, refreshed=None):
 
 def read_live(pid, label, fetch, every, now, force, cache, login=None):
     """A rate-limited live provider: reuse the last result inside `every` seconds unless forced.
-    `login` stamps the login file, for an address that needs a request: a read that could not ask keeps it while that file is unchanged."""
+    `login` stamps the login file, for an address that needs a request: a read that could not ask (email None) keeps it while that file is unchanged; one that was told there is none ("") drops it."""
     c = cache.get(pid) or {}
     if not force and c.get("at") and now - c["at"] < every:
         return c.get("seat")
@@ -1173,7 +1185,7 @@ def read_live(pid, label, fetch, every, now, force, cache, login=None):
     cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {})}
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
-    elif not (seat and stamp and stamp == c.get("login") == login()):      # signed out or maybe another login: unknown, never the previous account's
+    elif email == "" or not (seat and stamp and stamp == c.get("login") == login()):      # none, signed out or maybe another login: unknown, never the previous account's
         ((cache.get("emails") or {}).get(pid) or {}).pop(label, None)
     return seat
 
@@ -5127,7 +5139,7 @@ def selftest():
         for lab in "ABCD":
             os.makedirs(os.path.join(td, "homes", lab))
             open(os.path.join(td, "homes", lab, "auth.json"), "w").close()          # an unreadable login: no address, not the cache's
-        claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": "now@example.com"}).encode()).decode().rstrip("=")
+        claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": "B@x"}).encode()).decode().rstrip("=")
         with open(os.path.join(td, "homes", "B", "auth.json"), "w", encoding="utf-8") as fh:
             json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
         for lab in "EF":
@@ -5148,7 +5160,27 @@ def selftest():
     assert list(seats) == ["A", "B", "C", "D", "E", "F"] and seats["A"] == {"ok": False, "note": "no usage cached yet"}, seats
     assert seats["E"] == {"ok": False, "note": "no saved login on this PC"} and seats["F"]["w"] == 0.3, seats      # C
     assert seats["B"]["w"] == 0.6 and seats["C"]["w"] == 0.5 and seats["D"]["w"] == 0.7, seats
-    assert em == {"B": "now@example.com"}, em      # the login there now, never a cache's older address (b@x, c@x, d@x, f@x)
+    assert em == {"B": "B@x"}, em      # the login there now (its caches say b@x: the same account), never a cache's address (c@x, d@x, f@x)
+
+    # a home signed in to another account: usage that names the old one is not shown for it, and goes to the home that has the old one now
+    with tempfile.TemporaryDirectory() as td, patch.dict(globals(), dashboard_settings=__import__("dashboard_settings")):
+        for lab, mail in (("A", "new@x"), ("B", "old@x")):
+            os.makedirs(os.path.join(td, "homes", lab))
+            claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": mail}).encode()).decode().rstrip("=")
+            with open(os.path.join(td, "homes", lab, "auth.json"), "w", encoding="utf-8") as fh:
+                json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
+        put(os.path.join(td, "homes", "A"), "rate-limits-1.json", cx(1_000_000, 90, "x", "old@x"))
+        seats, em = read_codex(td)
+        assert seats["A"] == {"ok": False, "note": "no usage cached yet"} and em == {"A": "new@x", "B": "old@x"}, (seats, em)
+        put(td, "rate-limits-a.json", cx(2_000_000, 80, "seat:A", "old@x"))
+        put(td, "rate-limits-x.json", cx(3_000_000, 77, "x", "Old@x"))
+        seats, em = read_codex(td)
+        assert "w" not in seats["A"] and seats["B"]["w"] == 0.77, seats
+        put(os.path.join(td, "homes", "A"), "rate-limits-survey.json", cx(1_500_000, 20, "seat:A", None))      # a survey names no address
+        assert read_codex(td)[0]["A"]["w"] == 0.2
+        with patch.dict(globals(), dashboard_settings=object()):      # an older dashboard_settings.py: no addresses, but still readings
+            seats, em = read_codex(td)
+            assert em == {} and seats["A"]["w"] == 0.77, (seats, em)
 
     # xAI: the address is the login file's own. read_live: a read that establishes none drops the previous one
     with tempfile.TemporaryDirectory() as td, patch.dict(globals(), HOME=td, http_json=lambda req, timeout=10: (401, None)):
@@ -5411,7 +5443,7 @@ def selftest():
         assert em_ == "kimi@example.com" and seat_["s"] == 0.25 and kreq_ == [("https://api.kimi.ai/coding/v1/usages", "Bearer T3"), ("https://api.kimi.ai/coding/v1/me", "Bearer T3")], kreq_
         for me_ in ((200, {"phone": {}}), (200, {"email": 5}), (500, None), (0, "URLError")):      # no address: the usage is still shown
             seat2_, em2_ = fetch_kimi(1000, kh_, lambda r, t=10: me_ if r.full_url.endswith("/me") else (200, KJ_))
-            assert em2_ is None and seat2_["s"] == 0.25, me_
+            assert em2_ == ("" if me_[0] == 200 else None) and seat2_["s"] == 0.25, me_
         assert fetch_kimi(1000, kh_, lambda r, t=10: (500, None) if r.full_url.endswith("/usages") else 1 / 0)[1] is None      # /me is not asked
         assert fetch_kimi(1000, kh_, lambda r, t=10: (401, {}))[0] == {"ok": False, "note": KIMI_EXPIRED} and fetch_kimi(1000, kh_, lambda r, t=10: (500, None))[0]["note"] == "Kimi usage unavailable (HTTP 500)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (200, {"usages": {}}))[0]["note"] == "Kimi usage unavailable (unexpected response)"
@@ -5425,6 +5457,16 @@ def selftest():
         with open(kf_, "a") as fh:
             fh.write("\n")                                                                  # the file changed: maybe another account
         kread_(1002, lambda r, t=10: (500, None))
+        assert kc_["emails"] == {"kimi": {}}, kc_
+        kread_(1003, kpost)
+        def switch_(r, t=10):
+            with open(kf_, "a") as fh:
+                fh.write("\n")                                                              # another login while the read is under way
+            return 500, None
+        kread_(1004, switch_)
+        assert kc_["emails"] == {"kimi": {}}, kc_
+        kread_(1005, kpost)
+        kread_(1006, lambda r, t=10: (200, {"phone": {}}) if r.full_url.endswith("/me") else (200, KJ_))      # the same login now has no address
         assert kc_["emails"] == {"kimi": {}}, kc_
         kc_ = {"kimi": {"login": "s"}, "emails": {"kimi": {"kimi": "kimi@example.com"}}}
         with patch.dict(globals(), fetch_kimi=lambda now: ({"ok": False}, None), kimi_login_stamp=lambda: "s"):
