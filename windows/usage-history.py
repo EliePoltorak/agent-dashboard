@@ -377,14 +377,16 @@ def codex_homes_gone(cdir=None):
 
 def read_codex(cdir=None, sink=None):
     """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login as it is now, never a cache.
-    A cache that names another address than the home's login is the account the home held before: its usage is not shown for the home.
-    `sink`, when given, collects (label, cache) for every cache that got a label, the older ones too.
+    A cache that names another address than the home's login is the account the home held before: its usage is not shown for the home,
+    and with no other reading the seat reads CODEX_NEW_LOGIN, which also stops the readers of the history from going back to the old account's figures.
+    A cache that names no address (a survey saved by an older codex-cli-account.ps1) cannot be told apart, so it still counts as the home's.
+    `sink`, when given, collects (label, cache) for every cache that counts for a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
-    identityKey "seat:X" when X is a home, else the home whose login has the same address (for a home whose login gives none, whose caches do). Newest fetchedAt wins."""
+    identityKey "seat:X" when X is a home (not one signed in to another address), else the home whose login has the same address (for a home whose login gives none, whose caches do). Newest fetchedAt wins."""
     cdir = cdir or os.path.join(HOME, ".codex")
     best, by_email = {}, {}
-    login, emails = {}, {}
+    login, emails, moved = {}, {}, set()        # moved: homes with a cache of the account they held before
     read_email = getattr(dashboard_settings, "codex_email", None)      # None: no module, or an older copy beside this file
     homes = sorted(glob.glob(os.path.join(cdir, "homes", "*")))
     for d in homes:
@@ -402,23 +404,30 @@ def read_codex(cdir=None, sink=None):
         login[label] = os.path.isfile(os.path.join(d, "auth.json"))
         best[label] = None
         for c in _codex_caches(d):
+            if other_account(c, label):
+                moved.add(label)
+                continue
             if sink is not None:
                 sink.append((label, c))
             if c.get("accountEmail") and label not in emails:
                 by_email.setdefault(str(c["accountEmail"]).lower(), label)
-            if _newer(c, best[label]) and not other_account(c, label):
+            if _newer(c, best[label]):
                 best[label] = c
     for c in _codex_caches(cdir):
         m = re.fullmatch(r"seat:(.+)", str(c.get("identityKey") or ""))
-        label = m.group(1) if m and m.group(1) in best else by_email.get(str(c.get("accountEmail") or "").lower())
+        label = m.group(1) if m and m.group(1) in best else None
+        if label and other_account(c, label):
+            moved.add(label)
+            label = None
+        label = label or by_email.get(str(c.get("accountEmail") or "").lower())
         if label and sink is not None:
             sink.append((label, c))
-        if label and _newer(c, best[label]) and not other_account(c, label):
+        if label and _newer(c, best[label]):
             best[label] = c
     seats = {}
     for label, c in best.items():
         seat = parse_codex(c) if c else None
-        seats[label] = seat or {"ok": False, "note": "no usage cached yet" if login[label] else "no saved login on this PC"}
+        seats[label] = seat or {"ok": False, "note": CODEX_NEW_LOGIN if label in moved else "no usage cached yet" if login[label] else "no saved login on this PC"}
     return seats, emails
 
 
@@ -859,6 +868,8 @@ GEMINI_NO_LOGIN = "Sign in to Antigravity once"
 GROK_SIGNED_OUT = "not signed in to Grok: run grok to sign in"
 MUSE_SIGNED_OUT = "Muse isn't signed in — open Settings → Muse to sign in."     # muse_usage_for_dashboard.py's error, which muse_seat keeps as the note
 SIGNED_OUT_NOTES = (KIMI_SIGNED_OUT, GEMINI_NO_LOGIN, GROK_SIGNED_OUT, MUSE_SIGNED_OUT)     # the notes that mean "no account here", not "could not read it"
+CODEX_NEW_LOGIN = "no usage read for this account yet"      # a Codex home signed in to another account than its last readings are for
+NO_CARRY_NOTES = SIGNED_OUT_NOTES + (CODEX_NEW_LOGIN,)      # the notes an older reading is never carried past: it is another account's, or no account's
 GEMINI_EXPIRED = "Antigravity sign-in expired — open Antigravity"
 GEMINI_PERIOD = {"weekly": WEEK, "5h": 18000}       # the quota summary's bucket windows -> seconds
 GEMINI_WLABEL = {"weekly": "Weekly", "5h": "5-hour"}
@@ -2085,7 +2096,7 @@ def sample(now, force=False, only=None, *, staged=None):
     cache = load_pcache()
     codex, cemails = read_codex()
     for label, fresh in (cache.get("codex_fresh") or {}).items():     # a reading taken after an applied reset, until the cache catches up
-        if label in codex and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
+        if label in codex and codex[label].get("note") != CODEX_NEW_LOGIN and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
             codex[label] = fresh
     lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: the merge below neither re-adds nor drops a mark
     if codex or codex_homes_gone():     # recorded even when empty once the last saved home is removed: that snapshot must win in latest_of over the older seats
@@ -2324,8 +2335,8 @@ def latest_of(hist, pid):
         if s.get("ok") is False:
             for h in reversed(rows):
                 x = seats_of(h, pid).get(label)
-                if x and x.get("note") in SIGNED_OUT_NOTES:
-                    break  # a failed probe after logout must not resurrect the old account
+                if x and x.get("note") in NO_CARRY_NOTES:
+                    break  # a failed probe after logout, or after a login to another account, must not resurrect the old account
                 if x and x.get("ok") is not False and x.get("ts"):
                     seats[label] = dict(x, note=s.get("note"))
                     seats[label].pop("idle", None)          # a failure after an idle read is not "idle" (only Muse seats carry the key)
@@ -2344,7 +2355,7 @@ def carry_good(hist, pid):
     for h in hist:
         seats = seats_of(h, pid)
         for label, seat in seats.items():
-            if seat.get("note") in SIGNED_OUT_NOTES:
+            if seat.get("note") in NO_CARRY_NOTES:
                 last.pop(label, None)
         fill = {label: last[label] for label, s in seats.items() if s.get("ok") is False and label in last and h["t"] - last[label]["ts"] <= CARRY_MAX}
         for label, s in seats.items():
@@ -2461,7 +2472,8 @@ def build_provider(hist, pid, emails, now, extra):
             a["windows"].append(w)
         a["ok"] = a["ok"] and (bool(a["windows"]) or bool(s.get("idle")))      # an idle Muse has no figures yet but is a good read
         a["badges"] = [BADGE[k] for k, v in use.items() if v == label]
-        bs = next((x for x in (seats_of(h, pid).get(label) or {} for h in reversed(hist)) if x.get("banked") is not None), {})   # imported log records carry no credits
+        bs = next((x for x in (seats_of(h, pid).get(label) or {} for h in reversed(hist)) if x.get("banked") is not None or x.get("note") == CODEX_NEW_LOGIN), {})   # imported log records carry no credits; the account before a new login has its own
+        bs = bs if bs.get("banked") is not None else {}
         w, wsrc = wt(pid, label)
         if w != 1:
             a["w"], a["wsrc"] = w, wsrc
@@ -3012,7 +3024,8 @@ def newest_codex(rec, hist, new=()):
     so it cannot mask a newer reading or fake a drop in burn. A seat whose sample carries no measurement (a note, no ts) takes the newest reading
     among `new` alone, never an earlier record's (a seat with no usage cached would otherwise show the last sample's old figures as current):
     its note and ok are dropped then, since a measurement is not a failed read (latest_of would swap a failed seat for an older good reading).
-    With nothing in `new` for it, it is left as it is.
+    With nothing in `new` for it, it is left as it is. A seat that reads CODEX_NEW_LOGIN takes only a reading made after the last saved record that says so:
+    an earlier one can be the old account's.
     A newer record supplies only the usage-window fields (CODEX_WINDOW_KEYS): its banked / bankedList were copied forward from older
     records by rollout_records, and would overwrite the cache's fresher count of banked resets."""
     cur = rec.get("codex")
@@ -3022,13 +3035,18 @@ def newest_codex(rec, hist, new=()):
     def measured(v):                        # a real reading: rollout_records carries every seat forward, an earlier note too (stamped with a ts but no window)
         return isinstance(v, dict) and bool(v.get("ts")) and v.get("ok") is not False and (v.get("w") is not None or v.get("s") is not None)
     best = {}
+    said = {}                               # seat -> the last saved record that says its home is signed in to another account
+    for h in hist:
+        for seat, v in (h.get("codex") or {}).items():
+            if isinstance(v, dict) and v.get("note") == CODEX_NEW_LOGIN:
+                said[seat] = max(said.get(seat, 0), h["t"])
     for h in new:                           # only a measurement: rollout_records carries every seat forward, an earlier note too (stamped with a ts but no window)
         for seat, v in (h.get("codex") or {}).items():
             if measured(v) and v["ts"] > (best.get(seat) or {}).get("ts", 0):
                 best[seat] = v
     for seat, v in best.items():
         c = cur.get(seat)
-        if isinstance(c, dict) and not c.get("ts"):
+        if isinstance(c, dict) and not c.get("ts") and (c.get("note") != CODEX_NEW_LOGIN or v["ts"] > said.get(seat, math.inf)):
             cur[seat] = dict({k: x for k, x in c.items() if k not in CODEX_WINDOW_KEYS + ("ok", "note")}, **{k: x for k, x in v.items() if k in CODEX_WINDOW_KEYS})
     for h in list(new) + list(hist):        # every record, not the first one met: an older record can hold a newer measurement
         for seat, v in (h.get("codex") or {}).items():
@@ -5171,12 +5189,31 @@ def selftest():
                 json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
         put(os.path.join(td, "homes", "A"), "rate-limits-1.json", cx(1_000_000, 90, "x", "old@x"))
         seats, em = read_codex(td)
-        assert seats["A"] == {"ok": False, "note": "no usage cached yet"} and em == {"A": "new@x", "B": "old@x"}, (seats, em)
+        assert seats["A"] == {"ok": False, "note": CODEX_NEW_LOGIN} and seats["B"]["note"] == "no usage cached yet" and em == {"A": "new@x", "B": "old@x"}, (seats, em)
+        sk_ = []
+        read_codex(td, sk_)
+        assert sk_ == [], sk_                  # nor do the logs learn the old account's reset as this home's
+        # through the page: the old account's history (use and banked resets) does not come back under the new address
+        old_ = {"ts": 1000, "w": 0.9, "wr": 900000, "wp": 604800, "banked": 3, "bankedList": []}
+        rec_ = newest_codex({"t": 2000, "codex": dict(seats)}, [{"t": 1000, "codex": {"A": old_}}], [{"t": 1500, "codex": {"A": dict(old_, ts=1500)}}])
+        assert rec_["codex"]["A"] == {"ok": False, "note": CODEX_NEW_LOGIN}, rec_
+        hs_ = [{"t": 1000, "codex": {"A": old_}}, rec_]
+        ac_ = build(hs_, 2100, {"codex": em}, False, {})["providers"][0]["accounts"][0]
+        assert ac_["email"] == "new@x" and not ac_["ok"] and not ac_["windows"] and "banked" not in ac_, ac_
+        assert "w" not in carry_good(hs_, "codex")[-1]["codex"]["A"]
+        nw_ = newest_codex({"t": 3000, "codex": dict(seats)}, hs_, [{"t": 2500, "codex": {"A": {"ts": 2500, "w": 0.1, "wr": 900000, "wp": 604800}}}])
+        assert nw_["codex"]["A"]["w"] == 0.1, nw_      # a log reading made since is the new account's
+        ac_ = build(hs_ + [nw_], 3100, {"codex": em}, False, {})["providers"][0]["accounts"][0]
+        assert ac_["ok"] and "banked" not in ac_, ac_
+        with patch.dict(globals(), HOME=td, read_claude=lambda: {}, load_pcache=lambda: {"codex_fresh": {"A": {"ts": 1200, "w": 0.02, "banked": 2}}}, lift_awaits=lambda *a: None,
+                        read_codex=lambda: (dict(seats), em), pcache_txn=lambda: __import__("contextlib").nullcontext({})):
+            assert sample(2000, staged=([], {}, {}, {}))["codex"]["A"] == {"ok": False, "note": CODEX_NEW_LOGIN}      # nor a saved after-reset reading
         put(td, "rate-limits-a.json", cx(2_000_000, 80, "seat:A", "old@x"))
+        assert read_codex(td)[0]["B"]["w"] == 0.8      # tagged with its old seat, but the account is in B now
         put(td, "rate-limits-x.json", cx(3_000_000, 77, "x", "Old@x"))
         seats, em = read_codex(td)
         assert "w" not in seats["A"] and seats["B"]["w"] == 0.77, seats
-        put(os.path.join(td, "homes", "A"), "rate-limits-survey.json", cx(1_500_000, 20, "seat:A", None))      # a survey names no address
+        put(os.path.join(td, "homes", "A"), "rate-limits-survey.json", cx(1_500_000, 20, "seat:A", None))      # a survey saved before surveys named the address
         assert read_codex(td)[0]["A"]["w"] == 0.2
         with patch.dict(globals(), dashboard_settings=object()):      # an older dashboard_settings.py: no addresses, but still readings
             seats, em = read_codex(td)

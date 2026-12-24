@@ -193,6 +193,7 @@ function Save-SurveyReading([string]$label, $wk, $ss, $a) {
   $win = { param($w, $mins) if ($w -and $null -ne $w.used_percent) { [ordered]@{ usedPercent = $w.used_percent; windowDurationMins = $mins; resetsAt = $w.reset_at } } }
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $rec = [ordered]@{ version = 3; fetchedAt = $now; identityKey = "seat:$label"; source = 'codex-usage survey'
+                     accountEmail = (Decode-Email (Home-Auth $label))      # so the dashboard can tell a reading of the account this home held before
                      primary = (& $win $wk 10080); secondary = (& $win $ss 300)
                      availableCount = [int]$a.reset_credits_available
                      credits = @(@($a.reset_credit_details) | Where-Object { $_ } | ForEach-Object { [ordered]@{ title = $(if ($_.title) { [string]$_.title } else { 'Banked reset' }); expiresAt = $_.expires_at } }) }
