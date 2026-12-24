@@ -377,7 +377,7 @@ class Settings:
         for pid, name in LATER.items():      # a tab each, with no seats and no sign-in status: only Kimi's sign-in button, when it is installed
             provs.append({"id": pid, "name": name, "kind": "later", "seats": [], "removed": [], "can": [], "signin": pid == "kimi" and self.kimi_exe() is not None})
         provs.append({"id": "muse", "name": "Muse (Meta)", "kind": "unsupported", "seats": [], "removed": [], "can": [],
-                      "how": "Seats can't be switched for Muse: this PC doesn't keep its login anywhere the dashboard can find (no login file, no Windows Credential Manager entry). To sign in or change account, press the button below.",
+                      "how": "Seats can't be switched for Muse: the dashboard only reads its login, to show the account's address. To sign in or change account, press the button below.",
                       "signin": self.which("muse") is not None})
         return {"providers": provs}
 
