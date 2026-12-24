@@ -3067,8 +3067,9 @@ def newest_codex(rec, hist, new=()):
     among `new` alone, never an earlier record's (a seat with no usage cached would otherwise show the last sample's old figures as current):
     its note and ok are dropped then, since a measurement is not a failed read (latest_of would swap a failed seat for an older good reading).
     With nothing in `new` for it, it is left as it is. The time of a home's last change of account ("lg") is also taken from the history when the
-    provider cache has lost it (the file was deleted or cannot be read); this sample's cache reading, when from before that time, then gives way to the newest one saved under the same login, if any. A reading of the account the home held before its last login (of_login) is never taken.
-    A newer record supplies only the usage-window fields (CODEX_WINDOW_KEYS): its banked / bankedList were copied forward from older
+    provider cache has lost it (the file was deleted or cannot be read); this sample's cache reading, when from before that time, then gives way to the newest
+    record saved under the same login, banked resets included, or to a "no usage cached yet" note when there is none. A reading of the account the home held before its last login (of_login) is never taken.
+    Otherwise a newer record supplies only the usage-window fields (CODEX_WINDOW_KEYS): its banked / bankedList were copied forward from older
     records by rollout_records, and would overwrite the cache's fresher count of banked resets."""
     cur = rec.get("codex")
     if not isinstance(cur, dict):
@@ -3107,7 +3108,7 @@ def newest_codex(rec, hist, new=()):
 
 def import_rollouts(hist, now, rebuilt, since=0, cdir=None, carry=False, changed=None):
     """-> (new records, {seat: (events, earliest t)}) from the Codex rollout logs; buckets `hist` already has a codex point in are left alone.
-    `changed`: {seat: time} of the changes of account this tick's sample saw, which `hist` does not hold yet."""
+    `changed`: {seat: time} of the last change of account of each seat in this tick's sample, including one `hist` does not hold yet."""
     sink, known = [], {}
     read_codex(cdir, sink)      # before cdir gets its default: only the real folder goes with the provider cache's logins
     cdir = cdir or os.path.join(HOME, ".codex")
