@@ -32,7 +32,7 @@ SAFETY CONTRACT (mirrors codex_failover_review.py -> refresh_auth)
     raw text, so nothing else in config.json is re-serialized.
   - invalid_grant => the seat is already dead: reported, file untouched (needs ONE re-login).
   - Never prints, logs or stores a token: only 8-hex SHA-256 prefixes, to prove rotation.
-  - Never raises: every seat and entry is try/caught; the script exits 0.
+  - Try each eligible seat independently. Exit 1 on an aborted run or when all attempts fail; idle runs exit 0.
 
 USAGE (pwsh 7)
   claude-app-seat-keepalive.ps1              # refresh what is due (the scheduled task runs this)
@@ -122,7 +122,23 @@ function Invoke-Refresh($ck, $entry) {
 function Enter-SeatLock {
   try { [IO.FileStream]::new($LockPath, 'CreateNew', 'Write', 'None', 1, [IO.FileOptions]::DeleteOnClose) } catch { $null }
 }
-function Read-State { try { Get-Content $StatePath -Raw | ConvertFrom-Json -AsHashtable } catch { @{} } }
+function Read-State {
+  # An empty file can produce no pipeline output, not an exception. Don't unwrap [ {} ] as a valid map either.
+  if (-not [IO.File]::Exists($StatePath)) { return @{} }
+  $raw = [IO.File]::ReadAllText($StatePath)   # a real I/O failure must not overwrite existing state
+  try { $saved = ConvertFrom-Json -InputObject $raw -AsHashtable -NoEnumerate } catch { return @{} }
+  if ($saved -is [Collections.IDictionary]) { return $saved }
+  return @{}
+}
+function Save-State([Collections.IDictionary]$value) {
+  # Finish serializing and close the sibling file before replacing the last good state.
+  $path = "$StatePath.$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    $json = ConvertTo-Json -InputObject $value -Depth 5 -WarningAction Stop
+    [IO.File]::WriteAllText($path, $json, $Utf8NoBom)
+    [IO.File]::Move($path, $StatePath, $true)
+  } finally { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
+}
 
 if ($SelfTest) {
   $key = Get-AppKey
@@ -154,6 +170,8 @@ try {
     $seats = Get-ChildItem $SeatRoot -Directory | Where-Object { $_.Name -notmatch '^\.' -and (Test-Path "$($_.FullName)\config.json") -and (Test-Path "$($_.FullName)\owner-uuid.txt") }
     if ($Seat) { $seats = $seats | Where-Object { $_.Name -ieq $Seat } }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # A live/not-due seat is not a successful attempt. Count a refresh only after its snapshot verifies.
+    $failed = $false; $succeeded = $false
     foreach ($s in $seats) {
       $tmp = $null
       try {
@@ -167,7 +185,7 @@ try {
         $b64 = $cfg.'oauth:tokenCacheV2'
         if (-not $b64) { Write-Log "seat $($s.Name): no tokenCacheV2 - skipped"; continue }
         $cache = Unprotect-Blob $key $b64 | ConvertFrom-Json -AsHashtable
-        $changed = $false
+        $pending = @{}
         foreach ($k in @($cache.Keys)) {
           $e = $cache[$k]; $ck = Split-CacheKey $k
           if (-not $e -or -not $e.refreshToken -or -not $ck) { continue }
@@ -179,34 +197,36 @@ try {
           $ageD = if ($st -and $st.rtId -eq $rtId) { ($nowMs - [double]$st.lastRefreshMs) / 86400000 } else { $null }
           if ($Status) {
             $lr = if ($st) { "$($st.result) $([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$st.lastRefreshMs).ToLocalTime().ToString('MM-dd HH:mm'))" } else { 'never' }
+            $succeeded = $true
             Write-Host ("{0,-70} access exp {1}  last keepalive: {2}{3}" -f $tag, $expL, $lr, $(if ($st -and $st.rtId -ne $rtId) { ' (rt changed since - app refreshed it)' } else { '' }))
             continue
           }
           if ($leftD -gt $LongLivedDays) { continue }                       # long-lived: refreshing would shorten it
           if (-not $Force -and $null -ne $ageD -and $ageD -lt $EveryDays) { continue }  # ours, and recent enough
           if ($st -and $st.result -eq 'dead' -and $st.rtId -eq $rtId) { continue }  # already reported dead; needs a login
-          if ($DryRun) { Write-Log "DRY-RUN would refresh $tag (access exp $expL)"; continue }
+          if ($DryRun) { $succeeded = $true; Write-Log "DRY-RUN would refresh $tag (access exp $expL)"; continue }
           try {
             $r = Invoke-Refresh $ck $e
             if ($r.StatusCode -eq 200) {
               $j = $r.Content | ConvertFrom-Json
-              if (-not $j.access_token) { Write-Log "ERROR $tag : 200 without access_token - left as is"; continue }
+              if (-not $j.access_token) { $failed = $true; Write-Log "ERROR $tag : 200 without access_token - left as is"; continue }
               $e.token = $j.access_token
               if ($j.refresh_token) { $e.refreshToken = $j.refresh_token }
               $e.expiresAt = $nowMs + [int64]$j.expires_in * 1000
               $newId = Get-TokId $e.refreshToken
-              $state[$sk] = @{ rtId = $newId; lastRefreshMs = $nowMs; result = 'ok' }
-              $changed = $true
+              $pending[$sk] = @{ rtId = $newId; lastRefreshMs = $nowMs; result = 'ok' }
               Write-Log "refreshed $tag : rt $rtId -> $newId, access now expires $([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$e.expiresAt).ToLocalTime().ToString('yyyy-MM-dd HH:mm'))"
             } elseif ($r.StatusCode -eq 400 -and $r.Content -match 'invalid_grant') {
+              $failed = $true
               $state[$sk] = @{ rtId = $rtId; lastRefreshMs = $nowMs; result = 'dead' }
               Write-Log "DEAD $tag : $(Get-ErrCode $r.Content). Seat needs ONE re-login on its next switch-in; left untouched."
             } else {
+              $failed = $true
               Write-Log "ERROR $tag : HTTP $($r.StatusCode) $(Get-ErrCode $r.Content) - left as is, will retry next run"
             }
-          } catch { Write-Log "ERROR $tag : $($_.Exception.GetType().Name) - left as is" }
+          } catch { $failed = $true; Write-Log "ERROR $tag : $($_.Exception.GetType().Name) - left as is" }
         }
-        if ($changed) {
+        if ($pending.Count) {
           $plain = $cache | ConvertTo-Json -Compress -Depth 10
           $nb64 = Protect-Blob $key $plain
           if ((Unprotect-Blob $key $nb64) -ne $plain) { throw 're-encrypt round-trip mismatch' }
@@ -221,18 +241,23 @@ try {
           [IO.File]::Move($tmp, $cfgPath, $true)   # same-volume rename over the old file = atomic
           $check = (Get-Content $cfgPath -Raw | ConvertFrom-Json).'oauth:tokenCacheV2'
           if ((Unprotect-Blob $key $check) -ne $plain) { throw 'post-write verify failed' }
+          foreach ($sk in $pending.Keys) { $state[$sk] = $pending[$sk] }
+          $succeeded = $true
           Write-Log "seat $($s.Name): snapshot updated (backup $bk)"
         }
       } catch {
+        $failed = $true
         # ponytail: if the server already rotated a token and the write then failed, that entry's new
         # refresh token is lost => the seat needs a re-login, i.e. exactly today's failure, never worse.
         if ($tmp -and (Test-Path $tmp)) { Write-Log "RECOVER seat $($s.Name): the refreshed tokens are ONLY in $tmp - move it over config.json" }
         Write-Log "ERROR seat $($s.Name): $($_.Exception.GetType().Name): $($_.Exception.Message -replace 'sk-ant-[A-Za-z0-9_-]+','[REDACTED]') - seat file untouched unless 'snapshot updated' was logged"
       }
     }
-    if (-not $Status -and -not $DryRun) { $state | ConvertTo-Json -Depth 5 | Set-Content $StatePath -Encoding UTF8 }
+    if (-not $Status -and -not $DryRun) { Save-State $state }
+    if ($failed -and -not $succeeded) { exit 1 }
   } finally { if ($lock) { $lock.Dispose() } }
 } catch {
   Write-Log "ERROR (run aborted, nothing changed after this point): $($_.Exception.GetType().Name)"
+  exit 1
 }
 exit 0
