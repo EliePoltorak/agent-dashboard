@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RL = "anthropic-ratelimit-unified-"
 SECRET = "sk-ant-oat01-SUPERSECRETTOKENVALUE"
 seen = []
+received = []  # request bytes and framing actually seen at the fake upstream
 RACE = {"token_file": None}      # tok-race's 403 arrives after `--replace` stored a healthy token on its seat (a request in flight)
 
 
@@ -31,7 +32,8 @@ class Fake(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        self.rfile.read(int(self.headers.get("content-length") or 0))
+        request = self.rfile.read(int(self.headers.get("content-length") or 0))
+        received.append((request, self.headers.get("transfer-encoding"), self.headers.get("trailer")))
         tok = (self.headers.get("authorization") or "")[7:]
         seen.append(tok)
         if self.path.endswith("?fable-allowed"):
@@ -89,6 +91,22 @@ def call(port, token, path="/v1/messages"):
               headers={"authorization": "Bearer " + token, "content-type": "application/json"})
     r = c.getresponse()
     return r.status, r.read()
+
+
+def raw(port, head, body=b"", half_close=True):
+    """Send bytes as-is (framing the http client would not produce); return (status, body)."""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sk:
+        sk.sendall(b"POST /v1/messages HTTP/1.1\r\nhost: x\r\nauthorization: Bearer tok-B\r\n" + head + b"\r\n" + body)
+        if half_close:
+            sk.shutdown(socket.SHUT_WR)
+        data = b""
+        while True:
+            got = sk.recv(65536)
+            if not got:
+                break
+            data += got
+    status = int(data.split(b" ", 2)[1])
+    return status, data.partition(b"\r\n\r\n")[2]
 
 
 def main():
@@ -307,6 +325,62 @@ def main():
         h = health()
         assert h["ok"] is True and h["active"] == "R" and h["reason"] == "ready", h    # the healthy replacement is not treated as refused
         print("ok  a refusal that lands after the token was replaced does not exclude the replacement")
+        # 11. malformed or oversized requests are refused locally: nothing reaches the upstream, the proxy stays up.
+        os.remove(os.path.join(root, ".no-rotate"))
+        with open(os.path.join(root, ".active"), "w") as f:
+            f.write("B")
+        seen.clear()
+        received.clear()
+        chunked = b"transfer-encoding: chunked\r\n"
+        for head, body, want, why in (
+            (b"content-length: 33554433\r\n", b"", 413, "over the limit by length"),
+            (b"content-length: -1\r\n", b"", 400, "negative length"),
+            (b"content-length: 1x\r\n", b"", 400, "non-numeric length"),
+            (b"content-length: 100\r\n", b"0123456789", 400, "body shorter than its length"),
+            (b"content-length: \r\n", b"", 400, "empty length"),
+            (b"content-length: \xb2\r\n", b"", 400, "non-ASCII digit"),
+            (b"content-length: " + b"9" * 5000 + b"\r\n", b"", 400, "overlong length"),
+            (b"content-length: 0\r\ncontent-length: 1\r\n", b"", 400, "duplicate length"),
+            (b"transfer-encoding: \r\n", b"", 400, "empty coding"),
+            (b"transfer-encoding: gzip, chunked\r\n", b"", 400, "unsupported coding"),
+            (chunked + chunked, b"", 400, "repeated coding"),
+            (chunked + b"content-length: 0\r\n", b"", 400, "conflicting framing"),
+            (chunked, b"0", 400, "truncated size"),
+            (chunked, b"0" * 1026, 400, "size line reached read limit"),
+            (chunked, b"+0\r\n\r\n", 400, "signed size"),
+            (chunked, b"0x0\r\n\r\n", 400, "prefixed size"),
+            (chunked, b"0;missing=\r\n\r\n", 400, "malformed extension"),
+            (chunked, b"0\r\n", 400, "missing trailer terminator"),
+            (chunked, b"0\r\nX-Test: incomplete", 400, "truncated trailer"),
+            (chunked, b"0\r\nnot a field\r\n\r\n", 400, "malformed trailer"),
+            (chunked, b"1\r\na\n0\r\n\r\n", 400, "missing CR after chunk"),
+            (chunked, b"1\r\na\r\n2000000\r\n", 413, "cumulative size over the limit"),
+            (chunked, b"zz\r\nab\r\n0\r\n\r\n", 400, "bad chunk size"),
+            (chunked, b"2000001\r\n", 413, "chunk over the limit"),
+            (chunked, b"a\r\nabc", 400, "chunk ended early"),
+            (chunked, b"2\r\nabXY0\r\n\r\n", 400, "chunk not followed by CRLF"),
+        ):
+            status, out = raw(port, head, body)
+            assert status == want, (why, status, out)
+            assert b"tok-" not in out and SECRET.encode() not in out, (why, out)
+        assert seen == received == [], (seen, received)
+        for head, body, expected in (
+            (chunked, b"5\r\nhello\r\n0\r\n\r\n", b"hello"),
+            (b"transfer-encoding: Chunked \t\r\nTrailer: X-Test\r\n",
+             b'2;tag="one;two"\r\nhe\r\n3;ok\r\nllo\r\n0\r\nX-Test: received\r\n\r\n', b"hello"),
+            (b"content-length: 5 \t\r\n", b"hello", b"hello"),
+        ):
+            status, _ = raw(port, head, body)
+            assert status == 200 and received[-1] == (expected, None, None), (status, received)
+        assert seen == ["tok-B"] * 3, seen
+        assert health()["active"] == "B"                                # still serving after the refusals
+        print("ok  malformed and oversized requests are refused locally and never forwarded")
+
+        # 12. test-only settings: a non-loopback plain-HTTP upstream is refused at start-up.
+        bad = subprocess.run([sys.executable, "-I", os.path.join(HERE, "claude-rotate-proxy.py")], timeout=30, capture_output=True,
+                             env=dict(env, CLAUDE_ROTATE_PROXY_PORT=str(free_port()), CLAUDE_ROTATE_PROXY_TEST_UPSTREAM="example.com:80"))
+        assert bad.returncode != 0 and b"loopback" in bad.stderr, (bad.returncode, bad.stderr)
+        print("ok  the test upstream setting is refused for a non-loopback host")
         print("ALL PASSED")
     finally:
         proxy.terminate()
