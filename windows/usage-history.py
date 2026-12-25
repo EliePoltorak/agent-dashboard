@@ -3336,7 +3336,7 @@ def host_ok(host, port):
 
 
 def manifest():
-    return {"name": "Agent Dashboard", "short_name": "Agent Dashboard", "start_url": "/dashboard", "display": "standalone",
+    return {"name": "Agent Dashboard", "short_name": "Agent Dashboard", "id": "/", "start_url": "/dashboard", "display": "standalone",
             "background_color": "#0c0a09", "theme_color": "#0c0a09",
             "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
                       {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
