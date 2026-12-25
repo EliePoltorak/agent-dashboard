@@ -196,15 +196,17 @@ function Get-LocalStdoutKind($e) {
 # other automated sources that MergePrParked.ps1 recognises (kinds peer/auto-continuation/coordinator/observer..., <*-event> wrappers, cache-keeper "Resume"/"Try again")
 # are not looked past here; seen after limit stops (cache 'Resume', an auto-continuation resend; replay of the Merge Driver box's transcripts, 2026-12-09),
 # but each started a turn, so counting it as an answer is right.
-# True for a harness-written user entry (see the comment in Get-LastExchange).
+# For a harness-written user entry (see the comment in Get-LastExchange), the kind of line it is (a non-empty string, so true); else $false.
+# The kind is what the resume log names when such a line was looked past (#75).
 function Test-NotAnAnswer($e) {
-  if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return $true }   # the summary /compact writes (the CLI writes it before the echo: every version seen, 2.1.273 to 2.1.340)
+  if ($e.isCompactSummary -is [bool] -and $e.isCompactSummary) { return 'compact summary' }   # the summary /compact writes (the CLI writes it before the echo: every version seen, 2.1.273 to 2.1.340)
   $kt = Get-EntryKindText $e; $k = $kt[0]; $t = $kt[1]
-  if ($k -ceq 'task-notification') { return $true }
-  if ($t -cmatch '^\s*<local-command-stdout>') { return -not ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') }   # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94): an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
-  if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return $true }
-  if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return $true }
-  return ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>')
+  if ($k -ceq 'task-notification') { return 'task-notification' }
+  if ($t -cmatch '^\s*<local-command-stdout>') { if ($t -cmatch '^\s*<local-command-stdout>\s*Automatic continue cancelled') { return $false }; return 'local-command stdout' }   # "continue cancelled" is treated as a choice to wait (source unconfirmed, #94): an answer, unless a newer armed /rate-limit-options stdout overrides it in the walk (Get-LastExchange)
+  if ($t -cmatch '^\s*(<command-(name|message)>/?compact</command-|/compact\s*$)') { return '/compact echo' }
+  if ($t -cmatch '^\s*<command-(name|message)>/?rate-limit-options</command-') { return '/rate-limit-options echo' }
+  if ($k -cin @('', 'plugin') -and $t -cmatch '^\s*<task-notification>') { return "task-notification ($(if ($k) { $k } else { 'unstamped' }))" }
+  return $false
 }
 # The newest user/assistant entry in the transcript's tail, skipping meta, sidechain and bookkeeping lines. It also looks past harness-written
 # user entries (Test-NotAnAnswer), and a newer armed /rate-limit-options choice overrides an older cancel (the armed-seen rule is mirrored in the twin walk,
@@ -228,6 +230,7 @@ function Get-LastExchange([string]$sessionId) {
     $armedSeen = $false   # a newer armed /rate-limit-options choice overrides an older cancel
     $lookedPast = $null   # the newest user entry the walk skipped
     $plainWalk = $false   # a notice-form cancel was met: older entries are read plainly (no look-past)
+    $skipped = [Collections.Generic.List[string]]::new()   # the kinds looked past, newest first (#75: the log names them when they changed the verdict)
     for ($i = $lines.Count - 1; $i -ge $first; $i--) {
       $l = $lines[$i].Trim(); if (-not $l) { continue }
       try { $e = $l | ConvertFrom-Json } catch { continue }
@@ -237,18 +240,21 @@ function Get-LastExchange([string]$sessionId) {
         continue
       }
       if ($e.type -notin @('user', 'assistant') -or $e.isMeta -or $e.isSidechain) { continue }
-      if ($plainWalk) { return $e }
+      if ($plainWalk) { if ($skipped.Count) { $e | Add-Member -NotePropertyName _skipped -NotePropertyValue ($skipped -join ', ') -Force }; return $e }   # what was looked past before the notice still decided it
       # A harness-written user entry is not an answer: look past it to the real last turn. Local-command echoes and their stdout carry no reliable
       # stamp (unstamped, human or plugin), so they are judged by text whatever the stamp; task notices are judged by stamp, with a text fallback only for unstamped/plugin lines.
       if ($e.type -eq 'user') {
         $sk = Get-LocalStdoutKind $e
-        if ($sk -eq 'cancelled' -and $armedSeen) { continue }   # an older cancel, overridden by the armed choice made after it
-        if (Test-NotAnAnswer $e) {
+        if ($sk -eq 'cancelled' -and $armedSeen) { if (-not $skipped.Contains('cancelled automatic continue, overridden by a newer armed one')) { $skipped.Add('cancelled automatic continue, overridden by a newer armed one') }; continue }   # an older cancel, overridden by the armed choice made after it
+        $na = Test-NotAnAnswer $e
+        if ($na) {
           if ($sk -eq 'armed') { $armedSeen = $true }
           if (-not $lookedPast) { $lookedPast = $e }
+          if (-not $skipped.Contains([string]$na)) { $skipped.Add([string]$na) }
           continue
         }
       }
+      if ($skipped.Count) { $e | Add-Member -NotePropertyName _skipped -NotePropertyValue ($skipped -join ', ') -Force }
       return $e
     }
     if ($lookedPast) { $lookedPast | Add-Member -NotePropertyName _tailOnlyHarness -NotePropertyValue $true -Force }   # the walk ran off the tail: Test-StoppedByLimit says so
@@ -256,7 +262,9 @@ function Get-LastExchange([string]$sessionId) {
   } catch {}
   return $null
 }
-# 'yes' / 'no' / 'unknown', plus why.
+# 'yes' / 'no' / 'unknown', plus why, plus a note for the log (#75): for 'yes', the kinds of line looked past to find the limit stop (each
+# changed the verdict: without the look-past the newest entry was a user line, 'no'); 'limit' for a 'no' that is held rather than idle (an automatic
+# continue was cancelled, or the tail holds only harness lines: a limit stop is likely but not seen); else ''.
 function Test-StoppedByLimit([int]$pid_) {
   $s = Get-SessionFile $pid_
   if (-not $s -or -not $s.sessionId) { return @('unknown', 'no session file') }
@@ -269,10 +277,10 @@ function Test-StoppedByLimit([int]$pid_) {
   $accessStop = ($blob -match 'oauth_org_not_allowed') -or ($blob -match 'disabled Claude subscription access') -or ($blob -match 'OAuth authentication is currently not allowed')
   # Subscription-disabled is a hard stop, same as a quota stop: the session cannot continue on that seat.
   # Only an assistant API-error turn matches. A normal answer that quotes the phrase does not.
-  if ($e.type -eq 'assistant' -and $e.isApiErrorMessage -and (($err -in $LimitErrors) -or $accessStop)) { return @('yes', $(if ($err) { $err } else { 'subscription_disabled' })) }
+  if ($e.type -eq 'assistant' -and $e.isApiErrorMessage -and (($err -in $LimitErrors) -or $accessStop)) { return @('yes', $(if ($err) { $err } else { 'subscription_disabled' }), $(if ($e.PSObject.Properties['_skipped']) { [string]$e._skipped } else { '' })) }
   if ($e.type -eq 'assistant') { return @('no', 'its last turn ended normally (finished, or waiting on a question)') }
-  if ($e.PSObject.Properties['_tailOnlyHarness'] -and $e._tailOnlyHarness -eq $true) { return @('no', 'no turn in the tail (only harness entries)') }
-  if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'automatic continue was cancelled (/rate-limit-options)') }
+  if ($e.PSObject.Properties['_tailOnlyHarness'] -and $e._tailOnlyHarness -eq $true) { return @('no', 'no turn in the tail (only harness entries)', 'limit') }
+  if ((Get-LocalStdoutKind $e) -eq 'cancelled') { return @('no', 'automatic continue was cancelled (/rate-limit-options)', 'limit') }
   return @('no', 'last entry is a user message (already answered or still working)')
 }
 
@@ -302,7 +310,11 @@ function Select-Blocked($list) {
   foreach ($r in $list) {
     if ($All) { $r; continue }
     $v = Test-StoppedByLimit $r.Pid
-    if ($v[0] -eq 'no') { Write-Host "Skipped idle session pid $($r.Pid): $($v[1])" -ForegroundColor DarkGray; continue }
+    if ($v[0] -eq 'no') {
+      $what = if ($v.Count -gt 2 -and $v[2] -eq 'limit') { 'held' } else { 'idle' }
+      Write-Host "Skipped $what session pid $($r.Pid): $($v[1])" -ForegroundColor DarkGray; continue
+    }
+    if ($v[0] -eq 'yes' -and $v.Count -gt 2 -and $v[2]) { Write-Host "Limit stop found behind skipped lines, pid $($r.Pid): $($v[2])" -ForegroundColor DarkGray }
     if ($v[0] -eq 'unknown') { Write-Host "  pid $($r.Pid): can't tell if a limit stopped it ($($v[1])) - pinging anyway" -ForegroundColor DarkYellow }
     $r
   }

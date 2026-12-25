@@ -1,3 +1,4 @@
+#Requires -Version 7.5
 (Get-Process -Id $PID).PriorityClass = 'Idle'   # first statement: a test run must not freeze the desktop (children inherit it)
 <#
   test-sync-app-history-families.ps1 -- a session carried to another seat brings its linked family.
@@ -25,13 +26,17 @@
   malformed id (M), the
   not-carried count (Z), a worktree session carried with no repo project folder at all, and a drive-root workspace's
   worktree session carried, its folder in the destination seat's spelling (QR).
-  Builds a tiny synthetic index under C:\Dev\Temp (the live index is not read) and runs the sync with
+  Builds a tiny synthetic index under the OS temp directory (the live index is not read) and runs the sync with
   %APPDATA% / %USERPROFILE% redirected, -AssumeAppClosed and an explicit synthetic -Cwd. Sandbox deleted on success,
   kept on failure. Exit 1 on failure.
     pwsh -File test-sync-app-history-families.ps1 [<path to sync-app-history.ps1>]
 #>
 $Script = if ($args[0]) { [string]$args[0] } else { Join-Path $PSScriptRoot 'sync-app-history.ps1' }
-$sb = "C:\Dev\Temp\sync-app-history-families-test\$(Get-Date -Format 'yyyyMMdd-HHmmss')-$PID"
+function New-FamilySandbox {
+  # Use the OS temp path and include an apostrophe so every sync checks path argument handling.
+  [IO.Directory]::CreateTempSubdirectory("sync history's families-").FullName
+}
+$sb = New-FamilySandbox
 $repo = 'C:\SyncFamTest\repo'; $wt = "$repo\.claude\worktrees\wt1"   # synthetic: never a real checkout
 $projRoot = "$sb\home\.claude\projects"
 $ccs = "$sb\app\Claude\claude-code-sessions"; $ws = [guid]::NewGuid().ToString()
@@ -72,8 +77,13 @@ Set-Content "$F\deleted_$pGuid" 'x' -NoNewline                                  
 
 $fail = 0
 function check($name, $ok) { if ($ok) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
+# Keep all paths out of the command source, including a script path supplied on the CLI.
+$syncCommand = @'
+$env:APPDATA, $env:USERPROFILE, $syncScript, $workspace = $args
+& $syncScript -Cwd $workspace -AssumeAppClosed *>&1
+'@
 function run {
-  $out = @(pwsh -NoProfile -Command "`$env:APPDATA='$sb\app'; `$env:USERPROFILE='$sb\home'; & '$Script' -Cwd '$repo' -AssumeAppClosed *>&1" 2>&1 | ForEach-Object { "$_" })
+  $out = @(pwsh -NoProfile -NonInteractive -CommandWithArgs $syncCommand (Join-Path $sb 'app') (Join-Path $sb 'home') $Script $repo 2>&1 | ForEach-Object { "$_" })
   $script:lastOut = $out
   if ($LASTEXITCODE -ne 0) { "FAIL sync exited $LASTEXITCODE"; $script:fail++ }
   $out | Where-Object { $_ -match 'rror|xception|WARNING|classified' } | ForEach-Object { "    $_" }
@@ -126,7 +136,7 @@ if ($fail) { "FAILED: $fail (sandbox kept: $sb)"; exit 1 }
 Remove-Item -LiteralPath $sb -Recurse -Force
 
 # ---- second sandbox: one session id in two folders, a date-titled parent, worktree-only transcripts -----
-$sb = "C:\Dev\Temp\sync-app-history-families-test\$(Get-Date -Format 'yyyyMMdd-HHmmss')-$PID-2"
+$sb = New-FamilySandbox
 $projRoot = "$sb\home\.claude\projects"; $ccs = "$sb\app\Claude\claude-code-sessions"; $ws = [guid]::NewGuid().ToString()
 $A = "$ccs\aaaaaaaa-0000-0000-0000-000000000001\$ws"; $B = "$ccs\bbbbbbbb-0000-0000-0000-000000000002\$ws"; $C = "$ccs\cccccccc-0000-0000-0000-000000000003\$ws"
 $pDir = "$projRoot\C--SyncFamTest-repo"; $wDir = "$projRoot\C--SyncFamTest-repo--claude-worktrees-wt1"
