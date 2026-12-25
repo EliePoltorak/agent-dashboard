@@ -96,6 +96,14 @@ def jwt_email(tok):
         return ""
 
 
+def codex_email(home):
+    """The address of the login in a Codex home as it is now (the email claim of auth.json's id_token), or ''."""
+    try:
+        return jwt_email(read_json(os.path.join(home, "auth.json"))["tokens"]["id_token"])
+    except (KeyError, TypeError):
+        return ""
+
+
 def read_json(path):
     try:
         with open(path, encoding="utf-8-sig") as fh:
@@ -202,7 +210,7 @@ class Settings:
         return old or l
 
     def codex_email(self, d):
-        return jwt_email(((read_json(os.path.join(d, "auth.json")) or {}).get("tokens") or {}).get("id_token") or "")
+        return codex_email(d)
 
     def codex_labels(self):
         return sorted(os.path.basename(d) for d in glob.glob(os.path.join(self.homes, "*")) if os.path.isfile(os.path.join(d, "auth.json")) and NEW_RE.fullmatch(os.path.basename(d)))
@@ -355,7 +363,7 @@ class Settings:
         seats, in_use = [], self.in_use("codex")      # a seat is in use exactly when the guards (remove, switch) say so: the reading, the pointer and the live sign-in's home all count
         for l in self.codex_labels():
             a = self.bacct("codex", l)
-            seats.append({"label": l, "email": a.get("email") or jwt_email(((read_json(os.path.join(self.homes, l, "auth.json")) or {}).get("tokens") or {}).get("id_token") or ""),
+            seats.append({"label": l, "email": self.codex_email(os.path.join(self.homes, l)),
                           "plan": a.get("plan") or "", "weight": self.weight_of("codex", l, a), "active": {"app": l.lower() in in_use},
                           "headroom": self.headroom(a.get("windows")), "capped": self.capped(a.get("windows")), "health": {"ok": a.get("ok", True), "note": a.get("note", "")}})
         can = ["add", "weight", "remove", "best"] + (["switch"] if os.path.isfile(os.path.join(self.here, "codex-app-rotator.ps1")) else [])
@@ -369,7 +377,7 @@ class Settings:
         for pid, name in LATER.items():      # a tab each, with no seats and no sign-in status: only Kimi's sign-in button, when it is installed
             provs.append({"id": pid, "name": name, "kind": "later", "seats": [], "removed": [], "can": [], "signin": pid == "kimi" and self.kimi_exe() is not None})
         provs.append({"id": "muse", "name": "Muse (Meta)", "kind": "unsupported", "seats": [], "removed": [], "can": [],
-                      "how": "Seats can't be switched for Muse: this PC doesn't keep its login anywhere the dashboard can find (no login file, no Windows Credential Manager entry). To sign in or change account, press the button below.",
+                      "how": "Seats can't be switched for Muse: the dashboard only reads its login, to show the account's address. To sign in or change account, press the button below.",
                       "signin": self.which("muse") is not None})
         return {"providers": provs}
 

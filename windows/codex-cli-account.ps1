@@ -187,12 +187,15 @@ function Format-ReadError([string]$label, [string]$err) {
 }
 # Saves a live survey row in the statusband cache shape, so the usage dashboard can show seats
 # that never run the statusband themselves. Reading only; never touches auth.json.
-function Save-SurveyReading([string]$label, $wk, $ss, $a) {
+# $email is the home's address from before the usage check: a home signed in to another account meanwhile gets no reading.
+function Save-SurveyReading([string]$label, $wk, $ss, $a, $email) {
   $dir = Join-Path (Join-Path $HomesDir $label) 'cache-statusband-codex'
   if (-not (Test-Path (Join-Path $HomesDir $label)) -or (-not $wk -and -not $ss)) { return }
+  if ((Decode-Email (Home-Auth $label)) -ne $email) { return }
   $win = { param($w, $mins) if ($w -and $null -ne $w.used_percent) { [ordered]@{ usedPercent = $w.used_percent; windowDurationMins = $mins; resetsAt = $w.reset_at } } }
   $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
   $rec = [ordered]@{ version = 3; fetchedAt = $now; identityKey = "seat:$label"; source = 'codex-usage survey'
+                     accountEmail = $email      # so the dashboard can tell a reading of the account this home held before
                      primary = (& $win $wk 10080); secondary = (& $win $ss 300)
                      availableCount = [int]$a.reset_credits_available
                      credits = @(@($a.reset_credit_details) | Where-Object { $_ } | ForEach-Object { [ordered]@{ title = $(if ($_.title) { [string]$_.title } else { 'Banked reset' }); expiresAt = $_.expires_at } }) }
@@ -205,6 +208,7 @@ function Save-SurveyReading([string]$label, $wk, $ss, $a) {
 }
 function Probe-All {
   if (-not (Test-Path $FailoverPy)) { return $null }
+  $emails = @{}; foreach ($h in Get-Homes) { $emails[$h] = Decode-Email (Home-Auth $h) }
   try { $out = & python $FailoverPy --check 2>$null } catch { return $null }
   try { $j = (@($out) -join "`n") | ConvertFrom-Json } catch { return $null }
   if (-not $j.accounts) { return $null }
@@ -218,7 +222,7 @@ function Probe-All {
     }
     $wk = if ($a.weekly) { $a.weekly } else { $a.secondary }
     $ss = $a.session
-    Save-SurveyReading $p.Name $wk $ss $a
+    Save-SurveyReading $p.Name $wk $ss $a $emails[$p.Name]
     $map[$p.Name] = [pscustomobject]@{
       ok=$true; plan=$a.plan_type; capped=[bool]$a.limit_reached
       regime=$(if ($a.regime) { $a.regime } else { 'weekly' })

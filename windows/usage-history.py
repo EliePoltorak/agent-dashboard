@@ -48,7 +48,7 @@ import urllib.request
 import zlib
 
 try:
-    import dashboard_settings          # the Settings panel (dashboard_settings.py + settings.js); the page works without it
+    import dashboard_settings          # the Settings panel (dashboard_settings.py + settings.js); the page works without it, but shows no Codex addresses
 except ImportError:
     dashboard_settings = None
 
@@ -326,7 +326,7 @@ def read_claude():
 
 
 def parse_codex(c):
-    """One rate-limits cache -> (seat dict or None, email). 10080 min is the weekly window, 300 the 5-hour.
+    """One rate-limits cache -> seat dict or None. 10080 min is the weekly window, 300 the 5-hour.
     Banked resets, when the cache carries them (the statusband caches and rate-limits-survey.json share the shape):
     availableCount -> seat["banked"], credits [{title, expiresAt}] -> seat["bankedList"] (only those with an expiry; the count can be larger)."""
     seat = {"ts": int((_f(c.get("fetchedAt")) or 0) / 1000)}
@@ -345,7 +345,7 @@ def parse_codex(c):
             cr = c.get("credits")
             seat["bankedList"] = sorted(({"title": str(x.get("title") or "Reset"), "expiresAt": int(e)} for x in (cr if isinstance(cr, list) else [])
                                          if isinstance(x, dict) and (e := _f(x.get("expiresAt"))) is not None), key=lambda x: x["expiresAt"])
-    return (seat if len(seat) > 1 else None), c.get("accountEmail")
+    return seat if len(seat) > 1 else None
 
 
 def _codex_caches(d):
@@ -375,40 +375,97 @@ def codex_homes_gone(cdir=None):
         return False
 
 
-def read_codex(cdir=None, sink=None):
-    """({label: seat}, {label: email}) from the local caches only; never runs node or the network.
-    `sink`, when given, collects (label, cache) for every cache that got a label, the older ones too.
+def read_codex(cdir=None, sink=None, logins=None):
+    """({label: seat}, {label: email}); never runs node or the network. Seats come from the local caches, addresses from each home's login as it is now, never a cache.
+    A cache that names another address than the home's login is the account the home held before: it counts for the home that
+    holds that account now, if any, and never for this one. (Older readings of the old account in the history are kept out by the seat's "lg": see codex_logins.)
+    A login that cannot be read now (signed out, or caught mid-rewrite) is taken to be the one last seen: `logins`, codex_logins' map (None: the
+    provider cache's, or none for a given cdir). That address is only compared, never returned.
+    A cache that names no address (a survey saved by an older codex-cli-account.ps1) is judged by its time: one fetched before the home's last change of
+    account was first seen (or any, when `logins` shows that the change is new) is not the home's; with no change known it counts as the home's.
+    `sink`, when given, collects (label, cache) for every cache that counts for a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
-    identityKey "seat:X" when X is a home, else the home whose caches carry the same accountEmail. Newest fetchedAt wins."""
+    identityKey "seat:X" when X is a home (not one signed in to, or last seen with, another address), else the home whose login has the same address (for a home whose login gives none:
+    the one last seen with it, or, never seen with any, whose caches name it). Newest fetchedAt wins."""
+    if logins is None:
+        logins = {} if cdir else codex_logins(load_pcache(), {}, time.time())
     cdir = cdir or os.path.join(HOME, ".codex")
     best, by_email = {}, {}
-    login = {}
-    for d in sorted(glob.glob(os.path.join(cdir, "homes", "*"))):
+    login, emails, foreign = {}, {}, []        # foreign: caches in a home's folder that are of the account it held before
+    read_email = getattr(dashboard_settings, "codex_email", None)      # None: no module, or an older copy beside this file
+    homes = sorted(glob.glob(os.path.join(cdir, "homes", "*")))
+    for d in homes:
+        email = read_email(d) if read_email else ""
+        if email:
+            emails[os.path.basename(d)] = email
+            by_email.setdefault(email.lower(), os.path.basename(d))
+    known = dict(emails)
+    for label in map(os.path.basename, homes):      # after every live login: an account that is in another home now is that home's
+        last = (logins.get(label) or {}).get("email")
+        if last and label not in emails:
+            known[label] = last
+            by_email.setdefault(last.lower(), label)
+
+    def other_account(c, label):
+        named, seen = str(c.get("accountEmail") or "").lower(), logins.get(label) or {}
+        if named:
+            return label in known and named != known[label].lower()
+        if seen.get("email") and label in known and seen["email"].lower() != known[label].lower():
+            return True                                # the change is first seen now: whatever is here was fetched before it
+        return (_f(c.get("fetchedAt")) or 0) / 1000 < (seen.get("since") or 0)
+
+    for d in homes:
         label = os.path.basename(d)
-        login[label] = os.path.isfile(os.path.join(d, "auth.json"))    # existence only: auth.json is never read
+        login[label] = os.path.isfile(os.path.join(d, "auth.json"))
         best[label] = None
         for c in _codex_caches(d):
+            if other_account(c, label):
+                foreign.append(c)
+                continue
             if sink is not None:
                 sink.append((label, c))
-            if c.get("accountEmail"):
-                by_email.setdefault(c["accountEmail"], label)
+            if c.get("accountEmail") and label not in known:
+                by_email.setdefault(str(c["accountEmail"]).lower(), label)
             if _newer(c, best[label]):
                 best[label] = c
-    for c in _codex_caches(cdir):
+    for c in list(_codex_caches(cdir)) + foreign:
         m = re.fullmatch(r"seat:(.+)", str(c.get("identityKey") or ""))
-        label = m.group(1) if m and m.group(1) in best else by_email.get(c.get("accountEmail"))
+        label = m.group(1) if m and m.group(1) in best else None
+        if label and other_account(c, label):
+            label = None
+        label = label or by_email.get(str(c.get("accountEmail") or "").lower())
         if label and sink is not None:
             sink.append((label, c))
         if label and _newer(c, best[label]):
             best[label] = c
-    seats, emails = {}, {}
+    seats = {}
     for label, c in best.items():
-        seat, email = parse_codex(c) if c else (None, None)
+        seat = parse_codex(c) if c else None
         seats[label] = seat or {"ok": False, "note": "no usage cached yet" if login[label] else "no saved login on this PC"}
-        if email:
-            emails[label] = email
     return seats, emails
+
+
+def codex_logins(cache, emails, now):
+    """{label: {"email": address, "since": t}} of the Codex homes: the account each was last seen signed in to, and when a change of account was first seen (no "since":
+    never). It lives in the provider cache. sample() puts "since" on the home's seat as "lg", a time and never an address, and of_login then keeps
+    every reading of the account before it off the seat. A home whose address cannot be read now (signed out, removed) keeps its entry, so the next login is still compared."""
+    shown = (cache.get("emails") or {}).get("codex") or {}
+    out = dict({label: {"email": e} for label, e in shown.items() if e}, **(cache.get("codex_login") or {}))       # no entry yet: the address shown so far
+    for label, email in emails.items():
+        e = out.get(label) or {}
+        was = e.get("email")
+        since = int(now) if was and was.lower() != email.lower() else e.get("since")
+        out[label] = dict({"email": email}, **({"since": since} if since else {}))
+    return out
+
+
+def of_login(x, lg):
+    """Whether reading `x` is of the login a seat has had since `lg` (None: it never changed): recorded under that login, or measured since.
+    `lg` is when the change was first seen, so a session-log point or saved record from between the sign-in and the next sample is left out too: nothing in it says whose it is.
+    (A usage cache is judged in read_codex instead, by the address it names, or by its time when it names none, and sample() gives its reading the seat's `lg`; when the change was forgotten, see newest_codex.
+    read_live() sets "lg" too, on a seat whose address differs from the one before.)"""
+    return not lg or x.get("lg") == lg or (x.get("ts") or 0) >= lg
 
 
 def _norm_iso(s):
@@ -569,6 +626,17 @@ def load_muse_collector():
         return _muse_helper[1]
 
 
+def muse_email():
+    """The address of the login Muse Code holds now (that one field of its own auth.json, read-only), or None. Never logged."""
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "muse", "auth.json")
+    try:
+        with open(path, encoding="utf-8-sig") as fh:
+            e = json.load(fh)["providers"]["meta"]["user_email"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return e if isinstance(e, str) and e else None
+
+
 def fetch_muse(now):
     """Read Muse allowance with the dashboard's process timeout and child priority."""
     exe = (os.name == "nt" and (shutil.which("muse.exe") or shutil.which("muse.cmd"))) or shutil.which("muse")
@@ -585,7 +653,7 @@ def fetch_muse(now):
     if str(reading.get("error", "")).startswith("Muse usage unavailable. not_logged_in"):
         return {"ok": False, "note": MUSE_SIGNED_OUT}, None
     # Relative resets run from the CLI reading, which can be well after sample start.
-    return muse_seat(reading, time.time()), None
+    return muse_seat(reading, time.time()), muse_email()
 
 
 KIMI_EVERY = 300
@@ -601,6 +669,15 @@ def kimi_home():
 def kimi_installed(home=None, which=None):
     """Kimi Code is installed: `kimi` on PATH, or its own bin folder in the Kimi home (the installer does not always touch PATH)."""
     return bool((which or shutil.which)("kimi")) or os.path.isfile(os.path.join(home or kimi_home(), "bin", "kimi.exe" if os.name == "nt" else "kimi"))
+
+
+def kimi_login_stamp(home=None):
+    """The login file's time and size: unchanged means the same login, so the same account. None when there is no file."""
+    try:
+        st = os.stat(os.path.join(home or kimi_home(), "credentials", "kimi-code.json"))
+    except OSError:
+        return None
+    return "%d:%d" % (st.st_mtime_ns, st.st_size)
 
 
 def kimi_token(now, home=None):
@@ -656,8 +733,17 @@ def kimi_seat(j, now):
     return seat if any(wid in seat for _, wid, _, _ in KIMI_WINDOWS) else None
 
 
+def kimi_email(base, headers, post):
+    """The signed-in account's address from Kimi Code's own "who am I" call (its login file holds none): "" when it answers that there is none (a phone-only account), None when it could not be asked."""
+    code, j = post(urllib.request.Request(base + "/me", headers=headers), 10)
+    if code != 200 or not isinstance(j, dict):
+        return None
+    e = j.get("email")
+    return e if isinstance(e, str) else ""
+
+
 def fetch_kimi(now, home=None, post=http_json):
-    """-> (seat, None) like fetch_muse: no seat at all (so no tab) when Kimi Code is not installed; installed but with no usable login, a note that says to log in."""
+    """-> (seat, email) like fetch_muse: no seat at all (so no tab) when Kimi Code is not installed; installed but with no usable login, a note that says to log in."""
     if not kimi_installed(home):
         return None, None
     state, tok = kimi_token(now, home)
@@ -668,13 +754,15 @@ def fetch_kimi(now, home=None, post=http_json):
     base = kimi_base(home)
     if base is None:
         return {"ok": False, "note": "Kimi usage not read: KIMI_CODE_BASE_URL is not an https address"}, None
-    code, j = post(urllib.request.Request(base + "/usages", headers={"Authorization": "Bearer " + tok, "Accept": "application/json"}), 10)
+    headers = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
+    code, j = post(urllib.request.Request(base + "/usages", headers=headers), 10)
     if code in (401, 403):
         return {"ok": False, "note": KIMI_EXPIRED}, None
+    email = kimi_email(base, headers, post) if code == 200 else None      # offline: no second 10 s wait
     seat = kimi_seat(j, now) if code == 200 else None
     if not seat:
-        return {"ok": False, "note": "Kimi usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, None
-    return seat, None
+        return {"ok": False, "note": "Kimi usage unavailable (%s)" % (_bad(code, j) if code != 200 else "unexpected response")}, email
+    return seat, email
 
 
 LS_PATH = "/exa.language_server_pb.LanguageServerService/GetUserStatus"
@@ -1132,15 +1220,24 @@ def pcache_merge(before, after, *, refreshed=None):
         _merge(c, before, after)
 
 
-def read_live(pid, label, fetch, every, now, force, cache):
-    """A rate-limited live provider: reuse the last result inside `every` seconds unless forced."""
+def read_live(pid, label, fetch, every, now, force, cache, login=None):
+    """A rate-limited live provider: reuse the last result inside `every` seconds unless forced.
+    `login` stamps the login file, for an address that needs a request: a read that could not ask (email None) keeps it while that file is unchanged; one that was told there is none ("") drops it.
+    An address other than the one before is another account: the seat gets the time as "lg", so no reading of the account before it is shown for it (see of_login)."""
     c = cache.get(pid) or {}
     if not force and c.get("at") and now - c["at"] < every:
         return c.get("seat")
+    stamp = login() if login else None      # taken before fetch reads the file: a rewrite in between drops the address next time
     seat, email = fetch(now)
-    cache[pid] = {"at": int(now), "seat": seat}
+    was = ((cache.get("emails") or {}).get(pid) or {}).get(label)
+    lg = int(now) if email and was and was.lower() != email.lower() else c.get("lg")
+    if seat and lg:
+        seat = dict(seat, lg=lg)
+    cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {}), **({"lg": lg} if lg else {})}
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
+    elif email == "" or not (seat and stamp and stamp == c.get("login") == login()):      # none, signed out or maybe another login: unknown, never the previous account's
+        ((cache.get("emails") or {}).get(pid) or {}).pop(label, None)
     return seat
 
 
@@ -1948,7 +2045,7 @@ def _live_muse(rec, cache, now, force):
 
 def _live_kimi(rec, cache, now, force):
     try:
-        seat = read_live("kimi", "kimi", fetch_kimi, KIMI_EVERY, now, force, cache)
+        seat = read_live("kimi", "kimi", fetch_kimi, KIMI_EVERY, now, force, cache, kimi_login_stamp)
     except Exception as e:
         applog("sample: kimi read failed: %s: %s" % (type(e).__name__, e))
         seat = {"ok": False, "note": "Kimi usage unavailable (%s)" % type(e).__name__}
@@ -2036,11 +2133,18 @@ def sample(now, force=False, only=None, *, staged=None):
     """One reading of every provider -> the record to save. `only` (a set of provider ids) limits the live reads (Grok, Muse, Kimi, Gemini) to those: the others are not read
     and not recorded this time, and keep their cached values. None reads them all. The server stages the live reads before taking its lock."""
     rec = {"t": int(now), "s": read_claude()}
-    cache = load_pcache()
-    codex, cemails = read_codex()
+    try:
+        cache, intact = load_pcache(strict=True), True
+    except PcacheError:                         # no login is remembered this time: newest_codex takes the time of a change from the history, and the saved logins are left alone below
+        cache, intact = {}, False
+    codex, cemails = read_codex(logins=codex_logins(cache, {}, now))
+    logins = codex_logins(cache, cemails, now)
     for label, fresh in (cache.get("codex_fresh") or {}).items():     # a reading taken after an applied reset, until the cache catches up
-        if label in codex and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
-            codex[label] = fresh
+        if label in codex and of_login(fresh, (logins.get(label) or {}).get("since")) and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
+            codex[label] = dict(fresh)
+    for label, seat in codex.items():
+        if (logins.get(label) or {}).get("since"):
+            seat["lg"] = logins[label]["since"]
     lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: the merge below neither re-adds nor drops a mark
     if codex or codex_homes_gone():     # recorded even when empty once the last saved home is removed: that snapshot must win in latest_of over the older seats
         rec["codex"] = codex
@@ -2048,6 +2152,8 @@ def sample(now, force=False, only=None, *, staged=None):
     try:
         with pcache_txn() as current:
             if codex:
+                if intact:
+                    _merge(current.setdefault("codex_login", {}), cache.get("codex_login") or {}, logins)
                 _merge(current.setdefault("emails", {}).setdefault("codex", {}), (cache.get("emails") or {}).get("codex") or {}, cemails)
             for pid in pids:
                 old = provider_view(before, pid)
@@ -2135,6 +2241,8 @@ def _step(sa_all, sb_all, key, pid="claude"):
     for label, sb in sb_all.items():
         sa, w = sa_all.get(label), wt(pid, label)[0]
         if not sa or w <= 0 or sa.get(key) is None or sb.get(key) is None:
+            continue
+        if (sa.get("lg") or 0) != (sb.get("lg") or 0):      # the home changed account in between: two accounts' figures, not use
             continue
         ra, rb = sa.get(key + "r") or 0, sb.get(key + "r") or 0
         # A reset: both resets exist and moved forward >1h (>2h for Muse: its resets come from hour-rounded text ("in 1d 23h"), so two reads a whole number of hours apart can differ by up to an hour with no reset), or the earlier read has none, the later one does and the use fell to under half the earlier use (a small dip is not a reset). A missing earlier reset alone is not one: it can be a read whose reset text did not parse, and counting it faked a whole window of use in one step. So a real reset whose new use is at least half the earlier use, after a read with no reset, is not counted (a deliberate undercount).
@@ -2278,8 +2386,8 @@ def latest_of(hist, pid):
         if s.get("ok") is False:
             for h in reversed(rows):
                 x = seats_of(h, pid).get(label)
-                if x and x.get("note") in SIGNED_OUT_NOTES:
-                    break  # a failed probe after logout must not resurrect the old account
+                if x and (x.get("note") in SIGNED_OUT_NOTES or not of_login(x, s.get("lg"))):
+                    break  # a failed probe after logout, or after a login to another account, must not resurrect the old account
                 if x and x.get("ok") is not False and x.get("ts"):
                     seats[label] = dict(x, note=s.get("note"))
                     seats[label].pop("idle", None)          # a failure after an idle read is not "idle" (only Muse seats carry the key)
@@ -2298,7 +2406,7 @@ def carry_good(hist, pid):
     for h in hist:
         seats = seats_of(h, pid)
         for label, seat in seats.items():
-            if seat.get("note") in SIGNED_OUT_NOTES:
+            if seat.get("note") in SIGNED_OUT_NOTES or not of_login(last.get(label) or {}, seat.get("lg")):
                 last.pop(label, None)
         fill = {label: last[label] for label, s in seats.items() if s.get("ok") is False and label in last and h["t"] - last[label]["ts"] <= CARRY_MAX}
         for label, s in seats.items():
@@ -2367,9 +2475,9 @@ def muse_fill_idle(hist):
         seats, fill = h.get("muse") or {}, {}
         if isinstance(seats, dict):
             for label, s in seats.items():
-                if s.get("note") in SIGNED_OUT_NOTES:
+                if s.get("note") in SIGNED_OUT_NOTES or not of_login(last.get(label) or {}, s.get("lg")):      # signed out, or another account since
                     last.pop(label, None)
-                elif s.get("idle"):
+                if s.get("idle"):
                     if label in last:
                         fill[label] = dict({k: last[label][k] for k in ("w", "wr", "wp") if k in last[label]}, **s)
                 elif s.get("ok") is not False and s.get("ts"):
@@ -2415,7 +2523,7 @@ def build_provider(hist, pid, emails, now, extra):
             a["windows"].append(w)
         a["ok"] = a["ok"] and (bool(a["windows"]) or bool(s.get("idle")))      # an idle Muse has no figures yet but is a good read
         a["badges"] = [BADGE[k] for k, v in use.items() if v == label]
-        bs = next((x for x in (seats_of(h, pid).get(label) or {} for h in reversed(hist)) if x.get("banked") is not None), {})   # imported log records carry no credits
+        bs = next((x for x in (seats_of(h, pid).get(label) or {} for h in reversed(hist)) if x.get("banked") is not None and of_login(x, s.get("lg"))), {})   # imported log records carry no credits; the account before a new login had its own
         w, wsrc = wt(pid, label)
         if w != 1:
             a["w"], a["wsrc"] = w, wsrc
@@ -2894,17 +3002,19 @@ def rollout_events(path, strict=False):
         return
 
 
-def codex_events(cdir, now, since, known):
+def codex_events(cdir, now, since, known, changed=None):
     """[(t, seat, wins)] oldest first. `known` {window id: {reset: {seats}}} is seeded from the labelled caches; each home's own events add to it,
-    and an active-login event goes to the one seat whose known reset for that window is within SLOP s (no match, or several seats: skipped)."""
-    own, act = [], []
+    and an active-login event goes to the one seat whose known reset for that window is within SLOP s (no match, or several seats: skipped).
+    `changed` {seat: time its change of account was first seen}: a reset the home's log shows from before that is the old account's, so it matches only events from before it too."""
+    changed, own, act, before = changed or {}, [], [], {}
     for f, seat in rollout_files(cdir, now, since):
         (own if seat else act).extend((t, seat, w) for t, w in rollout_events(f, strict=True))
-    for _, seat, wins in own:
+    for t, seat, wins in own:
         for w, (_, r, _) in wins.items():
-            known.setdefault(w, {}).setdefault(r, set()).add(seat)
+            (before if t < changed.get(seat, 0) else known).setdefault(w, {}).setdefault(r, set()).add(seat)
     for t, _, wins in act:
-        seats = {x for w, (_, r, _) in wins.items() for kr, ss in known.get(w, {}).items() if abs(kr - r) <= SLOP for x in ss}
+        seats = {x for m in (known, before) for w, (_, r, _) in wins.items() for kr, ss in m.get(w, {}).items() if abs(kr - r) <= SLOP
+                 for x in ss if m is known or t < changed[x]}
         if len(seats) == 1:
             own.append((t, seats.pop(), wins))
     return sorted((e for e in own if e[0] >= now - KEEP_DAYS * DAY), key=lambda e: e[0])
@@ -2913,7 +3023,7 @@ def codex_events(cdir, now, since, known):
 def rollout_records(events, taken, rebuilt, hist=(), carry=False):
     """History records from attributed events: one per 5 minutes, each carrying every seat seen so far at its newest state;
     none in a 5-minute bucket listed in `taken` (a recorded point is never overwritten). `rebuilt` flags them b like the Claude backfill.
-    A seat's state starts from (and is refreshed by) the latest earlier `hist` record when that reading is newer, so a seat idle in the logs
+    A seat's state starts from (and is refreshed by) the latest earlier `hist` record when that reading is newer, or is of a newer login ("lg") whatever its age, so a seat idle in the logs
     stays in records that build_limit reads as the whole pool, and a seat a sampled record does not list (removed from Codex) is dropped from it there. An event older than the seat's state (a record's measurement can be newer than
     the record's own time) is not applied to that seat; the other seats' events and the bucketing go on as usual.
     With `carry`, when the last event falls in a taken bucket (so no record holds it), one more record flagged "carry" is added with every
@@ -2926,7 +3036,8 @@ def rollout_records(events, taken, rebuilt, hist=(), carry=False):
                 for s in [s for s in state if s not in prior[i]["codex"]]:
                     del state[s]
             for s, v in prior[i]["codex"].items():
-                if isinstance(v, dict) and (v.get("ts") or prior[i]["t"]) > (state.get(s) or {}).get("ts", -1):
+                old = state.get(s) or {}
+                if isinstance(v, dict) and (v.get("lg") or 0, v.get("ts") or prior[i]["t"]) > (old.get("lg") or 0, old.get("ts", -1)):      # a newer login's reading wins over the account before it, however old
                     state[s] = dict(v, ts=v.get("ts") or prior[i]["t"])
             i += 1
         st = state.setdefault(seat, {})
@@ -2966,19 +3077,33 @@ def newest_codex(rec, hist, new=()):
     so it cannot mask a newer reading or fake a drop in burn. A seat whose sample carries no measurement (a note, no ts) takes the newest reading
     among `new` alone, never an earlier record's (a seat with no usage cached would otherwise show the last sample's old figures as current):
     its note and ok are dropped then, since a measurement is not a failed read (latest_of would swap a failed seat for an older good reading).
-    With nothing in `new` for it, it is left as it is.
-    A newer record supplies only the usage-window fields (CODEX_WINDOW_KEYS): its banked / bankedList were copied forward from older
+    With nothing in `new` for it, it is left as it is. The time of a home's last change of account ("lg") is also taken from the history when the
+    provider cache has lost it (the file was deleted or cannot be read); this sample's cache reading, when from before that time, then gives way to the newest
+    record saved under the same login, banked resets included, or to a "no usage cached yet" note when there is none. A reading of the account the home held before its last login (of_login) is never taken.
+    Otherwise a newer record supplies only the usage-window fields (CODEX_WINDOW_KEYS): its banked / bankedList were copied forward from older
     records by rollout_records, and would overwrite the cache's fresher count of banked resets."""
     cur = rec.get("codex")
     if not isinstance(cur, dict):
         return rec
+    raised = set()
+    for h in hist:
+        for seat, v in (h.get("codex") or {}).items():
+            c = cur.get(seat)
+            if isinstance(c, dict) and isinstance(v, dict) and (v.get("lg") or 0) > (c.get("lg") or 0):
+                c["lg"] = v["lg"]
+                raised.add(seat)
 
     def measured(v):                        # a real reading: rollout_records carries every seat forward, an earlier note too (stamped with a ts but no window)
         return isinstance(v, dict) and bool(v.get("ts")) and v.get("ok") is not False and (v.get("w") is not None or v.get("s") is not None)
+    for seat in raised:                     # the change was not remembered when the cache was read, so one from before it is not trusted: the newest reading saved under this login counts instead
+        c = cur[seat]
+        if c.get("ts") and c["ts"] < c["lg"]:
+            mine = [v for v in ((h.get("codex") or {}).get(seat) for h in hist) if measured(v) and of_login(v, c["lg"])]
+            cur[seat] = dict(max(mine, key=lambda v: v["ts"]) if mine else {"ok": False, "note": "no usage cached yet"}, lg=c["lg"])
     best = {}
     for h in new:                           # only a measurement: rollout_records carries every seat forward, an earlier note too (stamped with a ts but no window)
         for seat, v in (h.get("codex") or {}).items():
-            if measured(v) and v["ts"] > (best.get(seat) or {}).get("ts", 0):
+            if measured(v) and of_login(v, (cur.get(seat) or {}).get("lg")) and v["ts"] > (best.get(seat) or {}).get("ts", 0):
                 best[seat] = v
     for seat, v in best.items():
         c = cur.get(seat)
@@ -2987,22 +3112,28 @@ def newest_codex(rec, hist, new=()):
     for h in list(new) + list(hist):        # every record, not the first one met: an older record can hold a newer measurement
         for seat, v in (h.get("codex") or {}).items():
             c = cur.get(seat)
-            if isinstance(c, dict) and measured(v) and c.get("ts") and v["ts"] > c["ts"]:      # a carried note, however new its ts, never replaces a reading
+            if isinstance(c, dict) and measured(v) and of_login(v, c.get("lg")) and c.get("ts") and v["ts"] > c["ts"]:      # a carried note, however new its ts, never replaces a reading
                 cur[seat] = dict({k: x for k, x in c.items() if k not in CODEX_WINDOW_KEYS}, **{k: x for k, x in v.items() if k in CODEX_WINDOW_KEYS})
     return rec
 
 
-def import_rollouts(hist, now, rebuilt, since=0, cdir=None, carry=False):
-    """-> (new records, {seat: (events, earliest t)}) from the Codex rollout logs; buckets `hist` already has a codex point in are left alone."""
-    cdir = cdir or os.path.join(HOME, ".codex")
+def import_rollouts(hist, now, rebuilt, since=0, cdir=None, carry=False, changed=None):
+    """-> (new records, {seat: (events, earliest t)}) from the Codex rollout logs; buckets `hist` already has a codex point in are left alone.
+    `changed`: {seat: time} of the last change of account of each seat in this tick's sample, including one `hist` does not hold yet."""
     sink, known = [], {}
-    read_codex(cdir, sink)
+    read_codex(cdir, sink)      # before cdir gets its default: only the real folder goes with the provider cache's logins
+    cdir = cdir or os.path.join(HOME, ".codex")
     for label, c in sink:
-        seat, _ = parse_codex(c)
+        seat = parse_codex(c)
         for w in "sw":
             if seat and seat.get(w + "r"):
                 known.setdefault(w, {}).setdefault(int(seat[w + "r"]), set()).add(label)
-    ev = codex_events(cdir, now, since, known)
+    changed = dict(changed or {})
+    for h in hist:
+        for seat, v in (h.get("codex") or {}).items():
+            if isinstance(v, dict) and v.get("lg"):
+                changed[seat] = max(changed.get(seat, 0), v["lg"])
+    ev = codex_events(cdir, now, since, known, changed)
     per = {}
     for t, seat, _ in ev:
         n, first = per.get(seat, (0, t))
@@ -3168,14 +3299,15 @@ def seat_runs(events, known):
 
 def codex_measure(cdir=None, now=None):
     """({seat: plan_type}, {seat: [(t, tokens per 1 % of weekly use)]}) from the rollout logs. A home's log belongs to that seat; an active-login event to the one
-    seat whose known weekly reset (the caches', and the homes' events') is within SLOP s of its own (none or several: skipped), as codex_events does. An active-login
+    seat whose known weekly reset (the caches', and the homes' events') is within SLOP s of its own (none or several: skipped), as codex_events does (but with no regard to a change of account: issue #133). An active-login
     log is measured one run at a time (seat_runs): the session's token counter keeps counting across a switch of seats, so a run ends at an event of another seat or
     of none, and a seat's pairs never span another seat's tokens (A, then B, then A is two A runs, each with its own anchor). The plan is the newest event's plan_type."""
+    known, sink = {}, []
+    read_codex(cdir, sink)      # before cdir gets its default, as in import_rollouts
     cdir, now = cdir or os.path.join(HOME, ".codex"), now or time.time()
-    files, known, sink = rollout_files(cdir, now, 0), {}, []
-    read_codex(cdir, sink)
+    files = rollout_files(cdir, now, 0)
     for label, c in sink:
-        seat, _ = parse_codex(c)
+        seat = parse_codex(c)
         if seat and seat.get("wr"):
             known.setdefault(int(seat["wr"]), set()).add(label)
     chunks = [(seat, rollout_cached(f)) for f, seat in files if seat]
@@ -3667,8 +3799,8 @@ class Store:
             self.append_rollouts(new)
             self.mark_import(now)
 
-    def read_rollouts(self, now, cdir=None, rec=None, mark=True):
-        """The rollout points since the last import, as records; `rec` (this tick's sample, not saved yet) holds its bucket, so none lands on it.
+    def read_rollouts(self, now, cdir=None, rec=None, mark=True, changed=None):
+        """The rollout points since the last import, as records; `rec` (this tick's sample, not saved yet) holds its bucket, so none lands on it; `changed`: see import_rollouts.
         With mark=False the watermark is left for the caller to move (mark_import) once the points and the sample are saved: a save that fails
         then re-reads the same logs next tick instead of skipping them. -> None when the import itself failed (the watermark is not moved), unless it
         has failed IMPORT_RETRIES times in a row: then -> [] and the watermark moves past those logs, so one that always fails cannot pin it.
@@ -3680,7 +3812,7 @@ class Store:
             applog("codex import: provider cache unreadable, import skipped this tick: %s" % e)
             return None
         try:
-            new, _ = import_rollouts(self.hist + ([rec] if rec else []), now, False, since, cdir, carry=True)
+            new, _ = import_rollouts(self.hist + ([rec] if rec else []), now, False, since, cdir, carry=True, changed=changed)
         except Exception as e:   # shortcut: a log we cannot read must not stop the sample
             self._import_fails = getattr(self, "_import_fails", 0) + 1
             applog("codex import error (%d in a row): %s: %s" % (self._import_fails, type(e).__name__, e))
@@ -4029,7 +4161,7 @@ class Store:
         with self.lock:
             now = time.time()       # local seat reads, reset marks and history belong to the locked snapshot, after any intervening action
             rec = sample(now, staged=staged)
-            new = self.read_rollouts(now, mark=False)       # first, and every point of them, so the sample is merged with all the logs saw
+            new = self.read_rollouts(now, mark=False, changed={s: v["lg"] for s, v in (rec.get("codex") or {}).items() if v.get("lg")})       # first, and every point of them, so the sample is merged with all the logs saw
             rec = newest_codex(rec, self.hist, new or [])
             self.hist = save(self.hist, rec, now)
             lift_awaits(rec.get("codex") or {}, load_pcache().get("codex_pending"))     # the session logs can carry a reading newer than any cache: it settles a wait too
@@ -4127,7 +4259,7 @@ class Store:
             try:
                 if new:
                     last = next((dict(h["codex"]) for h in reversed(self.hist) if h.get("codex") and not h.get("b")), {})      # a sampled record: a --backfill ("b") one lists only the seats the logs showed, and rollout_records drops the seats a sampled record lacks
-                    last[seat] = new
+                    last[seat] = dict(new, **{k: v for k, v in (last.get(seat) or {}).items() if k == "lg"})
                     self.hist = save(self.hist, {"t": int(now), "codex": last}, now)
             except Exception as e:   # shortcut: same broad catch as the handlers
                 if not spent:
@@ -4775,7 +4907,7 @@ def muse_loader_selftest():
     # A server restart must not see the helper as argv[0], even during the load.
     argv, restart = sys.argv[:], new_server_argv()
     getenv = os.getenv
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_CONFIG_HOME=tmp):      # never the real Muse login
         path = Path(tmp) / "fake_muse.py"
         path.write_text("import os\nos.getenv('_usage_history_muse_test_', __name__)\n"
                         "def collect_usage(exe, timeout, *, run):\n"
@@ -4873,7 +5005,14 @@ def muse_selftest():
         assert argv[1:] == ["usage", "--json"] and timeout == 30, argv
         return subprocess.CompletedProcess(argv, usage_code, reading, "Weekly: 95% used")
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, XDG_CONFIG_HOME=tmp):      # never the real Muse login
+        assert muse_email() is None                                         # no login file
+        login = Path(tmp) / "muse" / "auth.json"
+        login.parent.mkdir()
+        for bad in ('[]', '{"providers": {}}', '{"providers": {"meta": {"user_email": 5}}}', 'x'):
+            login.write_text(bad, encoding="utf-8")
+            assert muse_email() is None, bad
+        login.write_text('{"providers": {"meta": {"user_email": "muse@example.com"}}}', encoding="utf-8")
         exe = Path(tmp) / "muse.cmd"
         exe.touch()
         marker = exe.with_name(".muse-version")
@@ -4881,7 +5020,7 @@ def muse_selftest():
         with patch.object(shutil, "which", return_value=str(exe)), patch.dict(globals(), run_bounded=run):
             with patch.object(time, "time", return_value=now):
                 seat, email = fetch_muse(now)
-            assert email is None and seat == {
+            assert email == "muse@example.com" and seat == {
                 "ts": now, "s": 0.09, "sr": 1793961242, "w": 0.03, "wr": 1794182400,
                 "plan": "Muse Code Everyday Usage",
             }, seat
@@ -4901,13 +5040,13 @@ def muse_selftest():
             reading, usage_code = "{bad json", 0
             assert fetch_muse(now)[0]["ok"] is False
             reading = '{"allowance":null,"reason":"not_logged_in"}'
-            assert fetch_muse(now)[0]["note"] == MUSE_SIGNED_OUT
+            assert fetch_muse(now) == ({"ok": False, "note": MUSE_SIGNED_OUT}, None)      # signed out: no address, whatever the file still says
             calls.clear()
             version = "Muse Code 1.4.12"
             marker.write_text(version, encoding="utf-8")
             old, _ = fetch_muse(now + 2)
             assert not old["ok"] and "Update Muse to see its usage" in old["note"], old
-            assert fetch_muse(now + 3) == (old, None) and calls == [["--version"]], calls
+            assert fetch_muse(now + 3) == (old, "muse@example.com") and calls == [["--version"]], calls
 
             calls.clear()
             version = "Muse Code 1.4.13"
@@ -5053,10 +5192,10 @@ def selftest():
     # banked resets: a cache with credits (sorted, those without an expiry left out), one without, a count above the list, an expired credit
     c = {"fetchedAt": 1793592327005, "primary": {"usedPercent": 13, "windowDurationMins": 10080, "resetsAt": 1794124925}, "secondary": None,
          "availableCount": 3, "credits": [{"title": "Full reset", "expiresAt": 1796166737}, {"title": "Full reset (Weekly + 5 hr)", "expiresAt": 1794009823}, {"title": "no expiry"}, "junk"]}
-    seat, _ = parse_codex(c)
+    seat = parse_codex(c)
     assert seat["banked"] == 3 and seat["bankedList"] == [{"title": "Full reset (Weekly + 5 hr)", "expiresAt": 1794009823}, {"title": "Full reset", "expiresAt": 1796166737}], seat
-    assert "banked" not in parse_codex(dict(c, availableCount=None))[0] and "bankedList" not in parse_codex({k: v for k, v in c.items() if k != "availableCount"})[0]
-    assert parse_codex(dict(c, availableCount=0, credits=None))[0]["bankedList"] == [] and parse_codex({"availableCount": 2, "credits": []})[0] is None
+    assert "banked" not in parse_codex(dict(c, availableCount=None)) and "bankedList" not in parse_codex({k: v for k, v in c.items() if k != "availableCount"})
+    assert parse_codex(dict(c, availableCount=0, credits=None))["bankedList"] == [] and parse_codex({"availableCount": 2, "credits": []}) is None
     bh = [{"t": 1794500000, "codex": {"A": dict(seat, ts=1794500000), "B": {"w": 0.1, "wr": 1794700000, "wp": WEEK, "ts": 1794500000}}},
           {"t": 1794500300, "codex": {"A": {"w": 0.2, "wr": 1794124925 + WEEK, "wp": WEEK, "ts": 1794500300}, "B": {"w": 0.1, "wr": 1794700000, "wp": WEEK, "ts": 1794500300}}}]       # newer, imported from a log: no credits
     ba = build(bh, 1794510000, {}, False, {})["providers"][0]["accounts"]
@@ -5064,14 +5203,14 @@ def selftest():
     assert "banked" not in ba[1]
     assert build([{"t": 1, "codex": {"A": dict(seat, banked=5, bankedList=seat["bankedList"][1:])}}], 1794510000, {}, False, {})["providers"][0]["accounts"][0]["banked"] == 5      # count above the list kept
     # codex cache: weekly only, then weekly + 5 hour, then nothing usable
-    c = {"fetchedAt": 1793592327005, "accountEmail": "x@y", "primary": {"usedPercent": 13, "windowDurationMins": 10080, "resetsAt": 1794124925}, "secondary": None}
-    seat, email = parse_codex(c)
-    assert seat == {"ts": 1793592327, "w": 0.13, "wr": 1794124925, "wp": 604800} and email == "x@y", seat
+    c = {"fetchedAt": 1793592327005, "primary": {"usedPercent": 13, "windowDurationMins": 10080, "resetsAt": 1794124925}, "secondary": None}
+    seat = parse_codex(c)
+    assert seat == {"ts": 1793592327, "w": 0.13, "wr": 1794124925, "wp": 604800}, seat
     c["primary"], c["secondary"] = ({"usedPercent": 40, "windowDurationMins": 300, "resetsAt": 5}, {"usedPercent": 7, "windowDurationMins": 10080, "resetsAt": 9})
-    seat, _ = parse_codex(c)
+    seat = parse_codex(c)
     assert seat["s"] == 0.4 and seat["sp"] == 18000 and seat["w"] == 0.07 and seat["wr"] == 9
     c["primary"], c["secondary"] = {"usedPercent": 1, "windowDurationMins": 60, "resetsAt": 5}, None
-    assert parse_codex(c)[0] is None                                       # an unknown window is ignored
+    assert parse_codex(c) is None                                       # an unknown window is ignored
 
     # read_codex: homes' own caches + the active login's, on a synthetic ~/.codex
     import tempfile
@@ -5085,7 +5224,10 @@ def selftest():
     with tempfile.TemporaryDirectory() as td:
         for lab in "ABCD":
             os.makedirs(os.path.join(td, "homes", lab))
-            open(os.path.join(td, "homes", lab, "auth.json"), "w").close()          # existence only: never read
+            open(os.path.join(td, "homes", lab, "auth.json"), "w").close()          # an unreadable login: no address, not the cache's
+        claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": "B@x"}).encode()).decode().rstrip("=")
+        with open(os.path.join(td, "homes", "B", "auth.json"), "w", encoding="utf-8") as fh:
+            json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
         for lab in "EF":
             os.makedirs(os.path.join(td, "homes", lab))                              # C: empty folders, no saved login
         put(os.path.join(td, "homes", "B"), "rate-limits-1.json", cx(2_000_000, 10, "seat:B", "b@x"))
@@ -5096,11 +5238,147 @@ def selftest():
         put(td, "rate-limits-c2.json", cx(500_000, 99, "seat:C", "c@x"))            # older than C's other reading -> loses
         put(td, "rate-limits-z.json", cx(9_000_000, 80, "seat:Z", "z@x"))            # unknown seat and email -> skipped
         put(td, "rate-limits-f.json", cx(5_000_000, 30, "seat:F", "f@x"))            # no auth.json but a reading -> shown
-        seats, em = read_codex(td)
+        from unittest.mock import patch
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)      # python -I leaves the script's folder off the path
+        with patch.dict(globals(), dashboard_settings=__import__("dashboard_settings")):
+            seats, em = read_codex(td)
     assert list(seats) == ["A", "B", "C", "D", "E", "F"] and seats["A"] == {"ok": False, "note": "no usage cached yet"}, seats
     assert seats["E"] == {"ok": False, "note": "no saved login on this PC"} and seats["F"]["w"] == 0.3, seats      # C
     assert seats["B"]["w"] == 0.6 and seats["C"]["w"] == 0.5 and seats["D"]["w"] == 0.7, seats
-    assert em == {"B": "b@x", "C": "c@x", "D": "d@x", "F": "f@x"}, em
+    assert em == {"B": "B@x"}, em      # the login there now (its caches say b@x: the same account), never a cache's address (c@x, d@x, f@x)
+
+    # a home signed in to another account: usage that names the old one is not shown for it, and goes to the home that has the old one now
+    with tempfile.TemporaryDirectory() as td, patch.dict(globals(), dashboard_settings=__import__("dashboard_settings")):
+        for lab, mail in (("A", "new@x"), ("B", "old@x")):
+            os.makedirs(os.path.join(td, "homes", lab))
+            claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": mail}).encode()).decode().rstrip("=")
+            with open(os.path.join(td, "homes", lab, "auth.json"), "w", encoding="utf-8") as fh:
+                json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
+        put(os.path.join(td, "homes", "A"), "rate-limits-1.json", cx(1_000_000, 90, "x", "old@x"))
+        seats, em = read_codex(td)
+        assert seats["A"] == {"ok": False, "note": "no usage cached yet"} and seats["B"]["w"] == 0.9 and em == {"A": "new@x", "B": "old@x"}, (seats, em)
+        sk_ = []
+        read_codex(td, sk_)
+        assert [x[0] for x in sk_] == ["B"], sk_                  # nor do the logs learn the old account's reset as this home's
+
+    # through sample(), the log import and the page: after a login to another account, nothing of the account before it comes back under the new address
+    def acct_(hist, now, pc):
+        return build(hist, now, pc["emails"], False, {})["providers"][0]["accounts"][0]
+    W_ = {"wr": 900000, "wp": 604800}
+    old_ = dict({"ts": 1000, "w": 0.9, "banked": 3, "bankedList": []}, **W_)
+    none_ = {"ok": False, "note": "no usage cached yet"}
+    def tick_(pc, hist, now, seat, email="new@x", new=(), load=None):
+        with patch.dict(globals(), read_claude=lambda: {}, load_pcache=load or (lambda strict=False: json.loads(json.dumps(pc))), lift_awaits=lambda *a: None,
+                        read_codex=lambda **k: ({"A": dict(seat)}, {"A": email} if email else {}), pcache_txn=lambda: __import__("contextlib").nullcontext(pc)):
+            hist.append(newest_codex(sample(now, staged=([], {}, {}, {})), hist, new))
+        return acct_(hist, now, pc)
+    for start_ in ({"emails": {"codex": {"A": "old@x"}}}, {"codex_login": {"A": {"email": "Old@x"}}}):      # the first sample after an update has only the address shown so far
+        pc_, hs_ = dict(json.loads(json.dumps(start_)), codex_fresh={"A": dict(old_, ts=1200, w=0.02)}), [{"t": 1000, "codex": {"A": old_}}]
+        assert tick_(pc_, hs_, 1300, none_, None)["windows"]                                       # signed out for a moment: the login is still remembered
+        ac_ = tick_(pc_, hs_, 2000, none_, new=[{"t": 1500, "codex": {"A": dict(old_, ts=1500)}}])
+        assert ac_["email"] == "new@x" and not ac_["ok"] and not ac_["windows"] and "banked" not in ac_, ac_
+        assert "w" not in carry_good(hs_, "codex")[-1]["codex"]["A"] and "@" not in json.dumps(hs_), hs_
+        ev_ = rollout_records([(1900, "A", {"w": (0.95, 900000, 604800)}), (2500, "A", {"w": (0.1, 900000, 604800)})], set(), False, hs_)
+        assert ev_[-1]["codex"]["A"]["w"] == 0.1 and ev_[-1]["codex"]["A"]["lg"] == 2000, ev_
+        hs_ += ev_[-1:]
+        for now_, new_ in ((2700, ev_[-1:]), (3000, ()), (3300, ())):                                # a reading only the logs have stays on show
+            ac_ = tick_(pc_, hs_, now_, none_, new=new_)
+            assert ac_["windows"][0]["used"] == 0.1 and "banked" not in ac_, (now_, ac_)
+    pc_, hs_ = {"codex_login": {"A": {"email": "old@x"}}, "codex_fresh": {"A": dict(old_, ts=1200, w=0.02)}}, [{"t": 1000, "codex": {"A": old_}}]
+    own_ = dict({"ts": 500, "w": 0.05}, **W_)                                                       # back to an account whose own cache is older than the other account's
+    for now_ in (2000, 2300):
+        ac_ = tick_(pc_, hs_, now_, own_)
+        assert ac_["windows"][0]["used"] == 0.05 and ac_["readAt"] == 500 and "banked" not in ac_, (now_, ac_)
+    ev_ = rollout_records([(1800, "A", {"w": (0.95, 900000, 604800)}), (2400, "Z", {"w": (0.5, 900000, 604800)})], set(), False, hs_)
+    assert ev_[-1]["codex"]["A"]["w"] == 0.05, ev_                                                  # nor through a record another seat's event makes
+    assert rollout_records([(2600, "Z", {"w": (0.5, 900000, 604800)})], set(), False, [{"t": 2000, "codex": {"A": dict(own_, lg=2000)}}, {"t": 2100, "codex": {"A": dict(own_, lg=2000)}}, {"t": 1990, "codex": {"A": dict(old_, ts=1900)}}])[-1]["codex"]["A"]["w"] == 0.05
+    pc_, hs_ = {"codex_login": {"A": {"email": "new@x"}}}, [{"t": 1000, "codex": {"A": old_}}]
+    assert tick_(pc_, hs_, 2000, none_)["windows"][0]["used"] == 0.9 and "lg" not in hs_[-1]["codex"]["A"]      # the same account: its last reading stays
+    pc_, hs_ = {"codex_login": {"A": {"email": "old@x"}}}, [{"t": 1000, "codex": {"A": old_}}]
+    tick_(pc_, hs_, 2000, none_)
+    def bad_(strict=False):
+        if strict:
+            raise PcacheError("locked")
+        return {}
+    pc_["codex_fresh"] = {"A": dict(old_, ts=1200, w=0.02)}
+    ac_ = tick_(pc_, hs_, 2100, none_, load=bad_)                                                    # the provider cache could not be read for a moment
+    assert not ac_["windows"] and pc_["codex_login"]["A"] == {"email": "new@x", "since": 2000}, (ac_, pc_)
+    pc_.clear()                                                                                      # the provider cache was deleted: the time of the change comes from the history
+    for now_ in (2300, 2600):
+        ac_ = tick_(pc_, hs_, now_, none_)
+        assert not ac_["windows"] and "banked" not in ac_ and hs_[-1]["codex"]["A"]["lg"] == 2000, (now_, ac_)
+    ac_ = tick_({}, hs_, 2900, old_, None)                                                           # and signed out as well, with the old account's cache still in the home
+    assert not ac_["windows"] and "banked" not in ac_ and "w" not in hs_[-1]["codex"]["A"], (ac_, hs_[-1])
+    assert not tick_({}, hs_, 3200, none_)["windows"]
+    hx_ = hs_ + [{"t": 3300, "codex": {"A": {"ts": 3290, "w": 0.3, "wr": 900000, "wp": 604800, "lg": 2000}}}]
+    assert tick_({}, hx_, 3500, old_, None)["windows"][0]["used"] == 0.3 and hx_[-1]["codex"]["A"] == dict(hx_[-2]["codex"]["A"]), hx_[-1]      # what this login has read since stays
+    hs_.append({"t": 3300, "codex": {"A": dict(own_, lg=2000)}})                                     # the account's own older cache, once told apart, stays
+    assert tick_({}, hs_, 3500, own_)["windows"][0]["used"] == 0.05 and hs_[-1]["codex"]["A"]["ts"] == 500, hs_[-1]
+    assert _step({"A": {"w": 0.05, "wr": 900000}}, {"A": {"w": 0.8, "wr": 900000, "lg": 2000}}, "w", "codex") == 0, "a change of account is not use"
+    assert abs(_step({"A": {"w": 0.05, "wr": 900000, "lg": 2000}}, {"A": {"w": 0.8, "wr": 900000, "lg": 2000}}, "w", "codex") - 0.75) < 1e-9
+
+    with tempfile.TemporaryDirectory() as td, patch.dict(globals(), dashboard_settings=__import__("dashboard_settings")):
+        for lab, mail in (("A", "new@x"), ("B", "old@x")):
+            os.makedirs(os.path.join(td, "homes", lab))
+            claim = __import__("base64").urlsafe_b64encode(json.dumps({"email": mail}).encode()).decode().rstrip("=")
+            with open(os.path.join(td, "homes", lab, "auth.json"), "w", encoding="utf-8") as fh:
+                json.dump({"tokens": {"id_token": "h.%s.s" % claim}}, fh)
+        put(os.path.join(td, "homes", "A"), "rate-limits-1.json", cx(1_000_000, 90, "x", "old@x"))
+        put(td, "rate-limits-a.json", cx(2_000_000, 80, "seat:A", "old@x"))
+        assert read_codex(td)[0]["B"]["w"] == 0.8      # tagged with its old seat, but the account is in B now
+        os.rename(os.path.join(td, "homes", "A", "auth.json"), os.path.join(td, "a.json"))      # A's login cannot be read for a moment: the last one seen still tells the accounts apart
+        real_, pc_, hs_ = read_codex, {"codex_login": {"A": {"email": "new@x", "since": 1500}}}, []
+        with patch.dict(globals(), read_claude=lambda: {}, load_pcache=lambda strict=False: json.loads(json.dumps(pc_)), lift_awaits=lambda *a: None,
+                        read_codex=lambda **k: real_(td, **k), pcache_txn=lambda: __import__("contextlib").nullcontext(pc_)):
+            sm_ = sample(2100, staged=([], {}, {}, {}))["codex"]
+        assert "w" not in sm_["A"] and sm_["B"]["w"] == 0.8 and "A" not in pc_["emails"]["codex"], (sm_, pc_)
+        put(td, "rate-limits-n.json", cx(1_900_000, 15, "x", "New@x"))
+        seats, em = read_codex(td, None, pc_["codex_login"])
+        assert seats["A"]["w"] == 0.15 and em == {"B": "old@x"}, (seats, em)                          # and its own usage still finds it
+        os.remove(os.path.join(td, "cache-statusband-codex", "rate-limits-n.json"))
+        os.rename(os.path.join(td, "a.json"), os.path.join(td, "homes", "A", "auth.json"))
+        hm_ = os.path.join(td, "home")                                                                # with no folder given, the provider cache's logins are used (the log import, the weights)
+        os.makedirs(os.path.join(hm_, ".codex", "homes", "A"))
+        put(os.path.join(hm_, ".codex", "homes", "A"), "rate-limits-1.json", cx(1_000_000, 90, "seat:A", "old@x"))
+        for kept_, want_ in (({"codex_login": {"A": {"email": "new@x"}}}, []), ({"emails": {"codex": {"A": "new@x"}}}, []), ({}, ["A"])):
+            for by_ in (lambda sk: read_codex(None, sk), lambda sk: import_rollouts([], 3000, False), lambda sk: codex_measure(None, 3000)):
+                sk_ = []
+                with patch.dict(globals(), HOME=hm_, load_pcache=lambda strict=False: json.loads(json.dumps(kept_)), read_codex=lambda c=None, s=None, l=None: (real_(c, s, l), sk_.extend(s))[0]):
+                    by_([])
+                assert [x[0] for x in sk_] == want_, (kept_, sk_)
+        put(td, "rate-limits-x.json", cx(3_000_000, 77, "x", "Old@x"))
+        seats, em = read_codex(td)
+        assert "w" not in seats["A"] and seats["B"]["w"] == 0.77, seats
+        put(os.path.join(td, "homes", "A"), "rate-limits-survey.json", cx(1_500_000, 20, "seat:A", None))      # a survey saved before surveys named the address
+        assert read_codex(td)[0]["A"]["w"] == 0.2
+        for seen_, w_ in (({"email": "New@x"}, 0.2), ({"email": "New@x", "since": 1500}, 0.2), ({"email": "new@x", "since": 1600}, None), ({"email": "old@x"}, None)):      # it names nobody: its time decides
+            sk_ = []
+            assert read_codex(td, sk_, {"A": seen_})[0]["A"].get("w") == w_ and ("A" in [x[0] for x in sk_]) == bool(w_), (seen_, sk_)
+        pc_, hs_ = {"codex_login": {"A": {"email": "old@x"}}}, [{"t": 1600, "codex": {"A": {"ts": 1500, "w": 0.2, "wr": 900000, "wp": 604800}}}]
+        for now_ in (2100, 2400, 2700):      # the old account's survey stays in the home: never shown under the new address, nor after the provider cache is lost
+            if now_ == 2700:
+                pc_.clear()
+            with patch.dict(globals(), read_claude=lambda: {}, load_pcache=lambda strict=False: json.loads(json.dumps(pc_)), lift_awaits=lambda *a: None,
+                            read_codex=lambda **k: real_(td, **k), pcache_txn=lambda: __import__("contextlib").nullcontext(pc_)):
+                hs_.append(newest_codex(sample(now_, staged=([], {}, {}, {})), hs_))
+            ac_ = acct_(hs_, now_, pc_)
+            assert ac_["email"] == "new@x" and not ac_["windows"] and hs_[-1]["codex"]["A"]["lg"] == 2100, (now_, ac_, hs_[-1])
+        with patch.dict(globals(), dashboard_settings=object()):      # an older dashboard_settings.py: no addresses, but still readings
+            seats, em = read_codex(td)
+            assert em == {} and seats["A"]["w"] == 0.77, (seats, em)
+
+    # xAI: the address is the login file's own. read_live: a read that establishes none drops the previous one
+    with tempfile.TemporaryDirectory() as td, patch.dict(globals(), HOME=td, http_json=lambda req, timeout=10: (401, None)):
+        os.makedirs(os.path.join(td, ".grok"))
+        with open(os.path.join(td, ".grok", "auth.json"), "w", encoding="utf-8") as fh:
+            json.dump({"https://auth.example": {"key": "k", "email": "grok@example.com"}}, fh)
+        cache_ = {}
+        read_live("grok", "grok", fetch_grok, 300, 1000, True, cache_)
+        assert cache_["emails"] == {"grok": {"grok": "grok@example.com"}} and "grok@" not in json.dumps(cache_["grok"]), cache_
+        os.remove(os.path.join(td, ".grok", "auth.json"))
+        read_live("grok", "grok", fetch_grok, 300, 2000, True, cache_)
+        assert cache_["emails"] == {"grok": {}}, cache_
 
     # Claude emails: email.txt wins (trimmed), the backfill map fills in only when the file is missing or empty
     with tempfile.TemporaryDirectory() as td:
@@ -5176,6 +5454,13 @@ def selftest():
     assert (mk_["total"], mk_["loaded"], mk_["signed"]) == (1, 1, 1) and [x["id"] for x in mk_["limits"]] == ["w"] and round(mk_["limits"][0]["now"]) == 21 and "timed out" in mk_["accounts"][0]["note"].lower(), mk_
     mh_ = mp_([(1000, real_), (1100, {"ok": False, "note": sorted(SIGNED_OUT_NOTES)[0]}), (1300, idle_)], 1400)      # signed out between the real read and the idle one: nothing carried
     assert [x["id"] for x in mh_["limits"]] == ["s"], mh_["limits"]
+    lc_, lh_ = {}, []                                    # another Muse account, with no signed-out read in between: nothing of the account before it, on an idle read or a failed one
+    failed_ = {"ok": False, "note": "timed out"}
+    for now_, seat_, mail_, want_ in ((1000, real_, "old@x", ["s", "w"]), (1300, idle_, "Old@x", ["s", "w"]), (1600, idle_, "new@x", ["s"]), (1900, failed_, "new@x", []),
+                                      (2200, dict(real_, ts=2200), "new@x", ["s", "w"]), (2500, idle_, "new@x", ["s", "w"]), (2800, failed_, "old@x", [])):
+        lh_.append({"t": now_, "muse": {"muse": read_live("muse", "muse", lambda n: (dict(seat_, ts=now_) if seat_.get("ts") else dict(seat_), mail_), 300, now_, True, lc_)}})
+        got_ = mp_([(h["t"], h["muse"]["muse"]) for h in lh_], now_ + 50)
+        assert [x["id"] for x in got_["limits"]] == want_ and lc_["muse"].get("lg") == (2800 if now_ == 2800 else 1600 if now_ >= 1600 else None), (now_, got_["limits"], lc_)
     cache_ = {"pnote": {"muse": "Plan: Pro"}}
     from unittest.mock import patch
     with patch.dict(globals(), fetch_muse=lambda n_: (muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, n_), None)):
@@ -5346,13 +5631,40 @@ def selftest():
 
         def kpost(req, timeout=10):
             kreq_.append((req.full_url, req.get_header("Authorization")))
-            return 200, KJ_
+            return 200, {"email": "kimi@example.com"} if req.full_url.endswith("/me") else KJ_
         seat_, em_ = fetch_kimi(1000, kh_, kpost)
-        assert em_ is None and seat_["s"] == 0.25 and kreq_ == [("https://api.kimi.ai/coding/v1/usages", "Bearer T3")], kreq_
+        assert em_ == "kimi@example.com" and seat_["s"] == 0.25 and kreq_ == [("https://api.kimi.ai/coding/v1/usages", "Bearer T3"), ("https://api.kimi.ai/coding/v1/me", "Bearer T3")], kreq_
+        for me_ in ((200, {"phone": {}}), (200, {"email": 5}), (500, None), (0, "URLError")):      # no address: the usage is still shown
+            seat2_, em2_ = fetch_kimi(1000, kh_, lambda r, t=10: me_ if r.full_url.endswith("/me") else (200, KJ_))
+            assert em2_ == ("" if me_[0] == 200 else None) and seat2_["s"] == 0.25, me_
+        assert fetch_kimi(1000, kh_, lambda r, t=10: (500, None) if r.full_url.endswith("/usages") else 1 / 0)[1] is None      # /me is not asked
         assert fetch_kimi(1000, kh_, lambda r, t=10: (401, {}))[0] == {"ok": False, "note": KIMI_EXPIRED} and fetch_kimi(1000, kh_, lambda r, t=10: (500, None))[0]["note"] == "Kimi usage unavailable (HTTP 500)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (200, {"usages": {}}))[0]["note"] == "Kimi usage unavailable (unexpected response)"
         assert fetch_kimi(1000, kh_, lambda r, t=10: (0, "URLError"))[0]["note"] == "Kimi usage unavailable (network error (URLError))"
-        assert fetch_kimi(10**10, kh_, kpost)[0] == {"ok": False, "note": KIMI_EXPIRED} and len(kreq_) == 1                  # an expired login is not sent
+        assert fetch_kimi(10**10, kh_, kpost)[0] == {"ok": False, "note": KIMI_EXPIRED} and len(kreq_) == 2                  # an expired login is not sent
+        kc_, kf_ = {}, os.path.join(cd_, "kimi-code.json")
+        kread_ = lambda now, post: read_live("kimi", "kimi", lambda n: fetch_kimi(n, kh_, post), 300, now, True, kc_, lambda: kimi_login_stamp(kh_))
+        for now_, post_ in ((1000, kpost), (1001, lambda r, t=10: (500, None)), (10**10, kpost)):      # read, then two reads that cannot ask
+            kread_(now_, post_)
+            assert kc_["emails"] == {"kimi": {"kimi": "kimi@example.com"}}, (now_, kc_)
+        with open(kf_, "a") as fh:
+            fh.write("\n")                                                                  # the file changed: maybe another account
+        kread_(1002, lambda r, t=10: (500, None))
+        assert kc_["emails"] == {"kimi": {}}, kc_
+        kread_(1003, kpost)
+        def switch_(r, t=10):
+            with open(kf_, "a") as fh:
+                fh.write("\n")                                                              # another login while the read is under way
+            return 500, None
+        kread_(1004, switch_)
+        assert kc_["emails"] == {"kimi": {}}, kc_
+        kread_(1005, kpost)
+        kread_(1006, lambda r, t=10: (200, {"phone": {}}) if r.full_url.endswith("/me") else (200, KJ_))      # the same login now has no address
+        assert kc_["emails"] == {"kimi": {}}, kc_
+        kc_ = {"kimi": {"login": "s"}, "emails": {"kimi": {"kimi": "kimi@example.com"}}}
+        with patch.dict(globals(), fetch_kimi=lambda now: ({"ok": False}, None), kimi_login_stamp=lambda: "s"):
+            _live_kimi({}, kc_, 1003, True)                                                      # the sampler passes the stamp
+        assert kc_["emails"]["kimi"], kc_
         for f_ in glob.glob(os.path.join(cd_, "*.json")):
             os.remove(f_)
         assert fetch_kimi(1000, kh_, kpost) == ({"ok": False, "note": KIMI_SIGNED_OUT}, None)                             # installed, never signed in
@@ -5610,6 +5922,13 @@ def selftest():
             tc(N - 2100, wk=(26, WA + 90_000 - 40), h5=(3, N - 2000))], N - 100)    # matches only the active-login cache for seat A below
         put(td, "rate-limits-1.json", {"fetchedAt": 1, "identityKey": "seat:A", "accountEmail": "a@x",
                                        "primary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": WA + 90_000}})
+        lg_ = [{"t": N - 2450, "codex": {"A": {"ok": False, "lg": N - 2450}}}]      # A changed account: the reset in its older log lines is no longer A's, so the active login's later use is not either
+        ta_ = os.path.join(td, "sessions", "2026", "11", "rollout-act2.jsonl")
+        roll(ta_, [tc(N - 1000, wk=(77, WA + 60))], N - 100)
+        assert import_rollouts([], N, False, 0, td)[0][-1]["codex"]["A"]["w"] == 0.77
+        assert import_rollouts(lg_, N, False, 0, td)[1]["A"] == (5, N - 7200)      # the event before the change (N - 2500) is still A's
+        assert not any(t == N - 1000 for t, _, _ in codex_events(td, N, 0, {}, {"A": N - 2450}))
+        os.remove(ta_)
         ev = codex_events(td, N, 0, {"w": {WA + 90_000: {"A"}}})
         got = [(t - N, s_) for t, s_, _ in ev]
         assert got == [(-7200, "A"), (-7100, "A"), (-3600, "A"), (-3000, "B"), (-2500, "A"), (-2400, "B"), (-2100, "A")], got
@@ -5779,6 +6098,24 @@ def selftest():
             zs = [h for h in st.hist if "codex" in h]
             assert zs[-1]["t"] == N + 1000 and zs[-1]["codex"]["A"]["w"] == 0.7, zs[-2:]
             assert len({h["t"] // BUCKET5 for h in zs}) == len(zs)
+            # the tick that first sees a change of account: the active login, still on the old account, logs in the same second, and the home's older log lines show the same reset
+            keep_h_, ta_ = list(st.hist), os.path.join(td, "sessions", "rollout-chg.jsonl")
+            for lg_, want_ in ((None, 0.82), (N + 1400, None)):
+                st.hist = [{"t": N - 9000, "codex": {"A": {"ts": N - 9000, "w": 0.1, "wr": WA, "wp": WEEK}}}]
+                roll(os.path.join(td, "homes", "A", "sessions", "rollout-chg.jsonl"), [tc(N + 1390, wk=(70, WA))], N + 1400)
+                roll(ta_, [tc(N + 1400, wk=(82, WA))], N + 1401)
+                sd_ = dict({"ok": False, "note": "no usage cached yet"}, **({"lg": lg_} if lg_ else {}))
+                try:
+                    with patch.dict(globals(), sample=lambda now, **kw: {"t": int(now), "codex": {"A": dict(sd_)}}, save=lambda h, r, n: h + [r]):
+                        time.time = lambda: N + 1400.5
+                        with patch.object(st, "append_rollouts", lambda new_: None), patch.object(st, "mark_import", lambda now_: None):
+                            st.take(only=set())
+                finally:
+                    time.time = real_time
+                assert st.hist[-1]["codex"]["A"].get("w") == want_, st.hist[-1]
+            os.remove(ta_)
+            os.remove(os.path.join(td, "homes", "A", "sessions", "rollout-chg.jsonl"))
+            st.hist = keep_h_
             # a newer log reading inside the sample's own 5-minute bucket is not lost: the cache says 20 %, the log 60 % -> the sample says 60 %
             T_ = (N + 3000) // BUCKET5 * BUCKET5 + 200
             roll(os.path.join(td, "homes", "A", "sessions", "rollout-same.jsonl"), [tc(T_ - 100, wk=(60, WA))], T_ - 90)
@@ -7099,7 +7436,8 @@ def selftest():
             # logs showed: rollout_records drops the seats a sampled record lacks, so a partial copy would drop B from the chart
             hb_ = cst.hist
             cst.hist = [{"t": 1, "codex": {"A": {"ts": 1, "w": 0.1, "banked": 3}, "B": {"ts": 1, "w": 0.2}}}, {"t": 2, "b": 1, "codex": {"A": {"ts": 2, "w": 0.1}}}]
-            assert cst.codex_reset_job("A", "/x", fake)["outcome"] == "redeemed" and set(cst.hist[-1]["codex"]) == {"A", "B"}, cst.hist[-1]
+            cst.hist[0]["codex"]["A"]["lg"] = 7              # the time of the home's last login stays on the seat through a reset
+            assert cst.codex_reset_job("A", "/x", fake)["outcome"] == "redeemed" and cst.hist[-1]["codex"]["A"]["lg"] == 7 and set(cst.hist[-1]["codex"]) == {"A", "B"}, cst.hist[-1]
             cst.hist = hb_
             with pcache_txn() as c_:
                 c_["codex_pending"] = {}
