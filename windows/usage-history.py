@@ -486,6 +486,8 @@ def fetch_grok(now):
 
 
 MUSE_SCRIPT, MUSE_EVERY = os.path.join(HERE, "muse_usage_for_dashboard.py"), 300
+_MUSE_LOAD_LOCK = threading.Lock()
+_muse_helper = None
 
 
 MUSE_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -549,6 +551,24 @@ def sweep_stale(folder, prefix, max_age=3600):
         pass
 
 
+def load_muse_collector():
+    """Keep the adjacent helper's version cache until its source changes; lock the load, never its provider I/O."""
+    global _muse_helper
+    path = MUSE_SCRIPT
+    with _MUSE_LOAD_LOCK:
+        stat = os.stat(path)
+        key = path, stat.st_ino, stat.st_size, stat.st_mtime_ns
+        if _muse_helper is None or _muse_helper[0] != key:
+            # runpy swaps process-wide argv[0] and a temporary module; the server can restart during this load.
+            # Use this exact source, not a timestamp-rounded .pyc, in a private, non-__main__ namespace.
+            ns = {"__name__": "_usage_history_muse_helper", "__file__": path, "__package__": ""}
+            with open(path, "rb") as source:
+                body = source.read()
+            exec(compile(body, path, "exec", dont_inherit=True), ns)
+            _muse_helper = key, ns["collect_usage"]
+        return _muse_helper[1]
+
+
 def fetch_muse(now):
     """Read Muse allowance with the dashboard's process timeout and child priority."""
     exe = (os.name == "nt" and (shutil.which("muse.exe") or shutil.which("muse.cmd"))) or shutil.which("muse")
@@ -556,13 +576,7 @@ def fetch_muse(now):
         return None, None       # Muse Code is not installed: no account, so no tab and no count
     if not os.path.isfile(MUSE_SCRIPT):
         return {"ok": False, "note": "muse_usage_for_dashboard.py is missing next to usage-history.py"}, None
-    # Load the local helper again after an update. Keep the version cache between reads.
-    import runpy
-    stamp = os.stat(MUSE_SCRIPT).st_mtime_ns
-    if getattr(fetch_muse, "stamp", None) != stamp:
-        fetch_muse.collect = runpy.run_path(MUSE_SCRIPT)["collect_usage"]
-        fetch_muse.stamp = stamp
-    collect_usage = fetch_muse.collect
+    collect_usage = load_muse_collector()
 
     def run_muse(argv, **kwargs):
         return run_bounded(argv, creationflags=CHILD_FLAGS, **kwargs)
@@ -1101,13 +1115,21 @@ def _merge(fresh, before, after):
             fresh[k] = a
 
 
-def pcache_merge(before, after):
-    """Save what this caller changed (`before` -> `after`, both from one earlier load_pcache()) into the cache as it is now, under
-    the lock, so a key another process wrote meanwhile (a pending reset claim) is never dropped by a writer that did not touch it."""
-    with pcache_lock():
-        c = load_pcache(strict=True)
+def pcache_merge(before, after, *, refreshed=None):
+    """Merge a slow reader's changes into the current cache without touching unrelated entries (a pending reset claim, for example).
+    A forced refresh owns its provider as a unit, not just the fields that differed from the snapshot it started with."""
+    with pcache_txn() as c:
+        if refreshed is not None:
+            current = provider_view(c, refreshed)
+            before, after = provider_view(before, refreshed), provider_view(after, refreshed)
+            if current != before:
+                # A sample landed first: keep a later reading or a removal. Otherwise apply the complete forced result, not a
+                # blend of the two (an idle flag or old address from the sample must not survive a refresh that did not set it).
+                key = "gemini_read" if refreshed == "gemini" else refreshed
+                if before == after or key not in current or key not in after or current[key]["at"] > after[key]["at"]:
+                    return
+                before = current
         _merge(c, before, after)
-        save_pcache(c)
 
 
 def read_live(pid, label, fetch, every, now, force, cache):
@@ -1979,37 +2001,65 @@ def run_live(pids, rec, cache, now, force):
         t.join()
 
 
+def provider_view(cache, pid):
+    """One live provider's reading and its own metadata, never a sibling's. Keep empty parent maps, so _merge adds a first
+    address or note without replacing another provider's newly added one."""
+    key = "gemini_read" if pid == "gemini" else pid
+    view = {key: cache[key]} if key in cache else {}
+    for section in ("emails", "notes", "pnote"):
+        values = cache.get(section) or {}
+        view[section] = {pid: values[pid]} if isinstance(values, dict) and pid in values else {}
+    return view
+
+
 def refresh_live(pid, now):
     """One live provider read, forced, into the provider cache (the slow part of refreshing that provider); sample() then finds it fresh and does not read it again."""
     before = load_pcache()
     cache = json.loads(json.dumps(before))
     LIVE[pid]({}, cache, now, True)
     try:
-        pcache_merge(before, cache)
+        pcache_merge(before, cache, refreshed=pid)
     except PcacheError as e:
         applog("refresh: provider cache not updated: %s" % e)
 
 
-def sample(now, force=False, only=None):
+def sample_live(now, force, only):
+    """Stage the slow network and child-process reads privately, holding neither the Store lock nor the provider-cache lock."""
+    pids = [p for p in LIVE if only is None or p in only]
+    before = load_pcache()
+    cache, readings = json.loads(json.dumps(before)), {}
+    run_live(pids, readings, cache, now, force)
+    return pids, before, cache, readings
+
+
+def sample(now, force=False, only=None, *, staged=None):
     """One reading of every provider -> the record to save. `only` (a set of provider ids) limits the live reads (Grok, Muse, Kimi, Gemini) to those: the others are not read
-    and not recorded this time, and keep their cached values. None reads them all."""
+    and not recorded this time, and keep their cached values. None reads them all. The server stages the live reads before taking its lock."""
     rec = {"t": int(now), "s": read_claude()}
     cache = load_pcache()
-    before = json.loads(json.dumps(cache))      # the provider reads below are slow: only what they change is merged back, under the lock
     codex, cemails = read_codex()
     for label, fresh in (cache.get("codex_fresh") or {}).items():     # a reading taken after an applied reset, until the cache catches up
         if label in codex and (fresh.get("ts") or 0) > (codex[label].get("ts") or 0):
             codex[label] = fresh
-    lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: `cache` is left as read, so the merge below neither re-adds nor drops a mark
+    lift_awaits(codex, cache.get("codex_pending"))      # its own transaction: the merge below neither re-adds nor drops a mark
     if codex or codex_homes_gone():     # recorded even when empty once the last saved home is removed: that snapshot must win in latest_of over the older seats
         rec["codex"] = codex
-    if codex:
-        cache.setdefault("emails", {})["codex"] = cemails
-    run_live([p for p in LIVE if only is None or p in only], rec, cache, now, force)
+    pids, before, after, readings = sample_live(now, force, only) if staged is None else staged
     try:
-        pcache_merge(before, cache)
+        with pcache_txn() as current:
+            if codex:
+                _merge(current.setdefault("emails", {}).setdefault("codex", {}), (cache.get("emails") or {}).get("codex") or {}, cemails)
+            for pid in pids:
+                old = provider_view(before, pid)
+                if provider_view(current, pid) != old:
+                    # A refresh or another sample landed during these reads. Even two reads in the same second can differ.
+                    # Keep that writer's whole provider (including its identity and plan), and do not append a stale history point.
+                    readings.pop(pid, None)
+                    continue
+                _merge(current, old, provider_view(after, pid))
     except PcacheError as e:                    # the provider cache is unreadable and was left alone: this sample's Claude reading is still worth recording
         applog("sample: provider cache not updated: %s" % e)
+    rec.update(readings)
     return rec
 
 
@@ -2454,6 +2504,9 @@ def build(hist, now, emails=None, app=False, extra=None):
         out["drift"] = {"n": len(d["differing"]), "names": [str(x) for x in d["differing"]], "checked": int(_f(d.get("checked")) or 0) or None}
     if isinstance(extra.get("pcacheError"), str) and extra["pcacheError"]:
         out["pcacheError"] = extra["pcacheError"]
+    guard = extra.get("guardWarning")
+    if isinstance(guard, str) and guard in GUARD_WARNINGS:
+        out["guardWarning"] = GUARD_WARNINGS[guard]   # fixed copy only, even in a saved dashboard
     return out
 
 
@@ -2554,8 +2607,46 @@ def pending_claims(c):
     return {k: v.get("id") for k, v in (c.get("credits_claims") or {}).items() if isinstance(v, dict) and v.get("gid") and k.split(":", 1)[-1] in RESET_KINDS}
 
 
+# app-subagent-guard.py:note_entrypoint names each marker with a readable prefix and the CRC of
+# the exact value. All known values are short, lower-case ASCII. A case-only rename changes the CRC.
+KNOWN_GUARD_MARKERS = frozenset("%s-%08x" % (v, zlib.crc32(v.encode("ascii"))) for v in
+                                ("cli", "sdk-cli", "claude-vscode", "claude-desktop", "claude-desktop-3p", "local-agent", "local_agent"))
+GUARD_WARNINGS = {
+    "unknown": "App subagent guard: unfamiliar launcher recorded. Check the local entrypoint inventory for a renamed app.",
+    "desktop": "App subagent guard: a CLI reported the desktop terminal. Check whether the app still runs the guard.",
+    "both": "App subagent guard: unfamiliar launcher and desktop-marked CLI recorded. Check the local entrypoint inventory.",
+    "unchecked": "App subagent guard: could not check the local entrypoint inventory. Review it manually.",
+}
+
+
+def guard_warning():
+    """One advisory for the local inventory. Never open marker files, report their names, or read the deny log."""
+    if not os.path.isabs(HOME):
+        return None
+    folder = os.path.join(HOME, ".claude-shared", "state", "app-subagent-guard", "entrypoints-seen")
+    unknown = desktop = False
+    try:
+        with os.scandir(folder) as entries:
+            for i, entry in enumerate(entries):
+                if i >= 32:                    # even a directory full of unrelated files takes bounded work
+                    return "unchecked"
+                if entry.name in KNOWN_GUARD_MARKERS or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.name == "desktop-cli.signal":
+                    desktop = True
+                elif re.fullmatch(r"[\w-]{1,40}-[0-9a-f]{8}", entry.name):
+                    unknown = True
+                if unknown and desktop:
+                    return "both"
+    except FileNotFoundError:                  # the guard need not be installed or have run yet
+        return None
+    except OSError:
+        return "unchecked"
+    return "unknown" if unknown else "desktop" if desktop else None
+
+
 def load_extra():
-    """What build() takes besides history and emails: account/provider notes from the provider cache, the rotator drift file."""
+    """What build() takes besides history and emails: provider cache notes, rotator drift and guard status."""
     drift, perr = None, None
     for n in range(3):
         try:
@@ -2575,7 +2666,7 @@ def load_extra():
         pass
     bid, stale = build_id(), server_stale()      # one snapshot: the page files first, then whether the server files still match what it loaded (a swap between the two reads can only make this say stale)
     return {"notes": c.get("notes"), "pnote": c.get("pnote"), "credits": c.get("credits") if credits_enabled() else None, "claims": pending_claims(c), "claudeReset": credits_enabled(), "drift": drift if isinstance(drift, dict) else None, "canReset": redeem_script() is not None, "inUse": in_use(), "switch": switch_targets(),
-            "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs},
+            "weights": dict(read_weights_cfg(), plans={"codex": plans}), "codex": {"pairs": pairs}, "guardWarning": guard_warning(),
             "codexPending": {s: (v.get("id") or "") if isinstance(v, dict) else "" for s, v in sorted((c.get("codex_pending") or {}).items())},
             "codexAwait": sorted(s for s, v in (c.get("codex_pending") or {}).items() if isinstance(v, dict) and v.get("await")), "codexRefresh": codex_usage_argv() is not None, "pcacheError": perr,
             "build": bid, "serverBuild": server_build_id(), "serverStale": stale, "update": {"auto": autoupdate_enabled(), "checkout": in_checkout(), "state": UPDATE["state"], "text": UPDATE["text"], "attempt": UPDATE["attempt"], "restart": UPDATE["restart"], "done": c.get("updated") if isinstance(c.get("updated"), dict) else None, "held": held_state(drift, c)}}
@@ -3934,9 +4025,10 @@ class Store:
 
     def take(self, force=False, only=None):
         """Sample, merge with the session logs, save, rebuild. `only`: the providers whose live reads this take may do (a refresh of some providers); None reads them all."""
+        staged = sample_live(time.time(), force, only)
         with self.lock:
-            now = time.time()
-            rec = sample(now, force, only) if only is not None else sample(now, force)
+            now = time.time()       # local seat reads, reset marks and history belong to the locked snapshot, after any intervening action
+            rec = sample(now, staged=staged)
             new = self.read_rollouts(now, mark=False)       # first, and every point of them, so the sample is merged with all the logs saw
             rec = newest_codex(rec, self.hist, new or [])
             self.hist = save(self.hist, rec, now)
@@ -4675,6 +4767,78 @@ def tpl_idle():
     return "".join(re.findall(r"l\.idle \? '—'|<span class=\"big\">—</span>", open(os.path.join(HERE, "usage-dashboard.template.html"), encoding="utf-8").read()))
 
 
+def muse_loader_selftest():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    # Pause a cold helper load, then let two reads overlap without serializing the provider calls.
+    # A server restart must not see the helper as argv[0], even during the load.
+    argv, restart = sys.argv[:], new_server_argv()
+    getenv = os.getenv
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "fake_muse.py"
+        path.write_text("import os\nos.getenv('_usage_history_muse_test_', __name__)\n"
+                        "def collect_usage(exe, timeout, *, run):\n"
+                        "    return run([exe], timeout=timeout)\n", encoding="utf-8")
+        for order in ((0, 1), (1, 0)):
+            loading, load_done, second = threading.Event(), threading.Event(), threading.Event()
+            reading, read_done = ([threading.Event(), threading.Event()] for _ in range(2))
+            loaded, results, started = [], [None, None], []
+
+            def on_load(key, default=None):
+                if key != "_usage_history_muse_test_":
+                    return getenv(key, default)
+                loaded.append((sys.argv[:], default in sys.modules))
+                loading.set()
+                assert load_done.wait(10), "test did not release the helper load"
+
+            def which(name):
+                if threading.current_thread() is threads[1]:
+                    second.set()
+                return str(path)
+
+            def run(argv, *, timeout, creationflags):
+                i = threads.index(threading.current_thread())
+                assert timeout == 30 and creationflags == CHILD_FLAGS
+                reading[i].set()
+                assert read_done[i].wait(10), "test did not release the provider read"
+                return 0, {"ok": True, "weekly_used_percent": 30 + i * 10}
+
+            def fetch(i):
+                try:
+                    results[i] = fetch_muse(1793948473)
+                except Exception as e:
+                    results[i] = e
+
+            threads = [threading.Thread(target=fetch, args=(i,), daemon=True) for i in range(2)]
+            with patch.object(os, "getenv", on_load), patch.object(shutil, "which", which), \
+                    patch.dict(globals(), MUSE_SCRIPT=str(path), _muse_helper=None, run_bounded=run):
+                try:
+                    threads[0].start()
+                    started.append(threads[0])
+                    assert loading.wait(10), results
+                    threads[1].start()
+                    started.append(threads[1])
+                    assert second.wait(10), results
+                    assert sys.argv == argv and new_server_argv() == restart, "Muse load changed the server restart command"
+                    load_done.set()
+                    assert all(e.wait(10) for e in reading), results
+                    for i in order:
+                        read_done[i].set()
+                        threads[i].join(10)
+                        assert not threads[i].is_alive(), results
+                    assert loaded == [(argv, False)], loaded
+                    assert sys.argv == argv and new_server_argv() == restart
+                    assert all(isinstance(r, tuple) for r in results), results
+                    assert [r[0]["w"] for r in results] == [0.3, 0.4], results
+                finally:
+                    load_done.set()
+                    for e in read_done:
+                        e.set()
+                    for t in started:
+                        t.join(10)
+
+
 def muse_selftest():
     if HERE not in sys.path:
         sys.path.insert(0, HERE)
@@ -4954,6 +5118,7 @@ def selftest():
     assert parse_grok({"error": 1}) is None and parse_grok(None) is None
     assert "cursor" not in PROVIDERS and not any(n in globals() for n in ("fetch_cursor", "parse_cursor"))     # A: Cursor is gone
     # Muse Code: unknown fields stay unknown, a failed read is a note, never a zero
+    muse_loader_selftest()
     muse_selftest()
     ms = muse_seat({"ok": True, "tier": "Power Usage", "five_hour_used_percent": 12.0, "five_hour_resets_at": "11 PM", "weekly_used_percent": None, "weekly_resets_at": None, "parse_notes": ["Weekly usage % not found in text."]}, 50)
     assert ms["s"] == 0.12 and "w" not in ms and ms["ts"] == 50 and ms["plan"] == "Power Usage" and "5-hour resets 11 PM" in ms["note"], ms
@@ -5606,9 +5771,9 @@ def selftest():
             st.lock, st.rebuild = threading.RLock(), lambda now: None
             st.read_rollouts = lambda now, cdir=None, rec=None, **kw: orig_rr(now, td, rec, **kw)
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": {"ts": N - 7000, "w": 0.1, "wr": WA, "wp": WEEK}}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": {"ts": N - 7000, "w": 0.1, "wr": WA, "wp": WEEK}}}
                 time.time = lambda: N + 1000
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
             zs = [h for h in st.hist if "codex" in h]
@@ -5618,9 +5783,9 @@ def selftest():
             T_ = (N + 3000) // BUCKET5 * BUCKET5 + 200
             roll(os.path.join(td, "homes", "A", "sessions", "rollout-same.jsonl"), [tc(T_ - 100, wk=(60, WA))], T_ - 90)
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": {"ts": T_ - 150, "w": 0.2, "wr": WA, "wp": WEEK}}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": {"ts": T_ - 150, "w": 0.2, "wr": WA, "wp": WEEK}}}
                 time.time = lambda: T_
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
             zs = [h for h in st.hist if "codex" in h]
@@ -5630,12 +5795,12 @@ def selftest():
             K_ = (T_ + 900) // BUCKET5 * BUCKET5 + 20
             stale_ = {"ts": K_ - 500, "w": 0.2, "wr": WA, "wp": WEEK}
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 time.time = lambda: K_
-                st.take()
+                st.take(only=set())
                 roll(os.path.join(td, "homes", "A", "sessions", "rollout-between.jsonl"), [tc(K_ + 60, wk=(65, WA))], K_ + 61)
                 time.time = lambda: K_ + BUCKET5
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
             zs = [h for h in st.hist if "codex" in h]
@@ -5646,11 +5811,11 @@ def selftest():
             wm_ = load_pcache()["codex_import"]
             keep_save = save
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 globals()["save"] = lambda *a, **k: (_ for _ in ()).throw(TimeoutError("history lock"))
                 time.time = lambda: K_ + 2 * BUCKET5
                 try:
-                    st.take()
+                    st.take(only=set())
                     assert False, "save did not raise"
                 except TimeoutError:
                     pass
@@ -5659,10 +5824,10 @@ def selftest():
             assert load_pcache()["codex_import"] == wm_, "the watermark moved past a sample that was not saved"
             keep_ir = import_rollouts
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 globals()["import_rollouts"] = lambda *a, **k: (_ for _ in ()).throw(OverflowError("cannot convert float infinity to integer"))
                 time.time = lambda: K_ + 3 * BUCKET5
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], globals()["import_rollouts"], time.time = keep_s, keep_ir, real_time
             assert st.hist[-1]["t"] == K_ + 3 * BUCKET5 and load_pcache()["codex_import"] == wm_, "a failed import moved the watermark"
@@ -5748,10 +5913,10 @@ def selftest():
                 fh.write(json.dumps(dup_) + chr(10))
             keep_rr2 = st.read_rollouts
             try:
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": dict(stale_)}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": dict(stale_)}}
                 st.read_rollouts = lambda now, cdir=None, rec=None, **kw: [dict(dup_)]
                 time.time = lambda: K_ + 4 * BUCKET5
-                st.take()
+                st.take(only=set())
             finally:
                 globals()["sample"], time.time = keep_s, real_time
                 st.read_rollouts = keep_rr2
@@ -6141,10 +6306,10 @@ def selftest():
             psrv.server_close()
         # a refresh of one provider: the real take() and sample() read only that provider's live source; a stale other one is not read (and a refresh of all reads them all)
         with tempfile.TemporaryDirectory() as ot_:
-            keep_ot_ = {k: globals()[k] for k in ("HIST", "PCACHE", "_SIG", "read_claude", "read_codex", "fetch_grok", "fetch_muse", "fetch_kimi", "read_gemini_any", "refresh_live", "probe_claude")}
+            keep_ot_ = {k: globals()[k] for k in ("HIST", "PCACHE", "_SIG", "read_claude", "read_codex", "codex_homes_gone", "fetch_grok", "fetch_muse", "fetch_kimi", "read_gemini_any", "refresh_live", "probe_claude")}
             read_ = []
             try:
-                globals().update(HIST=os.path.join(ot_, "h.jsonl"), PCACHE=os.path.join(ot_, "p.json"), _SIG=None, read_claude=lambda: {}, read_codex=lambda *a_, **k_: ({}, {}),
+                globals().update(HIST=os.path.join(ot_, "h.jsonl"), PCACHE=os.path.join(ot_, "p.json"), _SIG=None, read_claude=lambda: {}, codex_homes_gone=lambda: False, read_codex=lambda *a_, **k_: ({}, {}),
                                  fetch_grok=lambda now_: (read_.append("grok"), ({"ts": int(now_), "w": 0.1}, None))[1], fetch_muse=lambda now_: (read_.append("muse"), (None, None))[1],
                                  fetch_kimi=lambda now_: (read_.append("kimi"), (None, None))[1], read_gemini_any=lambda now_: (read_.append("gemini"), (None, "x"))[1],
                                  refresh_live=lambda pid, now_: None, probe_claude=lambda: 0)
@@ -6154,6 +6319,52 @@ def selftest():
                 assert ost_.refresh(["grok"]) is not None and read_ == ["grok"], read_         # muse, kimi and gemini are stale (never read) and were left alone
                 read_.clear()
                 assert ost_.refresh(list(PROVIDERS)) is not None and sorted(read_) == ["gemini", "kimi", "muse"], read_      # every provider: the stale ones are read now (grok, read a moment ago, is fresh)
+                # A scheduled sample waiting for Muse never owns either lock or blocks an interactive refresh. A refresh
+                # that lands first keeps its whole reading. The slow sample still saves its other providers and the new local state.
+                save_pcache({})
+                started_, resume_, finished_ = threading.Event(), threading.Event(), []
+                def slow_muse_(now_):
+                    if not started_.is_set():
+                        started_.set()
+                        if not resume_.wait(10):
+                            raise TimeoutError("test failed to release Muse")
+                        return {"ts": int(now_), "w": 0.2, "plan": "Old"}, "old@x.example"
+                    return {"ts": int(now_), "w": 0.7, "plan": "New"}, "new@x.example"
+                globals().update(fetch_muse=slow_muse_, refresh_live=keep_ot_["refresh_live"])
+                worker_ = threading.Thread(target=lambda: finished_.append(ost_.take()), daemon=True)
+                worker_.start()
+                try:
+                    assert started_.wait(5) and not ost_.refresh_running()
+                    assert ost_.lock.acquire(timeout=1), "a slow Muse read held the Store lock"
+                    try:
+                        with pcache_txn(wait=1) as cur_:
+                            cur_["credits_claims"] = {"test": {"id": "kept"}}
+                        globals()["read_claude"] = lambda: {"after": {"ts": 123}}
+                    finally:
+                        ost_.lock.release()
+                    assert ost_.refresh(["muse"]) is not None
+                finally:
+                    resume_.set()
+                    worker_.join(10)
+                assert finished_ and not worker_.is_alive()
+                final_ = load_pcache()
+                assert final_["muse"]["seat"]["w"] == 0.7 and final_["emails"]["muse"] == {"muse": "new@x.example"}
+                assert final_["pnote"]["muse"] == "Plan: New" and final_["credits_claims"]["test"]["id"] == "kept"
+                assert latest_of(ost_.hist, "muse")["muse"]["muse"]["w"] == 0.7
+                assert "muse" not in ost_.hist[-1] and "grok" in ost_.hist[-1] and "after" in ost_.hist[-1]["s"]
+                # Reverse completion order. A scheduled result landing during a forced read must not donate its idle flag,
+                # plan or address to the forced result, even if that plan and address match the ones before both reads.
+                def intervening_(now_):
+                    with pcache_txn() as cur_:
+                        cur_["muse"] = {"at": int(now_), "seat": {"ts": int(now_), "idle": True}}
+                        cur_["pnote"]["muse"] = "Plan: Old"
+                        cur_["emails"]["muse"] = {"muse": "old@x.example"}
+                    return {"ts": int(now_), "w": 0.8, "plan": "New"}, "new@x.example"
+                globals()["fetch_muse"] = intervening_
+                refresh_live("muse", int(time.time()) + 1)
+                final_ = load_pcache()
+                assert final_["muse"]["seat"]["w"] == 0.8 and "idle" not in final_["muse"]["seat"]
+                assert final_["pnote"]["muse"] == "Plan: New" and final_["emails"]["muse"] == {"muse": "new@x.example"}
             finally:
                 globals().update(keep_ot_)
         # refresh_live() reads one live provider, forced, into the provider cache; a sample right after reads nothing again
@@ -7122,10 +7333,10 @@ def selftest():
                 assert ar_["outcome"] == "alreadyRedeemed" and load_pcache()["codex_pending"]["A"].get("await") is True, load_pcache()["codex_pending"]
                 # take(): a cache with no newer reading, but the session logs carry one: the merged reading lifts the mark
                 am_ = load_pcache()["codex_pending"]["A"]["at"]
-                globals()["sample"] = lambda now, force=False: {"t": int(now), "codex": {"A": {"ts": am_ - 50, "w": 0.1, "banked": 3}}}
+                globals()["sample"] = lambda now, **kw: {"t": int(now), "codex": {"A": {"ts": am_ - 50, "w": 0.1, "banked": 3}}}
                 cst.hist, cst.append_rollouts, cst.mark_import = [], lambda new_: None, lambda now_: None
                 cst.read_rollouts = lambda now_, cdir=None, rec=None, **kw: [{"t": am_ + 30, "codex": {"A": {"ts": am_ + 30, "w": 0.02}}}]
-                cst.take()
+                cst.take(only=set())
                 assert "A" not in load_pcache()["codex_pending"], load_pcache()["codex_pending"]
             finally:
                 globals().update(stub)

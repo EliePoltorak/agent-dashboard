@@ -332,11 +332,10 @@ foreach ($r in (ofSession $X)) { setRec $r.f 'isArchived' $true }; run          
 $xs = @(ofSession $X); $keepX = Get-Content -LiteralPath $xs[1].f -Raw; $before = @(ofSession $X | ForEach-Object f)
 Remove-Item -LiteralPath $xs[0].f; Set-Content -LiteralPath $xs[1].f 'not json' -NoNewline; run   # one seat lacks it, one unreadable
 $new = @(ofSession $X | Where-Object { $before -notcontains $_.f })
-check "held: a record was recreated ($($new.Count))" ($new.Count -ge 1)
+check 'held: only the missing record was recreated' ($new.Count -eq 1 -and (Split-Path -LiteralPath $new[0].f) -eq (Split-Path -LiteralPath $xs[0].f))
 check 'held: the recreated record is neither archived nor pinned' (@($new | Where-Object { $_.arch -or $_.star }).Count -eq 0)
 $st = state; check 'held: the recreated record is not in the saved state' (@($new | Where-Object { $st['isArchived'].ContainsKey((key $_.f)) }).Count -eq 0)
 Set-Content -LiteralPath $xs[1].f $keepX -NoNewline
-$new | Where-Object { (Split-Path -LiteralPath $_.f) -eq (Split-Path -LiteralPath $xs[1].f) } | ForEach-Object { Remove-Item -LiteralPath $_.f }   # the duplicate next to the unreadable record (issue #12)
 run
 check 'held, next good run: every record of the session is archived' (@(ofSession $X | Where-Object { -not $_.arch }).Count -eq 0)
 foreach ($r in (ofSession $X)) { setRec $r.f 'isArchived' $false }; run
