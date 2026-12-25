@@ -150,9 +150,51 @@ try {
   Check 'an ordinary user message keeps the generic reason' ((Reason @($prompt, $limit, $real)) -eq 'last entry is a user message (already answered or still working)')
   Check 'a human-stamped system-reminder then hello is an answer' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n`nhello" 'human'))) -eq 'no')
   Check 'a human-stamped system-reminder then /compact is skipped' ((Verdict @($prompt, $limit, (UserLine "<system-reminder>`nx`n</system-reminder>`n/compact" 'human'))) -eq 'yes')
+
+  # #75: the third element names what the walk looked past, only when that changed the verdict, and marks limit-held skips.
+  function Note([string[]]$lines) {
+    $script:sessionId = [guid]::NewGuid().ToString()
+    Set-Content -Path (Join-Path $ProjectsDir "proj/$($script:sessionId).jsonl") -Value $lines -Encoding utf8
+    (Test-StoppedByLimit 1)[2]
+  }
+  Check '#75 a limit stop found behind a task notice names it' ((Note @($prompt, $limit, $notif)) -eq 'task-notification')
+  Check '#75 unstamped and plugin notices say which' (((Note @($prompt, $limit, $legacy)) -eq 'task-notification (unstamped)') -and ((Note @($prompt, $limit, $resub)) -eq 'task-notification (plugin)'))
+  Check '#75 the CLI compact shape names each kind once, newest first' ((Note @($prompt, $limit, $summary, $caveat, $compactBare, $stdout)) -eq 'local-command stdout, /compact echo, compact summary') (Note @($prompt, $limit, $summary, $caveat, $compactBare, $stdout))
+  Check '#75 an overridden cancel is named' ((Note @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed)) -eq 'local-command stdout, /rate-limit-options echo, cancelled automatic continue, overridden by a newer armed one') (Note @($prompt, $limit, $rlEcho, $rlCancelled, $rlEcho, $rlArmed))
+  Check '#75 a limit stop that is the newest entry: nothing looked past, no note' ((Note @($prompt, $limit)) -eq '')
+  Check '#75 a skip that did not change the verdict is not noted (finished turn, then a notice)' ([string](Note @($prompt, $answer, $notif)) -eq '')
+  Check '#75 nor a real user message behind a notice' ([string](Note @($prompt, $limit, $notif, $real)) -eq '')
+  Check '#75 a look-past before a notice cancel that decided the verdict is still noted' ((Note @($prompt, $limit, $rlNotice, $notif)) -eq 'task-notification') (Note @($prompt, $limit, $rlNotice, $notif))
+  Check '#75 a cancelled automatic continue is a limit-held skip' ((Note @($prompt, $limit, $rlEcho, $rlCancelled)) -eq 'limit')
+  Check '#75 a tail of only harness lines is a limit-held skip' ((Note @($notif)) -eq 'limit')
+  Check '#75 an ordinary user message is an idle skip' ([string](Note @($prompt, $limit, $real)) -eq '')
 } finally {
   Remove-Item -LiteralPath $ProjectsDir -Recurse -Force
 }
+
+# #75: Ping-ActiveSessions (claude-cli-account.ps1) logs what the resume script printed: limit-held skips by pid and reason, counted apart from
+# the idle ones, and each looked-past verdict. The real function, with the resume script stubbed by a `pwsh` function.
+$acctAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'claude-cli-account.ps1'), [ref]$null, [ref]$null)
+# dot-sourced from a file next to this one, so its $PSCommandPath finds claude-resume-sessions.ps1 as in production (a [scriptblock]::Create has none)
+$pingFile = Join-Path $PSScriptRoot (".ping-test-" + [guid]::NewGuid().ToString('N') + ".ps1")
+Set-Content -LiteralPath $pingFile -Value $acctAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Ping-ActiveSessions' }, $true).Extent.Text -Encoding utf8
+try { . $pingFile } finally { Remove-Item -LiteralPath $pingFile -Force }
+$Root = Join-Path ([IO.Path]::GetTempPath()) ("ping-test-" + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $Root | Out-Null
+$script:rlog = @()
+function Write-RotateLog([string]$m, [string]$c) { $script:rlog += $m }
+function pwsh { @('Own-window session pid 11', 'OK injected into PID 11', 'Skipped idle session pid 12: its last turn ended normally (finished, or waiting on a question)',
+  'Skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)', 'Skipped held session pid 14: no turn in the tail (only harness entries)',
+  'Limit stop found behind skipped lines, pid 11: task-notification') }
+try {
+  Ping-ActiveSessions 'msg'
+  $sum = @($script:rlog | Where-Object { $_ -like '  pinged *' })
+  Check '#75 Ping-ActiveSessions counts idle and held skips apart' (($sum.Count -eq 1) -and ($sum[0] -like '*skipped 1 not stopped by a limit, skipped 2 held (not resumed, see above)*') -and ($sum[0] -like '  pinged 1 *')) ($sum -join ' | ')
+  Check '#75 each held skip is logged by pid and reason' ((@($script:rlog) -contains '  skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)') -and (@($script:rlog) -contains '  skipped held session pid 14: no turn in the tail (only harness entries)')) ($script:rlog -join ' | ')
+  Check '#75 a verdict a looked-past line decided is logged with its kind' (@($script:rlog) -contains '  limit stop found behind skipped lines, pid 11: task-notification') ($script:rlog -join ' | ')
+} finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item Function:\pwsh }
+$resSrc = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'claude-resume-sessions.ps1') -Raw
+Check '#75 the resume script prints the lines Ping-ActiveSessions reads' (($resSrc -match [regex]::Escape('$what = if ($v.Count -gt 2 -and $v[2] -eq ''limit'') { ''held'' } else { ''idle'' }')) -and ($resSrc -match [regex]::Escape('Write-Host "Skipped $what session pid $($r.Pid): $($v[1])"')) -and ($resSrc -match [regex]::Escape('Write-Host "Limit stop found behind skipped lines, pid $($r.Pid): $($v[2])"'))) 'wording drifted between the two scripts'
+
 
 if ($fail) { Write-Host "$fail check(s) failed" -ForegroundColor Red; exit 1 }
 Write-Host 'all checks passed' -ForegroundColor Green

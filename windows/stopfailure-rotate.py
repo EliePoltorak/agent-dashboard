@@ -6,7 +6,8 @@ The CLI does not always put the failure on the hook's top-level `error` field (t
 a 403 kept logging "probe failed twice" and never rotated). When the field is absent this
 reads only the transcript's newest API-error token, looking past harness-written user lines
 (task notices, /compact and /rate-limit-options output); an access-refusal token found only
-behind such lines is not acted on, since it may belong to an earlier stop. A normal stop, and
+behind such lines writes no refusal marker, since it may belong to an earlier stop, but still runs the check
+at once (#94: the check probes the seat itself, so a genuine refusal is not left for the next tick). A normal stop, and
 a user message that merely quotes the error, does not fire.
 
 Fire-and-forget: launches `claude-cli-account.ps1 --check-rotate --now` and returns at
@@ -143,7 +144,7 @@ def _is_not_an_answer(entry):
     return kind in ("", "plugin") and bool(_TASK_NOTICE.match(text))
 
 
-def transcript_api_error(path):
+def transcript_api_error(path, held=None):
     """The newest assistant API-error token in a transcript, or ''.
 
     Only isApiErrorMessage entries count. User text is never returned, and the raw line
@@ -151,7 +152,8 @@ def transcript_api_error(path):
     is mirrored in the twin walk, Get-LastExchange in claude-resume-sessions.ps1. A notice-form cancel (system line "Automatic continue cancelled ...")
     decides nothing itself: the CLI writes it on a keystroke, on input that follows, and sometimes in several sessions at once with no input. It ends the
     look-past: entries older than it are read as the old walk read them (the first user or assistant entry is the answer).
-    An access-refusal token (ACCESS_TOKENS) is returned only when it is the newest real turn; found behind harness lines it gives "" (see below).
+    An access-refusal token (ACCESS_TOKENS) is returned only when it is the newest real turn; found behind harness lines it gives "" (see below),
+    and is appended to `held` (a list, when given): main() then runs the check without marking a seat (#94).
     """
     if not path or not os.path.isfile(path):
         return ""
@@ -211,15 +213,17 @@ def transcript_api_error(path):
             # (main -> mark_refused), so an access-refusal token (also one read from the displayed refusal text) is returned only when it is the newest real turn.
             # Rate-limit tokens are still returned after looking past.
             if looked_past and classify_hook({}, found) in ACCESS_TOKENS:
+                if held is not None:
+                    held.append(classify_hook({}, found))
                 return ""
             return found
         return ""
     return ""  # a walk that runs off the tail fails safe; the PS twin returns the newest looked-past entry (reason "no turn in the tail") or $null/unknown if it looked past nothing
 
 
-def should_rotate(event):
+def should_rotate(event, held=None):
     path = event.get("transcript_path") if isinstance(event, dict) else None
-    return classify_hook(event, transcript_api_error(path))
+    return classify_hook(event, transcript_api_error(path, held))
 
 
 def spawn(cmd):
@@ -247,8 +251,14 @@ def main():
         event = json.load(sys.stdin)
     except Exception:
         return
-    why = should_rotate(event)
+    held = []
+    why = should_rotate(event, held)
     if not why:
+        if held:      # a refusal behind a harness line (#94): check now, but mark no seat on a token that may be an earlier stop's
+            try:
+                spawn(rotator_cmd())
+            except Exception:
+                pass
         return
     # A test run (the sink) never marks a real seat: only with its own sandbox root.
     if why in ACCESS_TOKENS and not via_proxy() and (os.environ.get("CLAUDE_ROTATOR_TEST_ROOT") or not os.environ.get("CLAUDE_ROTATOR_TEST_SINK")):

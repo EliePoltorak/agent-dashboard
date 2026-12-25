@@ -49,7 +49,7 @@ select{background:var(--panel);color:var(--ink);padding:9px 12px}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.ri.spin svg{animation:none}}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--acc);display:inline-block;flex:none}
-#pcerr{box-sizing:border-box;max-width:1068px;margin:16px auto 0}@media(max-width:1100px){#pcerr{margin:16px 16px 0}}
+#pcerr,#guardwarn{box-sizing:border-box;max-width:1068px;margin:16px auto 0}@media(max-width:1100px){#pcerr,#guardwarn{margin:16px 16px 0}}
 .pcerr{margin-top:12px;background:var(--panel);border-radius:12px;border-left:4px solid var(--warn);padding:10px 14px;font-size:14px;color:var(--ink2)}
 .drift{margin-top:12px;background:var(--panel);border-radius:12px;padding:6px 14px;font-size:14px}
 .drift summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center;list-style:none;color:var(--ink2);padding:4px 0}
@@ -135,6 +135,7 @@ dialog .dact .primary{background:var(--btnon);color:var(--btnonink)}
 </style>
 </head>
 <body>
+<div id="guardwarn" class="pcerr" role="status" hidden></div>
 <div id="pcerr" class="pcerr" role="alert" hidden></div>
 <main id="app"></main>
 <dialog id="rsdlg" aria-labelledby="rsT"></dialog>
@@ -203,8 +204,8 @@ const ICON = {
 const ico = k => `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON[k]}</svg>`;
 
 // The provider cache cannot be read: say why (the server's message names the file and what to do); the reset buttons are held back meanwhile (resetBtn, openReset, openClear).
-// The banner lives OUTSIDE #app, which render() rebuilds: one alert node (#pcerr) whose text is set only when the message changes. An alert is
-// announced when its content changes, so a new message is read out once and an unchanged one is not read again on every render.
+// Both the cache alert and the separate guard advisory live OUTSIDE #app, which render() rebuilds.
+// Set each message only when it changes, so it is not read out again on every render.
 function pcacheShow(el, m) {
   m = m || '';
   if (!el || el.dataset.m === m) return;
@@ -353,9 +354,11 @@ function accounts(p) {
 function panel(p, W) {
   const lim = p.limits.find(l => l.id === ui.lim[p.id]) || p.limits[0], bk = quotaBankedChip(p);
   let h = `<section class="panel" style="--acc:var(--c-${esc(p.id)})"><div class="ph"><div class="nm"><span class="dot"></span><b>${esc(p.name)}</b><span class="muted">${nacc(p)} account${nacc(p) === 1 ? '' : 's'}</span>${quotaInUse(p, esc) ? `<span class="inuse">${quotaInUse(p, esc)}</span>` : ''}${D.app ? quotaBestBtn(p, swBusy(), esc) : ''}</div>`;
-  h += `<div class="chips">${p.limits.map(l => `<button data-a="lim" data-p="${esc(p.id)}" data-v="${esc(l.id)}" aria-pressed="${l === lim}">${esc(l.label)}<em>${Math.round(sh(l.now, l))}%</em></button>`).join('')}${bk ? `<span class="chip" title="Banked resets across the seats">${esc(bk)}</span>` : ''}</div></div>`;
+  h += `<div class="chips">${p.limits.map(l => `<button data-a="lim" data-p="${esc(p.id)}" data-v="${esc(l.id)}" aria-pressed="${l === lim}">${esc(l.label)}<em>${l.idle ? '—' : Math.round(sh(l.now, l)) + '%'}</em></button>`).join('')}${bk ? `<span class="chip" title="Banked resets across the seats">${esc(bk)}</span>` : ''}</div></div>`;
   if (p.note) h += `<p class="note">${esc(p.note)}</p>`;
-  if (lim) {
+  if (lim && lim.idle) {      // idle: no usage reported yet, so no value and no chart (not 0%)
+    h += `<div class="hd"><div><span class="big">—</span><span class="of">${esc(lim.label)} idle: no usage reported yet</span></div></div>`;
+  } else if (lim) {
     const rf = rateFor(lim);
     h += `<div class="hd"><div><span class="big">${Math.round(sh(lim.now, lim))}%</span><span class="of">left across ${seatsTxt(lim)}</span></div><div class="stat"><span class="muted">Usage rate</span><b>${rf.avg == null ? 'Not enough history yet' : fr(sh(rf.avg, lim)) + '%/h'}</b><span class="muted why">${esc(rf.why)}</span></div></div>`;
     h += chart(p, lim, W);
@@ -400,6 +403,7 @@ function render() {
   // chart box and, when it differs, draw once more at that width. A viewBox wider or narrower than the box would scale every label with it.
   const box = app.querySelector('.chart');
   if (box && Math.abs(box.clientWidth - W) > 1) { W = Math.max(200, box.clientWidth); charts = {}; draw(); }
+  pcacheShow(document.getElementById('guardwarn'), D.guardWarning);
   pcacheShow(document.getElementById('pcerr'), D.pcacheError);
   for (const el of app.querySelectorAll('.chart')) hover(el);
 }

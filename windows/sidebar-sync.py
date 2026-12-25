@@ -9,6 +9,7 @@ Called by claude-app-rotator.ps1 (which holds the seat lock with the app closed 
                                                           (its copies of the live databases are taken under the seat lock, a busy lock retried for up to 90 s; the dropped set is also recorded in <gen>\\dropped-pending.json BEFORE the seat lock is waited for: honoured at the seat's next
                                                           departure for the same baseline gen + creation times, and carried across a stash-install continuation; removed with its gen dir)
   --dry-run --target <seat>                               print what a switch to <seat> would change; changes no pin state, baseline or profile (only temp snapshots and, at most, an empty .sync-history.lock), works with the app open; its live snapshot (only when a leaving seat needs one) is taken under .seat-write.lock (a transient delete-on-close file, up to 5 s; busy: prints "try again" and exits 1; a history sync still running after 5 s: "dry run skipped", exit 0)
+  --confirm-unpin-all <seat> --gen <gen>                  once, after a switch: accept just the held unpins from that exact departure (state only)
   --forget  <seat>                                        drop a seat's baseline and its departure marker (README reset steps)
   --reset                                                 drop EVERY seat's baseline and marker, then the state file (last), under the seat lock
 
@@ -16,7 +17,7 @@ The pin list lives in THREE places the app reads: IndexedDB `store:pin-state:dfr
 `LSS-persisted.starred-local-code-sessions` and claude_desktop_config.json `preferences.epitaxyPrefs.starred-local-code-sessions`. Session
 ids differ per seat, so pins are mapped through `cliSessionId`. The design is in the plan (wiki handoffs, sidebar-sync-issue10-plan).
 
-Python's own writes: the global state file (ONE atomic replace, committed after the decision and BEFORE any staged copy is built), <gen>\\, and the one narrowing
+Python's own writes: the global state file (one atomic replace, either after the decision and BEFORE any staged copy is built, or on explicit unpin confirmation), <gen>\\, and the one narrowing
 of a seat's baseline by --verify (under the seat lock, temp + replace, never creating the file); --forget and --reset delete files. Every profile, marker and config
 write is the rotator's. Stdlib only. Run as `py -3 -I sidebar-sync.py ...`.
 
@@ -190,8 +191,8 @@ def _str_list(x):
 UNCLEAN_WHY = "the pin store's log is damaged mid-file; the app rewrites it in time"
 
 
-def read_ls_pins(ls_dir):
-    snap = L.read_snapshot(ls_dir)
+def read_ls_pins(ls_dir, guard=None):
+    snap = L.read_snapshot(ls_dir, guard)
     e = snap.entries.get(L.ls_key(LS_PIN_NAME))
     if not e:
         raise L.LdbError('Local Storage has no pin list')
@@ -201,8 +202,8 @@ def read_ls_pins(ls_dir):
     return j, snap
 
 
-def read_idb_pins(idb_dir):
-    snap = L.read_snapshot(idb_dir)
+def read_idb_pins(idb_dir, guard=None):
+    snap = L.read_snapshot(idb_dir, guard)
     db = {k: v for k, (s, v) in snap.entries.items()}
     k = L.idb_pin_key(db)
     if k is None:
@@ -217,11 +218,11 @@ def read_idb_pins(idb_dir):
     return j, k, db[k], snap
 
 
-def read_pins(ls_dir, idb_dir):
+def read_pins(ls_dir, idb_dir, guards=(None, None)):
     """The seat's pin list from its two databases; ok only when both are readable and agree (as sets)."""
     try:
-        ls, lsnap = read_ls_pins(ls_dir)
-        idb, ik, iraw, isnap = read_idb_pins(idb_dir)
+        ls, lsnap = read_ls_pins(ls_dir, guards[0])
+        idb, ik, iraw, isnap = read_idb_pins(idb_dir, guards[1])
     except (L.LdbError, OSError, ValueError) as e:
         return Pins(False, 'pin stores unreadable (%s)' % e)
     # a snapshot with damage MID-FILE (a CRC-valid record in a later block) stopped at the first damaged log record: what it holds is what PRECEDES the damage, and leveldb itself goes on
@@ -300,6 +301,15 @@ def departure_changes(view, base_pins, cur_pins, state_pins):
         elif was and not now:
             out[cli] = False
     return out
+
+
+def held_unpin(seats, seat, target, marker, stash, effective, view):
+    """Bind the confirmation to the exact departure, account pair and SID -> CLI mapping. A continuation can have a
+    different effective baseline than the file, so retain that set too. The digest detects changes, not malicious edits."""
+    ids = sorted(effective)
+    mapping = [(sid, view.recs[sid].cli) for sid in ids if sid in view.recs]
+    facts = [seat, seats[seat], target, seats[target], marker, stash.manifest, ids, mapping]
+    return {'target': target, 'ids': ids, 'digest': hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()}
 
 
 def check_marker(m, pins):
@@ -381,8 +391,28 @@ def compute(seats, views, state, markers, stash_pins, target, gen):
             base_pins -= set(base['dropped'])
         base_pins -= set(m.get('_pending_dropped') or [])         # drops a verify recorded in <gen>\dropped-pending.json, before it waited for the seat lock (see save_pending_dropped)
         ch = departure_changes(views[s], base_pins, set(sp.pins), pins)
-        pins.update(ch)
         merged[s] = {'dep': m['dep'], 'base': base['gen'], 'observed': list(sp.pins)}
+        # A simultaneous empty read in BOTH stores can be an in-place reset. Do not turn it into a mass deletion (#93).
+        # Keep ordinary last-pin and partial edits working. Acknowledge the observation once, even if the install fails.
+        if not sp.pins and len(base_pins) > 1 and ch:
+            for cli in ch:
+                pins.setdefault(cli, True)  # preserve an unknown baseline pin; never undo another seat's explicit unpin
+            plan.not_synced_seats.append(s)
+            why = 'all %d baseline pins disappeared on %s; %d mapped unpins held' % (len(base_pins), s, len(ch))
+            # Only the newest marker, written by THIS switch, can be confirmed. Replaying an older one could override
+            # a later seat's changes. The CLI also requires an actual successful install for this generation.
+            if m['dep'] == gen and s != target and s == pending[-1][1]:
+                merged[s]['held_unpin'] = held_unpin(seats, s, target, m, sp, base_pins, views[s])
+                why += ("; if intentional, after a successful switch and before the next one, use --confirm-unpin-all '%s' --gen %s"
+                        % (s.replace("'", "''"), gen))
+            else:
+                why += '; check pins after switching; a past departure cannot be confirmed'
+            plan.not_synced.append(why)
+        else:
+            pins.update(ch)
+    for seen in merged.values():
+        if seen.get('dep') != gen:
+            seen.pop('held_unpin', None)      # one decision window; an old hold cannot authorize a later stage
     tp = stash_pins.get(target)
     plan.target_pins = tp
     if tp is None or not tp.ok:
@@ -580,7 +610,7 @@ def report_text(plan, target, leaving, dry=False):
 
 # ---- stage -------------------------------------------------------------------------------------------------------------------
 
-def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
+def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None, guards=(None, None)):
     """Copy the target's two sidebar dirs into the gen dir and write the new pin list into the COPIES. Returns the manifest numbers; on any
     failure removes what it made and raises Skip."""
     src = os.path.join(seats_root, target)
@@ -603,9 +633,9 @@ def stage_databases(seats_root, target, gdir, new_list, old_list, tp=None):
         ij['state']['starredIds'] = list(new_list)
         ij['updatedAt'] = ts
         new_iv = L.idb_replace(iv, json.dumps(ij, separators=(',', ':'), ensure_ascii=True))      # IndexedDB values are one-byte V8 strings: escape anything non-ASCII (the reader decodes \u escapes)
-        L.append_batch(ls_dir, [(L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj)))])
-        L.append_batch(idb_dir, [(ik, new_iv)])
-        back = read_pins(ls_dir, idb_dir)
+        L.append_batch(ls_dir, [(L.ls_key(LS_PIN_NAME), L.ls_encode(jdump(lj)))], guards[0])
+        L.append_batch(idb_dir, [(ik, new_iv)], guards[1])
+        back = read_pins(ls_dir, idb_dir, guards)
         if not back.ok or back.pins != list(new_list):
             raise L.LdbError('the staged stores do not read back as written (%s)' % (back.why or 'differs'))
         return back.manifest
@@ -655,7 +685,9 @@ def run_stage(a):
         # FIRST, before anything that can Skip, wait or run long: the stash pair's baseline and its config outcome. They need only the target's own pin
         # list (read once here and reused below), no records and no locks, so a stash-pair install gets its baseline whatever happens later, even when
         # this stage is Skipped or killed (the rotator reads stash-result.json for exactly that case).
-        tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)))
+        ls_key = L.ls_key(LS_PIN_NAME)
+        guards = (L.StageGuard(lambda key: key == ls_key), L.StageGuard(L.is_idb_pin_key))
+        tp = read_pins(*seat_dirs(os.path.join(seats_root, a.target)), guards=guards)
         bs = os.path.join(gdir, 'baseline-stash.json')
         if tp.ok:
             write_text(bs, jdump(baseline_obj(gen, tp.pins, tp.manifest)))
@@ -698,7 +730,7 @@ def run_stage(a):
                 changed = set(plan.new_list) != set(plan.old_list)
                 if changed:
                     try:
-                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp)
+                        man = stage_databases(seats_root, a.target, gdir, plan.new_list, plan.old_list, tp, guards)
                         write_text(os.path.join(gdir, 'baseline.json'), jdump(baseline_obj(gen, plan.new_list, man)))
                         config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged'), 'staged'
                     except Skip as e:
@@ -1335,7 +1367,49 @@ def _verify(a, pids, sleep, done):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-# ---- forget ---------------------------------------------------------------------------------------------------------------------
+# ---- explicit confirmation and reset --------------------------------------------------------------------------------------------
+
+def run_confirm_unpin(a):
+    """Accept only a current, explicitly named hold. Never write the stashes, profile, markers or a later generation."""
+    seat = a.confirm_unpin_all
+    path = os.path.join(a.seats, STATE)
+    stale = 'no matching unpin-all decision remains; check the pins and redo the edit if needed'
+    try:
+        with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='seat lock busy'), \
+                Lock(os.path.join(a.seats, SYNC_LOCK), wait=0), HistLock(os.path.join(a.seats, HIST_LOCK), wait=0):
+            state = load_state(path)
+            seats = list_seats(a.seats)
+            seen = state['seats'].get(seat, {})
+            hold = seen.get('held_unpin')
+            if (seat not in seats or state.get('gen') != a.gen or seen.get('dep') != a.gen or seen.get('observed') != []
+                    or not isinstance(hold, dict) or not _str_list(hold.get('ids')) or len(set(hold['ids'])) < 2):
+                raise Skip(stale)
+            a.target = hold.get('target')
+            if (not isinstance(a.target, str) or a.target not in seats or a.target == seat
+                    or not read_install(a) or os.path.exists(os.path.join(a.seats, '.install-failed.json'))
+                    or _later_gen(a) or not same_uuid(live_account(a.app), seats[a.target])):
+                raise Skip(stale)
+            source = os.path.join(a.seats, seat)
+            m = load_markers(a.seats, {seat: seats[seat]}).get(seat)
+            sp = read_pins(*seat_dirs(source))
+            if (not m or m['dep'] != a.gen or not sp.ok or sp.pins or check_marker(m, sp)
+                    or m['baseline']['gen'] != seen.get('base') or m['baseline'] != jread(os.path.join(source, BASELINE))
+                    or not same_uuid(live_account(source), seats[seat])):
+                raise Skip(stale)
+            view = read_view(a.app, seats[seat])
+            effective = set(hold['ids'])
+            if held_unpin(seats, seat, a.target, m, sp, effective, view) != hold:
+                raise Skip(stale)
+            changes = departure_changes(view, effective, set(), state['pins'])
+            state['pins'].update(changes)
+            del seen['held_unpin']
+            write_state(path, state)
+    except (Skip, OSError, ValueError) as e:
+        print('unpin-all refused: %s' % e)
+        return 1
+    print('Confirmed %d unpins. They apply as each seat is next entered; the open app was not changed.' % len(changes))
+    return 0
+
 
 def run_forget(a):
     seats = list_seats(a.seats)
@@ -1439,6 +1513,7 @@ def run_journey(a):
 def main(argv=None):
     p = argparse.ArgumentParser(prog='sidebar-sync.py')
     g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument('--confirm-unpin-all', metavar='SEAT', help='confirm held unpins from one successful switch (requires --gen)')
     g.add_argument('--stage', action='store_true')
     g.add_argument('--verify', action='store_true')
     g.add_argument('--dry-run', action='store_true')
@@ -1470,6 +1545,8 @@ def main(argv=None):
     # --gen becomes a folder name under the work dir (and --verify reads and writes in it): one plain name, never a path ('../C', 'a\\b', 'C:x', '..'). The rotator's generations (<stamp>-<hex>, GEN_NAME) always pass.
     if (a.stage or a.verify) and not SAFE_GEN.match(a.gen):
         p.error('--gen must be one plain folder name (letters, digits, - and _), not a path: %r' % a.gen)
+    if a.confirm_unpin_all is not None and not SAFE_GEN.fullmatch(a.gen):
+        p.error('--confirm-unpin-all needs the exact --gen from the switch report')
     if a.stage and not a.leaving:
         p.error('--stage needs --leaving')
     if a.dry_run and not a.target:
@@ -1483,6 +1560,8 @@ def main(argv=None):
             return run_dry(a)
         if a.journey:
             return run_journey(a)
+        if a.confirm_unpin_all is not None:
+            return run_confirm_unpin(a)
         if a.reset:
             return run_reset(a)
         return run_forget(a)

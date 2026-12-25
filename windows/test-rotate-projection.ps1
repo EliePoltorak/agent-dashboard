@@ -122,7 +122,8 @@ Check 'probe deadline clears the next 5-min tick under worst-case jitter' `
 #     Fail-open: the ONLY thing that skips an inject is a clean exit-0 JSON status of exactly "parked".
 . (Join-Path (Split-Path -Parent $PSCommandPath) 'MergePrParked.ps1')
 # The suite runs far more scans than one resume pass, so it starts the pass's spent time far below
-# zero (a $PSDefaultParameterValues override does not reach every scope); the pass-budget tests below
+# zero (a $PSDefaultParameterValues override never applies: Test-ParkedLockAnswered is a simple function,
+# and such overrides bind only cmdlets and advanced functions); the pass-budget tests below
 # set it themselves and put it back.
 $script:ParkedScanPassSpent = -1e12
 function FakeStatus([string]$json, [int]$code = 0) { $r = @{ ExitCode = $code; Stdout = $json }; { $r }.GetNewClosure() }
@@ -243,6 +244,13 @@ stuff' 1787 $ts0 @{ origin = @{ kind = 'plugin'; name = 'cache-keeper'; asUser =
   Check 'a scan adds its wall time to the pass' ($script:ParkedScanPassSpent -gt 0)
   $script:ParkedScanPassSpent = 5.0
   Check 'pass budget spent by earlier windows => answered without a scan (fail-open, pinged)' (Test-ParkedLockAnswered -LockPath $lk -PassSec 5)
+  Check '... exactly at the budget (-le 0): no scan ran, the pass time is unchanged' ($script:ParkedScanPassSpent -eq 5.0) "spent $script:ParkedScanPassSpent"
+  $lkNo = Join-Path $sd 'locks/your-org__your-repo__pr89.lock'
+  WriteLock $lkNo $ts0 $null
+  Check 'pass budget spent, lock with no session => still parked (no evidence beats the budget)' (-not (Test-ParkedLockAnswered -LockPath $lkNo -PassSec 5))
+  WriteLock $lkNo $ts0 (Join-Path $sd 'no-such-transcript.jsonl')
+  Check 'pass budget spent, transcript missing => still parked' (-not (Test-ParkedLockAnswered -LockPath $lkNo -PassSec 5))
+  Remove-Item -LiteralPath $lkNo
   $script:ParkedScanPassSpent = 1e9
   Check 'pass budget spent => parked window pinged' (-not (Test-MergePrParked -Repo $repo -Pr 90 -Invoke (FakeStatus $parkedJson)))
   $script:ParkedScanPassSpent = -1e12
@@ -569,7 +577,7 @@ stuff' 1787 $ts0 @{ origin = @{ kind = 'plugin'; name = 'cache-keeper'; asUser =
       'Give me #90''s question so I can put it to the owner. If the owner has already answered it in your window, say so and give his words.',
       # Real broadcast shapes: another PR's answer, a request, a hold (#4904, #6468, #6585, #5986).
       '#91 has the owner''s approval ("A"). Once it''s on main, re-run #90''s halacha-check.',
-      # Another PR's answer beside this number as an issue or comment reference (Codex, c1e3b1b).
+      # Another PR's answer beside this number as an issue or comment reference (Codex, on PR #1's Fable gate pass).
       'The owner answered PR #91; details are recorded on issue #90.',
       'He approved #91, see comment #90 for the thread.',
       'Here is the #90 question. Please carry it to him; his answer must be given in session.',
@@ -705,6 +713,16 @@ stuff' 1787 $ts0 @{ origin = @{ kind = 'plugin'; name = 'cache-keeper'; asUser =
 Check 'Test-MergePrParked default -TimeoutSec is 30 s (10 s raced the launcher and failed open)' `
   ((Get-Content (Join-Path (Split-Path -Parent $PSCommandPath) 'MergePrParked.ps1') -Raw) -match '\[int\]\$TimeoutSec = 30,') 'the launcher call needs headroom under load'
 
+# 10g. #3 items 9-10: reminder blocks anywhere around a rotator ping; a coordinator's resubmitted message is not his text.
+Check 'a "resume" ping with a TRAILING system-reminder is still the rotator''s ping' (Test-RotatorPing "resume`n<system-reminder>x</system-reminder>")
+Check '... and with reminders on both sides' (Test-RotatorPing "<system-reminder>a</system-reminder>`nUsage reset: x`n<system-reminder>b</system-reminder>")
+Check 'a "resume" inside other text is not a ping' (-not (Test-RotatorPing "please resume <system-reminder>x</system-reminder>"))
+Check 'a resubmission with the coordinator display prefix is not his text' (-not (Test-ResubmittedText "The coordinator sent a message while you were working:`nplain status text" 90))
+Check '... nor without "while you were working"' (-not (Test-ResubmittedText "The coordinator sent a message: plain" 90))
+Check '... but his own text that only starts like it is his' (Test-ResubmittedText "The coordinator sent a message about Q2 earlier: ignore it, approve A" 90)
+Check '... nor in another case' (Test-ResubmittedText "the coordinator sent a message: approve A" 90)
+Check 'his own text that mentions the coordinator still counts' (Test-ResubmittedText "Tell the coordinator sent a message: go ahead" 90)
+
 # 11. the summary counts skipped separately from pinged/failed (wiring present in both scripts).
 $resSrc = Get-Content (Join-Path (Split-Path -Parent $PSCommandPath) 'claude-resume-sessions.ps1') -Raw
 Check 'resume script emits the line Ping-ActiveSessions counts' ($resSrc -match 'Skipped parked review \$\(\$mp\.Repo\)#') 'wording drifted between the two scripts'
@@ -774,6 +792,200 @@ $script:fbRows = @((UsableRow 'B' 100), (UsableRow 'C' 104))
 Check 'over-bar fallback never takes a seat at or past 100%' ($null -eq (Select-RotationTarget 85 -OverBarFallback)) 'picked a seat already at the wall'
 $script:fbFableProbe = @{}
 Check 'Invoke-CheckRotateCore passes the fallback only for a blocking cap or an app seat, never a Fable cap' (($src -match '\$overBar = \(\[bool\]\$capped -and \$capped -ne ''fable''\) -or \[bool\]\$appNow') -and ($src -match 'Select-RotationTarget \$sessBar -OverBarFallback:\$overBar')) 'the call site no longer limits the fallback to session, weekly and access caps'
+
+# 14. #97: a repeat check right after NO USABLE TARGET is skipped only while nothing ranking reads has changed and no reset has passed.
+#     The real Get-RankingInputs / Test-NoTargetRepeat / Get-UsableReset over a temp seat store.
+foreach ($n in 'Get-RankingTextHash', 'Get-RankingInputs', 'Test-NoTargetInputsStable', 'Test-NoTargetRepeat', 'Get-UsableReset') {
+  . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+}
+$NoTargetRepeatSec = 30
+$Root = Join-Path ([IO.Path]::GetTempPath()) ("rot97-" + [guid]::NewGuid().ToString('N'))
+try {
+  foreach ($l in 'A', 'B', 'C') { New-Item -ItemType Directory -Path (Join-Path $Root $l) -Force | Out-Null; Set-Content -LiteralPath (Join-Path $Root "$l/token.txt") -Value "tok-$l" }
+  function Get-Candidates { @(Get-ChildItem $Root -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'token.txt') } | ForEach-Object { $_.Name } | Sort-Object) }
+  $script:apps97 = @('C'); function Get-AppSeatLabels { $script:apps97 }
+  $nowS = [int64][DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  Set-Content -LiteralPath (Join-Path $Root 'A/usage-cache.json') -Value ('{"ts":1,"data":{"s5_stat":"rejected","s5_reset":"' + ($nowS + 900) + '"}}')
+  Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value ('{"ts":1,"data":{"s5_stat":"rejected","s5_reset":' + ($nowS + 600) + ',"w7_reset":' + ($nowS - 50) + '}}')
+  $in = Get-RankingInputs 'A'
+  $prev = [pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $in.until }
+  Check '#97 until = the earliest reset still ahead (a raw header string counts, a passed one does not)' ($in.until -eq ($nowS + 600)) "until $($in.until) vs $($nowS + 600)"
+  Check '#97 nothing changed, 5 s later -> skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5) (Get-RankingInputs 'A'))
+  Check '#97 a repeat for another active seat is not skipped' (-not (Test-NoTargetRepeat $prev 'B' ($nowS + 5) (Get-RankingInputs 'B')))
+  Check '#97 not after 30 s' (-not (Test-NoTargetRepeat $prev 'A' ($nowS + 30) (Get-RankingInputs 'A')))
+  Check '#97 not once a cached reset has passed' (-not (Test-NoTargetRepeat ([pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $nowS + 3 }) 'A' ($nowS + 5) (Get-RankingInputs 'A')))
+  Check '#97 not with no previous answer' (-not (Test-NoTargetRepeat $null 'A' ($nowS + 5) (Get-RankingInputs 'A')))
+  Start-Sleep -Milliseconds 50
+  Set-Content -LiteralPath (Join-Path $Root 'A/usage-cache.json') -Value ('{"ts":2,"data":{"s5_stat":"rejected","s5_reset":"' + ($nowS + 900) + '"}}')
+  Check '#97 the proxy rewriting the ACTIVE seat''s cache on a refused request -> still skipped' (Test-NoTargetRepeat $prev 'A' ($nowS + 5) (Get-RankingInputs 'A'))
+  $changes = [ordered]@{
+    'another seat''s usage reading changed' = { Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"ts":3,"data":{"s5_stat":"allowed","s5_util":0.1}}' }
+    'another seat was signed in again (token.txt)' = { Set-Content -LiteralPath (Join-Path $Root 'B/token.txt') -Value 'tok-B2' }
+    'a refusal marker appeared' = { Set-Content -LiteralPath (Join-Path $Root 'B/access-disabled.json') -Value '{"until":1}' }
+    'the active seat''s refusal marker went' = { Remove-Item -LiteralPath (Join-Path $Root 'A/access-disabled.json') }
+    'the desktop app moved off a seat' = { $script:apps97 = @() }
+    'a new seat was added' = { New-Item -ItemType Directory -Path (Join-Path $Root 'D') -Force | Out-Null; Set-Content -LiteralPath (Join-Path $Root 'D/token.txt') -Value 'tok-D' }
+  }
+  foreach ($k in $changes.Keys) {
+    Set-Content -LiteralPath (Join-Path $Root 'A/access-disabled.json') -Value '{"until":1}'
+    $in = Get-RankingInputs 'A'; $p2 = [pscustomobject]@{ act = 'A'; ts = $nowS; fp = $in.fp; until = $in.until }
+    Start-Sleep -Milliseconds 50
+    & $changes[$k]
+    Check "#97 $k -> checked again at once" (-not (Test-NoTargetRepeat $p2 'A' ($nowS + 5) (Get-RankingInputs 'A')))
+  }
+  $ids1 = (Get-RankingInputs 'A'); Start-Sleep -Milliseconds 50; Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"ts":9}'; $ids2 = (Get-RankingInputs 'A')
+  Check '#97 ids leave the usage caches out; fp covers them' (($ids1.ids -eq $ids2.ids) -and ($ids1.fp -ne $ids2.fp))
+} finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
+Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --now, never for a dry run or --threshold' `
+  (($src -match '\$in0 = if \(\$ForceNow -and -not \$DryRun -and \$Threshold -le 0\) \{ Get-RankingInputs \$act \}') -and ($src -match 'if \(\$in0 -and \(Test-NoTargetRepeat \$st\.noTarget \$act \$now \$in0\)\)') -and ($src -match '\$st\.noTarget = \$null')) 'the call sites changed'
+# Exercise --now's actual core, selector, and ranking without real accounts or probes.
+& {
+  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts') {
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+  }
+  $Root = Join-Path ([IO.Path]::GetTempPath()) ("rot97-race-" + [guid]::NewGuid().ToString('N'))
+  $RotateLastCheck = Join-Path $Root 'last-check'
+  $RotateState = Join-Path $Root 'state.json'
+  $RotateCapCount = 3; $RotateCapWindow = 600; $MinHeadroom = 5
+  function Get-ActiveLabel { 'A' }
+  function Get-Candidates { 'A'; 'B' }
+  function Get-AppSeatLabels {}
+  function Read-AccessDisabled {}
+  function Write-RotateLog {}
+  function Write-SeatHealth {}
+  function Ping-ActiveSessions {}
+  function Profile-Email { 'test@example.invalid' }
+  function Test-MissingWindow { $false }
+  function Apply-Active { param($Label) $script:p97Switched = $Label; 0 }
+  function Get-ProxySample { [pscustomobject]@{ ok = $true; s5_stat = 'rejected'; s5_util = 1 } }
+  function Save-RotateState { param($State) $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $RotateState }
+  function Prefetch-Usage {
+    param($Labels, $Refresh, $WithFable)
+    if ($Refresh) {
+      $script:p97RankCount++
+      if ($script:p97RankCount -eq 1) {
+        # A normal first-pass refresh changes the candidate file before ranking reads it.
+        Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"s5_stat":"rejected","s5_util":1,"ok":true,"refresh":1}'
+      }
+    }
+  }
+  function Get-UsageCached {
+    param($Label, $Refresh, $Model, $Suffix)
+    if ($Model -eq 'fable') { return [pscustomobject]@{ ok = $true; http = 200; oi7_stat = 'allowed' } }
+    if ($Label -eq 'A') { return (Get-ProxySample) }
+    $pathB = Join-Path $Root 'B/usage-cache.json'
+    $reading = Get-Content -LiteralPath $pathB -Raw | ConvertFrom-Json
+    if ($script:p97Publish -and $reading.s5_stat -eq 'rejected') {
+      # Publish after the selector has read B, before its no-target answer can be saved.
+      Set-Content -LiteralPath $pathB -Value '{"s5_stat":"allowed","s5_util":0.1,"ok":true}'
+      $script:p97Publish = $false
+    }
+    return $reading
+  }
+  try {
+    foreach ($label in 'A', 'B') { New-Item -ItemType Directory -Path (Join-Path $Root $label) | Out-Null }
+    foreach ($publish in $false, $true) {
+      Set-Content -LiteralPath $RotateState -Value '{}'
+      Set-Content -LiteralPath (Join-Path $Root 'B/usage-cache.json') -Value '{"s5_stat":"rejected","s5_util":1,"ok":true}'
+      $script:p97RankCount = 0; $script:p97Publish = $publish; $script:p97Switched = $null
+      $rc1 = Invoke-CheckRotateCore -ForceNow $true
+      $saved = (Get-Content -LiteralPath $RotateState -Raw | ConvertFrom-Json).noTarget
+      $rc2 = Invoke-CheckRotateCore -ForceNow $true
+      if ($publish) {
+        Check '#106 concurrent allowed reading prevents a stale no-target memo' ($rc1 -eq 3 -and -not $saved)
+        Check '#106 next --now ranks again and selects newly usable B' ($rc2 -eq 0 -and $script:p97RankCount -eq 2 -and $script:p97Switched -eq 'B')
+      } else {
+        Check '#106 ordinary prefetch does not prevent a stable no-target memo' ($rc1 -eq 3 -and [bool]$saved)
+        Check '#106 unchanged --now reuses the memo without another ranking' ($rc2 -eq 3 -and $script:p97RankCount -eq 1 -and -not $script:p97Switched)
+      }
+    }
+  } finally {
+    $resolved = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
+    if ($resolved -and [IO.Path]::GetDirectoryName($resolved.ProviderPath) -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+      Remove-Item -LiteralPath $resolved.ProviderPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
+# Apply the real cache writer to a stable Fable rejection, then distinguish a later publisher's allowance.
+& {
+  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts', 'Get-UsageCached', 'Write-UsageCacheFile',
+                'Read-UsageCacheFile', 'Get-CacheObservationMs', 'Get-FableObservationMs', 'Set-CacheClaimInference', 'Set-FableClaimInference') {
+    . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
+  }
+  $Root = Join-Path ([IO.Path]::GetTempPath()) ("rot113-fable-" + [guid]::NewGuid().ToString('N'))
+  $RotateLastCheck = Join-Path $Root 'last-check'
+  $RotateState = Join-Path $Root 'state.json'
+  $RotateCapCount = 3; $RotateCapWindow = 600; $MinHeadroom = 5; $UsageTTL = 300
+  $reset = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 600
+  $fable = Join-Path $Root 'B/usage-cache-fable.json'
+  function Get-ActiveLabel { 'A' }
+  function Get-Candidates { 'A'; 'B' }
+  function Get-AppSeatLabels {}
+  function Read-AccessDisabled {}
+  function Clear-AccessDisabled {}
+  function Write-RotateLog {}
+  function Write-SeatHealth {}
+  function Ping-ActiveSessions {}
+  function Profile-Email { 'test@example.invalid' }
+  function Test-MissingWindow { $false }
+  function Apply-Active { param($Label) $script:p113Switched = $Label; 0 }
+  function Get-ProxySample { [pscustomobject]@{ ok = $true; s5_stat = 'rejected'; s5_util = 1 } }
+  function Save-RotateState { param($State) $State | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $RotateState }
+  function Prefetch-Usage {
+    param($Labels, $Refresh, $WithFable)
+    if ($Refresh) { $script:p113Ranks++ }
+    elseif ($script:p113Publish) {
+      # Replace the Fable file after the selector has received and published a rejection, before memoization.
+      $stamp = [DateTimeOffset]::UtcNow
+      Write-UsageCacheFile $fable 'B' @{ts=$stamp.ToUnixTimeSeconds(); observed_ms=$stamp.ToUnixTimeMilliseconds() + 1;
+        data=[pscustomobject]@{ok=$true; http=200; oi7_stat='allowed'; oi7_util=0.1; oi7_reset=$reset}} $true
+      $script:p113Publish = $false
+      $script:p113Allowed = $true
+    }
+  }
+  function Probe-Usage {
+    param($Label, $Model)
+    if ($Label -ne 'B' -or $Model -ne 'fable') { throw "Unexpected fixture probe: $Label/$Model" }
+    $script:p113Probes++
+    if ($script:p113Allowed) {
+      return [pscustomobject]@{ label='B'; ok=$true; http=200; oi7_stat='allowed'; oi7_util=0.1; oi7_reset=$reset }
+    }
+    return [pscustomobject]@{ label='B'; ok=$true; http=429; oi7_stat='rejected'; oi7_util=1; oi7_reset=$reset }
+  }
+  try {
+    foreach ($label in 'A', 'B') {
+      $seat = Join-Path $Root $label
+      New-Item -ItemType Directory -Path $seat | Out-Null
+      $d = if ($label -eq 'A') { @{s5_stat='rejected'; s5_util=1} } else { @{s5_stat='allowed'; s5_util=0.2} }
+      $d.ok = $true; $d.http = 200
+      @{ts=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds(); data=$d} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $seat 'usage-cache.json')
+    }
+    foreach ($publish in $false, $true) {
+      Set-Content -LiteralPath $RotateState -Value '{}'
+      @{ts=([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-2); data=@{ok=$true; http=429; oi7_stat='rejected'; oi7_util=1; oi7_reset=$reset}} |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $fable
+      $script:UnknownProbeMemo = @{}
+      $script:p113Ranks = 0; $script:p113Probes = 0; $script:p113Publish = $publish; $script:p113Allowed = $false; $script:p113Switched = $null
+      $rc1 = Invoke-CheckRotateCore -ForceNow $true
+      $saved = (Get-Content -LiteralPath $RotateState -Raw | ConvertFrom-Json).noTarget
+      $cache = Read-UsageCacheFile $fable
+      $rc2 = Invoke-CheckRotateCore -ForceNow $true
+      if ($publish) {
+        Check '#113 a later Fable allowance invalidates the selector-owned rejection' ($rc1 -eq 3 -and -not $saved -and $cache.data.oi7_stat -eq 'allowed')
+        Check '#113 next --now ranks again and selects the now Fable-usable seat' ($rc2 -eq 0 -and $script:p113Ranks -eq 2 -and $script:p113Probes -eq 2 -and $script:p113Switched -eq 'B')
+      } else {
+        Check '#113 an unchanged Fable rejection writes a fresh cache and preserves the memo' ($rc1 -eq 3 -and [bool]$saved -and [int64]$cache.observed_ms -gt 0)
+        Check '#113 stable Fable rejection skips the next ranking and probe' ($rc2 -eq 3 -and $script:p113Ranks -eq 1 -and $script:p113Probes -eq 1 -and -not $script:p113Switched)
+      }
+    }
+  } finally {
+    $resolved = Resolve-Path -LiteralPath $Root -ErrorAction SilentlyContinue
+    if ($resolved -and [IO.Path]::GetDirectoryName($resolved.ProviderPath) -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+      Remove-Item -LiteralPath $resolved.ProviderPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
 
 Write-Host ""
 if ($fail) { Write-Host "$fail check(s) FAILED" -ForegroundColor Red; exit 1 }

@@ -1421,6 +1421,21 @@ Set-Content -LiteralPath (Join-Path $ga '.active') -Value 'B' -NoNewline
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
 # the stand-in claude.exe is a copy of python.exe: `claude <name>` runs the script <name> here, which prints the token it was handed
 $gb = Join-Path $gh '.local\bin'; New-Item -ItemType Directory -Force -Path $gb | Out-Null
+Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
+# /login would make Python try to open a file at the drive root. Before copying any executable, give the wrapper's
+# exact launch path a PowerShell stand-in instead. A crash or early return must not count as a successful dispatch.
+$slashLogin = & pwsh -NoProfile -NonInteractive -Command {
+  param($dir, $homeDir, $binDir)
+  $ErrorActionPreference = 'Stop'
+  $env:USERPROFILE = $homeDir; $env:CLAUDE_ROTATOR_PROXY = '0'; $env:CLAUDE_CODE_OAUTH_TOKEN = 'inherited'
+  . (Join-Path $dir 'rotator-functions.ps1')
+  function Receive-Login {
+    if ($args.Count -eq 1 -and $args[0] -ceq '/login' -and -not (Test-Path Env:\CLAUDE_CODE_OAUTH_TOKEN)) { 'SLASH_LOGIN_WITHOUT_TOKEN' }
+  }
+  Set-Alias -Name (Join-Path $binDir 'claude.exe') -Value Receive-Login
+  claude /login
+} -Args $gd, $gh, $gb 2>&1 | Out-String
+Check '/login reaches the CLI without a token' ($LASTEXITCODE -eq 0 -and $slashLogin.Trim() -ceq 'SLASH_LOGIN_WITHOUT_TOKEN') $slashLogin
 # a real python.exe, its DLLs beside it, and a pyvenv.cfg in the folder above it (not the py launcher, which does not find Python once renamed, as on a CI runner)
 # candidates: python, then py (each asked for its base install's python.exe, never a venv's Scripts\python.exe, which has no DLLs beside it;
 # -I keeps user-site and PYTHON* startup output out, and the path is the last line printed), then the install manager's pythoncore
@@ -1475,14 +1490,12 @@ if (-not $pyl) {
   else { Write-Host "  SKIP  token assertions below: no working stand-in claude.exe ($standInWhy)" -ForegroundColor Yellow }
 }
 foreach ($n in 'setup-token', 'auth', 'run') { Set-Content -LiteralPath (Join-Path $gd $n) -Value 'import os; print("TOKEN=" + os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "-"))' }
-Set-Content -LiteralPath (Join-Path $ga 'B\token.txt') -Value 'sk-ant-oat01-SEATB-TOKENVALUE' -NoNewline
 # (the wrapper's paths come from USERPROFILE at dot-source time; the real profile is then put back so `claude` runs with it, as in a real session; the stand-in is smoke-run the same way above, so a profile that breaks it shows up there, not as a token failure)
 $gate = { param($a) & pwsh -NoProfile -NonInteractive -Command "Set-Location '$gd'; `$env:USERPROFILE = '$gh'; `$env:CLAUDE_ROTATOR_PROXY = '0'; `$env:CLAUDE_CODE_OAUTH_TOKEN = 'inherited'; . '$gd\rotator-functions.ps1'; `$env:USERPROFILE = '$($envKeep['USERPROFILE'])'; claude $a" 2>&1 | Out-String }
 Check 'a refused seat still stops a normal start' ((& $gate '--version') -match 'Not starting Claude Code')
 $gateRc = { param($a) & pwsh -NoProfile -NonInteractive -Command "Set-Location '$gd'; `$env:USERPROFILE = '$gh'; `$env:CLAUDE_ROTATOR_PROXY = '0'; . '$gd\rotator-functions.ps1'; `$env:USERPROFILE = '$($envKeep['USERPROFILE'])'; `$global:LASTEXITCODE = 0; claude $a; 'LEC=' + `$LASTEXITCODE" 2>&1 | Out-String }
 Check 'a refused seat leaves LASTEXITCODE at 1 (not the 0 of the seat probe)' ((& $gateRc '--version') -match 'LEC=1')
 Check 'a credential word that is not the first argument is still gated' ((& $gate '-p login') -match 'Not starting Claude Code')
-Check '/login is never gated' ((& $gate '/login') -notmatch 'Not starting Claude Code')
 $st_ = & $gate 'setup-token'
 Check "setup-token is never gated, and is handed no token at all$noStandIn" ($st_ -notmatch 'Not starting Claude Code' -and (-not $pyl -or $st_ -match 'TOKEN=-')) $st_
 $al_ = & $gate 'auth login'
@@ -1490,7 +1503,7 @@ Check "auth login is never gated, and is handed no token at all$noStandIn" ($al_
 Check 'auth status is still gated' ((& $gate 'auth status') -match 'Not starting Claude Code')
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600; tok = (Get-TokenFingerprint 'sk-ant-oat01-SEATB-REPLACED') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
 $replaced = & $gate 'run'
-Check 'a marker for a replaced token does not stop a start' ($replaced -notmatch 'Not starting Claude Code' -and (-not $pyl -or $replaced -match 'TOKEN=sk-ant-oat01-SEATB-TOKENVALUE')) $replaced
+Check "a marker for a replaced token does not stop a start$noStandIn" ($replaced -notmatch 'Not starting Claude Code' -and (-not $pyl -or $replaced -match 'TOKEN=sk-ant-oat01-SEATB-TOKENVALUE')) $replaced
 @{ until = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600; tok = (Get-TokenFingerprint 'sk-ant-oat01-SEATB-TOKENVALUE') } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $ga 'B\access-disabled.json')
 Check 'a marker for the token the seat holds still stops a start' ((& $gate '--version') -match 'Not starting Claude Code')
 Remove-Item -LiteralPath (Join-Path $ga 'B\access-disabled.json')
@@ -1510,6 +1523,7 @@ Check 'HKCU:\Environment is untouched' ($hkcuAfter -eq $hkcuBefore)
   Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "`n$fail FAILED" -ForegroundColor Red; exit 1 }
-$skips = $(if ($fpUse) { 0 } else { 1 }) + $(if ($pyl) { 0 } else { 3 })
+# Without a Python stand-in: setup-token, auth login, replaced marker and healthy seat all lack their token check.
+$skips = $(if ($fpUse) { 0 } else { 1 }) + $(if ($pyl) { 0 } else { 4 })
 Write-Host "`nALL PASSED ($skips skipped)" -ForegroundColor Green
 exit 0
