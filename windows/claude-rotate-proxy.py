@@ -49,11 +49,54 @@ ROOT = os.path.join(os.path.expanduser("~"), ".claude-cli-accounts")
 ROTATOR_CMD = ["pwsh", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                os.path.join(_HERE, "claude-cli-account.ps1"), "--check-rotate", "--now", "--source", "proxy"]
 ACCESS_COOLDOWN = 1800
+def _log_windows_startup_error(message):
+    # pythonw has no stderr. Record the fixed message in the local Application
+    # log without opening the regular account store or changing any settings.
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        advapi = ctypes.WinDLL("advapi32")
+        register = advapi.RegisterEventSourceW
+        register.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        register.restype = wintypes.HANDLE
+        report = advapi.ReportEventW
+        report.argtypes = (wintypes.HANDLE, wintypes.WORD, wintypes.WORD, wintypes.DWORD,
+                           wintypes.LPVOID, wintypes.WORD, wintypes.DWORD,
+                           ctypes.POINTER(wintypes.LPCWSTR), wintypes.LPVOID)
+        report.restype = wintypes.BOOL
+        close = advapi.DeregisterEventSource
+        close.argtypes = (wintypes.HANDLE,)
+        close.restype = wintypes.BOOL
+        event = register(None, "claude-rotate-proxy")
+        if event:
+            try:
+                strings = (wintypes.LPCWSTR * 1)(message)
+                report(event, 1, 0, 1, None, 1, 0, strings, None)
+            finally:
+                close(event)
+    except (AttributeError, OSError):
+        # Logging is best-effort; it must never prevent the safe startup refusal.
+        pass
+
+
 # Test harness only (claude-rotate-proxy-test.py): a fake plain-HTTP upstream, a sandbox seat
 # store and a fake rotator. Never set in normal use.
 # Honoured only together with a sandbox root, and the plain-HTTP upstream only on loopback, so a stray
 # variable can neither send real seat tokens off this machine unencrypted nor swap the rotator for real seats.
 _TEST_ROOT = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_ROOT")
+if _TEST_ROOT is not None or any(key in os.environ for key in (
+        "CLAUDE_ROTATE_PROXY_TEST_STORE_ID", "CLAUDE_ROTATE_PROXY_TEST_UPSTREAM", "CLAUDE_ROTATE_PROXY_TEST_ROTATOR")):
+    # The normal path has no test-helper dependency. Refuse a bad override rather
+    # than silently falling back to real account data or enabling test settings.
+    from rotator_test_storage import UnsafeTestStore, verified_test_store
+    try:
+        _TEST_ROOT = verified_test_store(_TEST_ROOT, ROOT, os.environ.get("CLAUDE_ROTATE_PROXY_TEST_STORE_ID"))
+    except UnsafeTestStore:
+        message = "claude-rotate-proxy: invalid test storage configuration; startup stopped."
+        if os.name == "nt" and sys.stderr is None:
+            _log_windows_startup_error(message)
+        raise SystemExit(message) from None
 TEST_UPSTREAM = os.environ.get("CLAUDE_ROTATE_PROXY_TEST_UPSTREAM") if _TEST_ROOT else None   # host:port, plain http
 if TEST_UPSTREAM and TEST_UPSTREAM.rpartition(":")[0] not in ("127.0.0.1", "localhost", "[::1]"):
     sys.exit("claude-rotate-proxy: CLAUDE_ROTATE_PROXY_TEST_UPSTREAM must be a loopback host:port")
