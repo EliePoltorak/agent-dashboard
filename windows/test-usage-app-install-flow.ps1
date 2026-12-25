@@ -90,7 +90,7 @@ function Invoke-WebRequest {      # the new server answering: it also writes its
 function New-Object {
     [CmdletBinding()] param($ComObject)
     $sh = [pscustomobject]@{}
-    $sh | Add-Member -MemberType ScriptMethod -Name CreateShortcut -Value { param($p) $l = [pscustomobject]@{ TargetPath = $null; Arguments = $null; IconLocation = $null }; $l | Add-Member -MemberType ScriptMethod -Name Save -Value {} -PassThru }
+    $sh | Add-Member -MemberType ScriptMethod -Name CreateShortcut -Value { param($p) $l = [pscustomobject]@{ TargetPath = $null; Arguments = $null; IconLocation = $null }; $l | Add-Member -MemberType ScriptMethod -Name Save -Value { $global:T.linkArgs = $this.Arguments } -PassThru }
     $sh
 }
 
@@ -154,6 +154,7 @@ try {
     $ok = { @{ tasks = @{ $taskName = (task $taskName $newArgs) }; procs = @(servers 8790 @(321)); record = $S } }      # fresh each time: a run ends the servers in its table
     $r = run (& $ok)
     check 'a reinstall with no -Port keeps the task''s port 8790 and state folder, says so, and starts the server there' ($null -eq $r.Error -and $r.Out -match "Reusing the existing task's port 8790 and state folder $([regex]::Escape($S))" -and $r.Registered.Arguments -ceq "`"$serverPy`" --serve --port 8790 --state-dir `"$S`"")
+    check 'the shortcut opens /dashboard, the same path as the taskbar identity it is given' ($global:T.linkArgs -ceq '--app=http://127.0.0.1:8790/dashboard' -and (Get-Content -Raw -LiteralPath $Script) -match "Set-ShortcutAppId .lnk 'Chrome\.127\.0\.0\.1_/dashboard'")
     check '... the icons were made with that state folder, before anything was stopped, and the running server was ended by pid' ($r.Python -match "--make-icons --state-dir $([regex]::Escape($S))" -and (has $r "Stop-ScheduledTask $taskName (after python)") -and (has $r 'Stop-Process 321'))
     check '... the old task was replaced and the new one started and probed on the same port' ((has $r "Unregister-ScheduledTask $taskName") -and (has $r "Register-ScheduledTask $taskName") -and (has $r "Start-ScheduledTask $taskName") -and (has $r 'Invoke-WebRequest 8790'))
     check '... and QUOTA_STATE_DIR was not set by it' ($null -eq $env:QUOTA_STATE_DIR -and -not [Environment]::GetEnvironmentVariable('QUOTA_STATE_DIR'))

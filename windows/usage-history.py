@@ -3336,7 +3336,7 @@ def host_ok(host, port):
 
 
 def manifest():
-    return {"name": "Agent Dashboard", "short_name": "Agent Dashboard", "start_url": "/", "display": "standalone",
+    return {"name": "Agent Dashboard", "short_name": "Agent Dashboard", "id": "/", "start_url": "/dashboard", "display": "standalone",
             "background_color": "#0c0a09", "theme_color": "#0c0a09",
             "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"},
                       {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
@@ -4357,7 +4357,7 @@ def make_handler(store, port):
             path = self.path.split("?")[0]
             if dashboard_settings and dashboard_settings.owns(path):
                 return dashboard_settings.serve(self, "GET", store, applog, lambda: CHILD_FLAGS)
-            if path == "/":
+            if path in ("/", "/dashboard"):                       # /dashboard: the app window, so its taskbar identity is not shared with other local apps (usage-app-install.ps1)
                 return self.send(200, page_html(store.blob), "text/html; charset=utf-8")
             if path == "/api/data":
                 return self.js(200, store.blob or {}, (("X-Server-Pid", str(os.getpid())),))      # which process answered (usage-app-install.ps1 compares it with the pid in .server-pid-<port>)
@@ -6996,6 +6996,11 @@ def selftest():
                     r_u = cn_u.getresponse()
                     r_u.read()
                     assert r_u.getheader("X-Server-Pid") == str(os.getpid())                              # which process answered: the installer compares it with .server-pid-<port>
+                    for p_ in ("/", "/dashboard"):                                                         # the app window opens /dashboard; / keeps working
+                        cn_u.request("GET", p_, headers={"Host": "127.0.0.1:%d" % uport})
+                        r_u = cn_u.getresponse()
+                        r_u.read()                                                                     # HERE is a scratch folder here, so the page is empty: check the route, not the text
+                        assert r_u.status == 200 and r_u.getheader("Content-Type", "").startswith("text/html"), p_
                     cn_u.close()
                 finally:
                     usrv.shutdown()
