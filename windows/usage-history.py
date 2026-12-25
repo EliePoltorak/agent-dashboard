@@ -381,7 +381,8 @@ def read_codex(cdir=None, sink=None, logins=None):
     holds that account now, if any, and never for this one. (Older readings of the old account in the history are kept out by the seat's "lg": see codex_logins.)
     A login that cannot be read now (signed out, or caught mid-rewrite) is taken to be the one last seen: `logins`, codex_logins' map (None: the
     provider cache's, or none for a given cdir). That address is only compared, never returned.
-    A cache that names no address (a survey saved by an older codex-cli-account.ps1) cannot be told apart, so it still counts as the home's here.
+    A cache that names no address (a survey saved by an older codex-cli-account.ps1) is judged by its time: one fetched before the home's last change of
+    account was first seen (or any, when `logins` shows that the change is new) is not the home's; with no change known it counts as the home's.
     `sink`, when given, collects (label, cache) for every cache that counts for a label, the older ones too.
     A home with no auth.json and no reading from any source reads "no saved login on this PC".
     Each home's own caches, plus the active login's (<cdir>/cache-statusband-codex), whose label is X of its
@@ -407,8 +408,12 @@ def read_codex(cdir=None, sink=None, logins=None):
             by_email.setdefault(last.lower(), label)
 
     def other_account(c, label):
-        named = str(c.get("accountEmail") or "").lower()
-        return bool(named and label in known and named != known[label].lower())
+        named, seen = str(c.get("accountEmail") or "").lower(), logins.get(label) or {}
+        if named:
+            return label in known and named != known[label].lower()
+        if seen.get("email") and label in known and seen["email"].lower() != known[label].lower():
+            return True                                # the change is first seen now: whatever is here was fetched before it
+        return (_f(c.get("fetchedAt")) or 0) / 1000 < (seen.get("since") or 0)
 
     for d in homes:
         label = os.path.basename(d)
@@ -458,7 +463,8 @@ def codex_logins(cache, emails, now):
 def of_login(x, lg):
     """Whether reading `x` is of the login a seat has had since `lg` (None: it never changed): recorded under that login, or measured since.
     `lg` is when the change was first seen, so a session-log point or saved record from between the sign-in and the next sample is left out too: nothing in it says whose it is.
-    (A usage cache is judged by the address it names instead, in read_codex, and sample() gives its reading the seat's `lg`; by time only when the change was forgotten: see newest_codex.)"""
+    (A usage cache is judged in read_codex instead, by the address it names, or by its time when it names none, and sample() gives its reading the seat's `lg`; when the change was forgotten, see newest_codex.
+    read_live() sets "lg" too, on a seat whose address differs from the one before.)"""
     return not lg or x.get("lg") == lg or (x.get("ts") or 0) >= lg
 
 
@@ -1216,13 +1222,18 @@ def pcache_merge(before, after, *, refreshed=None):
 
 def read_live(pid, label, fetch, every, now, force, cache, login=None):
     """A rate-limited live provider: reuse the last result inside `every` seconds unless forced.
-    `login` stamps the login file, for an address that needs a request: a read that could not ask (email None) keeps it while that file is unchanged; one that was told there is none ("") drops it."""
+    `login` stamps the login file, for an address that needs a request: a read that could not ask (email None) keeps it while that file is unchanged; one that was told there is none ("") drops it.
+    An address other than the one before is another account: the seat gets the time as "lg", so no reading of the account before it is shown for it (see of_login)."""
     c = cache.get(pid) or {}
     if not force and c.get("at") and now - c["at"] < every:
         return c.get("seat")
     stamp = login() if login else None      # taken before fetch reads the file: a rewrite in between drops the address next time
     seat, email = fetch(now)
-    cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {})}
+    was = ((cache.get("emails") or {}).get(pid) or {}).get(label)
+    lg = int(now) if email and was and was.lower() != email.lower() else c.get("lg")
+    if seat and lg:
+        seat = dict(seat, lg=lg)
+    cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {}), **({"lg": lg} if lg else {})}
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
     elif email == "" or not (seat and stamp and stamp == c.get("login") == login()):      # none, signed out or maybe another login: unknown, never the previous account's
@@ -2464,9 +2475,9 @@ def muse_fill_idle(hist):
         seats, fill = h.get("muse") or {}, {}
         if isinstance(seats, dict):
             for label, s in seats.items():
-                if s.get("note") in SIGNED_OUT_NOTES:
+                if s.get("note") in SIGNED_OUT_NOTES or not of_login(last.get(label) or {}, s.get("lg")):      # signed out, or another account since
                     last.pop(label, None)
-                elif s.get("idle"):
+                if s.get("idle"):
                     if label in last:
                         fill[label] = dict({k: last[label][k] for k in ("w", "wr", "wp") if k in last[label]}, **s)
                 elif s.get("ok") is not False and s.get("ts"):
@@ -5341,6 +5352,18 @@ def selftest():
         assert "w" not in seats["A"] and seats["B"]["w"] == 0.77, seats
         put(os.path.join(td, "homes", "A"), "rate-limits-survey.json", cx(1_500_000, 20, "seat:A", None))      # a survey saved before surveys named the address
         assert read_codex(td)[0]["A"]["w"] == 0.2
+        for seen_, w_ in (({"email": "New@x"}, 0.2), ({"email": "New@x", "since": 1500}, 0.2), ({"email": "new@x", "since": 1600}, None), ({"email": "old@x"}, None)):      # it names nobody: its time decides
+            sk_ = []
+            assert read_codex(td, sk_, {"A": seen_})[0]["A"].get("w") == w_ and ("A" in [x[0] for x in sk_]) == bool(w_), (seen_, sk_)
+        pc_, hs_ = {"codex_login": {"A": {"email": "old@x"}}}, [{"t": 1600, "codex": {"A": {"ts": 1500, "w": 0.2, "wr": 900000, "wp": 604800}}}]
+        for now_ in (2100, 2400, 2700):      # the old account's survey stays in the home: never shown under the new address, nor after the provider cache is lost
+            if now_ == 2700:
+                pc_.clear()
+            with patch.dict(globals(), read_claude=lambda: {}, load_pcache=lambda strict=False: json.loads(json.dumps(pc_)), lift_awaits=lambda *a: None,
+                            read_codex=lambda **k: real_(td, **k), pcache_txn=lambda: __import__("contextlib").nullcontext(pc_)):
+                hs_.append(newest_codex(sample(now_, staged=([], {}, {}, {})), hs_))
+            ac_ = acct_(hs_, now_, pc_)
+            assert ac_["email"] == "new@x" and not ac_["windows"] and hs_[-1]["codex"]["A"]["lg"] == 2100, (now_, ac_, hs_[-1])
         with patch.dict(globals(), dashboard_settings=object()):      # an older dashboard_settings.py: no addresses, but still readings
             seats, em = read_codex(td)
             assert em == {} and seats["A"]["w"] == 0.77, (seats, em)
@@ -5431,6 +5454,13 @@ def selftest():
     assert (mk_["total"], mk_["loaded"], mk_["signed"]) == (1, 1, 1) and [x["id"] for x in mk_["limits"]] == ["w"] and round(mk_["limits"][0]["now"]) == 21 and "timed out" in mk_["accounts"][0]["note"].lower(), mk_
     mh_ = mp_([(1000, real_), (1100, {"ok": False, "note": sorted(SIGNED_OUT_NOTES)[0]}), (1300, idle_)], 1400)      # signed out between the real read and the idle one: nothing carried
     assert [x["id"] for x in mh_["limits"]] == ["s"], mh_["limits"]
+    lc_, lh_ = {}, []                                    # another Muse account, with no signed-out read in between: nothing of the account before it, on an idle read or a failed one
+    failed_ = {"ok": False, "note": "timed out"}
+    for now_, seat_, mail_, want_ in ((1000, real_, "old@x", ["s", "w"]), (1300, idle_, "Old@x", ["s", "w"]), (1600, idle_, "new@x", ["s"]), (1900, failed_, "new@x", []),
+                                      (2200, dict(real_, ts=2200), "new@x", ["s", "w"]), (2500, idle_, "new@x", ["s", "w"]), (2800, failed_, "old@x", [])):
+        lh_.append({"t": now_, "muse": {"muse": read_live("muse", "muse", lambda n: (dict(seat_, ts=now_) if seat_.get("ts") else dict(seat_), mail_), 300, now_, True, lc_)}})
+        got_ = mp_([(h["t"], h["muse"]["muse"]) for h in lh_], now_ + 50)
+        assert [x["id"] for x in got_["limits"]] == want_ and lc_["muse"].get("lg") == (2800 if now_ == 2800 else 1600 if now_ >= 1600 else None), (now_, got_["limits"], lc_)
     cache_ = {"pnote": {"muse": "Plan: Pro"}}
     from unittest.mock import patch
     with patch.dict(globals(), fetch_muse=lambda n_: (muse_seat({"ok": True, "allowance_reason": "server_sent_no_usage"}, n_), None)):
