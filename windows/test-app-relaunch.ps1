@@ -38,6 +38,7 @@ try {
   Check '--help prints the whole header: through TYPICAL SETUP to its closing #>' ($LASTEXITCODE -eq 0 -and ($help -contains 'TYPICAL SETUP') -and ($help -match 'Thereafter: quit app, run --switch').Count -eq 1 -and $help[-1] -eq '#>') "rc=$LASTEXITCODE last=$($help[-1])"
 
   . $script_          # functions only (the dot-source guard returns before any mode runs)
+  $realProcs = ${function:Get-AppProcs}     # before the tests shadow it
   $realWait = $script:CloseWaitSec     # the rotator's real wait, before the tests shorten it
   Check 'dot-source parsed no --relaunch' (-not $Relaunch)
 
@@ -595,6 +596,14 @@ try {
   Check 'Test-AppProc: MSIX app' (Test-AppProc ([pscustomobject]@{ Path = 'C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__abc\app\Claude.exe' }))
   Check 'Test-AppProc: the CLI is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = 'C:\Users\u\.local\bin\claude.exe' })))
   Check 'Test-AppProc: no path is not the app' (-not (Test-AppProc ([pscustomobject]@{ Path = $null })))
+  # a claude.exe running as administrator has no .Path here: its exe is read another way (this test's own PID stands in), so a CLI session in an admin
+  # terminal does not block a switch. One that still cannot be read (no such PID) stops the run.
+  function Get-Process { [pscustomobject]@{ Id = $script:adminPid; Path = $null; HasExited = $false } }
+  $script:adminPid = $PID; $got = try { "ok:$(@(& $realProcs).Count)" } catch { "$_" }
+  Check 'Get-AppProcs: a process with a hidden .Path that is not the app does not block' ($got -eq 'ok:0') "got=$got"
+  $script:adminPid = 2147483000; $got = try { "ok:$(@(& $realProcs).Count)" } catch { "$_" }
+  Check 'Get-AppProcs: a process that cannot be read at all still blocks' ($got -match 'Cannot verify Claude process 2147483000') "got=$got"
+  Remove-Item function:Get-Process
   $script:procs = @((New-FakeProc 101), (New-FakeProc 102))
   function Get-AppProcs { $script:procs }
   function Send-AppEndSession([int[]]$Ids) { $script:closed += $Ids; 1 }
@@ -1000,7 +1009,8 @@ function Cfg($file, $pair, $bad) {
 $staged = $env:STUB_MODE -eq 'staged'
 $cfgenv = $env:STUB_CONFIG
 # the stash pair's baseline, config outcome and stash-result.json come FIRST, before anything that can skip or run long
-'{"gen":"' + $gen + '","pins":["stash"],"manifest":{"ls":1,"idb":1}}' | Set-Content (Join-Path $g 'baseline-stash.json')
+$gf = if ($env:STUB_GROUPS) { ',"g":{"S":{"groups":{"gs":{"name":"fromstash","pos":0}},"assign":{}}},"gscope":null,"gconf":{"S":false},"gconfirmed":false,"gtouched":{},"gdisp":{}' } else { '' }
+'{"gen":"' + $gen + '","pins":["stash"],"manifest":{"ls":1,"idb":1}' + $gf + '}' | Set-Content (Join-Path $g 'baseline-stash.json')
 $sco = 'match'
 if ($staged -and $env:STUB_STASHCFG) { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($env:STUB_STASHCFG -eq 'badhash') }
 if (-not $staged -and $cfgenv) { if ($cfgenv -eq 'refused') { $sco = 'refused: config not changed (boom)' } else { $sco = 'prepared'; Cfg 'config-stash.json' 'stash' ($cfgenv -eq 'badhash') } }
@@ -1031,7 +1041,8 @@ $rg = if ($env:STUB_RESULT -eq 'wronggen') { 'some-other-gen' } else { $gen }
 $rp = if ($staged) { 'staged' } else { 'stash' }
 $cf = if ($env:STUB_NOCONFIG) { '' } else { ',"config":"' + $co + '","config_pair":"' + $rp + '"' }
 $ns = if ($env:STUB_NOTSYNCED) { ',"not_synced":["' + $env:STUB_NOTSYNCED + '"]' } else { '' }
-('{"status":"' + $(if ($n) { 'synced' } else { 'nothing' }) + '","n":' + $n + ',"reason":"","target":"' + $target + '","gen":"' + $rg + '","pair":"' + $rp + '"' + $cf + $ns + '}') | Set-Content (Join-Path $g 'result.json')
+$ge = if ($env:STUB_GERROR) { ',"gerror":"UnicodeEncodeError: boom"' } else { '' }
+('{"status":"' + $(if ($n) { 'synced' } else { 'nothing' }) + '","n":' + $n + ',"reason":"","target":"' + $target + '","gen":"' + $rg + '","pair":"' + $rp + '"' + $cf + $ns + $ge + '}') | Set-Content (Join-Path $g 'result.json')
 'report' | Set-Content (Join-Path $g 'report.txt')
 'done'
 '@ | Set-Content $stub
@@ -1066,6 +1077,7 @@ $ns = if ($env:STUB_NOTSYNCED) { ',"not_synced":["' + $env:STUB_NOTSYNCED + '"]'
 . '$script_'
 `$stamp = '$gen'
 `$script:StartWaitSec = 2
+`$script:RotatorLocalJson = '$sc\rotator.local.json'     # never this checkout's own machine settings
 if (-not `$env:REAL_GEN) { function New-SwitchGen { `$g = '$gen'; `$null = New-Item -ItemType Directory -Path (Join-Path `$SidebarWork `$g) -Force; `$g } }
 function Invoke-AppHistorySync {}
 function Invoke-AppSeatPublish {}
@@ -1347,6 +1359,18 @@ Invoke-SwitchRelaunch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1' }
   $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
   Check 'entering a seat on the repair path: its unmerged pending marker is DISMISSED ({dep, dismissed:true}, no baseline) and its edits are reported as not synced, not later as "merged"' ($r.rc -eq 0 -and $mk.dep -eq $gen -and -not $mk.baseline -and $mk.dismissed -eq $true -and $r.out -match 'Sidebar: edits on D not synced' -and (Rdf "$st\.sidebar-sync-work\$gen\report.txt") -match 'pending departure was dismissed') "rc=$($r.rc) marker=[$(Rdf "$st\D\sidebar-departure.json")] $($r.out)"
+  # the same repair path with groups on and ONLY the group log lagging (the pin state merged that departure): the wording says the group edits may be pending, never that pins were lost
+  $sc = New-Scenario 'r9g2'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $st = Join-Path $sc '.claude-app-seats'
+  @{ state = 'failed'; seat = 'C'; leaving = 'D'; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+  '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' | Set-Content "$st\D\sidebar-departure.json"
+  '{"version":2,"gen":"g0","pins":[],"seats":{"D":{"dep":"x1"}}}' | Set-Content "$st\.sidebar-sync-state.json"
+  '{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{},"gids":{},"names":{},"dead":{},"gpending":{}}' | Set-Content "$st\.sidebar-groups-state.json"
+  '{"sidebarGroups":true}' | Set-Content "$sc\rotator.local.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GROUPS = '1' }
+  $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
+  $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
+  Check 'repair path, only the group log lagging: the marker is dismissed as before, and the report says the group edits may be pending (pins merged), not that edits were not synced' ($r.rc -eq 0 -and $mk.dismissed -eq $true -and $rep -match 'group edits on D from before its last departure may still be pending' -and $rep -match 'its pins were merged' -and $rep -notmatch 'were not synced' -and $r.out -match 'Sidebar: group edits on D pending' -and $r.out -notmatch 'edits on D not synced') "rc=$($r.rc) report=[$rep] $($r.out)"
   # a sentinel that cannot be removed after a COMPLETE install: red line, and the relaunch's last line says so (200 characters at most)
   $sc = New-Scenario 'r9h'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
@@ -2018,10 +2042,10 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc $body @{}
   Check 'a refused switch reopens the old login WITH the history lock held, and says so' ($r.out -match 'HISTLOCK_AT_LAUNCH=True' -and $r.out -match 'Switch failed; relaunched the Claude app on its old login') $r.out
 
-  # Idle: the stage child runs at Idle even when the rotator was started at Normal; this shell's class is restored afterwards
+  # priority: the stage child runs at BelowNormal, the other children at Idle, whatever the rotator was started at; this shell's class is restored afterwards
   $sc = New-Scenario 'r4h'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $prio = Join-Path $sc 'stub.prio'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_PRIO_FILE = $prio }
-  Check 'the stage child of a whole switch (the scenario itself at Idle) runs at Idle' ((Rdf $prio) -eq 'Idle') "prio=$(Rdf $prio) $($r.out)"
+  Check 'the stage child of a whole switch (the scenario itself at Idle) runs at BelowNormal, above other idle work' ((Rdf $prio) -eq 'BelowNormal') "prio=$(Rdf $prio) $($r.out)"
   $sc = New-Scenario 'r4i'
   $body = "(Get-Process -Id `$PID).PriorityClass = 'Normal'`nfunction Start-Process { param(`$FilePath, `$ArgumentList, `$WorkingDirectory) Write-Host ('STUB-CHILD-STARTED-AT=' + (Get-Process -Id `$PID).PriorityClass) }`nStart-IdleProcess @{ FilePath = 'x'; ArgumentList = 'y' }; Write-Host ('SHELL-AFTER=' + (Get-Process -Id `$PID).PriorityClass)"
   $r = Invoke-Scenario $sc $body @{}
@@ -2088,6 +2112,44 @@ Invoke-Switch 'D'
   $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG }
   $bl = Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw | ConvertFrom-Json
   Check 'stash install with no marker at all: baseline-stash.json plus created' ($bl.pins -contains 'stash' -and $bl.created.ls -gt 0) (Get-Content "$sc\.claude-app-seats\D\sidebar-baseline.json" -Raw)
+
+  # the GROUP fields of a continued lineage (agent-dashboard #10, fix round 1): the stash baseline's six fields only for an ACKNOWLEDGED departure; otherwise the previous baseline's stay
+  foreach ($c in @(@('r5g1', 'acked', '"d0"', '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}'),
+                   @('r5g2', 'unacked', '"dZ"', '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6},"g":{"S":{"groups":{"go":{"name":"old","pos":0}},"assign":{}}},"gscope":"S","gconf":{"S":true},"gconfirmed":true,"gtouched":{"S":{"gids":["go"]}},"gdisp":{}}'),
+                   @('r5g3', 'acked-with-prior-groups', '"d0"', '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6},"g":{"S":{"groups":{"go":{"name":"old","pos":0}},"assign":{}}},"gscope":"S","gconf":{"S":true},"gconfirmed":true,"gtouched":{"S":{"gids":["go"]}},"gdisp":{"S":{}}}'))) {
+    $sc = New-Scenario $c[0]; $env:STUB_LOG = Join-Path $sc 'stub.log'; $st = Join-Path $sc '.claude-app-seats'
+    $c[3] | Set-Content "$st\D\sidebar-baseline.json"
+    ('{"dep":"d0","at":1,"baseline":' + $c[3] + ',"created":{"ls":5,"idb":6}}') | Set-Content "$st\D\sidebar-departure.json"
+    ('{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{"D":' + $c[2] + '},"gids":{},"names":{},"dead":{},"gpending":{}}') | Set-Content "$st\.sidebar-groups-state.json"
+    '{"sidebarGroups":true}' | Set-Content "$sc\rotator.local.json"
+    $r = Invoke-Scenario $sc ("`$script:RotatorLocalJson = '$sc\rotator.local.json'`nInvoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
+    $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
+    $pinsKept = ($bl['gen'] -eq 'bX' -and @($bl['pins']) -contains 'old' -and $bl['manifest']['ls'] -eq 7 -and $bl['created']['ls'] -gt 0)
+    if ($c[1] -eq 'acked') { Check 'groups, continued lineage, departure ACKNOWLEDGED: the stash baseline''s six group fields are copied in (gconf reset to false); gen, pins, manifest are the old lineage''s; a pin-only old baseline still produces a baseline' ($pinsKept -and $bl['g'].ContainsKey('S') -and $bl['g']['S']['groups'].ContainsKey('gs') -and $bl['gconf']['S'] -eq $false -and $bl['gconfirmed'] -eq $false -and $bl.ContainsKey('gtouched') -and $bl.ContainsKey('gscope')) (Get-Content "$st\D\sidebar-baseline.json" -Raw) }
+    elseif ($c[1] -eq 'unacked') { Check 'groups, continued lineage, departure NOT acknowledged: the PREVIOUS baseline''s group fields stay (so its edits are still a delta at the next departure); gconf reset to false; touched / scope as they were' ($pinsKept -and $bl['g']['S']['groups'].ContainsKey('go') -and -not $bl['g']['S']['groups'].ContainsKey('gs') -and $bl['gconf']['S'] -eq $false -and $bl['gconfirmed'] -eq $false -and $bl['gscope'] -eq 'S' -and $bl['gtouched']['S']['gids'][0] -eq 'go') (Get-Content "$st\D\sidebar-baseline.json" -Raw) }
+    else { Check 'groups, continued lineage, ACKNOWLEDGED with an older group part: the stash baseline replaces it (touched / disputed lists reset)' ($pinsKept -and $bl['g']['S']['groups'].ContainsKey('gs') -and -not $bl['g']['S']['groups'].ContainsKey('go') -and $bl['gscope'] -eq $null -and $bl['gtouched'].Count -eq 0 -and $bl['gdisp'].Count -eq 0) (Get-Content "$st\D\sidebar-baseline.json" -Raw) }
+  }
+  $sc = New-Scenario 'r5g4'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $st = Join-Path $sc '.claude-app-seats'
+  '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-baseline.json"
+  '{"dep":"d0","at":1,"baseline":{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6}},"created":{"ls":5,"idb":6}}' | Set-Content "$st\D\sidebar-departure.json"
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
+  $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
+  Check 'groups OFF: a continued lineage carries no group field at all (exactly the pin sync)' ($bl['gen'] -eq 'bX' -and -not $bl.ContainsKey('g') -and -not $bl.ContainsKey('gconf')) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
+
+  # The switch was on earlier. A pin-only continued lineage neither erases nor invalidates the earlier group confirmation.
+  $sc = New-Scenario 'r5g6-off'; $env:STUB_LOG = Join-Path $sc 'stub.log'; $st = Join-Path $sc '.claude-app-seats'
+  $prior = '{"gen":"bX","pins":["old"],"manifest":{"ls":7,"idb":8},"created":{"ls":5,"idb":6},"g":{"S":{"groups":{},"assign":{}}},"gconf":{"S":true},"gconfirmed":true}'
+  $prior | Set-Content "$st\D\sidebar-baseline.json"
+  ('{"dep":"d0","at":1,"baseline":' + $prior + ',"created":{"ls":5,"idb":6}}') | Set-Content "$st\D\sidebar-departure.json"
+  '{"sidebarGroups":false}' | Set-Content "$sc\rotator.local.json"
+  $r = Invoke-Scenario $sc ("`$script:RotatorLocalJson = '$sc\rotator.local.json'`nInvoke-Switch 'D'") @{ STUB_MODE = 'stash'; STUB_LOG = $env:STUB_LOG; STUB_GROUPS = '1' }
+  $bl = Get-Content "$st\D\sidebar-baseline.json" -Raw | ConvertFrom-Json -AsHashtable
+  Check 'groups OFF: a continued lineage preserves prior confirmations' ($r.rc -eq 0 -and $bl['gen'] -eq 'bX' -and $bl['created']['ls'] -ne 5 -and $bl['gconf']['S'] -eq $true -and $bl['gconfirmed'] -eq $true) (Get-Content "$st\D\sidebar-baseline.json" -Raw)
+
+  # a group error the stage survived (result.gerror): the pins synced, the last line is a WARNING, not the clean "synced N pins."
+  $sc = New-Scenario 'r5g5'; $env:STUB_LOG = Join-Path $sc 'stub.log'
+  $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GERROR = '1' }
+  Check 'a group error the stage survived: the last line says "synced 1 pins; groups skipped (see report)." (a warning), never the clean "synced 1 pins."' ((@($r.out -split "`r?`n" | Where-Object { $_ -and $_ -notmatch '^\s' })[-1]) -match 'Sidebar: synced 1 pins; groups skipped \(see report\)\. Now reopen') $r.out
 
   # an owner's login must be live after the install; the login file copies must succeed
   $sc = New-Scenario 'r5d'; $env:STUB_LOG = Join-Path $sc 'stub.log'

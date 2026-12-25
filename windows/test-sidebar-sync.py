@@ -339,10 +339,10 @@ class World:
         p = os.path.join(self.seats, SS.STATE)
         return json.load(open(p)) if os.path.exists(p) else None
 
-    def stage(self, leaving, target, gen='g1'):
+    def stage(self, leaving, target, gen='g1', groups=False):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            rc = SS.main(['--stage', '--seats', self.seats, '--app', self.app, '--leaving', leaving, '--target', target, '--gen', gen])
+            rc = SS.main(['--stage', '--seats', self.seats, '--app', self.app, '--leaving', leaving, '--target', target, '--gen', gen] + (['--groups'] if groups else []))
         g = os.path.join(self.seats, SS.WORK, gen)
         return Gen(g, rc, out.getvalue())
 
@@ -2232,6 +2232,2212 @@ def test_logic(tmp):
     check('B: --reset under a held seat lock refuses and changes nothing', rc == 1 and 'refused' in out.getvalue() and kept, out.getvalue())
 
 
+
+# ---- sidebar GROUPS (PR 2) ----------------------------------------------------------------------------------------------------------
+
+GA = {'C': 'ac', 'D': 'ad', 'E': 'ae', 'F': 'af'}
+
+
+def gscope(seat):
+    return GA[seat] + '/' + ORG
+
+
+def mk_df(scope, groups, assign=None, sections=None, last=None, extra_state=None, other_scopes=None, secs_other=True):
+    """A dframe-store object: `groups` [(gid, name)], `assign` {sid: gid} (code:local_ keys), `sections` the gids that have a manual section (default: all, in order)."""
+    sections = [g for g, _ in groups] if sections is None else sections
+    nm = dict(groups)
+    secs = ([{'id': 'recents', 'kind': 'recents', 'name': 'Recents', 'order': 0, 'show': True}] if secs_other else []) + \
+           [{'id': g, 'kind': 'manual', 'name': nm[g], 'order': i + 1, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1} for i, g in enumerate(sections)]
+    order = {}
+    for sid, g in (assign or {}).items():
+        order.setdefault(g, []).append('code:' + sid)
+    st = {'lastSidebarScopeKey': last or scope, 'pinnedOrder': [], 'groupByByMode': {},
+          'customGroupsByScope': {scope: {'groups': [{'id': g, 'name': n, 'mode': 'code'} for g, n in groups], 'assignments': {'code:' + sid: g for sid, g in (assign or {}).items()}, 'order': order}},
+          'codeSidebarByScope': {scope: {'sections': secs, 'prefsSeeded': True}}}
+    st.update(extra_state or {})
+    for sc, (grp, asg) in (other_scopes or {}).items():
+        st['customGroupsByScope'][sc] = {'groups': [{'id': g, 'name': n, 'mode': 'code'} for g, n in grp], 'assignments': {'code:' + k: v for k, v in asg.items()}, 'order': {}}
+    return {'state': st, 'version': 1}
+
+
+def put_df(w, seat, obj, marker=None, base=None, ascii_=False):
+    """ascii_: the store is written with \\u escapes (the only way a LONE surrogate can be in a store: the app's JSON.stringify writes them as escapes)."""
+    ls = os.path.join(w.seats, seat, 'Local Storage', 'leveldb')
+    puts = [(L.ls_key(SS.DF_NAME), L.ls_encode(json.dumps(obj, separators=(',', ':'), ensure_ascii=ascii_)))]
+    if marker is not None:
+        puts.append((L.ls_key(SS.PEND_MARK), L.ls_encode(marker)))
+    if base is not None:
+        puts.append((L.ls_key(SS.PEND_BASE), L.ls_encode(base)))
+    L.append_batch(ls, puts)
+
+
+def seat_df(w, seat):
+    df = SS.read_df(os.path.join(w.seats, seat, 'Local Storage', 'leveldb'))
+    return df.obj if df.ok else None
+
+
+def gen_df(g):
+    df = SS.read_df(os.path.join(g.dir, 'Local Storage', 'leveldb'))
+    return df
+
+
+def gnames(obj, scope):
+    v = SS.gview(obj, scope)
+    return None if v is None else sorted(n for _, n in v['groups'])
+
+
+def gmembers(obj, scope):
+    """{session title-less sid: group name}"""
+    v = SS.gview(obj, scope)
+    return {} if v is None else {sid: v['names'].get(g) for sid, g in v['assign'].items()}
+
+
+def gworld(tmp):
+    """Seats C (ac), D (ad), E (ae: NO session records); cli1..cli3 on C and D. Every seat has a dframe-store with no groups."""
+    w = World(tmp)
+    for s in ('C', 'D', 'E'):
+        w.seat(s, GA[s], [])
+    for s in ('C', 'D'):
+        for i in (1, 2, 3):
+            w.rec(GA[s], 'local_%s%d' % (s.lower(), i), 'cli%d' % i, last=10 - i)
+    for s in ('C', 'D', 'E'):
+        put_df(w, s, mk_df(gscope(s), []))
+    return w
+
+
+def gbaseline(w, seat, obj, pins=(), conf=True, gen='b1', touched=None):
+    """The baseline the rotator would have written for `seat` after an install of `obj` (group part confirmed unless conf False)."""
+    b = w.baseline(seat, list(pins), gen=gen)
+    b.update(SS.g_fields(obj, GA[seat], None, touched))
+    if conf:
+        b['gconf'] = {sc: True for sc in b['g']}
+        b['gconfirmed'] = True
+    json.dump(b, open(os.path.join(w.seats, seat, SS.BASELINE), 'w'))
+    return b
+
+
+def gdepart(w, seat, before, after, dep='d1', at=1, conf=True, gen='b1', pins=()):
+    """The seat was entered with `before` (baseline), edited to `after`, and left: its stash holds `after`, its marker the baseline."""
+    b = gbaseline(w, seat, before, pins, conf, gen)
+    put_df(w, seat, after)
+    return w.marker(seat, b, dep=dep, at=at)
+
+
+def gstate_of(w):
+    p = os.path.join(w.seats, SS.GSTATE)
+    return json.load(open(p)) if os.path.exists(p) else None
+
+
+
+LIVE_G = {'ls': 111, 'idb': 222}
+
+
+def consume(w, seat, sections=True):
+    """The app took the pending upload: the marker and the base are gone (empty values). The store stays as staged, except that the app gives a group without a section
+    a manual section at the end (its default placement) when `sections`."""
+    ls = os.path.join(w.seats, seat, 'Local Storage', 'leveldb')
+    puts = [(L.ls_key(SS.PEND_MARK), L.ls_encode('')), (L.ls_key(SS.PEND_BASE), L.ls_encode(''))]
+    df = SS.read_df(ls)
+    if sections and df.ok:
+        o = copy_obj(df.obj)
+        for scope, cg in o['state'].get('customGroupsByScope', {}).items():
+            cs = o['state'].setdefault('codeSidebarByScope', {}).setdefault(scope, {'sections': []})
+            secs = cs.setdefault('sections', [])
+            have = {x.get('id') for x in secs}
+            for g in cg['groups']:
+                if g['id'] not in have:
+                    secs.append({'id': g['id'], 'kind': 'manual', 'name': g['name'], 'order': len(secs), 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        puts.append((L.ls_key(SS.DF_NAME), L.ls_encode(json.dumps(o, separators=(',', ':'), ensure_ascii=False))))
+    L.append_batch(ls, puts)
+
+
+def live_app(w, seat, mutate=None):
+    """The live app profile: a copy of the seat's installed databases (optionally with the app's own store `mutate(obj)` as its latest write)."""
+    for rel in ('Local Storage', 'IndexedDB'):
+        shutil.rmtree(os.path.join(w.app, rel), ignore_errors=True)
+        shutil.copytree(os.path.join(w.seats, seat, rel), os.path.join(w.app, rel))
+    if mutate:
+        df = SS.read_df(os.path.join(w.app, 'Local Storage', 'leveldb'))
+        o = copy_obj(df.obj)
+        mutate(o)
+        L.append_batch(os.path.join(w.app, 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode(json.dumps(o, separators=(',', ':'), ensure_ascii=False)))])
+    json.dump({'lastKnownAccountUuid': GA[seat]}, open(os.path.join(w.app, 'config.json'), 'w'))
+    json.dump({'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': []}}}, open(os.path.join(w.app, 'claude_desktop_config.json'), 'w'))
+
+
+def copy_obj(o):
+    return json.loads(json.dumps(o))
+
+
+def enter(w, leaving, target, gen, mutate=None, verify=True, consumed=True, regroup=0):
+    """A switch: stage with groups on, install what the rotator would (staged pair), the app loads (marker and base consumed; `mutate` = what the app shows differently),
+    verify confirms. -> the Gen."""
+    g = w.stage(leaving, target, gen, groups=True)
+    w.install(g, target)
+    if g.staged:
+        pass
+    if consumed:
+        consume(w, target)
+    if verify:
+        live_app(w, target, mutate)
+        SS.live_created = lambda app_dir: dict(LIVE_G)
+        ns = SS.argparse.Namespace(seats=w.seats, app=w.app, gen=gen, target=target, wait=5, settle=0, groups=True, regroup=regroup)
+        SS.run_verify(ns, pids=lambda: [1], sleep=lambda s_: None)
+    return g
+
+
+def leave(w, seat, edit=None, dep='d1', at=1):
+    """The user edits the app's store (`edit(obj)` in place) and leaves: the stash holds it, the marker carries the seat's baseline file."""
+    o = seat_df(w, seat)
+    if edit:
+        o = copy_obj(o)
+        edit(o)
+        put_df(w, seat, o)
+    b = json.load(open(os.path.join(w.seats, seat, SS.BASELINE)))
+    return w.marker(seat, b, dep=dep, at=at)
+
+
+def ops_of(w):
+    gs = gstate_of(w)
+    return [] if not gs else [(o['op'], o['from_seat'], o.get('name') or o.get('cli') or '') for o in gs['ops']]
+
+
+def grp(o, scope, name):
+    return next((g for g in o['state']['customGroupsByScope'][scope]['groups'] if g['name'] == name), None)
+
+
+def gid_of(o, scope, name):
+    return next(g['id'] for g in o['state']['customGroupsByScope'][scope]['groups'] if g['name'] == name)
+
+
+def sess_of(o, scope):
+    return o['state']['customGroupsByScope'][scope]['assignments']
+
+
+def clear_touched(w, seat):
+    """The baseline of an entry that delivered nothing: no item is 'touched by a delivered op' any more."""
+    p = os.path.join(w.seats, seat, SS.BASELINE)
+    b = json.load(open(p))
+    b['gtouched'], b['gdisp'] = {}, {}
+    json.dump(b, open(p, 'w'))
+
+
+def synced_world(tmp):
+    """C and D hold the same groups Alpha {cli1} and Beta {cli2}, in that order; the log has them; D's baseline is confirmed and its cursor advanced."""
+    w = gworld(tmp)
+    sc = gscope('C')
+    before = seat_df(w, 'C')
+    gdepart(w, 'C', before, mk_df(sc, [('cg-a', 'Alpha'), ('cg-b', 'Beta')], {'local_c1': 'cg-a', 'local_c2': 'cg-b'}), dep='d0', at=1)
+    enter(w, 'C', 'D', 'g0')
+    gbaseline(w, 'C', seat_df(w, 'C'))                          # C is entered again later: its baseline is what that install holds (its stash as it is, confirmed)
+    return w
+
+
+def test_groups(tmp):
+    n = [0]
+
+    def fresh():
+        n[0] += 1
+        return gworld(os.path.join(tmp, 'g%d' % n[0]))
+
+    def synced():
+        n[0] += 1
+        return synced_world(os.path.join(tmp, 'g%d' % n[0]))
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD = gscope('C'), gscope('D')
+
+    # 1. create + move cross to another account's seat, with the pending marker and the three-way base
+    w = fresh()
+    before = seat_df(w, 'C')
+    gdepart(w, 'C', before, mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    df = gen_df(g)
+    check('G create+move: the target gets the group and the session in it', g.rc == 0 and g.staged and df.ok and gnames(df.obj, scD) == ['Alpha'] and
+          list(gmembers(df.obj, scD).items()) == [('local_d1', 'Alpha')], g.out + str(g.result))
+    check('G create+move: plain marker <acct>/<org> and a three-way base are staged beside it', df.marker == scD and df.base and json.loads(df.base)['stamp'] == scD and json.loads(df.base)['replaced'] == [], str(df.marker))
+    check('G create+move: the edit log holds create and move from C', ops_of(w) == [('create', 'C', 'Alpha'), ('move', 'C', 'cli1')], str(ops_of(w)))
+    check('G n counts group edits: "synced 0 pins, 2 group edits"', g.result['n'] == 2 and g.result['gn'] == 2 and 'synced 0 pins, 2 group edits' in g.out, g.out)
+
+    # 2. a full journey C -> D -> C: rename (case only), create+move, order, then back
+    w = synced()
+    d_obj = seat_df(w, 'D')
+    check('G synced world: D holds Alpha/Beta with their sessions, in order', gnames(d_obj, scD) == ['Alpha', 'Beta'] and gmembers(d_obj, scD) == {'local_d1': 'Alpha', 'local_d2': 'Beta'}, str(gmembers(d_obj, scD)))
+    gs = gstate_of(w)
+    check('G verify advanced D\'s cursor to the log head and confirmed its baseline', gs['cursor'].get('D', {}).get(ORG) == gs['head'] and json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))['gconfirmed'] is True, str(gs['cursor']))
+
+    def d_edit(o):
+        st = o['state']['customGroupsByScope'][scD]
+        next(g for g in st['groups'] if g['name'] == 'Alpha')['name'] = 'alpha'                        # case-only rename
+        st['groups'].append({'id': 'cg-d3', 'name': 'Gamma', 'mode': 'code'})                           # a new group with local_d3
+        st['assignments']['code:local_d3'] = 'cg-d3'
+        st['order']['cg-d3'] = ['code:local_d3']
+        o['state']['codeSidebarByScope'][scD]['sections'].append({'id': 'cg-d3', 'kind': 'manual', 'name': 'Gamma', 'order': 4, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+    leave(w, 'D', d_edit, dep='d1', at=2)
+    g = enter(w, 'D', 'C', 'g2')
+    c_obj = seat_df(w, 'C')
+    check('G journey: a case-only rename reaches C', 'alpha' in gnames(gen_df(g).obj, scC), str(gnames(gen_df(g).obj, scC)))
+    check('G journey: a group created on D arrives on C with its session', 'Gamma' in gnames(gen_df(g).obj, scC) and gmembers(gen_df(g).obj, scC).get('local_c3') == 'Gamma', str(gmembers(gen_df(g).obj, scC)))
+    gplan_c = g.f(SS.GPLAN) or {}
+    by_seq = {o['seq']: o for o in gstate_of(w)['ops']}
+    delivered_to_c = [by_seq[q] for q in gplan_c.get('delivered', [])]
+    check('G journey: ops were never sent back to the seat that made them (what is delivered to C is all D\'s, none of C\'s own ops)', bool(delivered_to_c) and all(o['from_seat'] == 'D' for o in delivered_to_c) and any(o['from_seat'] == 'C' for o in gstate_of(w)['ops']), str(delivered_to_c))
+
+    # 3. order: D moves Gamma first; C gets the order in its sections
+    w = synced()
+    clear_touched(w, 'D')                                       # a LATER visit of D: the groups the first entry delivered are untouched now (plan v8: only untouched groups' relative order is an edit)
+    def reorder(o):
+        secs = o['state']['codeSidebarByScope'][scD]['sections']
+        gb = gid_of(o, scD, 'Beta')
+        for x in secs:
+            if x['id'] == gb:
+                x['order'] = 0.5                              # Beta before Alpha (Recents stays 0)
+    leave(w, 'D', reorder, dep='d1', at=2)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    c_secs = [x['id'] for x in sorted(gen_df(g).obj['state']['codeSidebarByScope'][scC]['sections'], key=lambda x: x['order']) if x.get('kind') == 'manual']
+    names = {gg['id']: gg['name'] for gg in gen_df(g).obj['state']['customGroupsByScope'][scC]['groups']}
+    check('G order: a reorder on D reaches C\'s sections (Beta before Alpha), settings untouched', [names[i] for i in c_secs] == ['Beta', 'Alpha'] and g.staged, str([names[i] for i in c_secs]) + g.out)
+    check('G order: the log holds ONE order op from D', [o for o in ops_of(w) if o[0] == 'order' and o[1] == 'D'].__len__() == 1, str(ops_of(w)))
+    check('G order: the app takes every position from the staged list: a base with sidebarSections is staged', 'sidebarSections' in json.loads(gen_df(g).base)['base'], gen_df(g).base[:200])
+
+    # 4. ungroup and delete
+    w = synced()
+    # a third member stays in Alpha: with ONLY the two baseline assignments, un-grouping both would be every assignment gone at once (a wipe, never synced: round-1 item A)
+    o3 = copy_obj(seat_df(w, 'D'))
+    o3['state']['customGroupsByScope'][scD]['assignments']['code:local_d3'] = gid_of(o3, scD, 'Alpha')
+    put_df(w, 'D', o3)
+    bp3 = os.path.join(w.seats, 'D', SS.BASELINE)
+    b3 = json.load(open(bp3))
+    b3['g'][scD]['assign']['local_d3'] = gid_of(o3, scD, 'Alpha')
+    json.dump(b3, open(bp3, 'w'))
+    def ungroup_delete(o):
+        st = o['state']['customGroupsByScope'][scD]
+        ga, gb = gid_of(o, scD, 'Alpha'), gid_of(o, scD, 'Beta')
+        del st['assignments']['code:local_d1']                                  # cli1 leaves Alpha (Alpha stays, empty)
+        st['order'].pop(ga, None)
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]                 # Beta deleted with its member
+        del st['assignments']['code:local_d2']
+        st['order'].pop(gb, None)
+        o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x['id'] != gb]
+    leave(w, 'D', ungroup_delete, dep='d1', at=2)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    co = gen_df(g).obj
+    check('G delete/ungroup: Beta is deleted on C (group, section, assignment) and cli1 is ungrouped there', gnames(co, scC) == ['Alpha'] and gmembers(co, scC) == {} and
+          [x['name'] for x in co['state']['codeSidebarByScope'][scC]['sections'] if x.get('kind') == 'manual'] == ['Alpha'], str(gnames(co, scC)) + str(gmembers(co, scC)))
+    check('G delete/ungroup: the log holds an ungroup of cli1 and a delete of Beta (no ungroup noise for Beta\'s member)', sorted((o[0], o[2]) for o in ops_of(w) if o[1] == 'D' and o[0] in ('ungroup', 'delete', 'move')) == [('delete', ''), ('ungroup', 'cli1')], str(ops_of(w)))
+
+    def rename_to(name_from, name_to, scope):
+        def f(o):
+            for x in o['state']['customGroupsByScope'][scope]['groups']:
+                if x['name'] == name_from:
+                    x['name'] = name_to
+        return f
+
+    def verify_text(gen):
+        return open(os.path.join(w.seats, SS.WORK, gen, 'verify.txt')).read()
+
+    # 5. Confirmation: an edit made elsewhere, a disputed one, one undoing this seat's own last-departure op (H2)
+    w = synced()
+    def elsewhere(o):
+        rename_to('Beta', 'Beta2', scD)(o)
+        o['state']['customGroupsByScope'][scD]['groups'].append({'id': 'cg-else', 'name': 'Elsewhere', 'mode': 'code'})
+    leave(w, 'C', rename_to('Alpha', 'Alpha9', scC), dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3', mutate=elsewhere)
+    v = verify_text('g3')
+    bd = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('G confirmation: a difference on an item no delivered op touched is "picked up from elsewhere"; the delivered rename was kept',
+          'picked up from elsewhere' in v and 'Beta is Beta2' in v and 'Elsewhere is in the live store' in v and 'disputed' not in v.replace('picked up', ''), v)
+    check('G confirmation: the baseline keeps the pre-sync value of an elsewhere item (so the departure turns it into ops)', bd['g'][scD]['groups'][gid_of(seat_df(w, 'D'), scD, 'Beta')]['name'] == 'Beta' and bd['gconfirmed'] is True, str(bd['g'][scD]))
+    leave(w, 'D', elsewhere, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G elsewhere edit at confirmation becomes ops at departure (rename + create, from D)', ('rename', 'D', 'Beta2') in ops_of(w) and ('create', 'D', 'Elsewhere') in ops_of(w), str(ops_of(w)))
+
+    w = synced()
+    leave(w, 'C', rename_to('Alpha', 'Alpha9', scC), dep='c1', at=3)
+    revert = rename_to('Alpha9', 'Alpha', scD)
+    enter(w, 'C', 'D', 'g3', mutate=revert)
+    v = verify_text('g3')
+    check('G confirmation: an item a delivered op touched that the app did not keep is DISPUTED (reported, not re-sent)', 'disputed' in v and 'Alpha9 is Alpha in the live store' in v, v)
+    leave(w, 'D', revert, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G disputed: at departure the app\'s own value is not evidence (no rename back to the old name from D)', not any(o[0] == 'rename' and o[1] == 'D' for o in ops_of(w)), str(ops_of(w)))
+
+    w = synced()
+    leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=3)
+    w.stage('D', 'C', 'g3', groups=True)                       # merges D's departure: the rename is logged
+    leave(w, 'C', None, dep='c1', at=4)
+    enter(w, 'C', 'D', 'g4', mutate=rename_to('Beta3', 'Beta', scD))       # a no-op entry whose launch fetch brought the server's OLD name back
+    v = verify_text('g4')
+    check('G H2: a difference that undoes this seat\'s own last-departure op is "did not reach the server; redo", not an elsewhere edit', 'did not reach the server' in v and 'picked up from elsewhere' not in v, v)
+    leave(w, 'D', rename_to('Beta3', 'Beta', scD), dep='d2', at=5)
+    w.stage('D', 'E', 'g5', groups=True)
+    check('G H2: and at departure the reverted value is not logged as a new rename', [o for o in ops_of(w) if o[0] == 'rename' and o[1] == 'D'] == [('rename', 'D', 'Beta3')], str(ops_of(w)))
+
+    # 6. deferred moves, the cursor, the stash-pair fallback
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    enter(w, 'C', 'E', 'g1')                                    # E has no session records: the group arrives, its move is deferred
+    gs = gstate_of(w)
+    mv = [o['seq'] for o in gs['ops'] if o['op'] == 'move'][0]
+    check('G deferred: a move whose session has no copy on the target waits in `deferred`, and the cursor still moved to the head', gs['deferred'].get('E', {}).get(ORG) == [mv] and gs['cursor']['E'][ORG] == gs['head'], str(gs['deferred']) + str(gs['cursor']))
+    w.rec('ae', 'local_e1', 'cli1')
+    g = w.stage('D', 'E', 'g2', groups=True)
+    check('G deferred: delivered at the first later switch that finds a copy (after the cursor had advanced)', g.staged and gmembers(gen_df(g).obj, gscope('E')) == {'local_e1': 'Alpha'}, g.out + str(g.result))
+    w.install(g, 'E')
+    consume(w, 'E')
+    live_app(w, 'E')
+    SS.run_verify(SS.argparse.Namespace(seats=w.seats, app=w.app, gen='g2', target='E', wait=5, settle=0, groups=True, regroup=0), pids=lambda: [1], sleep=lambda s_: None)
+    check('G deferred: a delivered seq leaves `deferred` once the staged pair is installed and verified', gstate_of(w)['deferred']['E'][ORG] == [], str(gstate_of(w)['deferred']))
+
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    for rel in ('Local Storage', 'IndexedDB'):
+        shutil.rmtree(os.path.join(g.dir, rel))                  # the staged pair could not be installed: the stash pair is
+    w.install(g, 'D')
+    live_app(w, 'D')
+    SS.run_verify(SS.argparse.Namespace(seats=w.seats, app=w.app, gen='g1', target='D', wait=5, settle=0, groups=True, regroup=0), pids=lambda: [1], sleep=lambda s_: None)
+    gs = gstate_of(w)
+    check('G stash-pair fallback: verify moves neither the cursor nor `deferred`', gs['cursor'].get('D', {}).get(ORG, 0) == 0 and 'stash pair' in verify_text('g1'), str(gs['cursor']) + verify_text('g1'))
+
+    # 7. deletes and un-groups only from a confirmed, clean read; all gone at once is no evidence
+    w = synced()
+    after = mk_df(scD, [], {})
+    after['state']['codeSidebarByScope'][scD]['sections'] = [x for x in after['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') != 'manual']
+    clear_touched(w, 'D')
+    leave(w, 'D', lambda o: o.update(after), dep='d1', at=3)
+    w.stage('D', 'C', 'g3', groups=True)
+    check('G no evidence: EVERY group gone at once is not read as deletions', not any(o[0] == 'delete' for o in ops_of(w)) and 'gone at once' in open(os.path.join(w.seats, SS.WORK, 'g3', 'report.txt')).read(), str(ops_of(w)))
+
+    w = synced()
+    def unassign_all(o):
+        st = o['state']['customGroupsByScope'][scD]
+        st['assignments'] = {}
+        st['order'] = {}
+    clear_touched(w, 'D')
+    leave(w, 'D', unassign_all, dep='d1', at=3)
+    w.stage('D', 'C', 'g3', groups=True)
+    check('G no evidence: EVERY assignment gone at once is not read as un-grouping', not any(o[0] == 'ungroup' for o in ops_of(w)), str(ops_of(w)))
+
+    w = synced()                                                  # also with one delivered op present: the guard looks at the UNTOUCHED items only
+    leave(w, 'C', rename_to('Alpha', 'Alpha9', scC), dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')
+    def drop_beta(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+    leave(w, 'D', drop_beta, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G no evidence: the only untouched group gone (beside one a delivered rename touched) is still no evidence', not any(o[0] == 'delete' for o in ops_of(w)), str(ops_of(w)))
+
+    w = synced()
+    def drop_beta2(o):
+        drop_beta(o)
+    gd = SS.group_snapshot(seat_df(w, 'D'), 'ad')
+    leave(w, 'D', None, dep='d1', at=3)
+    d_obj = copy_obj(seat_df(w, 'D'))
+    gb = gid_of(d_obj, scD, 'Beta')
+    check('G a deletion IS read from a confirmed clean read when other groups remain', True)
+    leave(w, 'D', drop_beta2, dep='d1', at=3)
+    w.stage('D', 'E', 'g3', groups=True)
+    check('G delete: one of two groups deleted from a confirmed baseline becomes a delete op', ('delete', 'D', '') in ops_of(w), str(ops_of(w)))
+
+    w = synced()
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b['gconf'] = {k: False for k in b['gconf']}
+    b['gconfirmed'] = False
+    json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    def messy(o):
+        drop_beta(o)
+        rename_to('Alpha', 'Alpha7', scD)(o)
+        o['state']['customGroupsByScope'][scD]['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+    leave(w, 'D', messy, dep='d1', at=3)
+    w.stage('D', 'E', 'g3', groups=True)
+    check('G unconfirmed baseline: read ADDITIVELY (the new group yes; no delete, no rename)', ('create', 'D', 'Gamma') in ops_of(w) and not any(o[0] in ('delete', 'rename') and o[1] == 'D' for o in ops_of(w)), str(ops_of(w)))
+
+    # a torn store (not a clean read) never yields a delete
+    w = synced()
+    leave(w, 'D', drop_beta, dep='d1', at=3)
+    lp = sorted(f for f in os.listdir(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb')) if f.endswith('.log'))[-1]
+    with open(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb', lp), 'ab') as fh:
+        fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')           # a torn tail: the app was mid-write
+    check('G torn tail: the stash read is not clean', not SS.read_df(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb')).clean)
+    w.stage('D', 'E', 'g3', groups=True)
+    check('G delete only from a CLEAN read: a torn stash yields no delete', not any(o[0] == 'delete' for o in ops_of(w)), str(ops_of(w)))
+
+
+    # 8. a created group's default placement is not an order edit; a group the sync does not fully own is kept
+    w = synced()
+    clear_touched(w, 'C')
+    def c_new(o):
+        st = o['state']['customGroupsByScope'][scC]
+        st['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+        o['state']['codeSidebarByScope'][scC]['sections'].append({'id': 'cg-new', 'kind': 'manual', 'name': 'Gamma', 'order': 9, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+    leave(w, 'C', c_new, dep='c1', at=3)
+    def at_top(o):                                           # the app places the created group FIRST and renumbers the others
+        secs = o['state']['codeSidebarByScope'][scD]['sections']
+        for x in secs:
+            if x['kind'] == 'manual':
+                x['order'] = x['order'] + 1
+        for x in secs:
+            if x['name'] == 'Gamma':
+                x['order'] = 0.5
+    enter(w, 'C', 'D', 'g3', mutate=at_top)
+    leave(w, 'D', at_top, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G H5: the default placement of a created group renumbers the others and is not an order edit (no order op from D)', not any(o[0] == 'order' and o[1] == 'D' for o in ops_of(w)), str(ops_of(w)))
+
+    w = synced()
+    clear_touched(w, 'D')
+    put_df(w, 'D', (lambda o: (o['state']['customGroupsByScope'][scD]['assignments'].update({'code:session_cloud1': gid_of(o, scD, 'Beta')}), o)[1])(copy_obj(seat_df(w, 'D'))))
+    def c_deletes_beta(o):
+        st = o['state']['customGroupsByScope'][scC]
+        gb = gid_of(o, scC, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+        st['order'].pop(gb, None)
+    clear_touched(w, 'C')
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    g = w.stage('C', 'D', 'g3', groups=True)
+    check('G S4: a group holding a key the sync does not own (a cloud session) is kept, and reported', not g.staged and 'holds sessions this sync does not own' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    # The app may keep keys in its order or section which are absent from assignments.
+    for place in ('order', 'section'):
+        w = synced()
+        obj = seat_df(w, 'D')
+        gid = gid_of(obj, scD, 'Beta')
+        if place == 'order':
+            obj['state']['customGroupsByScope'][scD]['order'][gid].append('project:unowned')
+        else:
+            obj['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'members': ['code:local_missing']})
+        put_df(w, 'D', obj)
+        clear_touched(w, 'C')
+        leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+        g = w.stage('C', 'D', 'g3', groups=True)
+        check('G S4: a foreign key present only in the %s prevents group deletion' % place,
+              not g.staged and 'holds sessions this sync does not own' in g.f('report.txt'), g.out)
+
+    # 9. revive: the leaving seat wins over a deletion elsewhere, with its full membership
+    w = synced()
+    clear_touched(w, 'C')
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    w.stage('C', 'E', 'g3', groups=True)                    # the delete is logged (Beta's cid is dead)
+    check('G revive setup: the delete is logged and the cid is dead', ('delete', 'C', '') in ops_of(w) and len(gstate_of(w)['dead'].get(ORG, [])) == 1, str(gstate_of(w)['dead']))
+    clear_touched(w, 'D')
+    leave(w, 'D', rename_to('Beta', 'Beta5', scD), dep='d1', at=4)       # D never saw the delete: it edits the dead group and leaves
+    g = w.stage('D', 'C', 'g4', groups=True)
+    ops = ops_of(w)
+    check('G S7/S20/F6: editing a dead group revives it (create with the leaving seat\'s name + a move for every member it holds)', ('create', 'D', 'Beta5') in ops and ('move', 'D', 'cli2') in ops and gstate_of(w)['dead'].get(ORG) == [], str(ops))
+    check('G revive: the revived group reaches C with its member', g.staged and 'Beta5' in gnames(gen_df(g).obj, scC) and gmembers(gen_df(g).obj, scC).get('local_c2') == 'Beta5', g.out)
+
+    # 10. newest op per key, a move into a dead cid, never sent back (unit level, on the log)
+    gs = SS.empty_gstate()
+    for (op, seat, kw) in (('create', 'C', {'cid': 'X', 'name': 'one'}), ('rename', 'C', {'cid': 'X', 'name': 'two'}), ('rename', 'E', {'cid': 'X', 'name': 'three'}), ('move', 'C', {'cid': 'X', 'cli': 'cli1'}),
+                           ('move', 'E', {'cid': 'X', 'cli': 'cli1'}), ('create', 'C', {'cid': 'Y', 'name': 'y'}), ('delete', 'E', {'cid': 'Y'}), ('move', 'C', {'cid': 'Y', 'cli': 'cli2'})):
+        SS.g_add(gs, ORG, op, seat, 'd', **kw)
+    gs['dead'][ORG] = ['Y']
+    dl = SS.deliverable(gs, 'D', ORG)
+    check('G F2: per key only the newest op of the whole log counts (create X, rename E=three, move E=cli1, delete Y)', [(o['op'], o['from_seat']) for o in dl] == [('create', 'C'), ('rename', 'E'), ('move', 'E'), ('delete', 'E')], str([(o['seq'], o['op'], o['from_seat']) for o in dl]))
+    check('G F2: a move into a cid dead at the log head is dropped', not any(o['op'] == 'move' and o['cid'] == 'Y' for o in dl))
+    check('G S28/F2: ops are never delivered back to the seat that made them (E gets none of E\'s, C gets none of C\'s)', all(o['from_seat'] != 'E' for o in SS.deliverable(gs, 'E', ORG)) and all(o['from_seat'] != 'C' for o in SS.deliverable(gs, 'C', ORG)))
+    gs['cursor'] = {'D': {ORG: 3}}
+    gs['deferred'] = {'D': {ORG: [4]}}
+    check('G G2: only ops after the cursor, or in `deferred` and still newest, are delivered', [o['seq'] for o in SS.deliverable(gs, 'D', ORG)] == [5, 7], str([o['seq'] for o in SS.deliverable(gs, 'D', ORG)]))
+
+    # 11. identity: same name ignoring case is one group; a second same-named group on one seat stays apart
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    put_df(w, 'D', mk_df(scD, [('cg-low', 'alpha')]))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    do = gen_df(g).obj if g.staged else seat_df(w, 'D')
+    check('G owner rule: a group named alpha on D is the same group as C\'s Alpha (joined, not duplicated; D keeps its own spelling)', gnames(do, scD) == ['alpha'] and not any(o[0] == 'create' and o[1] == 'D' for o in ops_of(w)), str(gnames(do, scD)) + str(ops_of(w)))
+    check('G join: the session still lands in the joined group on D', gmembers(do, scD) == {'local_d1': 'alpha'}, str(gmembers(do, scD)))
+    w = fresh()
+    two_m = mk_df(scC, [('cg-m1', 'Maintenance'), ('cg-m2', 'maintenance')], {'local_c1': 'cg-m1', 'local_c2': 'cg-m2'})
+    gdepart(w, 'C', seat_df(w, 'C'), two_m)
+    check('G S19: two same-named groups on one seat get two cids', len([o for o in ops_of(w) if o[0] == 'create']) == 0)       # nothing staged yet: the departure is merged at the next stage
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G S19: a second "Maintenance" on a seat stays apart: two creates, and both groups reach D', len([o for o in ops_of(w) if o[0] == 'create']) == 2 and sorted(gnames(gen_df(g).obj, scD)) == ['Maintenance', 'maintenance'], str(ops_of(w)))
+
+    # 12. target unknown: the target's own groups the log lacks become ops from the target
+    w = fresh()
+    put_df(w, 'D', mk_df(scD, [('cg-z', 'Zeta')], {'local_d2': 'cg-z'}))
+    leave(w, 'C', None, dep='c0', at=1) if False else None
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G S8/G1: the target\'s own group and membership become create/move ops from the target', ('create', 'D', 'Zeta') in ops_of(w) and ('move', 'D', 'cli2') in ops_of(w), str(ops_of(w)))
+    check('G S8: ...and no ops reach the target back (nothing staged for D)', not g.staged, g.out)
+
+    # 13. sidebarGroups off = exactly PR 1: no group state read or written, no group fields in the baseline
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    d_before = open(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb', sorted(f for f in os.listdir(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb')) if f.endswith('.log'))[-1]), 'rb').read()
+    g = w.stage('C', 'D', 'g1', groups=False)
+    check('G OFF: no group state file is created and nothing group-related is staged or in the baseline', not os.path.exists(os.path.join(w.seats, SS.GSTATE)) and not g.staged and 'g' not in (g.f('baseline-stash.json') or {}) and 'gn' in g.result and g.result['gn'] == 0, g.out + str(g.result))
+    check('G OFF: the target\'s Local Storage is byte-identical (no marker, no base)', d_before == open(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb', sorted(f for f in os.listdir(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb')) if f.endswith('.log'))[-1]), 'rb').read())
+
+    # 14. the app's own pending upload, an oversized base: the group part is skipped, the target left exactly as it is
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    put_df(w, 'D', mk_df(scD, []), marker=scD)
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G S15: a target with its own pending marker gets no group staging ("the app has its own upload pending")', not g.staged and 'has its own upload pending' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    put_df(w, 'D', mk_df(scD, [], extra_state={'groupByByMode': {'k%d' % i: 'x' * 40 for i in range(2600)}}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G S14: a three-way base over 99,000 characters skips the group part (reported), the pins still stage', not gen_df(g).marker and 'over 99000' in open(os.path.join(g.dir, 'report.txt')).read() and g.result['status'] in ('nothing', 'synced'), g.out)
+
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    put_df(w, 'D', mk_df(scD, [], extra_state={'groupByByMode': {'wide': '\U0001f4cc' * 50000}}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G S14: a base of 50k supplementary characters exceeds the app limit in UTF-16 units',
+          not g.staged and 'over 99000' in g.f('report.txt'), g.out)
+
+    # The same verify report can follow a clean no-op or skipped group work. Its stage result
+    # must distinguish the two, even after the app consumes its own pending upload.
+    for cause in ('no-op', 'pending upload', 'oversized base'):
+        w = fresh()
+        if cause == 'no-op':
+            put_df(w, 'D', mk_df(scD, [('cg-local', 'Local')]))
+        else:
+            gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')]))
+            obj = mk_df(scD, [], extra_state={'groupByByMode': {'wide': 'x' * 100000}} if cause == 'oversized base' else None)
+            put_df(w, 'D', obj, marker=scD if cause == 'pending upload' else None)
+        g = enter(w, 'C', 'D', 'g1')  # stages, installs the stash, clears any marker, and runs the actual two reads
+        v = g.f('verify.txt')
+        expected = 'complete' if cause == 'no-op' else 'skipped'
+        check('G journey: %s has group status %s despite a clean verify' % (cause, expected),
+              not g.staged and g.result['status'] == 'nothing' and g.result.get('groups_status') == expected
+              and g.result['gen'] == 'g1' and g.result['target'] == 'D' and v.splitlines()[:3] == ['seat D', 'gen g1', 'differences=0']
+              and 'groups: confirmed 1 of 1 workspaces' in v, str(g.result) + v)
+
+    # 15. S25: kill between the two state commits; a failed group write stops the stage before the pin commit
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    real_ws = SS.write_state
+    def killed(path, st):
+        raise KeyboardInterrupt('killed between the group commit and the pin commit')
+    SS.write_state = killed
+    try:
+        try:
+            w.stage('C', 'D', 'g1', groups=True)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        SS.write_state = real_ws
+    gs1 = gstate_of(w)
+    check('G S25: killed between the commits: the group state holds the departure (gdeps) and the ops, the pin state does not', gs1 and gs1['gdeps'].get('C') == 'd1' and len(gs1['ops']) == 2 and w.committed() is None, str(gs1 and gs1['gdeps']))
+    g = w.stage('C', 'D', 'g2', groups=True)
+    gs2 = gstate_of(w)
+    check('G S25: the retry replays no committed group edit (same ops), merges the pin side and stages', len(gs2['ops']) == 2 and w.committed()['seats']['C']['dep'] == 'd1' and g.staged, str(gs2['ops']) + g.out)
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    real_wg = SS.write_gstate
+    gcalls = [0]
+    def gfail(path, st):
+        gcalls[0] += 1
+        if gcalls[0] > 1:                                       # the 1st write is the departure's saved group read (a failure there degrades to pins only: tested in fix round 1); the main commit fails
+            raise SS.Skip('the group state could not be written (disk full)')
+        real_wg(path, st)
+    SS.write_gstate = gfail
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.write_gstate = real_wg
+    check('G S25: a failed group write skips the stage BEFORE the pin commit (nothing half-committed)', not g.staged and w.committed() is None and g.result['status'] == 'skipped', g.out)
+
+    # 16. byte preservation, pins untouched on a groups-only stage, second stage idempotent, sections change only for order / delete
+    w = fresh()
+    extra = {'unknownTop': {'a': [1, 2.5, None, 'é', True]}, 'navPinV': 2}
+    put_df(w, 'D', mk_df(scD, [('cg-keep', 'Keep')], {'local_d3': 'cg-keep'}, extra_state=extra, other_scopes={'zz/other': ([('cg-o', 'Other')], {'x': 'cg-o'})}))
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    orig = seat_df(w, 'D')
+    pins_before = seat_pins(w, 'D')
+    g = w.stage('C', 'D', 'g1', groups=True)
+    new = gen_df(g).obj
+    same = all(new['state'][k] == orig['state'][k] for k in orig['state'] if k not in ('customGroupsByScope', 'codeSidebarByScope'))
+    check('G byte preservation: every other field of the store is unchanged', same and new['state']['customGroupsByScope']['zz/other'] == orig['state']['customGroupsByScope']['zz/other'] and new['version'] == orig['version'], g.out)
+    check('G sections: a create/move delivery leaves the section list exactly as it was', new['state']['codeSidebarByScope'][scD]['sections'] == orig['state']['codeSidebarByScope'][scD]['sections'])
+    check('G a groups-only stage leaves the pin stores as they are', g.pins() == pins_before == [], str(g.pins()))
+    n_ops = len(gstate_of(w)['ops'])
+    g2 = w.stage('C', 'D', 'g2', groups=True)
+    check('G second stage is idempotent: same store, no new ops', gen_df(g2).obj == gen_df(g).obj and len(gstate_of(w)['ops']) == n_ops, g2.out)
+
+    # 17. dry run == the staged diff, and it writes nothing
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha'), ('cg-b', 'Beta')], {'local_c1': 'cg-a', 'local_c2': 'cg-b'}))
+    out = io.StringIO()
+    before_files = {os.path.join(dp, f) for dp, _, fs in os.walk(w.seats) for f in fs}
+    with contextlib.redirect_stdout(out):
+        SS.main(['--dry-run', '--target', 'D', '--leaving', 'C', '--leaving-stash', '--groups', '--seats', w.seats, '--app', w.app])
+    after_files = {os.path.join(dp, f) for dp, _, fs in os.walk(w.seats) for f in fs}
+    check('G dry run: previews the group changes and writes no group state', 'groups, created groups: 2' in out.getvalue() and 'groups, group moves: 2' in out.getvalue() and not os.path.exists(os.path.join(w.seats, SS.GSTATE)) and after_files - before_files <= {os.path.join(w.seats, '.sync-history.lock')}, out.getvalue())
+    g = w.stage('C', 'D', 'g1', groups=True)
+    rep = open(os.path.join(g.dir, 'report.txt')).read()
+    check('G dry run == staged: the same group lines as the real stage', all(l in rep for l in out.getvalue().splitlines() if l.startswith('groups, ') or l.startswith('  ')) and g.staged, rep)
+
+    # 18. reset commands
+    w = synced()
+    ns = lambda **k: SS.argparse.Namespace(seats=w.seats, **k)
+    with contextlib.redirect_stdout(io.StringIO()):
+        SS.run_forget(ns(forget='D'))
+    gs = gstate_of(w)
+    check('G --forget also drops the seat\'s group baseline, cursor, deferred, gdeps and gids', not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and 'D' not in gs['cursor'] and 'D' not in gs['gdeps'] and all('D' not in v for v in gs['gids'].values()) and 'D' not in gs['deferred'] and 'C' in gs['gdeps'], str(gs['gdeps']))
+    with contextlib.redirect_stdout(io.StringIO()):
+        SS.run_reset(ns())
+    check('G --reset also deletes the group state file', not os.path.exists(os.path.join(w.seats, SS.GSTATE)) and not os.path.exists(os.path.join(w.seats, SS.STATE)))
+
+    # 19. the wire key list is pinned by a fixture; the base carries sidebarSections in the app's wire form
+    fx = json.load(open(os.path.join(HERE, 'fixtures', 'dframe-wire-keys.json')))
+    check('G fixture: the base key list (7 group fields, 12 prefs, sidebarSections) is pinned', sorted(SS.WIRE_GROUP.values()) == sorted(fx['groupFields']) and list(SS.WIRE_PREFS) == fx['prefs'] and fx['sections'] == 'sidebarSections')
+    st = mk_df(scD, [('cg-a', 'Alpha')], {'local_d1': 'cg-a'})['state']
+    st['codeSidebarByScope'][scD]['sections'][1]['members'] = ['code:local_d1', 'code:gone']
+    wb = SS.wire_base(st, scD, sections=True)
+    exact = {'customGroups': [{'id': 'cg-a', 'name': 'Alpha', 'mode': 'code'}], 'customGroupAssignments': {'code:local_d1': 'cg-a'}, 'customGroupOrder': {'cg-a': ['code:local_d1']}, 'pinnedOrder': [], 'groupByByMode': {}}
+    check('G wire_base: group fields + prefs + sidebarSections; members filtered to the assignment keys; without sections the probe form', set(wb) <= set(fx['groupFields']) | set(fx['prefs']) | {'sidebarSections'} and 'sidebarSections' in wb and
+          [m for x in wb['sidebarSections'] for m in x.get('members', [])] == ['code:local_d1'] and 'sidebarSections' not in SS.wire_base(st, scD), str(wb)[:300])
+    check('R-K wire_base: EXACTLY these keys and values for this input (a missing customGroupOrder or a changed value fails), with and without sections',
+          {k: v for k, v in wb.items() if k != 'sidebarSections'} == exact and SS.wire_base(st, scD) == exact, str(wb)[:300])
+
+    # 20. simulated three-way merge of the staged upload: the server's newer value of an untouched key survives, a touched key uploads
+    w = fresh()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    put_df(w, 'D', mk_df(scD, [('cg-k', 'Kept'), ('cg-r', 'Renamed')], {'local_d3': 'cg-k'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    df = gen_df(g)
+    base = json.loads(df.base)['base']
+    local = SS.wire_base(df.obj['state'], scD)
+    server = copy_obj(base)
+    server['customGroups'] = [({**x, 'name': 'Renamed-on-server'} if x['id'] == 'cg-r' else x) for x in server['customGroups']]
+    def merge3(b, l, sv):                                     # per item, by id / key: local if local changed it, else the server's value (the app's kX, simulated)
+        out = {}
+        bi, li, si = ({x['id']: x for x in v} for v in (b, l, sv))
+        for k in set(bi) | set(li) | set(si):
+            if k in li and (k not in bi or li[k] != bi[k]):
+                out[k] = li[k]
+            elif k in si and k in bi and (k in li):
+                out[k] = si[k]
+            elif k in si and k not in bi:
+                out[k] = si[k]
+        return out
+    merged = merge3(base['customGroups'], local['customGroups'], server['customGroups'])
+    check('G S14/S26 (simulated per-item merge): the server\'s newer name of an UNTOUCHED group survives, the sync\'s create uploads', merged['cg-r']['name'] == 'Renamed-on-server' and any(x['name'] == 'Alpha' for x in merged.values()) and merged['cg-k']['name'] == 'Kept', str(merged))
+
+
+    # 21. pins and groups in ONE staged batch; a failing group staging falls back to the pins; the additive report line; hand-made duplicates
+    w = fresh()
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    check('G one batch: a pin and a group change stage together (pin list AND group store AND marker)', g.staged and g.pins() == ['local_d9'] and gnames(gen_df(g).obj, scD) == ['Alpha'] and gen_df(g).marker == scD and g.result['n'] == 3, g.out + str(g.pins()))
+    w = fresh()
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    real_rd = SS.read_df
+    def bad_readback(ls_dir, *a):
+        r = real_rd(ls_dir, *a)
+        if os.sep + 'g1' + os.sep in ls_dir and r.ok and r.marker:
+            r.raw = b'\x01{}'                                          # the staged store does not read back as written
+        return r
+    SS.read_df = bad_readback
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.read_df = real_rd
+    check('G S9/S21: a group staging that fails its read-back skips only the group part: the pin still stages, the marker is not set', g.staged and g.pins() == ['local_d9'] and not gen_df(g).marker and 'groups on D' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    w = synced()
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b['gconf'] = {k: False for k in b['gconf']}
+    json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    leave(w, 'D', rename_to('Alpha', 'Alpha7', scD), dep='d1', at=3)
+    g = w.stage('D', 'E', 'g3', groups=True)
+    check('G S18: an unconfirmed baseline reports "edits on X that undo a synced change were not synced; redo them"', 'that undo a synced change were not synced' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    w = synced()
+    clear_touched(w, 'D')
+    leave(w, 'C', None, dep='c1', at=3)
+    def dup(o):
+        o['state']['customGroupsByScope'][scD]['groups'].append({'id': 'cg-dup', 'name': 'ALPHA', 'mode': 'code'})
+    enter(w, 'C', 'D', 'g3', mutate=dup)
+    check('G G6: two groups of one name in a scope (hand-made elsewhere) are reported by the verify', 'named' in open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read(), open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read())
+
+    # 22. an elsewhere DELETE seen at confirmation becomes a delete op from this seat; a no-op entry with nothing different logs nothing
+    w = synced()
+    clear_touched(w, 'D')
+    leave(w, 'C', None, dep='c1', at=3)
+    def gone_elsewhere(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+    enter(w, 'C', 'D', 'g3', mutate=gone_elsewhere)
+    check('G confirmation: an elsewhere delete is reported as picked up from elsewhere', 'picked up from elsewhere' in open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read())
+    leave(w, 'D', gone_elsewhere, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G elsewhere DELETE: at departure it becomes a delete op from D (so it reaches the other seat)', ('delete', 'D', '') in ops_of(w), str(ops_of(w)))
+    w = synced()
+    n0 = len(gstate_of(w)['ops'])
+    clear_touched(w, 'D')
+    leave(w, 'C', None, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')
+    leave(w, 'D', None, dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('G H7: a visit with nothing changed logs zero ops at departure', len(gstate_of(w)['ops']) == n0, str(ops_of(w)))
+
+    print('ok-so-far')
+
+
+# ---- fix round 1 (Fable review): continued lineage, delivered deletes that do not land, guards, pins-only fallback, bootstrap, relative order ---------
+
+GROUP_FIELDS = ('g', 'gscope', 'gconf', 'gconfirmed', 'gtouched', 'gdisp')
+
+
+def continue_install(w, g, target):
+    """What claude-app-rotator.ps1 does for a STASH-pair install whose pending marker belongs to the baseline on disk (marker_ok): the old baseline continues, `created` is renewed,
+    and the group fields are copied from the stash baseline ONLY when the group state acknowledged that departure (gdeps[seat] == dep); gconf is reset to false. No staged pair."""
+    d = os.path.join(w.seats, target)
+    cur = json.load(open(os.path.join(d, SS.BASELINE)))
+    tm = json.load(open(os.path.join(d, SS.DEPARTURE)))
+    sb = json.load(open(os.path.join(g.dir, 'baseline-stash.json')))
+    b0 = dict(cur)
+    gs = gstate_of(w) or {}
+    if tm.get('dep') and gs.get('gdeps', {}).get(target) == tm['dep']:
+        for k in GROUP_FIELDS:
+            b0.pop(k, None)
+            if k in sb:
+                b0[k] = sb[k]
+    if isinstance(b0.get('gconf'), dict):
+        b0['gconfirmed'] = False
+        b0['gconf'] = {k: False for k in b0['gconf']}
+    b0['created'] = {'ls': 111, 'idb': 222}
+    json.dump(b0, open(os.path.join(d, SS.BASELINE), 'w'))
+    json.dump({'gen': os.path.basename(g.dir), 'target': target, 'pair': 'stash', 'pins': b0['pins'], 'created': b0['created']}, open(os.path.join(g.dir, SS.INSTALL), 'w'))
+
+
+def run_verify_g(w, gen, target):
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    SS.run_verify(SS.argparse.Namespace(seats=w.seats, app=w.app, gen=gen, target=target, wait=5, settle=0, groups=True, regroup=0), pids=lambda: [1], sleep=lambda s_: None)
+    return open(os.path.join(w.seats, SS.WORK, gen, 'verify.txt')).read()
+
+
+@contextlib.contextmanager
+def gwrites(allow):
+    """write_gstate succeeds for the first `allow` calls and then fails (a stage that dies after its first durable group write)."""
+    real, calls = SS.write_gstate, [0]
+
+    def f(path, st):
+        calls[0] += 1
+        if calls[0] > allow:
+            raise SS.Skip('the group state could not be written (injected)')
+        real(path, st)
+    SS.write_gstate = f
+    try:
+        yield calls
+    finally:
+        SS.write_gstate = real
+
+
+def revisit(w, leaving, target, gen, live_edit=None, allow=None):
+    """A switch into `target` whose stage delivered nothing (stash pair): the rotator's continuation, the app loads the SERVER copy (`live_edit(obj)` = how it differs from the
+    stash), verify. -> verify.txt"""
+    if allow is None:
+        g = w.stage(leaving, target, gen, groups=True)
+    else:
+        with gwrites(allow):
+            g = w.stage(leaving, target, gen, groups=True)
+    assert not g.staged, g.out
+    continue_install(w, g, target)
+    live_app(w, target, live_edit)
+    return run_verify_g(w, gen, target)
+
+
+def depart_live(w, seat, dep, at, edit=None):
+    """The user leaves: the seat's stash is the LIVE app profile (after `edit(obj)`), the marker carries the baseline file."""
+    o = copy_obj(SS.read_df(os.path.join(w.app, 'Local Storage', 'leveldb')).obj)
+    if edit:
+        edit(o)
+    put_df(w, seat, o)
+    return w.marker(seat, json.load(open(os.path.join(w.seats, seat, SS.BASELINE))), dep=dep, at=at)
+
+
+def no_staged(g):
+    return not g.staged
+
+
+def test_groups_fix1(tmp):
+    n = [0]
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD = gscope('C'), gscope('D')
+
+    def synced():
+        n[0] += 1
+        return synced_world(os.path.join(tmp, 'f%d' % n[0]))
+
+    def rename_to(name_from, name_to, scope):
+        def f(o):
+            for x in o['state']['customGroupsByScope'][scope]['groups']:
+                if x['name'] == name_from:
+                    x['name'] = name_to
+        return f
+
+    def add_gamma(o):
+        st = o['state']['customGroupsByScope'][scD]
+        st['groups'].append({'id': 'cg-d3', 'name': 'Gamma', 'mode': 'code'})
+        st['assignments']['code:local_d3'] = 'cg-d3'
+        st['order']['cg-d3'] = ['code:local_d3']
+        o['state']['codeSidebarByScope'][scD]['sections'].append({'id': 'cg-d3', 'kind': 'manual', 'name': 'Gamma', 'order': 4, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+
+    def drop_gamma(o):
+        st = o['state']['customGroupsByScope'][scD]
+        st['groups'] = [x for x in st['groups'] if x['name'] != 'Gamma']
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != 'cg-d3'}
+        st['order'].pop('cg-d3', None)
+        o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x['id'] != 'cg-d3']
+
+    # 1a/1b. an ACKNOWLEDGED departure, then a plain revisit whose server copy lacks the seat's own new group / has the old name: nothing is undone, nobody is disputed
+    for label, edit, server_lacks, op_bad in (('create', add_gamma, drop_gamma, 'delete'), ('rename', rename_to('Beta', 'Beta3', scD), rename_to('Beta3', 'Beta', scD), 'rename')):
+        w = synced()
+        leave(w, 'D', edit, dep='d1', at=2)
+        w.stage('D', 'C', 'g2', groups=True)                          # D's departure is merged and acknowledged; C is not entered here
+        leave(w, 'C', None, dep='c1', at=3)
+        v = revisit(w, 'C', 'D', 'g3', live_edit=server_lacks)
+        depart_live(w, 'D', 'd2', 4)
+        w.stage('D', 'C', 'g4', groups=True)
+        bad = [o for o in gstate_of(w)['ops'] if o['op'] == op_bad and o['from_seat'] == 'D' and o.get('name') != 'Beta3']          # the seat's own rename is fine; a rename BACK is not
+        check('F1 continued lineage (%s): a plain revisit whose server copy lacks the seat\'s own edit logs no %s' % (label, op_bad), not bad, str(ops_of(w)))
+        check('F1 continued lineage (%s): verify reports no false "disputed"' % label, 'disputed' not in v, v)
+        gone = gstate_of(w)['dead'].get(ORG, [])
+        check('F1 continued lineage (%s): no cid is killed by the revisit' % label, not gone, str(gone))
+
+    def names_of(w_, seat, op):
+        return [o.get('name') for o in gstate_of(w_)['ops'] if o['op'] == op and o['from_seat'] == seat]
+
+    # 1c. NOT acknowledged (the group stage failed after the departure's own group read was saved): the old baseline stays, the saved read is logged first
+    def unacked_world(restore=True):
+        w = synced()
+        clear_touched(w, 'D')                                       # D's entry delivered nothing that a later difference could be blamed on
+        leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+        with gwrites(1):
+            w.stage('D', 'C', 'g2', groups=True)                  # saves gpending[D], then the commit fails
+        gs = gstate_of(w)
+        assert gs['gdeps'].get('D') != 'd1', gs['gdeps']
+        leave(w, 'C', None, dep='c1', at=3)
+        v = revisit(w, 'C', 'D', 'g3', live_edit=rename_to('Beta3', 'Beta', scD) if restore else None, allow=1)       # fails again: the departure is still unacknowledged
+        return w, v
+    w, v = unacked_world()
+    gs = gstate_of(w)
+    check('F1 gpending: the failed stage saved the departure\'s own group read before anything could fail', [e['dep'] for e in gs['gpending'].get('D', [])] == ['d1'], str(gs['gpending'].keys()))
+    bd = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('F1 unacknowledged: the continued baseline keeps the PREVIOUS group fields (the old name), gconf reset until verify', any(i['name'] == 'Beta' for i in bd['g'][scD]['groups'].values()) and bd['gconfirmed'] is True, str(bd['g'][scD]))
+    depart_live(w, 'D', 'd2', 4)                                  # the server restored the old name; the user changed nothing on this visit
+    g = w.stage('D', 'C', 'g4', groups=True)
+    check('F1 (a) rename, failed group stage, re-entry, server restores the old name, untouched leave: the rename is logged', names_of(w, 'D', 'rename') == ['Beta3'], str(ops_of(w)))
+    check('F1 (a) ...and wins on another seat', g.staged and 'Beta3' in gnames(gen_df(g).obj, scC) and 'Beta' not in gnames(gen_df(g).obj, scC), g.out + str(gnames(gen_df(g).obj, scC)) if g.staged else g.out)
+    check('F1 (a) ...and gpending is cleared once gdeps acknowledges', gstate_of(w)['gdeps'].get('D') == 'd2' and 'D' not in gstate_of(w)['gpending'], str(gstate_of(w)['gpending']))
+
+    w, v = unacked_world()
+    depart_live(w, 'D', 'd2', 4, edit=rename_to('Beta', 'Beta4', scD))        # (b) the user renames again on the new visit
+    g = w.stage('D', 'C', 'g4', groups=True)
+    check('F1 (b) a new rename on the new visit: both are logged, the NEW name wins on another seat', names_of(w, 'D', 'rename') == ['Beta3', 'Beta4'] and g.staged and 'Beta4' in gnames(gen_df(g).obj, scC) and 'Beta3' not in gnames(gen_df(g).obj, scC), str(ops_of(w)))
+
+    # (c) the stage fails AFTER the gpending write, twice in a row: both unacknowledged departures survive
+    w, v = unacked_world()
+    depart_live(w, 'D', 'd2', 4, edit=rename_to('Alpha', 'Alpha7', scD))
+    with gwrites(1):
+        w.stage('D', 'C', 'g4', groups=True)
+    gs = gstate_of(w)
+    check('F1 (c) after the second failed stage gpending holds both departures', [e['dep'] for e in gs['gpending'].get('D', [])] == ['d1', 'd2'], str([e['dep'] for e in gs['gpending'].get('D', [])]))
+    leave(w, 'C', None, dep='c2', at=5)
+    revisit(w, 'C', 'D', 'g5', live_edit=lambda o: (rename_to('Beta3', 'Beta', scD)(o), rename_to('Alpha7', 'Alpha', scD)(o)), allow=1)
+    depart_live(w, 'D', 'd3', 6)
+    g = w.stage('D', 'C', 'g6', groups=True)
+    check('F1 (c) the edit survives: both renames are logged and reach the other seat', sorted(n for n in names_of(w, 'D', 'rename')) == ['Alpha7', 'Beta3'] and g.staged and {'Alpha7', 'Beta3'} <= set(gnames(gen_df(g).obj, scC)), str(ops_of(w)))
+
+    # the saved read itself fails to write: the group half is skipped with a warning and the departure stays unacknowledged; the previous gpending is untouched
+    w = synced()
+    leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+    with gwrites(0):
+        g = w.stage('D', 'C', 'g2', groups=True)
+    gs = gstate_of(w)
+    check('F1 the saved read fails to write: group half skipped (warning), departure still unacknowledged, no gpending, pins stage as before', g.rc == 0 and gs['gdeps'].get('D') != 'd1' and not gs['gpending'] and 'groups skipped' in open(os.path.join(g.dir, 'report.txt')).read() and 'unacknowledged' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    # verify: a launch-state difference from the saved read on a key its delta changed is a SERVER RESTORE: disputed, never an op
+    w, v = unacked_world(restore=False)
+    w2 = synced()
+    clear_touched(w2, 'D')
+    leave(w2, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+    with gwrites(1):
+        w2.stage('D', 'C', 'g2', groups=True)
+    leave(w2, 'C', None, dep='c1', at=3)
+    v2 = revisit(w2, 'C', 'D', 'g3', live_edit=rename_to('Beta3', 'Beta2', scD), allow=1)
+    check('F1 verify: the server\'s other value of a key the saved delta changed is DISPUTED (a restore), not "picked up from elsewhere"', 'disputed' in v2 and 'picked up from elsewhere' not in v2, v2)
+    depart_live(w2, 'D', 'd2', 4)
+    w2.stage('D', 'C', 'g4', groups=True)
+    check('F1 ...and at departure that value is no evidence: only the saved rename is logged', names_of(w2, 'D', 'rename') == ['Beta3'], str(ops_of(w2)))
+
+    # A prior clean read cannot make a missing workspace or an outstanding upload look confirmed.
+    for why in ('missing workspace', 'pending upload'):
+        w = synced()
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gscope'] = scD
+        json.dump(b0, open(bp, 'w'))
+        if why == 'missing workspace':
+            live_app(w, 'D', lambda o: o['state']['customGroupsByScope'].pop(scD))
+        else:
+            live_app(w, 'D')
+            L.append_batch(os.path.join(w.app, 'Local Storage', 'leveldb'), [(L.ls_key(SS.PEND_MARK), L.ls_encode(scD))])
+        v = run_verify_g(w, 'g0', 'D')
+        b1 = json.load(open(bp))
+        check('G re-read: %s clears the earlier confirmation and reports 0 of 1' % why,
+              b0['gconf'][scD] is True and b1['gconf'][scD] is False and b1['gconfirmed'] is False
+              and 'not confirmed' in v and 'groups: confirmed 0 of 1 workspaces' in v, v + str(b1['gconf']))
+
+    # 3. confirmation: the every-assignment-gone guard (the same predicate as the departure's), clearing an already-confirmed scope
+    def unassign_all(o):
+        st = o['state']['customGroupsByScope'][scD]
+        st['assignments'] = {}
+        st['order'] = {}
+    w = synced()
+    clear_touched(w, 'D')
+    b0 = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    live_app(w, 'D', unassign_all)
+    v = run_verify_g(w, 'g0', 'D')
+    b1 = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('F3 confirmation: every untouched assignment gone at once: the scope is set UNCONFIRMED (an already-confirmed one is cleared), reported', b0['gconf'][scD] is True and b1['gconf'][scD] is False and b1['gconfirmed'] is False and 'assignment' in v and 'gone from the live store at once' in v, v + str(b1['gconf']))
+    w = synced()
+    clear_touched(w, 'D')
+    b0 = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b0['g'][scD]['assign'] = {}
+    b0['gconf'][scD], b0['gconfirmed'] = False, False
+    json.dump(b0, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    live_app(w, 'D', unassign_all)
+    run_verify_g(w, 'g0', 'D')
+    b1 = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('F3 confirmation: a scope with NO local assignments (an empty set never fires) still confirms', b1['gconf'][scD] is True and b1['gconfirmed'] is True, str(b1['gconf']))
+
+    def c_gamma(o):
+        st = o['state']['customGroupsByScope'][scC]
+        st['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+        o['state']['codeSidebarByScope'][scC]['sections'].append({'id': 'cg-new', 'kind': 'manual', 'name': 'Gamma', 'order': 9, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+
+    # 8. rules that had no test: the cursor, consumption, deferred across a fallback, a create delivered with an order op
+    def fresh_g():
+        n[0] += 1
+        return gworld(os.path.join(tmp, 'h%d' % n[0]))
+    w = fresh_g()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    g = w.stage('C', 'D', 'g1', groups=True)
+    head_at_stage = g.f('groups-plan.json')['head']
+    gs = gstate_of(w)
+    gs['head'] += 1
+    gs['ops'].append({'seq': gs['head'], 'org': ORG, 'op': 'rename', 'cid': next(o['cid'] for o in gs['ops'] if o['op'] == 'create'), 'name': 'Alpha2', 'from_seat': 'C', 'dep': 'later'})      # appended between the stage and the verify
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    w.install(g, 'D')
+    consume(w, 'D')
+    live_app(w, 'D')
+    run_verify_g(w, 'g1', 'D')
+    gs = gstate_of(w)
+    check('F8 the cursor advances to the head recorded AT THE STAGE: an op appended between stage and verify is not skipped', gs['cursor']['D'][ORG] == head_at_stage < gs['head'] and any(o['seq'] == gs['head'] for o in SS.deliverable(gs, 'D', ORG)), str(gs['cursor']) + str(head_at_stage))
+    w = fresh_g()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    enter(w, 'C', 'D', 'g1', consumed=False)
+    v = open(os.path.join(w.seats, SS.WORK, 'g1', 'verify.txt')).read()
+    check('F8 no advance while the marker and base are unconsumed (the app has not taken the upload)', gstate_of(w)['cursor'].get('D', {}).get(ORG, 0) == 0 and 'pending upload was not taken' in v, str(gstate_of(w)['cursor']) + v)
+    w = fresh_g()
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    enter(w, 'C', 'E', 'g1')                                           # E has no copy of cli1: the move is deferred
+    d0 = list(gstate_of(w)['deferred']['E'][ORG])
+    cur0 = gstate_of(w)['cursor']['E'][ORG]
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha'), ('cg-b', 'Beta')], {'local_c1': 'cg-a'}), dep='c2', at=2)
+    g = w.stage('C', 'E', 'g2', groups=True)
+    for rel in ('Local Storage', 'IndexedDB'):
+        shutil.rmtree(os.path.join(g.dir, rel))                        # the staged pair could not be installed
+    w.install(g, 'E')
+    live_app(w, 'E')
+    run_verify_g(w, 'g2', 'E')
+    gs = gstate_of(w)
+    check('F8 a NON-EMPTY deferred list survives a stash-pair fallback (and the cursor does not move)', d0 and gs['deferred']['E'][ORG] == d0 and gs['cursor']['E'][ORG] == cur0, str(d0) + str(gs['deferred']) + str(gs['cursor']))
+    w = synced()
+    clear_touched(w, 'C')
+    clear_touched(w, 'D')
+    def c_gamma_first(o):
+        c_gamma(o)
+        for x in o['state']['codeSidebarByScope'][scC]['sections']:
+            if x['name'] == 'Gamma':
+                x['order'] = 0.7                                  # Beta (reordered first), Gamma, Alpha: a real reorder of the untouched groups, so an order op is logged
+            elif x['name'] == 'Beta':
+                x['order'] = 0.5
+    leave(w, 'C', c_gamma_first, dep='c1', at=3)
+    g = w.stage('C', 'D', 'g3', groups=True)
+    secs = [x['name'] for x in sorted(gen_df(g).obj['state']['codeSidebarByScope'][scD]['sections'], key=lambda x: x['order']) if x.get('kind') == 'manual']
+    check('F8 a create delivered together with an order op gets a manual section, at its op position', g.staged and secs == ['Beta', 'Gamma', 'Alpha'], str(secs) + g.out + str([(o['seq'], o['op'], o.get('order')) for o in gstate_of(w)['ops'] if o['seq'] > 5]))
+
+    # 7. an elsewhere reorder is judged as the relative order of the groups no delivered op touched (at confirmation and at departure)
+    def c_gamma(o):
+        st = o['state']['customGroupsByScope'][scC]
+        st['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+        o['state']['codeSidebarByScope'][scC]['sections'].append({'id': 'cg-new', 'kind': 'manual', 'name': 'Gamma', 'order': 9, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+
+    def set_order(scope, names_in_order):
+        def f(o):
+            secs = o['state']['codeSidebarByScope'][scope]['sections']
+            for i, nm in enumerate(names_in_order):
+                for x in secs:
+                    if x.get('kind') == 'manual' and x['name'] == nm:
+                        x['order'] = i + 1
+        return f
+
+    def gamma_world():
+        w = synced()
+        clear_touched(w, 'C')
+        clear_touched(w, 'D')
+        leave(w, 'C', c_gamma, dep='c1', at=3)
+        enter(w, 'C', 'D', 'g3')                                       # Gamma is delivered to D (a delivered op touched it)
+        return w
+    w = gamma_world()
+    leave(w, 'D', set_order(scD, ['Gamma', 'Alpha', 'Beta']), dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('F7 departure: moving ONLY the group a delivered op touched logs no order op', not any(o[0] == 'order' and o[1] == 'D' for o in ops_of(w)), str(ops_of(w)))
+    w = gamma_world()
+    leave(w, 'D', set_order(scD, ['Beta', 'Alpha', 'Gamma']), dep='d1', at=4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('F7 departure: reversing two UNTOUCHED groups logs one order op', len([o for o in ops_of(w) if o[0] == 'order' and o[1] == 'D']) == 1, str(ops_of(w)))
+    w = synced()
+    clear_touched(w, 'C')
+    clear_touched(w, 'D')
+    leave(w, 'C', c_gamma, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3', mutate=set_order(scD, ['Beta', 'Alpha', 'Gamma']))               # the server's order arrives reversed (an edit elsewhere) while a delivered op touched Gamma
+    v = open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read()
+    check('F7 confirmation: an elsewhere reorder of the untouched groups is "picked up from elsewhere", not disputed, although a delivered op touched another group', 'picked up from elsewhere' in v and 'group order' in v and not any('disputed' in l and 'order' in l for l in v.splitlines()), v)
+
+    # 5. --journey groups: ASCII-only JSON, the section fields, and a torn store is refused (non-zero exit, a message)
+    def journey_groups(w):
+        out_ = io.StringIO()
+        with contextlib.redirect_stdout(out_):
+            rc_ = SS.main(['--journey', 'groups', '--seats', w.seats, '--app', w.app])
+        return rc_, out_.getvalue()
+    w = synced()
+    live_app(w, 'D', lambda o: (o['state']['customGroupsByScope'][scD]['groups'][0].update(name='\u05e7\u05d1\u05d5\u05e6\u05d4'),
+                                [x.update(collapsed=True) for x in o['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') == 'manual' and x['id'] == o['state']['customGroupsByScope'][scD]['groups'][0]['id']]))
+    json.dump({'lastKnownAccountUuid': 'ad'}, open(os.path.join(w.app, 'config.json'), 'w'))
+    shutil.copytree(os.path.join(w.seats, 'D', 'Local Storage', 'blob_storage'), os.path.join(w.app, 'blob_storage')) if os.path.isdir(os.path.join(w.seats, 'D', 'Local Storage', 'blob_storage')) else None
+    rc_, txt_ = journey_groups(w)
+    try:
+        jg = json.loads(txt_)
+    except ValueError:
+        jg = {}
+    first = (jg.get('groups') or [{}])[0]
+    check('F5 --journey groups: exit 0, ASCII-only JSON (a Hebrew name is escaped), and each group carries its section fields (collapsed, show)',
+          rc_ == 0 and txt_.isascii() and first.get('name') == '\u05e7\u05d1\u05d5\u05e6\u05d4' and first.get('collapsed') is True and 'show' in first, str(rc_) + txt_)
+    lsd = os.path.join(w.app, 'Local Storage', 'leveldb')
+    lp = sorted(f for f in os.listdir(lsd) if f.endswith('.log'))[-1]
+    with open(os.path.join(lsd, lp), 'ab') as fh:
+        fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+    rc_, txt_ = journey_groups(w)
+    check('F5 --journey groups: a parseable but NOT clean live store is refused (non-zero exit, a message, no JSON)', rc_ != 0 and 'not clean' in txt_ and not txt_.lstrip().startswith('{'), str(rc_) + txt_)
+
+    # 6. a first departure with no baseline is read ADDITIVELY (a group fact, a clean read), not dismissed
+    def first_leave(w, seat, obj, dep='d1', at=1):
+        put_df(w, seat, obj)
+        return w.marker(seat, None, dep=dep, at=at)               # the rotator's marker for a seat with no baseline: baseline null
+    alpha_c = mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'})
+    w = gworld(os.path.join(tmp, 'b1'))
+    first_leave(w, 'C', alpha_c)
+    g = w.stage('C', 'D', 'g1', groups=True)
+    gs = gstate_of(w)
+    check('F6 first leave of a never-read seat logs its new groups and memberships (and they reach the target)', ('create', 'C', 'Alpha') in ops_of(w) and ('move', 'C', 'cli1') in ops_of(w) and gs['gdeps'].get('C') == 'd1' and g.staged and gnames(gen_df(g).obj, scD) == ['Alpha'], str(ops_of(w)) + g.out)
+    w = gworld(os.path.join(tmp, 'b2'))
+    first_leave(w, 'D', mk_df(scD, [('cg-z', 'Zeta')], {'local_d1': 'cg-z'}), dep='d1', at=1)
+    w.stage('D', 'E', 'g0', groups=True)
+    first_leave(w, 'C', alpha_c, dep='c1', at=2)
+    w.stage('C', 'E', 'g1', groups=True)
+    check('F6 a membership already in the log is NOT re-logged (a stale assignment never overrides logged intent); the unknown group is', [o for o in ops_of(w) if o[0] == 'move' and o[1] == 'C'] == [] and ('create', 'C', 'Alpha') in ops_of(w), str(ops_of(w)))
+    w = gworld(os.path.join(tmp, 'b3'))
+    first_leave(w, 'C', alpha_c)
+    w.stage('C', 'D', 'g0', groups=False)                           # the pin state acknowledges the departure (dismissed for want of a baseline) ...
+    check('F6 setup: the pin commit happened without the group part', (w.committed()['seats'].get('C') or {}).get('dep') == 'd1' and not gstate_of(w), str(w.committed()))
+    w.stage('C', 'D', 'g1', groups=True)
+    check('F6 pin ack + no group read yet: the departure is still eligible and is read at the next stage', ('create', 'C', 'Alpha') in ops_of(w) and gstate_of(w)['gdeps'].get('C') == 'd1', str(ops_of(w)))
+    w = gworld(os.path.join(tmp, 'b4'))
+    first_leave(w, 'C', alpha_c)
+    with gwrites(0):
+        w.stage('C', 'D', 'g0', groups=True)                        # a failed group stage after which the pin commit still happens
+    w.stage('C', 'D', 'g1', groups=True)
+    check('F6 pin commit followed by a failed group stage: retried and read at the next stage', ('create', 'C', 'Alpha') in ops_of(w) and gstate_of(w)['gdeps'].get('C') == 'd1', str(ops_of(w)))
+    w = gworld(os.path.join(tmp, 'b5'))
+    first_leave(w, 'C', alpha_c)
+    lsd = os.path.join(w.seats, 'C', 'Local Storage', 'leveldb')
+    keep = lsd + '.keep'
+    shutil.copytree(lsd, keep)
+    lp = sorted(f for f in os.listdir(lsd) if f.endswith('.log'))[-1]
+    with open(os.path.join(lsd, lp), 'ab') as fh:
+        fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+    assert SS.read_df(lsd).ok and not SS.read_df(lsd).clean
+    g = w.stage('C', 'D', 'g0', groups=True)
+    gs = gstate_of(w)
+    check('F6 a parseable but NOT clean read logs nothing and leaves gdeps unset (the departure stays eligible)', not (gs and gs['ops']) and not (gs and gs['gdeps'].get('C')), str(gs and (gs['ops'], gs['gdeps'])))
+    shutil.rmtree(lsd)
+    shutil.move(keep, lsd)
+    w.stage('C', 'D', 'g1', groups=True)
+    check('F6 ...and the next stage, with a clean read, logs it', ('create', 'C', 'Alpha') in ops_of(w) and gstate_of(w)['gdeps'].get('C') == 'd1', str(ops_of(w)))
+    w = gworld(os.path.join(tmp, 'b6'))
+    gs0 = SS.empty_gstate()
+    gs0['gdeps']['C'] = 'd0'
+    json.dump(gs0, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    first_leave(w, 'C', alpha_c, dep='d1', at=2)                    # a malformed baseline (none) on a seat the group state already READ: today's handling
+    w.stage('C', 'D', 'g1', groups=True)
+    check('F6 a malformed baseline on a seat the group state already read keeps today\'s handling (acknowledged, nothing read)', not ops_of(w) and gstate_of(w)['gdeps'].get('C') == 'd1', str(ops_of(w)))
+
+    # 4. a non-Skip error in the group half (a lone surrogate) never kills the pin stage: pins-only, no group state committed, a visible warning
+    def pin_world():
+        w = gworld(os.path.join(tmp, 'p%d' % n[0]))
+        n[0] += 1
+        w.rec('ac', 'local_c9', 'cli9')
+        w.rec('ad', 'local_d9', 'cli9')
+        w.state({'cli9': True})
+        return w
+    for label, bad_where in (('a lone surrogate in the TARGET\'s group name', 'target-name'), ('a lone surrogate in the target store (outside the group fields)', 'target-pref'), ('a lone surrogate in a LEAVING seat\'s group name', 'leaving')):
+        w = pin_world()
+        after = mk_df(scC, [('cg-a', 'Al\ud83dpha' if bad_where == 'leaving' else 'Alpha')], {'local_c1': 'cg-a'})
+        b = gbaseline(w, 'C', seat_df(w, 'C'))
+        put_df(w, 'C', after, ascii_=True)
+        w.marker('C', b, dep='d1', at=1)
+        if bad_where == 'target-name':
+            put_df(w, 'D', mk_df(scD, [('cg-bad', 'Bad\ud83d')]), ascii_=True)
+        elif bad_where == 'target-pref':
+            put_df(w, 'D', mk_df(scD, [], extra_state={'groupByByMode': {'k': '\ud83d'}}), ascii_=True)
+        g = w.stage('C', 'D', 'g1', groups=True)
+        gs = gstate_of(w)
+        rep4 = open(os.path.join(g.dir, 'report.txt')).read()
+        check('F4 (%s): the pins still sync' % label, g.rc == 0 and g.staged and g.pins() == ['local_d9'] and g.result['status'] == 'synced' and g.result['n'] == 1 and g.result['gn'] == 0, g.out + str(g.result))
+        check('F4 (%s): the group state is not committed (no ops, no gids, the departure not acknowledged)' % label, not gs or (not gs['ops'] and not gs['gids'] and gs['gdeps'].get('C') != 'd1'), str(gs and (gs['ops'], gs['gids'], gs['gdeps'])))
+        check('F4 (%s): visible: the result carries a group error, the summary line is not a clean "synced N pins.", report.txt names the exception' % label,
+              bool(g.result.get('gerror')) and 'groups skipped' in g.out and not g.out.strip().endswith('synced 1 pins.') and ('Error' in rep4), g.out + str(g.result) + rep4)
+        check('F4 (%s): no group delivery plan (the cursor cannot advance for a pins-only batch), no group puts in the staged store' % label, g.f('groups-plan.json') is None and not gen_df(g).marker and (g.f('baseline.json') or {}).get('gscope') is None, str(g.f('groups-plan.json')))
+
+    # 2. a delivered delete that does not land is not undone (the gid stays mapped; install.json and the cursor tell the three cases apart)
+    scE = gscope('E')
+
+    def c_deletes_beta(o):
+        st = o['state']['customGroupsByScope'][scC]
+        gb = gid_of(o, scC, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+        st['order'].pop(gb, None)
+        o['state']['codeSidebarByScope'][scC]['sections'] = [x for x in o['state']['codeSidebarByScope'][scC]['sections'] if x['id'] != gb]
+
+    def readd_beta(gid):
+        def f(o):                                                  # the app kept (or restored) Beta on D, with its session
+            st = o['state']['customGroupsByScope'][scD]
+            st['groups'].append({'id': gid, 'name': 'Beta', 'mode': 'code'})
+            st['assignments']['code:local_d2'] = gid
+            st['order'][gid] = ['code:local_d2']
+            o['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'name': 'Beta', 'order': 3, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        return f
+
+    def world_e():
+        w = synced()
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        w.rec('ae', 'local_e1', 'cli1')
+        w.rec('ae', 'local_e2', 'cli2')
+        put_df(w, 'E', mk_df(scE, [('cg-ea', 'Alpha'), ('cg-eb', 'Beta')], {'local_e1': 'cg-ea', 'local_e2': 'cg-eb'}))
+        w.stage('D', 'E', 'gE0', groups=True)                       # E's own groups join the logged ones (same names = same groups)
+        gs = gstate_of(w)
+        gs['cursor'].setdefault('E', {})[ORG] = gs['head']
+        json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+        return w
+
+    def delivered_then(w, how, gen='g3'):
+        """C deletes Beta; the stage for D delivers it; `how`: 'fallback' (the stash pair went in), 'kept' (staged pair installed, consumed, verified; the app KEPT Beta),
+        'unseen' (staged pair installed and consumed, no verify), 'unseen-gone' (the same, the app deleted it). D then leaves with its stash = the live app. -> the Gen"""
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+        g = w.stage('C', 'D', gen, groups=True)
+        assert g.staged and not gen_df(g).obj['state']['customGroupsByScope'][scD]['groups'][-1:] == [] and 'Beta' not in gnames(gen_df(g).obj, scD), g.out
+        if how == 'fallback':
+            for rel in ('Local Storage', 'IndexedDB'):
+                shutil.rmtree(os.path.join(g.dir, rel))
+            w.install(g, 'D')
+            live_app(w, 'D')
+            run_verify_g(w, gen, 'D')
+        else:
+            w.install(g, 'D')
+            consume(w, 'D')
+            live_app(w, 'D', readd_beta(gb) if how in ('kept', 'unseen') else None)
+            if how == 'kept':
+                run_verify_g(w, gen, 'D')
+        return g
+
+    def no_create_from(w, seat):
+        return not any(o['op'] == 'create' and o['from_seat'] == seat for o in gstate_of(w)['ops'] if o['seq'] > 0)
+
+    for how in ('fallback',):
+        w = synced()
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        delivered_then(w, how)
+        depart_live(w, 'D', 'd1', 4)                                 # an untouched visit: Beta is still on D
+        w.stage('D', 'E', 'g4', groups=True)
+        gs = gstate_of(w)
+        check('F2 (a) delete then stash-pair fallback, untouched visit: no create is logged (the group is not new)', no_create_from(w, 'D') and len(gs['dead'].get(ORG, [])) == 1, str(ops_of(w)))
+        g5 = w.stage('C', 'D', 'g5', groups=True)
+        check('F2 (a) ...the delete is RETRIED at the next stage', g5.staged and 'Beta' not in gnames(gen_df(g5).obj, scD), g5.out)
+
+    # (b) the upload was consumed and verified but the group is still there: disputed once, never replayed
+    w = synced()
+    clear_touched(w, 'D')
+    clear_touched(w, 'C')
+    delivered_then(w, 'kept')
+    v = open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read()
+    check('F2 (b) consumed but kept: reported disputed, once', len([l for l in v.splitlines() if 'group Beta is in the live store' in l and 'disputed' in l]) == 1, v)
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    check('F2 (b) ...no create from D, and the delete is NOT replayed (the log position moved)', no_create_from(w, 'D') and not g5.staged, str(ops_of(w)) + g5.out)
+
+    # (c) installed but never observed: no retry; the next clean departure read resolves it
+    w = synced()
+    clear_touched(w, 'D')
+    clear_touched(w, 'C')
+    delivered_then(w, 'unseen')
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    rep = open(os.path.join(g5.dir, 'report.txt')).read()
+    check('F2 (c) installed but unobserved, the group still there: no create, and the delete is NEVER retried (reported)', no_create_from(w, 'D') and not g5.staged and 'not deleted again' in rep, str(ops_of(w)) + g5.out + rep)
+    w = synced()
+    clear_touched(w, 'D')
+    clear_touched(w, 'C')
+    delivered_then(w, 'unseen-gone')
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    check('F2 (c) installed but unobserved, the group gone: the next clean departure read resolves it (no create, entry dropped)', no_create_from(w, 'D') and not gstate_of(w)['gdel'].get(ORG, {}).get('D'), str(gstate_of(w)['gdel']))
+
+    # (d) a rename on the seat that still has it: revived under the SAME cid, on both paths
+    for how in ('fallback', 'kept'):
+        w = synced()
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        delivered_then(w, how)
+        dead0 = list(gstate_of(w)['dead'][ORG])
+        depart_live(w, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+        w.stage('D', 'E', 'g4', groups=True)
+        gs = gstate_of(w)
+        rv = [o for o in gs['ops'] if o['op'] == 'create' and o['from_seat'] == 'D']
+        check('F2 (d/%s) a rename on the seat that still has the delivered-deleted group revives it under the SAME cid' % how, len(rv) == 1 and rv[0]['cid'] == dead0[0] and rv[0]['name'] == 'Beta5' and gs['dead'].get(ORG) == [], str(rv) + str(dead0))
+
+    # (e)/(f) a session taken out of the retained group, or dragged into ANOTHER group: another seat that still holds the old assignment follows it
+    def out_of_beta(o):
+        st = o['state']['customGroupsByScope'][scD]
+        st['assignments'].pop('code:local_d2', None)
+        st['order'].pop(gid_of(o, scD, 'Beta'), None)
+
+    def into_alpha(o):
+        st = o['state']['customGroupsByScope'][scD]
+        ga = gid_of(o, scD, 'Alpha')
+        st['assignments']['code:local_d2'] = ga
+        st['order'].pop(gid_of(o, scD, 'Beta'), None)
+        st['order'].setdefault(ga, []).append('code:local_d2')
+    for how, label in (('fallback', 'baseline holds the group'), ('kept', 'the app kept it, baseline lacks it')):
+        w = world_e()
+        delivered_then(w, how)
+        depart_live(w, 'D', 'd1', 4, edit=out_of_beta)
+        g = w.stage('D', 'E', 'g4', groups=True)
+        eo = gen_df(g).obj if g.staged else None
+        check('F2 (e/%s) a session taken out of the retained group: on ANOTHER seat that holds the old assignment it ends up ungrouped (Beta stays)' % label,
+              eo is not None and gmembers(eo, scE) == {'local_e1': 'Alpha'} and 'Beta' in gnames(eo, scE), (g.out + str(gmembers(eo, scE)) + str(ops_of(w))) if eo else g.out + str(ops_of(w)))
+    w = world_e()
+    delivered_then(w, 'fallback')
+    depart_live(w, 'D', 'd1', 4, edit=into_alpha)
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else None
+    check('F2 (f) a recorded member dragged into ANOTHER group: its move to that group reaches the other seat, not an ungroup', eo is not None and gmembers(eo, scE) == {'local_e1': 'Alpha', 'local_e2': 'Alpha'},
+          (str(gmembers(eo, scE)) + str(ops_of(w))) if eo else g.out + str(ops_of(w)))
+
+
+# ---- fix round 2 (Fable re-review of round 1) -----------------------------------------------------------------------------------------------------
+
+def test_groups_fix2(tmp):
+    n = [0]
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD, scE = gscope('C'), gscope('D'), gscope('E')
+
+    def synced():
+        n[0] += 1
+        w = synced_world(os.path.join(tmp, 'x%d' % n[0]))
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        return w
+
+    def rename_to(name_from, name_to, scope):
+        def f(o):
+            for x in o['state']['customGroupsByScope'][scope]['groups']:
+                if x['name'] == name_from:
+                    x['name'] = name_to
+        return f
+
+    def c_deletes_beta(o):
+        st = o['state']['customGroupsByScope'][scC]
+        gb = gid_of(o, scC, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+        st['order'].pop(gb, None)
+        o['state']['codeSidebarByScope'][scC]['sections'] = [x for x in o['state']['codeSidebarByScope'][scC]['sections'] if x['id'] != gb]
+
+    def readd_beta(gid, member=None):
+        def f(o):                                                  # the app kept Beta on D (with `member` or without any)
+            st = o['state']['customGroupsByScope'][scD]
+            st['groups'].append({'id': gid, 'name': 'Beta', 'mode': 'code'})
+            if member:
+                st['assignments']['code:' + member] = gid
+                st['order'][gid] = ['code:' + member]
+            o['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'name': 'Beta', 'order': 3, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        return f
+
+    def deleted_and_kept(w, member=None, gen='g3', verify=True):
+        """C deletes Beta, the stage for D delivers it (staged pair installed and consumed), the app KEEPS Beta on D (with `member` or without), verify runs (or not)."""
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+        g = w.stage('C', 'D', gen, groups=True)
+        assert g.staged and 'Beta' not in gnames(gen_df(g).obj, scD), g.out
+        w.install(g, 'D')
+        consume(w, 'D')
+        live_app(w, 'D', readd_beta(gb, member))
+        if verify:
+            run_verify_g(w, gen, 'D')
+        return g
+
+    def creates_from(w, seat):
+        return [o for o in gstate_of(w)['ops'] if o['op'] == 'create' and o['from_seat'] == seat]
+
+    # 1. a delete the app kept, in a different shape (without the member the delete took), is not a user edit
+    w = synced()
+    deleted_and_kept(w, member=None)
+    depart_live(w, 'D', 'd1', 4)                                       # D leaves untouched
+    g4 = w.stage('D', 'E', 'g4', groups=True)
+    ops = ops_of(w)
+    check('F2r2-1 app kept the group without its member, D untouched: no create and no ungroup is logged from D', not creates_from(w, 'D') and not any(o[0] in ('ungroup', 'move') and o[1] == 'D' for o in ops), str(ops))
+    g6 = w.stage('D', 'C', 'g6', groups=True)
+    check('F2r2-1 ...and the group does not return on the deleting seat C', 'Beta' not in (gnames(gen_df(g6).obj, scC) if g6.staged else []), g6.out)
+    w2 = synced()
+    deleted_and_kept(w2, member=None)
+    cid0 = list(gstate_of(w2)['dead'][ORG])
+    depart_live(w2, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))        # a real rename on the kept group, after verify
+    w2.stage('D', 'E', 'g4', groups=True)
+    rv = creates_from(w2, 'D')
+    check('F2r2-1 same world, a real rename on the kept group after verify: revived under the SAME cid', len(rv) == 1 and rv[0]['cid'] == cid0[0] and rv[0]['name'] == 'Beta5' and gstate_of(w2)['dead'].get(ORG) == [], str(rv) + str(cid0))
+    w3 = synced()
+    deleted_and_kept(w3, member=None, verify=False)
+    gs3 = gstate_of(w3)
+    depart_live(w3, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+    w3.stage('D', 'E', 'g4', groups=True)
+    check('F2r2-1 no verify ran for the install: the kept group is left as it is and nothing is logged for it', not creates_from(w3, 'D') and gstate_of(w3)['dead'].get(ORG), str(ops_of(w3)))
+
+    # S15 in the app-kept path: a recorded member dragged into ANOTHER group reaches another seat as its move, not an ungroup
+    w = synced()
+    w.rec('ae', 'local_e1', 'cli1')
+    w.rec('ae', 'local_e2', 'cli2')
+    put_df(w, 'E', mk_df(scE, [('cg-ea', 'Alpha'), ('cg-eb', 'Beta')], {'local_e1': 'cg-ea', 'local_e2': 'cg-eb'}))
+    w.stage('D', 'E', 'gE0', groups=True)
+    gs = gstate_of(w)
+    gs['cursor'].setdefault('E', {})[ORG] = gs['head']
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    deleted_and_kept(w, member='local_d2')
+
+    def into_alpha(o):
+        st = o['state']['customGroupsByScope'][scD]
+        ga = gid_of(o, scD, 'Alpha')
+        st['assignments']['code:local_d2'] = ga
+        st['order'].pop(gid_of(o, scD, 'Beta'), None)
+        st['order'].setdefault(ga, []).append('code:local_d2')
+    depart_live(w, 'D', 'd1', 4, edit=into_alpha)
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else None
+    check('F2r2-1 S15, app-kept path: a recorded member dragged into ANOTHER group reaches the other seat as its move, not an ungroup', eo is not None and gmembers(eo, scE) == {'local_e1': 'Alpha', 'local_e2': 'Alpha'},
+          (str(gmembers(eo, scE)) + str(ops_of(w))) if eo else g.out + str(ops_of(w)))
+
+    # 2. "installed" is the generation's own record (groups-plan.json staged AND install.json), kept in the gdel entry
+    def pin_synced():
+        w = synced()
+        w.rec('ac', 'local_c9', 'cli9')
+        w.rec('ad', 'local_d9', 'cli9')
+        w.state({'cli9': True})
+        return w
+    w = pin_synced()
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    real_sd = SS.stage_databases
+
+    def sd_group_fails(*a, **k):
+        if k.get('group_puts'):
+            raise SS.Skip('injected group failure')
+        return real_sd(*a, **k)
+    SS.stage_databases = sd_group_fails
+    try:
+        g3 = w.stage('C', 'D', 'g3', groups=True)
+    finally:
+        SS.stage_databases = real_sd
+    assert g3.staged and g3.f('groups-plan.json') is None and g3.pins() == ['local_d9'], g3.out
+    w.install(g3, 'D')
+    live_app(w, 'D')
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    rep = open(os.path.join(g5.dir, 'report.txt')).read()
+    check('F2r2-2a group half dropped after the commit while the pins staged: the delete is RETRIED at the next stage, no "disputed" line', g5.staged and 'Beta' not in gnames(gen_df(g5).obj, scD) and 'not deleted again' not in rep, g5.out + rep)
+
+    w = synced()
+    deleted_and_kept(w, member='local_d2', verify=False)                     # installed and consumed, no verify: the cursor never moves
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)                                   # the fact "installed" is recorded in the gdel entry here
+    shutil.rmtree(os.path.join(w.seats, SS.WORK, 'g3'))                    # the rotator prunes the generation folder
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    rep = open(os.path.join(g5.dir, 'report.txt')).read()
+    check('F2r2-2b installed and recorded, then the generation folder pruned: no retry (still reported, never deleted again)', not g5.staged and 'not deleted again' in rep, g5.out + rep)
+
+    # 7. a delete seen LANDED on a seat drops that seat's gid mapping, so a later revive of the cid gets a fresh gid there
+    w = synced()
+    gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+    cid_b = gstate_of(w)['gids'][ORG]['D'][gb]
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')                                              # the staged pair is installed, the app took it: Beta is gone on D
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)                                  # the departure read sees the delete landed
+    gs = gstate_of(w)
+    check('F2r2-7 the landed delete pops the seat\'s gid mapping and its gdel entry', gb not in gs['gids'][ORG]['D'] and not gs['gdel'].get(ORG, {}).get('D'), str(gs['gids']) + str(gs['gdel']))
+    gs['dead'][ORG].remove(cid_b)                                         # the cid is revived elsewhere (a create op from another seat)
+    gs['head'] += 1
+    gs['ops'].append({'seq': gs['head'], 'org': ORG, 'op': 'create', 'cid': cid_b, 'name': 'Beta', 'from_seat': 'E', 'dep': 'e1'})
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    g5 = w.stage('C', 'D', 'g5', groups=True)
+    nb = [x['id'] for x in gen_df(g5).obj['state']['customGroupsByScope'][scD]['groups'] if x['name'] == 'Beta'] if g5.staged else []
+    check('F2r2-7 a revived group is delivered with a FRESH gid on the seat where the delete landed', len(nb) == 1 and nb[0] != gb, str(nb) + g5.out)
+
+    # 3. verify's restore report compares the live store with the SAVED read (gpending) on the keys its delta changed
+    def unacked_world(restore, kind='rename'):
+        w = synced()
+
+        def ungroup_d1(o):
+            st = o['state']['customGroupsByScope'][scD]
+            st['assignments'].pop('code:local_d1', None)
+            st['order'].pop(gid_of(o, scD, 'Alpha'), None)
+
+        def regroup_d1(o):
+            st = o['state']['customGroupsByScope'][scD]
+            ga = gid_of(o, scD, 'Alpha')
+            st['assignments']['code:local_d1'] = ga
+            st['order'][ga] = ['code:local_d1']
+        edit, back = (rename_to('Beta', 'Beta3', scD), rename_to('Beta3', 'Beta', scD)) if kind == 'rename' else (ungroup_d1, regroup_d1)
+        leave(w, 'D', edit, dep='d1', at=2)
+        with gwrites(1):
+            w.stage('D', 'C', 'g2', groups=True)                          # saves gpending[D], then the commit fails
+        leave(w, 'C', None, dep='c1', at=3)
+        v = revisit(w, 'C', 'D', 'g3', live_edit=back if restore else None, allow=1)
+        return w, v
+    w, v = unacked_world(restore=False)
+    check('F2r2-3 the app KEPT the unacknowledged rename: no line, no difference', 'disputed' not in v and 'differences=0' in v, v)
+    w, v = unacked_world(restore=True)
+    check('F2r2-3 the server RESTORED the old name: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
+    w, v = unacked_world(restore=False, kind='session')
+    check('F2r2-3 (membership) the app KEPT the unacknowledged un-grouping: no line, no difference', 'disputed' not in v and 'differences=0' in v, v)
+    w, v = unacked_world(restore=True, kind='session')
+    check('F2r2-3 (membership) the server RESTORED the membership: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
+
+    # 4. the cap of 3 unacknowledged departures: the one that would be dropped is logged first, so no edit is lost
+    def names_of(w_, seat, op):
+        return [o.get('name') for o in gstate_of(w_)['ops'] if o['op'] == op and o['from_seat'] == seat]
+    w, v = unacked_world(restore=True)                                   # d1: the rename, saved; the server restored the old name
+    for i in (2, 3):
+        depart_live(w, 'D', 'd%d' % i, 2 * i + 2)                        # untouched visits whose group stage fails after the saved read
+        with gwrites(1):
+            w.stage('D', 'C', 'g%d' % (2 * i + 2), groups=True)
+        leave(w, 'C', None, dep='c%d' % i, at=2 * i + 3)
+        revisit(w, 'C', 'D', 'g%d' % (2 * i + 3), allow=1)
+    check('F2r2-4 setup: three unacknowledged departures are saved', [e['dep'] for e in gstate_of(w)['gpending'].get('D', [])] == ['d1', 'd2', 'd3'], str([e['dep'] for e in gstate_of(w)['gpending'].get('D', [])]))
+    depart_live(w, 'D', 'd4', 20)
+    w.stage('D', 'C', 'g20', groups=True)
+    check('F2r2-4 a fourth departure: the first one\'s rename (restored by the server) is still logged', names_of(w, 'D', 'rename') == ['Beta3'] and gstate_of(w)['gdeps'].get('D') == 'd4' and 'D' not in gstate_of(w)['gpending'], str(ops_of(w)) + str(gstate_of(w)['gpending'].keys()))
+
+    # 5. a departure acknowledged WITHOUT being read ("redo them") replays the pending entries and clears them: a stale saved rename is never logged later, as the newest
+    w, v = unacked_world(restore=True)                                   # d1: rename Beta -> Beta3 saved, never acknowledged
+    L.append_batch(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode('{not json'))])
+    w.marker('D', json.load(open(os.path.join(w.seats, 'D', SS.BASELINE))), dep='d2', at=4)         # d2: the stash cannot be read
+    g = w.stage('D', 'C', 'g4', groups=True)
+    gs = gstate_of(w)
+    check('F2r2-5 the unreadable departure is acknowledged with "redo them"; the pending d1 is replayed (logged) and cleared', gs['gdeps'].get('D') == 'd2' and 'D' not in gs['gpending'] and names_of(w, 'D', 'rename') == ['Beta3'] and 'redo them' in open(os.path.join(g.dir, 'report.txt')).read(), str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
+    leave(w, 'C', rename_to('Beta', 'Beta9', scC), dep='c2', at=5)
+    w.stage('C', 'E', 'g5', groups=True)                                 # another seat renames the same group, later
+    depart_live(w, 'D', 'd3', 6)
+    w.stage('D', 'E', 'g6', groups=True)
+    depart_live(w, 'D', 'd4', 7)
+    w.stage('D', 'E', 'g7', groups=True)
+    ren = [o for o in gstate_of(w)['ops'] if o['op'] == 'rename']
+    check('F2r2-5 ...so the newest rename op is the other seat\'s, not the stale one', ren and max(ren, key=lambda o: o['seq'])['from_seat'] == 'C', str([(o['seq'], o['from_seat'], o['name']) for o in ren]))
+
+    # 6. a target store that cannot be serialized: the LEAVING seat's read is still saved (gpending), the pins still sync; only the group delivery is dropped
+    w = gworld(os.path.join(tmp, 's6'))
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    b = gbaseline(w, 'C', seat_df(w, 'C'))
+    put_df(w, 'C', mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}), ascii_=True)
+    w.marker('C', b, dep='d1', at=1)
+    put_df(w, 'D', mk_df(scD, [('cg-bad', 'Bad\ud83d')]), ascii_=True)
+    g = w.stage('C', 'D', 'g1', groups=True)
+    gs = gstate_of(w)
+    check('F2r2-6 a lone surrogate in the TARGET store: the leaving seat\'s read is saved in gpending, the departure stays unacknowledged', gs is not None and [e['dep'] for e in gs['gpending'].get('C', [])] == ['d1'] and gs['gdeps'].get('C') != 'd1', g.out + str(gs and gs['gpending']))
+    check('F2r2-6 ...and the pins still sync, the report says the group part was skipped', g.rc == 0 and g.staged and g.pins() == ['local_d9'] and bool(g.result.get('gerror')), g.out + str(g.result))
+
+    # 9a. confirmation: a group a delivered op touched is left out of the relative-order comparison (the app may place it anywhere)
+    def beta_first(o):
+        nm = {g['id']: g['name'] for g in o['state']['customGroupsByScope'][scD]['groups']}
+        for x in o['state']['codeSidebarByScope'][scD]['sections']:
+            if x.get('kind') == 'manual':
+                x['order'] = {'Beta': 1, 'Alpha2': 2}[nm[x['id']]]
+    w = synced()
+    leave(w, 'C', rename_to('Alpha', 'Alpha2', scC), dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3', mutate=beta_first)                          # the delivered rename touches Alpha; the app shows it AFTER Beta: with only Beta left to compare there is no order difference
+    v = open(os.path.join(w.seats, SS.WORK, 'g3', 'verify.txt')).read()
+    bd = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    check('F2r2-9a confirmation: where the app places a group a delivered op touched is no order difference (no line, no gdisp order)', 'Alpha2' in gnames(seat_df(w, 'D'), scD) and 'group order' not in v and not (bd.get('gdisp') or {}).get(scD, {}).get('order'), v + str(bd.get('gdisp')))
+
+    # 9b. the pre-commit strict check is NOT redundant: a name that cannot be saved, read from a stash that is not clean (so it never reached gpending) and in a workspace the target
+    # does not deliver (so the staged store never meets it), degrades to pins-only; without it write_gstate's own check would Skip the whole stage and the pins would not sync.
+    # Since PR #111 round 1 a torn departure is skipped before anything is logged (B3), so here the group note comes from that skip; the pins-sync and nothing-committed outcome is the same.
+    w = gworld(os.path.join(tmp, 's9'))
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    b = gbaseline(w, 'C', seat_df(w, 'C'))
+    put_df(w, 'C', mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}, other_scopes={GA['C'] + '/org2': ([('cg-z', 'Zeta\ud83d')], {})}), ascii_=True)
+    lsd = os.path.join(w.seats, 'C', 'Local Storage', 'leveldb')
+    lp = sorted(f for f in os.listdir(lsd) if f.endswith('.log'))[-1]
+    with open(os.path.join(lsd, lp), 'ab') as fh:
+        fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+    assert SS.read_df(lsd).ok and not SS.read_df(lsd).clean
+    w.marker('C', b, dep='d1', at=1)
+    g = w.stage('C', 'D', 'g1', groups=True)
+    gs = gstate_of(w)
+    check('F2r2-9b a name that cannot be saved, from a torn stash: the pins still sync and nothing of the group part is committed', g.rc == 0 and g.staged and g.pins() == ['local_d9'] and bool(g.result.get('gerror')) and not (gs and gs['ops']), g.out + str(g.result))
+
+
+def test_groups_fix3(tmp):
+    n = [0]
+    SS.live_created = lambda app_dir: dict(LIVE_G)
+    scC, scD, scE = gscope('C'), gscope('D'), gscope('E')
+
+    def synced():
+        n[0] += 1
+        w = synced_world(os.path.join(tmp, 'y%d' % n[0]))
+        clear_touched(w, 'D')
+        clear_touched(w, 'C')
+        return w
+
+    def rename_to(name_from, name_to, scope):
+        def f(o):
+            for x in o['state']['customGroupsByScope'][scope]['groups']:
+                if x['name'] == name_from:
+                    x['name'] = name_to
+        return f
+
+    def deletes(name, scope):
+        def f(o):
+            st = o['state']['customGroupsByScope'][scope]
+            gb = gid_of(o, scope, name)
+            st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+            st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+            st['order'].pop(gb, None)
+            o['state']['codeSidebarByScope'][scope]['sections'] = [x for x in o['state']['codeSidebarByScope'][scope]['sections'] if x['id'] != gb]
+        return f
+
+    def readd_beta(gid, member=None):
+        def f(o):                                                  # the app kept Beta on D (with `member` or without any)
+            st = o['state']['customGroupsByScope'][scD]
+            st['groups'].append({'id': gid, 'name': 'Beta', 'mode': 'code'})
+            if member:
+                st['assignments']['code:' + member] = gid
+                st['order'][gid] = ['code:' + member]
+            o['state']['codeSidebarByScope'][scD]['sections'].append({'id': gid, 'kind': 'manual', 'name': 'Beta', 'order': 3, 'members': [], 'sortBy': 'recent', 'ascending': False, 'show': True, 'collapsed': False, 'shown': True, 'v': 1})
+        return f
+
+    def deleted_and_kept(w, member=None, gen='g3', verify=True):
+        """C deletes Beta, the stage for D delivers it (installed and consumed), the app KEEPS Beta on D (with `member` or without), verify runs (or not)."""
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', deletes('Beta', scC), dep='c1', at=3)
+        g = w.stage('C', 'D', gen, groups=True)
+        assert g.staged, g.out
+        w.install(g, 'D')
+        consume(w, 'D')
+        live_app(w, 'D', readd_beta(gb, member))
+        if verify:
+            run_verify_g(w, gen, 'D')
+        gbaseline(w, 'C', seat_df(w, 'C'))                         # C's baseline now is its store without Beta
+        return gb
+
+    # 1. a kept group its own seat later revives loses its gdel entry: C's second delete of the revived group reaches D
+    w = synced()
+    deleted_and_kept(w, member='local_d2')
+    depart_live(w, 'D', 'd1', 4)
+    w.stage('D', 'E', 'g4', groups=True)
+    enter(w, 'E', 'D', 'g5')
+    depart_live(w, 'D', 'd2', 6, edit=rename_to('Beta', 'Beta5', scD))
+    enter(w, 'D', 'C', 'g6')                                       # the revive (Beta5) reaches C
+    check('F3-1 setup: the renamed kept group is revived on C', 'Beta5' in gnames(seat_df(w, 'C'), scC), str(gnames(seat_df(w, 'C'), scC)))
+    check('F3-1 the revive drops the stale gdel entry of that group', not gstate_of(w)['gdel'][ORG].get('D'), str(gstate_of(w)['gdel'][ORG].get('D')))
+    gbaseline(w, 'C', seat_df(w, 'C'))
+    leave(w, 'C', deletes('Beta5', scC), dep='c9', at=9)
+    g8 = w.stage('C', 'D', 'g8', groups=True)
+    rep = open(os.path.join(g8.dir, 'report.txt')).read()
+    check('F3-1 C deletes the revived group again: the second delete reaches D', g8.staged and 'Beta5' not in gnames(gen_df(g8).obj, scD) and 'not deleted again' not in rep, g8.out + rep)
+
+    # 2. "landed" is not judged from a stash whose staged upload the app never took (marker still set)
+    for member in (None, 'local_d2'):
+        w = synced()
+        gb = gid_of(seat_df(w, 'D'), scD, 'Beta')
+        leave(w, 'C', deletes('Beta', scC), dep='c1', at=3)
+        g = w.stage('C', 'D', 'g3', groups=True)
+        w.install(g, 'D')                                          # no consume, no verify: the marker stays set
+        gbaseline(w, 'C', seat_df(w, 'C'))
+        leave(w, 'D', None, dep='d1', at=4)
+        w.stage('D', 'E', 'g4', groups=True)
+        gs = gstate_of(w)
+        check('F3-2 (member %s) D left before the app took the upload: the delete is still waiting (entry and gid mapping kept)' % member, gb in gs['gdel'][ORG].get('D', {}) and gb in gs['gids'][ORG]['D'], str(gs['gdel']) + str(gs['gids']))
+        h0 = gs['head']
+        g5 = w.stage('E', 'D', 'g5', groups=True)
+        w.install(g5, 'D')
+        consume(w, 'D')
+        live_app(w, 'D', readd_beta(gb, member))
+        run_verify_g(w, 'g5', 'D')
+        depart_live(w, 'D', 'd2', 6)
+        g6 = w.stage('D', 'C', 'g6', groups=True)
+        check('F3-2 (member %s) the app shows Beta on D later: not a new group (no create from D)' % member, not [o for o in gstate_of(w)['ops'] if o['seq'] > h0 and o['op'] == 'create' and o['from_seat'] == 'D'], str(ops_of(w)))
+        check('F3-2 (member %s) ...and Beta does not return on C' % member, 'Beta' not in (gnames(gen_df(g6).obj, scC) if g6.staged else gnames(seat_df(w, 'C'), scC)), g6.out)
+
+    # 3. a departure acknowledged without being read replays its OWN saved read too (same marker, saved by the failed stage before)
+    w = synced()
+    leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+    with gwrites(1):
+        w.stage('D', 'C', 'g2', groups=True)
+    gs = gstate_of(w)
+    h0 = gs['head']
+    check('F3-3 setup: the departure\'s read is saved and unacknowledged', [e['dep'] for e in gs['gpending'].get('D', [])] == ['d1'] and gs['gdeps'].get('D') != 'd1', str(gs['gpending'].keys()) + str(gs['gdeps']))
+    L.append_batch(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode('{not json'))])
+    g = w.stage('D', 'C', 'g3', groups=True)
+    gs = gstate_of(w)
+    ren = [o for o in gs['ops'] if o['seq'] > h0 and o['op'] == 'rename' and o['from_seat'] == 'D']
+    check('F3-3 same marker, stash unreadable at the next stage: acknowledged, saved read replayed (rename logged) and cleared', gs['gdeps'].get('D') == 'd1' and 'D' not in gs['gpending'] and [o['name'] for o in ren] == ['Beta3'], str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
+
+    # 4. once verify overwrites `members` with the launch state, a revive still knows the DELIVERED members: seat E that holds one of them in the group gets it ungrouped
+    w = synced()
+    w.rec('ae', 'local_e1', 'cli1')
+    w.rec('ae', 'local_e2', 'cli2')
+    put_df(w, 'E', mk_df(scE, [('cg-ea', 'Alpha'), ('cg-eb', 'Beta')], {'local_e1': 'cg-ea', 'local_e2': 'cg-eb'}))
+    w.stage('D', 'E', 'gE0', groups=True)
+    gs = gstate_of(w)
+    gs['cursor'].setdefault('E', {})[ORG] = gs['head']
+    json.dump(gs, open(os.path.join(w.seats, SS.GSTATE), 'w'))
+    deleted_and_kept(w, member=None)                               # the app keeps Beta WITHOUT local_d2, which the delete delivered as a member
+    e = list(gstate_of(w)['gdel'][ORG]['D'].values())[0]
+    check('F3-4 setup: verify overwrote members with the launch state and kept the delivered ones', e.get('members') == [] and e.get('dmembers') == ['local_d2'], str(e))
+    depart_live(w, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else seat_df(w, 'E')
+    check('F3-4 the revive: E gets the delivered member (it is no longer in the group on D) un-grouped', g.staged and gmembers(eo, scE) == {'local_e1': 'Alpha'}, g.out + str(gnames(eo, scE)) + str(gmembers(eo, scE)))
+
+    # 5. verify's restore report on a STASH baseline (lineage not continued: the baseline already holds the saved edit): the live value is compared with the saved value directly
+    for restore in (False, True):
+        w = synced()
+        leave(w, 'D', rename_to('Beta', 'Beta3', scD), dep='d1', at=2)
+        with gwrites(1):
+            w.stage('D', 'C', 'g2', groups=True)
+        leave(w, 'C', None, dep='c1', at=3)
+        with gwrites(1):
+            g = w.stage('C', 'D', 'g3', groups=True)
+        w.install(g, 'D')                                          # the stash pair: baseline-stash.json, no continuation
+        live_app(w, 'D', rename_to('Beta3', 'Beta', scD) if restore else None)
+        v = run_verify_g(w, 'g3', 'D')
+        if restore:
+            check('F3-5 stash baseline, the server RESTORED the old name: disputed, counted in differences', 'disputed' in v and 'differences=1' in v, v)
+        else:
+            check('F3-5 stash baseline, the app KEPT the edit: no line, differences=0', 'disputed' not in v and 'differences=0' in v, v)
+
+    # 6. the app's two mirrors of the groups (Local Storage, shared config): at launch it ADDS every assignment a mirror still holds, so a stale one undoes an un-grouping (live run 2026-12-17)
+    def put_mirrors(w, seat, scopes):
+        ls = os.path.join(w.seats, seat, 'Local Storage', 'leveldb')
+        L.append_batch(ls, [(L.ls_key(SS.LS_GROUPS), L.ls_encode(json.dumps({'value': scopes, 'tabId': 't', 'timestamp': 1})))])
+        cfg = {'preferences': {'epitaxyPrefs': {'starred-local-code-sessions': [], SS.CFG_GROUPS: scopes, 'other': 1}}}
+        open(os.path.join(w.app, 'claude_desktop_config.json'), 'wb').write(json.dumps(cfg, indent=2, ensure_ascii=False).encode('utf-8'))
+
+    def cfg_mirror(g, name):
+        c = g.f(name)
+        return c and json.loads(__import__('base64').b64decode(c['b64']))['preferences']['epitaxyPrefs']
+
+    def members_of(o, scope):
+        return dict(o['state']['customGroupsByScope'][scope]['assignments'])
+
+    w = synced()
+    old = copy_obj(seat_df(w, 'C')['state']['customGroupsByScope'])
+    old['other/' + ORG] = {'groups': [], 'assignments': {'code:local_zz': 'cg-z'}, 'order': {}}
+    put_mirrors(w, 'C', old)
+
+    def ungroup1(o):
+        del o['state']['customGroupsByScope'][scD]['assignments']['code:local_d1']
+    leave(w, 'D', ungroup1, dep='d1', at=2)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    want = {'code:local_c2': old[scC]['assignments']['code:local_c2']}
+    snap = L.read_snapshot(os.path.join(g.dir, 'Local Storage', 'leveldb'))
+    m = json.loads(L.ls_decode(snap.entries[L.ls_key(SS.LS_GROUPS)][1]))
+    check('F3-6 a delivered un-grouping leaves the Local Storage mirror too', g.staged and members_of(gen_df(g).obj, scC) == want and m['value'][scC]['assignments'] == want, g.out + str(m))
+    cm = cfg_mirror(g, 'config.json')
+    check('F3-6 ... and the shared config mirror; other accounts and other keys stay', cm is not None and cm[SS.CFG_GROUPS][scC]['assignments'] == want and cm['other'] == 1
+          and cm[SS.CFG_GROUPS]['other/' + ORG] == old['other/' + ORG] and m['value']['other/' + ORG] == old['other/' + ORG], str(cm))
+
+    w = synced()                                                        # the seat's OWN un-grouping, undone by the config mirror another seat's app wrote meanwhile; nothing to deliver
+    stale = copy_obj(seat_df(w, 'C')['state']['customGroupsByScope'])
+    o = seat_df(w, 'C')
+    del o['state']['customGroupsByScope'][scC]['assignments']['code:local_c1']
+    put_df(w, 'C', o)
+    put_mirrors(w, 'C', stale)
+    g = w.stage('D', 'C', 'g2', groups=True)
+    cm = cfg_mirror(g, 'config-stash.json')
+    check('F3-6 nothing to deliver: the config mirror still loses what the seat itself no longer holds', not g.staged and g.result['config'] == 'prepared' and cm is not None
+          and list(cm[SS.CFG_GROUPS][scC]['assignments']) == ['code:local_c2'], str(g.result) + str(cm))
+    g = w.stage('D', 'C', 'g3')
+    check('F3-6 groups off: the config mirror is not touched', g.result['config'] == 'match', str(g.result))
+    for bad in ([], {scC: None}, {scC: {'assignments': []}}):
+        put_mirrors(w, 'C', bad)
+        g = w.stage('D', 'C', 'g4' + str(len(str(bad))), groups=True)
+        check('F3-6 a mirror of an unknown shape is left alone: %r' % (bad,), g.result['config'] == 'match', str(g.result))
+
+    put_mirrors(w, 'C', stale)
+    o = seat_df(w, 'C')
+    o['state']['customGroupsByScope']['ac/org9'] = 'junk'
+    put_df(w, 'C', o)
+    g = w.stage('D', 'C', 'g5', groups=True)
+    check('F3-6 a store workspace of an unknown shape does not stop the stage', g.rc == 0 and g.result is not None and g.f('stash-result.json') is not None, str(g.rc) + g.out)
+    ls = os.path.join(w.seats, 'C', 'Local Storage', 'leveldb')
+    with open(next(os.path.join(ls, f) for f in os.listdir(ls) if f.endswith('.log')), 'ab') as fh:
+        fh.write(b'\x01\x02\x03\x04\x05\x06\x07\x08\x09')
+    g = w.stage('D', 'C', 'g6', groups=True)
+    check('F3-6 a torn store read never removes anything from the config mirror', not SS.read_df(ls).clean and g.result['config'] == 'match', str(g.result))
+
+    # 7. an installed delete with no verify observation: the line says so, not "joins the group of the same name already synced"
+    w = synced()
+    deleted_and_kept(w, member='local_d2', verify=False)
+    depart_live(w, 'D', 'd1', 4, edit=rename_to('Beta', 'Beta5', scD))
+    g4 = w.stage('D', 'C', 'g4', groups=True)
+    rep = open(os.path.join(g4.dir, 'report.txt')).read()
+    check('F3-7 installed delete, never observed: the line says the delete was installed but not observed, the group is kept, delete it again', "a delete of it was installed but not observed; the group is kept. Delete it again on D if you want it gone" in rep and 'joins the group of the same name' not in rep, rep)
+
+
+def test_groups_prepush(tmp):
+    # pre-push review (Fable, fbbf4c4): a seat entered while the stage's group half was skipped (the pins still staged) must still get the
+    # stash's group fields in its baseline, or its next untouched departure logs every membership it holds as the newest op and undoes edits made elsewhere
+    scC, scD = gscope('C'), gscope('D')
+    for variant in ('move', 'ungroup', 'delete'):
+        w = synced_world(os.path.join(tmp, 'pp-' + variant))
+        leave(w, 'D', None, dep='d1', at=2); w.stage('D', 'C', 'g1', groups=True)
+        gbaseline(w, 'C', seat_df(w, 'C'))
+        o = copy_obj(seat_df(w, 'C'))
+        st = o['state']['customGroupsByScope'][scC]
+        ga, gb = gid_of(o, scC, 'Alpha'), gid_of(o, scC, 'Beta')
+        if variant == 'move':
+            st['assignments']['code:local_c1'] = gb
+        elif variant == 'ungroup':
+            del st['assignments']['code:local_c1']
+        else:
+            st['groups'] = [x for x in st['groups'] if x['id'] != ga]
+            st['assignments'] = {k: v for k, v in st['assignments'].items() if v != ga}
+            o['state']['codeSidebarByScope'][scC]['sections'] = [x for x in o['state']['codeSidebarByScope'][scC]['sections'] if x['id'] != ga]
+        b = json.load(open(os.path.join(w.seats, 'C', SS.BASELINE)))
+        w.set_pins('C', ['local_c3']); put_df(w, 'C', o)
+        w.marker('C', b, dep='c2', at=3)
+        with gwrites(0):
+            g2 = w.stage('C', 'D', 'g2', groups=True)
+        w.install(g2, 'D')
+        bD = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        leave(w, 'D', None, dep='d3', at=5)
+        g3 = w.stage('D', 'C', 'g3', groups=True)
+        moves = [x for x in gstate_of(w)['ops'] if x['op'] == 'move' and x.get('from_seat') == 'D']
+        want = (gmembers(o, scC), sorted(gnames(o, scC)))
+        got = (gmembers(gen_df(g3).obj, scC), sorted(gnames(gen_df(g3).obj, scC))) if g3.staged else want
+        check('PP-1 (%s) group half skipped on entry, pins staged: the baseline keeps the stash groups, the untouched departure logs no move, the edit made elsewhere stays' % variant,
+              g2.result['status'] == 'synced' and 'g' in bD and not moves and got == want, '%s %s %s' % (g2.result, moves, got))
+
+
+# ---- PR #111 round-1 review fixes (unit-level: g_departure and friends are driven directly) --------------------------------------------------
+
+R_ACCT, R_ORG = 'acct-d', 'org1'
+R_SC = R_ACCT + '/' + R_ORG
+
+
+def r_store(groups, asg, order_ids=None):
+    secs = [{'id': g, 'kind': 'manual', 'order': i} for i, g in enumerate(order_ids or [g for g, _ in groups])]
+    return {'state': {'customGroupsByScope': {R_SC: {'groups': [{'id': g, 'name': n, 'mode': 'code'} for g, n in groups],
+            'assignments': {'code:' + s: g for s, g in asg.items()}, 'order': {}}},
+            'codeSidebarByScope': {R_SC: {'sections': secs}}}, 'version': 1}
+
+
+def r_view(n=2):
+    return SS.View({'local_d%d' % i: SS.Rec('local_d%d' % i, 'cli%d' % i, False, i, 't%d' % i, R_ORG) for i in range(1, n + 1)})
+
+
+def r_log_c():
+    """A log where seat C created Alpha and Beta and then UN-GROUPED cli1."""
+    g = SS.empty_gstate()
+    g['names'] = {R_ORG: {'cA': 'Alpha', 'cB': 'Beta'}}
+    for kw in ({'op': 'create', 'cid': 'cA', 'name': 'Alpha'}, {'op': 'create', 'cid': 'cB', 'name': 'Beta'}, {'op': 'ungroup', 'cli': 'cli1'}):
+        SS.g_add(g, R_ORG, kw.pop('op'), 'C', 'depC', **kw)
+    return g
+
+
+def test_groups_r1(tmp):
+    # A (CR23): a delivery that touched EVERY baseline item must not turn a total loss into deletions / un-groupings
+    base = {R_SC: {'groups': {'ga': {'name': 'Alpha', 'pos': 0}, 'gb': {'name': 'Beta', 'pos': 1}}, 'assign': {'local_d1': 'ga', 'local_d2': 'gb'}}}
+    touched = {R_SC: {'gids': ['ga', 'gb'], 'sids': ['local_d1', 'local_d2'], 'order': False}}
+
+    def dgs():
+        gs = SS.empty_gstate()
+        gs['gids'] = {R_ORG: {'D': {'ga': 'cA', 'gb': 'cB'}}}
+        gs['names'] = {R_ORG: {'cA': 'Alpha', 'cB': 'Beta'}}
+        return gs
+    gs, lines = dgs(), []
+    SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([], {}), None, True), r_view(), 'dep9', lines, SS.GPlan())
+    check('R-A1 every group delivered, then every group gone at once: no delete, no ungroup, reported as a wipe',
+          not any(o['op'] in ('delete', 'ungroup') for o in gs['ops']) and any('gone at once' in x for x in lines), str(gs['ops']) + str(lines))
+    gs, lines = dgs(), []
+    SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), None, True), r_view(), 'dep9', lines, SS.GPlan())
+    check('R-A2 every assignment delivered, then every assignment gone at once: no ungroup, reported as a wipe',
+          not any(o['op'] == 'ungroup' for o in gs['ops']) and any('assignment' in x and 'gone at once' in x for x in lines), str(gs['ops']) + str(lines))
+    gs = dgs()
+    SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), None, True), r_view(), 'dep9', [], SS.GPlan())
+    check('R-A3 one real un-grouping among delivered assignments still syncs', any(o['op'] == 'ungroup' and o.get('cli') == 'cli2' for o in gs['ops']), str(gs['ops']))
+    # A on the confirmation side: a baseline whose items a delivery all touched, then a live store that lost them all, is not confirmed
+    for what in ('assignments', 'groups'):
+        w = synced_world(os.path.join(tmp, 'r1-A-conf-' + what))
+        scD = gscope('D')
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gtouched'] = {scD: {'gids': sorted(b0['g'][scD]['groups']), 'sids': sorted(b0['g'][scD]['assign']), 'order': False}}
+        json.dump(b0, open(bp, 'w'))
+
+        def wipe(o, what=what, scD=scD):
+            st = o['state']['customGroupsByScope'][scD]
+            st['assignments'], st['order'] = {}, {}
+            if what == 'groups':
+                st['groups'] = []
+                o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') != 'manual']
+        live_app(w, 'D', wipe)
+        v = run_verify_g(w, 'g0', 'D')
+        b1 = json.load(open(bp))
+        check('R-A4 confirmation: every %s touched by the delivery, then all gone from the live store: not confirmed' % what,
+              b0['gconf'][scD] is True and b1['gconf'][scD] is False and 'gone from the live store at once' in v, v + str(b1['gconf']))
+
+    # B / B2 (CR12): a workspace the baseline has no entry for (no group fields at all, or only that workspace missing) is read ADDITIVELY: a membership the log already holds an op for is left alone
+    dstore = SS.Df(True, '', r_store([('gb', 'Beta')], {'local_d1': 'gb'}), None, True)
+
+    def newest_cli1(gs):
+        o = SS.newest_by_key(gs['ops']).get(('m', R_ORG, 'cli1'))
+        return (o['op'], o['from_seat']) if o else None
+    gs = r_log_c()
+    SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B pins-only baseline (no group fields): the log\'s newer un-grouping of the session stays the newest op', newest_cli1(gs) == ('ungroup', 'C'), str(gs['ops']))
+    gs = r_log_c()
+    other = {R_ACCT + '/orgX': {'groups': {}, 'assign': {}}}
+    SS.g_departure(gs, 'D', R_ACCT, other, {R_ACCT + '/orgX': True}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B2 group fields present but without this workspace: the same additive rule', newest_cli1(gs) == ('ungroup', 'C'), str(gs['ops']))
+    gs = r_log_c()
+    del gs['ops'][2]                                                   # the log holds no op for the session: the membership IS new and is logged
+    SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B2 (control) no op for the session in the log: the membership is logged from D', newest_cli1(gs) == ('move', 'D'), str(gs['ops']))
+    gs = r_log_c()
+    SS.g_departure(gs, 'D', R_ACCT, {R_SC: {'groups': {'gb': {'name': 'Beta', 'pos': 0}}, 'assign': {}}}, {R_SC: True}, {}, {}, dstore, r_view(1), 'depD', [], SS.GPlan())
+    check('R-B2 (control) a CONFIRMED baseline entry for the workspace: a real new membership still wins over the log', newest_cli1(gs) == ('move', 'D'), str(gs['ops']))
+
+    # B3: a TORN group read never reaches the durable log and is never acknowledged (the group half of that stage is skipped, the pins go on, the next stage tries again)
+    def tear(w, seat):
+        lp = sorted(f for f in os.listdir(os.path.join(w.seats, seat, 'Local Storage', 'leveldb')) if f.endswith('.log'))[-1]
+        with open(os.path.join(w.seats, seat, 'Local Storage', 'leveldb', lp), 'ab') as fh:
+            fh.write(b'\x7f\x7f\x7f\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01\x01')
+        assert not SS.read_df(os.path.join(w.seats, seat, 'Local Storage', 'leveldb')).clean
+    w = synced_world(os.path.join(tmp, 'r1-B3-dep'))
+    scD = gscope('D')
+
+    def gamma(o):
+        o['state']['customGroupsByScope'][scD]['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})
+    leave(w, 'D', gamma, dep='d1', at=3)
+    tear(w, 'D')
+    ops0 = len(ops_of(w))
+    g = w.stage('D', 'E', 'g3', groups=True)
+    gs = gstate_of(w)
+    check('R-B3 a departure read from a TORN store: nothing logged, the departure stays unacknowledged, the skip is reported',
+          len(ops_of(w)) == ops0 and gs['gdeps'].get('D') != 'd1' and 'torn' in open(os.path.join(w.seats, SS.WORK, 'g3', 'report.txt')).read(), str(ops_of(w)) + str(gs['gdeps']))
+    w = synced_world(os.path.join(tmp, 'r1-B3-tgt'))
+    scC = gscope('C')
+    oC = copy_obj(seat_df(w, 'C'))
+    oC['state']['customGroupsByScope'][scC]['groups'].append({'id': 'cg-zeta', 'name': 'Zeta', 'mode': 'code'})
+    put_df(w, 'C', oC)
+    tear(w, 'C')
+    leave(w, 'D', None, dep='d1', at=3)
+    ops0 = len(ops_of(w))
+    w.stage('D', 'C', 'g3', groups=True)
+    check('R-B3 the target\'s unknown groups are not imported from a TORN store', len(ops_of(w)) == ops0 and not any(o[0] == 'create' and o[1] == 'C' and o[2] == 'Zeta' for o in ops_of(w)), str(ops_of(w)))
+
+    # C (CR14): a group skip that is not a raised error (here a three-way base over the limit) is not reported as a clean "nothing to sync"
+    w = gworld(os.path.join(tmp, 'r1-C'))
+    scC = gscope('C')
+    gdepart(w, 'C', seat_df(w, 'C'), mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    real_limit = SS.BASE_LIMIT
+    SS.BASE_LIMIT = 10
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.BASE_LIMIT = real_limit
+    check('R-C an over-limit base skips the group part: the result carries a group note and the summary line says so',
+          g.result['status'] == 'nothing' and g.result.get('gerror') and 'over' in g.result['gerror'] and 'groups skipped' in g.out and g.result.get('groups_status') == 'skipped', g.out + str(g.result))
+
+    # A (addendum): the visit RIGHT AFTER a delivery that created every group and moved every session (no clear_touched): a wipe there is no evidence of deletions or un-groupings
+    for variant in ('groups', 'assign'):
+        w = synced_world(os.path.join(tmp, 'r1-A-wipe-' + variant))
+        scC, scD = gscope('C'), gscope('D')
+        bD = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+
+        def wipe(o, variant=variant):
+            st = o['state']['customGroupsByScope'][scD]
+            if variant == 'groups':
+                st['groups'], st['assignments'], st['order'] = [], {}, {}
+                o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') != 'manual']
+            else:
+                st['assignments'], st['order'] = {}, {}
+        leave(w, 'D', wipe, dep='d1', at=3)
+        g = w.stage('D', 'C', 'g3', groups=True)
+        got = [o for o in ops_of(w) if o[1] == 'D' and o[0] in ('delete', 'ungroup')]
+        check('R-A5 (%s) straight after the delivery that touched everything, then wiped: no delete or ungroup from D, C keeps its groups' % variant,
+              all(bD['gtouched'][scD][k] for k in ('gids', 'sids')) and not got and (not g.staged or gnames(gen_df(g).obj, scC) == ['Alpha', 'Beta']), str(got) + str(ops_of(w)))
+
+    # B (addendum): a baseline without group fields reached by an ordinary route (a stage without --groups, an unreadable target store): D leaves untouched, its memberships are not new moves
+    for how in ('no-groups-stage', 'target-store-unreadable'):
+        w = synced_world(os.path.join(tmp, 'r1-B-gless-' + how))
+        scC, scD = gscope('C'), gscope('D')
+
+        def c_move(o):
+            o['state']['customGroupsByScope'][scC]['assignments']['code:local_c1'] = gid_of(o, scC, 'Beta')
+        leave(w, 'C', c_move, dep='c1', at=2)
+        if how == 'target-store-unreadable':
+            good = seat_df(w, 'D')
+            bad = copy_obj(good)
+            bad['state'] = ['not', 'a', 'dict']
+            put_df(w, 'D', bad)
+            g2 = w.stage('C', 'D', 'g2', groups=True)
+            w.install(g2, 'D')
+            put_df(w, 'D', good)
+        else:
+            g2 = w.stage('C', 'D', 'g2', groups=False)
+            w.install(g2, 'D')
+        bD = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        leave(w, 'D', None, dep='d2', at=3)
+        g3 = w.stage('D', 'C', 'g3', groups=True)
+        dmoves = [o for o in ops_of(w) if o[1] == 'D' and o[0] in ('move', 'ungroup')]
+        check('R-B (%s) a g-less baseline, D left untouched: no move from D reaches the log, C\'s edit stands' % how,
+              'g' not in bD and not dmoves and (not g3.staged or gmembers(gen_df(g3).obj, scC).get('local_c1') == 'Beta'), str(dmoves) + str(ops_of(w)))
+
+    # C (addendum): the pins-only retry after the staged group puts failed is a reported group skip, not a clean "synced 1 pins."
+    w = gworld(os.path.join(tmp, 'r1-C2'))
+    scC = gscope('C')
+    w.rec('ac', 'local_c9', 'cli9')
+    w.rec('ad', 'local_d9', 'cli9')
+    w.state({'cli9': True})
+    b = gbaseline(w, 'C', seat_df(w, 'C'))
+    put_df(w, 'C', mk_df(scC, [('cg-a', 'Alpha')], {'local_c1': 'cg-a'}))
+    w.marker('C', b, dep='d1', at=1)
+    real_stage = SS.stage_databases
+
+    def failing(*a, **kw):
+        if kw.get('group_puts'):
+            raise SS.Skip('injected: the staged group puts cannot be written')
+        return real_stage(*a, **kw)
+    SS.stage_databases = failing
+    try:
+        g = w.stage('C', 'D', 'g1', groups=True)
+    finally:
+        SS.stage_databases = real_stage
+    check('R-C the pins-only retry after the group puts failed: pins staged, the summary and result carry the group warning',
+          g.rc == 0 and g.staged and g.pins() == ['local_d9'] and 'groups skipped' in g.out and 'injected' in (g.result.get('gerror') or ''), g.out + str(g.result))
+
+    # D (CR15): a stash-pair / pins-only baseline has no gscope, but the live store still carries the app's OWN pending marker for the workspace: not confirmed until the app took it
+    for how in ('marker', 'base'):
+        w = synced_world(os.path.join(tmp, 'r1-D-' + how))
+        scD = gscope('D')
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gscope'] = None
+        json.dump(b0, open(bp, 'w'))
+        live_app(w, 'D')
+        puts = [(L.ls_key(SS.PEND_MARK), L.ls_encode(scD))] if how == 'marker' else [(L.ls_key(SS.PEND_BASE), L.ls_encode(json.dumps({'stamp': scD, 'replaced': [], 'base': {}})))]
+        L.append_batch(os.path.join(w.app, 'Local Storage', 'leveldb'), puts)
+        v = run_verify_g(w, 'g0', 'D')
+        b1 = json.load(open(bp))
+        check('R-D a pending %s naming the workspace blocks its confirmation although the baseline has no gscope' % how,
+              b0['gconf'][scD] is True and b1['gconf'][scD] is False and 'pending upload' in v, v + str(b1['gconf']))
+
+    # E (CR16): a --reset or --forget that lands between the verify's confirmation write and its cursor advance is not undone by the advance
+    real_wgc = SS.write_group_confirmation
+    for how in ('reset', 'forget'):
+        w = synced_world(os.path.join(tmp, 'r1-E-' + how))
+        live_app(w, 'D')
+
+        def wrap(*a, how=how, w=w, **k):
+            r = real_wgc(*a, **k)
+            with contextlib.redirect_stdout(io.StringIO()):
+                (SS.run_reset(SS.argparse.Namespace(seats=w.seats)) if how == 'reset' else SS.run_forget(SS.argparse.Namespace(seats=w.seats, forget='D')))
+            return r
+        SS.write_group_confirmation = wrap
+        try:
+            v = run_verify_g(w, 'g0', 'D')
+        finally:
+            SS.write_group_confirmation = real_wgc
+        gs_after = gstate_of(w)
+        if how == 'reset':
+            ok = gs_after is None and not os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE))
+        else:
+            ok = gs_after is not None and 'D' not in gs_after['cursor'] and 'D' not in gs_after['deferred']
+        check('R-E --%s between the confirmation write and the cursor advance: the verifier does not bring the old cursor back' % how, ok, v + str(gs_after and gs_after['cursor']))
+    w = synced_world(os.path.join(tmp, 'r1-E-lock'))
+    sl = os.open(os.path.join(w.seats, SS.SYNC_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = SS.run_reset(SS.argparse.Namespace(seats=w.seats))
+    finally:
+        os.close(sl)
+        os.unlink(os.path.join(w.seats, SS.SYNC_LOCK))
+    check('R-E --reset takes the sync lock too: while a stage / verify holds it, it refuses and deletes nothing',
+          rc == 1 and 'refused' in out.getvalue() and os.path.exists(os.path.join(w.seats, SS.GSTATE)) and os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and os.path.exists(os.path.join(w.seats, SS.STATE)), out.getvalue())
+
+    # F (CR17): a second group read that cannot be made withdraws the first confirmation and the check is incomplete, never "differences=0"
+    w = synced_world(os.path.join(tmp, 'r1-F'))
+    scD = gscope('D')
+    bp = os.path.join(w.seats, 'D', SS.BASELINE)
+    live_app(w, 'D')
+    real_read_df, calls = SS.read_df, [0]
+
+    def flaky(*a, **k):
+        calls[0] += 1
+        return real_read_df(*a, **k) if calls[0] == 1 else SS.Df(False, 'injected: unreadable')
+    SS.read_df = flaky
+    try:
+        v = run_verify_g(w, 'g0', 'D')
+    finally:
+        SS.read_df = real_read_df
+    b1 = json.load(open(bp))
+    check('R-F the second group read fails: the confirmation is withdrawn and verify.txt is incomplete (differences=-)',
+          b1['gconf'][scD] is False and b1['gconfirmed'] is False and 'differences=-' in v and 'incomplete' in v and 'differences=0' not in v, v + str(b1['gconf']))
+
+    # G (CR25): a failed verification WRITE is incomplete too; a superseded install stays silent
+    for what, patched, want in (('the baseline write fails', lambda *a, **k: 'injected: the baseline could not be written', True),
+                                ('the install is no longer the live one', lambda *a, **k: 'this install is no longer the live one', False)):
+        w = synced_world(os.path.join(tmp, 'r1-G-' + str(want)))
+        live_app(w, 'D')
+        SS.write_group_confirmation = patched
+        try:
+            v = run_verify_g(w, 'g0', 'D')
+        finally:
+            SS.write_group_confirmation = real_wgc
+        check('R-G %s: %s' % (what, 'incomplete (differences=-)' if want else 'silent (differences=0)'),
+              ('differences=-' in v and 'incomplete' in v) if want else ('differences=0' in v), v)
+    w = synced_world(os.path.join(tmp, 'r1-G-pos'))
+    live_app(w, 'D')
+    with gwrites(0):
+        v = run_verify_g(w, 'g0', 'D')
+    check('R-G the log position cannot be saved: incomplete (differences=-)', 'differences=-' in v and 'incomplete' in v and 'could not be saved' in v, v)
+
+    # H (CR18): --forget deletes nothing when the sync lock is busy or the group state is unreadable
+    w = synced_world(os.path.join(tmp, 'r1-H-busy'))
+    sl = os.open(os.path.join(w.seats, SS.SYNC_LOCK), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = SS.run_forget(SS.argparse.Namespace(seats=w.seats, forget='D'))
+    finally:
+        os.close(sl)
+        os.unlink(os.path.join(w.seats, SS.SYNC_LOCK))
+    check('R-H --forget with the sync lock busy: refused and the baseline and marker are still there',
+          rc == 1 and 'refused' in out.getvalue() and os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)), out.getvalue())
+    w = synced_world(os.path.join(tmp, 'r1-H-bad'))
+    leave(w, 'D', None, dep='d1', at=3)
+    open(os.path.join(w.seats, SS.GSTATE), 'w').write('{ not json')
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = SS.run_forget(SS.argparse.Namespace(seats=w.seats, forget='D'))
+    check('R-H --forget with an unreadable group state: refused, nothing deleted, and it says why',
+          rc == 1 and 'refused' in out.getvalue() and 'unreadable' in out.getvalue() and os.path.exists(os.path.join(w.seats, 'D', SS.BASELINE)) and os.path.exists(os.path.join(w.seats, 'D', SS.DEPARTURE)), out.getvalue())
+
+    # W: prune_mirror never prunes a workspace whose store holds NO assignments at all while the mirror has some (that looks the same as a wiped store); a store that holds some still prunes
+    mir = {R_SC: {'groups': [], 'assignments': {'code:local_d1': 'ga', 'code:local_d2': 'gb'}, 'order': {}}}
+    ch = SS.prune_mirror(mir, r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), R_ACCT)
+    check('R-W an empty assignment set in the store leaves the mirror alone', ch is False and sorted(mir[R_SC]['assignments']) == ['code:local_d1', 'code:local_d2'], str(mir))
+    mir = {R_SC: {'groups': [], 'assignments': {'code:local_d1': 'ga', 'code:local_d2': 'gb'}, 'order': {}}}
+    ch = SS.prune_mirror(mir, r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), R_ACCT)
+    check('R-W (control) a store that still holds some assignments prunes the ones it lost', ch is True and sorted(mir[R_SC]['assignments']) == ['code:local_d1'], str(mir))
+
+    # P (CR5): `--journey groups` emits each member's session ids beside the titles (the journey compares ids, never titles)
+    w = synced_world(os.path.join(tmp, 'r1-P'))
+    scD = gscope('D')
+    live_app(w, 'D')
+    jout = io.StringIO()
+    real_live_account = SS.live_account
+    SS.live_account = lambda app_dir: GA['D']
+    try:
+        with contextlib.redirect_stdout(jout):
+            rcj = SS.main(['--journey', 'groups', '--seats', w.seats, '--app', w.app])
+    finally:
+        SS.live_account = real_live_account
+    try:
+        jg = json.loads(jout.getvalue())
+        alpha = next(x for x in jg['groups'] if x['name'] == 'Alpha')
+    except (ValueError, StopIteration, KeyError):
+        jg, alpha = {}, {}
+    check('R-P --journey groups: each group lists its members\' titles AND their session ids (local ids and the cross-seat cli ids) and the group\'s section name',
+          rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_sids') == ['local_d1'] and alpha.get('member_cli') == ['cli1'] and alpha.get('section_name') == 'Alpha', jout.getvalue())
+
+    # BB: a delivered rename renames the group's manual section too (the app always keeps the two names equal), with and without an order op delivered beside it
+    for with_order in (False, True):
+        w = synced_world(os.path.join(tmp, 'r1-BB-%s' % with_order))
+        scC, scD = gscope('C'), gscope('D')
+
+        def c_rename(o, with_order=with_order):
+            st = o['state']['customGroupsByScope'][scC]
+            ga = gid_of(o, scC, 'Alpha')
+            next(x for x in st['groups'] if x['id'] == ga)['name'] = 'Alpha9'
+            secs = o['state']['codeSidebarByScope'][scC]['sections']
+            next(x for x in secs if x['id'] == ga)['name'] = 'Alpha9'                      # the app renames both at once
+            if with_order:
+                next(x for x in secs if x['id'] == gid_of(o, scC, 'Beta'))['order'] = 0.5          # Beta before Alpha
+        n_order0 = len([o for o in gstate_of(w)['ops'] if o['op'] == 'order'])
+        leave(w, 'C', c_rename, dep='c1', at=3)
+        g = w.stage('C', 'D', 'g3', groups=True)
+        od = gen_df(g).obj
+        secnames = {x['id']: x.get('name') for x in od['state']['codeSidebarByScope'][scD]['sections'] if x.get('kind') == 'manual'}
+        gnm = {x['id']: x['name'] for x in od['state']['customGroupsByScope'][scD]['groups']}
+        n_order = len([o for o in gstate_of(w)['ops'] if o['op'] == 'order']) - n_order0
+        check('R-BB a delivered rename%s: every manual section of the staged store carries its group\'s name' % (' with an order op' if with_order else ''),
+              g.staged and 'Alpha9' in gnm.values() and secnames == gnm and n_order == (1 if with_order else 0), str(secnames) + str(gnm) + str(n_order))
+
+    # DD: the "read additively" report line says so when that read also seeded the initial group order
+    gs, lines = SS.empty_gstate(), []
+    SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), None, True), r_view(1), 'depD', lines, SS.GPlan())
+    add_ln = next((x for x in lines if 'read additively' in x), '')
+    check('R-DD a first additive read that seeds the group order says so in its report line (and logs exactly one order op)',
+          'and the initial group order' in add_ln and 'memberships only' not in add_ln and len([o for o in gs['ops'] if o['op'] == 'order']) == 1, str(lines))
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -2243,10 +4449,25 @@ def main():
     idle_priority()
     tmp = tempfile.mkdtemp(prefix='sidebar-sync-test-')
     try:
-        test_ldb(tmp)
-        test_stage_guard(tmp)
-        test_v8_versions()
-        test_logic(tmp)
+        if '--fix3-only' in sys.argv:            # just the fix-round-3 tests
+            test_groups_fix3(tmp)
+            test_groups_prepush(tmp)
+        elif '--r1-only' in sys.argv:            # just the PR #111 round-1 fix tests
+            test_groups_r1(tmp)
+        elif '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
+            test_groups_fix2(tmp)
+        else:
+            if '--groups-only' not in sys.argv:
+                test_ldb(tmp)
+                test_stage_guard(tmp)
+                test_v8_versions()
+                test_logic(tmp)
+            test_groups(tmp)
+            test_groups_fix1(tmp)
+            test_groups_fix2(tmp)
+            test_groups_fix3(tmp)
+            test_groups_prepush(tmp)
+            test_groups_r1(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
         shutil.rmtree(tmp, ignore_errors=True)

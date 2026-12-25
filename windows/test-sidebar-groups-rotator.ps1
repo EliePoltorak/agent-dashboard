@@ -1,0 +1,171 @@
+<#
+test-sidebar-groups-rotator.ps1 — the rotator's part of the sidebar GROUPS sync (agent-dashboard #10, PR 2), against a temp seat root. Nothing real is read, closed or launched.
+
+  pwsh -NoProfile -File windows/test-sidebar-groups-rotator.ps1
+
+Covers: the machine-local switch (rotator.local.json "sidebarGroups", default off), the `--groups` argument of the stage and the verify, and the rule that with the
+switch OFF a departure marker is acknowledged by the pin state alone (exactly the pin sync), with it ON by both state files. Also tests the journey's
+evidence gate against synthetic reports, never invoking a switch or the live journey.
+#>
+$ErrorActionPreference = 'Stop'
+(Get-Process -Id $PID).PriorityClass = 'Idle'      # first: every child inherits Idle
+$fail = 0
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+  if ($ok) { Write-Host "  PASS  $name" -ForegroundColor Green }
+  else { $script:fail++; Write-Host "  FAIL  $name  $detail" -ForegroundColor Red }
+}
+$script_ = Join-Path $PSScriptRoot 'claude-app-rotator.ps1'
+$root = Join-Path ([IO.Path]::GetTempPath()) ("groups-rotator-" + [guid]::NewGuid().ToString('N'))
+$envSnap = @{}; Get-ChildItem Env: | Where-Object { -not $_.Name.StartsWith('=') } | ForEach-Object { $envSnap[$_.Name] = $_.Value }
+try {
+  New-Item -ItemType Directory -Path $root -Force | Out-Null
+  $env:USERPROFILE = $root
+  $env:APPDATA = Join-Path $root 'AppData'
+  $env:LOCALAPPDATA = Join-Path $root 'Local'
+  New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA -Force | Out-Null
+  . $script_          # functions only (the dot-source guard returns before any mode runs)
+
+  # 1. the switch: default off, true only when the file says so
+  $script:RotatorLocalJson = Join-Path $root 'rotator.local.json'
+  Check 'switch: no rotator.local.json -> off' (-not (Get-SidebarGroupsOn))
+  '{ "sidebarGroups": false }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'switch: sidebarGroups false -> off' (-not (Get-SidebarGroupsOn))
+  '{ "sidebarGroups": "true" }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'switch: only the JSON value true turns it on (a string does not)' (-not (Get-SidebarGroupsOn))
+  'not json' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'switch: an unreadable file -> off' (-not (Get-SidebarGroupsOn))
+  '{ "sidebarGroups": true }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'switch: true -> on' (Get-SidebarGroupsOn)
+
+  # 1b. one switch, ONE read of the setting: a value cached at the start of the switch is used even when the file changes (or becomes unreadable) meanwhile; outside a switch the file is read each time
+  $script:SwitchGroupsOn = $null; $script:SwitchGroupsOn = Get-SidebarGroupsOn
+  '{ "sidebarGroups": false }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'one switch, one read: the file turned off mid-switch does not change the switch (still on)' (Get-SidebarGroupsOn)
+  'not json' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'one switch, one read: the file turning unreadable mid-switch does not turn the switch off' (Get-SidebarGroupsOn)
+  $script:SwitchGroupsOn = $null
+  Check 'outside a switch the file is read again (unreadable -> off)' (-not (Get-SidebarGroupsOn))
+  '{ "sidebarGroups": true }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'outside a switch the file is read again (true -> on)' (Get-SidebarGroupsOn)
+  Check 'Invoke-Switch reads the setting once, first' ((Get-Content -LiteralPath $script_ -Raw) -match '(?s)function Invoke-Switch\(\[string\]\$label\) \{\s*\$script:SwitchGroupsOn = \$null; \$script:SwitchGroupsOn = Get-SidebarGroupsOn')
+
+  # 2. marker acknowledgment: pin state alone with the switch off; both state files with it on
+  $SeatRoot = Join-Path $root 'seats'
+  New-Item -ItemType Directory -Path $SeatRoot -Force | Out-Null
+  '{"version":2,"gen":"g","pins":{},"seats":{"C":{"dep":"d1"}}}' | Set-Content -LiteralPath (Join-Path $SeatRoot '.sidebar-sync-state.json')
+  '{ "sidebarGroups": false }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'OFF: a marker the pin state recorded is acknowledged without any group state (exactly PR 1)' (Test-DepAcknowledged 'C' 'd1')
+  Check 'OFF: another dep is not acknowledged' (-not (Test-DepAcknowledged 'C' 'd2'))
+  Check 'OFF: an empty dep is never acknowledged' (-not (Test-DepAcknowledged 'C' ''))
+  '{ "sidebarGroups": true }' | Set-Content -LiteralPath $script:RotatorLocalJson
+  Check 'ON: the pin state alone is not enough (no group state yet)' (-not (Test-DepAcknowledged 'C' 'd1'))
+  '{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{"C":"d0"},"gids":{},"names":{},"dead":{},"gobs":{}}' | Set-Content -LiteralPath (Join-Path $SeatRoot '.sidebar-groups-state.json')
+  Check 'ON: a group state that acknowledges an OLDER marker does not acknowledge this one' (-not (Test-DepAcknowledged 'C' 'd1'))
+  '{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{"C":"d1"},"gids":{},"names":{},"dead":{},"gobs":{}}' | Set-Content -LiteralPath (Join-Path $SeatRoot '.sidebar-groups-state.json')
+  Check 'ON: both state files acknowledge it' (Test-DepAcknowledged 'C' 'd1')
+  '{"version":2,"gen":"g","pins":{},"seats":{}}' | Set-Content -LiteralPath (Join-Path $SeatRoot '.sidebar-sync-state.json')
+  Check 'ON: a group acknowledgment without the pin one is not enough' (-not (Test-DepAcknowledged 'C' 'd1'))
+
+  # 3. the script text: the stage and the verify pass --groups only through the switch, and the example file ships it off
+  $src = Get-Content -LiteralPath $script_ -Raw
+  Check 'stage and verify add --groups only behind Get-SidebarGroupsOn' (([regex]::Matches($src, "if \(Get-SidebarGroupsOn\) \{ \`$argv \+= '--groups' \}")).Count -eq 2)
+  $ex = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'rotator.local.example.json') -Raw | ConvertFrom-Json -AsHashtable
+  Check 'rotator.local.example.json carries sidebarGroups, default false' ($ex.ContainsKey('sidebarGroups') -and $ex['sidebarGroups'] -eq $false)
+
+  # 4. Load the journey's checking functions only. Never dot-source the interactive journey itself.
+  $journey = Join-Path $PSScriptRoot 'journey-sidebar-groups.ps1'
+  $errors = $null
+  $ast = [System.Management.Automation.Language.Parser]::ParseFile($journey, [ref]$null, [ref]$errors)
+  if ($errors) { throw ($errors -join '; ') }
+  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText', 'GroupsDetail', 'G', 'Rel-Order') {
+    $def = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fn }, $false)
+    . ([scriptblock]::Create($def.Extent.Text))
+  }
+  # the result rows go into a PUBLIC PR comment: only the Journey test groups, and member counts, never other titles
+  $snap = [pscustomobject]@{ seat = 'C'; groups = @(
+      [pscustomobject]@{ name = 'Journey A'; members = @('my private title'); member_cli = @('cli-1'); pos = 0 },
+      [pscustomobject]@{ name = 'Taxes 2026'; members = @('secret session'); member_cli = @('cli-2', 'cli-3'); pos = 1 },
+      [pscustomobject]@{ name = 'journey a2'; members = @(); member_cli = @(); pos = 2 }) }
+  $det = GroupsDetail $snap
+  Check 'journey: a result row names the Journey groups with member COUNTS only (no unrelated group or session title)' ($det -ceq 'Journey A[1 sessions]; journey a2[0 sessions]' -and $det -notmatch 'private|secret|Taxes') $det
+  Check 'journey: Rel-Order reads the relative order of two groups (first above second, or the reverse; a missing group is $null)' ((Rel-Order $snap 'Journey A' 'journey a2') -eq 'first' -and (Rel-Order $snap 'journey a2' 'Journey A') -eq 'second' -and $null -eq (Rel-Order $snap 'Journey A' 'nope'))
+  $work = Join-Path $root 'work'
+  $gen = 'g-1'
+  $report = Join-Path (New-Item -ItemType Directory -Path (Join-Path $work $gen) -Force).FullName 'verify.txt'
+  $clean = "seat C`ngen g-1`ndifferences=0`nLocal Storage: OK`nIndexedDB: OK`nconfig: OK`ngroups: confirmed 2 of 2 workspaces`n"
+  $stageFile = Join-Path $work $gen 'result.json'
+  $clean | Set-Content -LiteralPath $report -NoNewline
+  Check 'journey: a missing stage is not proof of zero edits' (-not (Wait-Verify C $gen).ok)
+  foreach ($result in @(
+    '{"target":"C","gen":"g-1","status":"skipped","groups_status":"skipped"}',
+    '{"target":"C","gen":"g-1","status":"nothing","groups_status":"skipped","not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"skipped","not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"nothing","not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"nothing","groups_status":["complete"],"not_synced":[]}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","gerror":"group step failed"}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","not_synced":["D"]}',
+    '{"target":"C","gen":"g-2","status":"nothing","groups_status":"complete"}'
+  )) {
+    $result | Set-Content -LiteralPath $stageFile
+    Check 'journey: no clean verdict on a failed or mismatched stage' (-not (Wait-Verify C $gen).ok) $result
+  }
+  '{"target":"C","gen":"g-1","status":"nothing","groups_status":"complete","not_synced":[]}' | Set-Content -LiteralPath $stageFile
+  foreach ($sep in "`n", "`r`n") {
+    $clean.Replace("`n", $sep) | Set-Content -LiteralPath $report -NoNewline
+    Check 'journey: a clean report for this generation and seat passes' (Wait-Verify C $gen).ok
+  }
+  $d = 'DIFFERS (app revert or an edit within 75 s)'
+  $pinsOnly = $clean.Replace('differences=0', 'differences=3').Replace('Local Storage: OK', "Local Storage: $d").Replace('IndexedDB: OK', "IndexedDB: $d").Replace('config: OK', "config: $d")
+  $pinsOnly | Set-Content -LiteralPath $report -NoNewline
+  Check 'journey: pins the app dropped (issue 112) do not spoil the group evidence' (Wait-Verify C $gen).ok
+  foreach ($bad in @(
+    $pinsOnly.Replace('differences=3', 'differences=4'),      # one more than the pin stores: a group difference
+    $clean.Replace('differences=0', 'differences=2'),
+    $clean.Replace('differences=0', 'differences=01'),
+    $clean.Replace('differences=0', 'differences=-'),
+    $clean.Replace('differences=0', "differences=1`ndifferences=0"),
+    $clean.Replace('seat C', 'seat C-old'),
+    $clean.Replace('gen g-1', 'gen g-1-old'),
+    $clean.Replace('2 of 2', '1 of 2'),
+    $clean.Replace('2 of 2', '0 of 0'),
+    ($clean + 'groups, disputed (the app did not keep it; not sent again): group X'),
+    ($clean + 'groups, did not reach the server; redo it: group Y'),
+    ($clean + 'groups: workspace A is not in the live store yet; not confirmed'),
+    ($clean + 'groups: the stash pair was installed; the log position did not move'),
+    ($clean + 'groups: the log position could not be saved (busy)')
+  )) {
+    $bad | Set-Content -LiteralPath $report -NoNewline
+    Check 'journey: no clean verdict on a mismatched or dirty report' (-not (Wait-Verify C $gen).ok) $bad
+  }
+  & {
+    function Wait-Taken { @{ seat = 'C'; groups = @('before') } }
+    function Incomplete { $script:tooLate = $true }
+    $script:tooLate = $false
+    $clean | Set-Content -LiteralPath $report -NoNewline
+    $null = Check-Switch C $gen @()
+    Check 'journey: a report already published when the first snapshot arrives is too late' $script:tooLate
+
+    Remove-Item -LiteralPath $report
+    function Start-Sleep { $clean | Set-Content -LiteralPath $report -NoNewline }
+    function Get-Groups { @{ seat = 'C'; groups = @('after') } }
+    function Record($name, $ok) { if ($name -like '*at launch*') { $script:launch = $ok } }
+    $script:launch = $null
+    $null = Check-Switch C $gen @(@{ n = 'edited'; t = { param($g) $g.groups -contains 'after' } })
+    Check 'journey: no replacing a failed launch with a passing snapshot after publication' ($script:launch -eq $false)
+  }
+
+  # One process path query is enough. A later failure must not hide a running desktop app.
+  & {
+    $script:reads = 0
+    function Get-Process { [pscustomobject]@{ Id = 7; HasExited = $false } }
+    function Get-ProcPath { if (++$script:reads -eq 1) { 'C:\AnthropicClaude\app-1.2.3\claude.exe' } }
+    Check 'process guard: classify the same path that was checked' (@(Get-AppProcs).Count -eq 1 -and $script:reads -eq 1)
+  }
+}
+finally {
+  Get-ChildItem Env: | Where-Object { -not $_.Name.StartsWith('=') -and -not $envSnap.ContainsKey($_.Name) } | ForEach-Object { Remove-Item "Env:\$($_.Name)" -ErrorAction SilentlyContinue }
+  foreach ($k in $envSnap.Keys) { Set-Item "Env:\$k" $envSnap[$k] }
+  Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+}
+if ($fail) { Write-Host "`n$fail FAILED" -ForegroundColor Red; exit 1 }
+Write-Host "`ntest-sidebar-groups-rotator: all checks passed" -ForegroundColor Green
