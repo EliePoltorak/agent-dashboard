@@ -14,7 +14,8 @@ Python standard library only. It only ever reads the clone: it never commits, pu
 CI gate: --pull installs the commit the ref names only when that commit's GitHub check runs `test` and `relaunch`, from the
 github-actions app, both concluded success (asked of GitHub's public API, no token, CI_TIMEOUT s). Pending, failed, missing or
 unreachable: nothing is installed and the last line says why ("waiting for CI on <sha>" / "CI failed on <sha>" / "could not check
-CI for <sha>"); it never falls back to an older commit. The dashboard's Update now and its automatic updates both run --pull.
+CI for <sha>"); it never falls back to an older commit. "certificate has expired" there, on a site that is fine in a browser: `py -m pip
+install certifi` (optional, see tls_context). The dashboard's Update now and its automatic updates both run --pull.
 """
 import argparse
 import base64
@@ -213,7 +214,7 @@ def tls_context():
     try:
         import certifi
         ctx.load_verify_locations(certifi.where())
-    except (ImportError, OSError):      # no certifi, or its list cannot be read (ssl.SSLError is an OSError): Windows' own list alone, as before
+    except Exception:      # no certifi, a broken one, or a list that cannot be read: Windows' own list alone, as before
         pass
     return ctx
 
@@ -699,7 +700,7 @@ def selftest():
     real_task_dir = task_dir
     globals()["task_dir"] = lambda: (DASHBOARD_TASK, None)      # fixtures never read this machine's dashboard tasks
     real_ci_runs = ci_runs
-    for broken in (None, type("certifi", (), {"where": staticmethod(lambda: os.path.join(tempfile.gettempdir(), "no-such-list.pem"))})):      # None: `import certifi` raises ImportError
+    for broken in (None, type("certifi", (), {}), type("certifi", (), {"where": staticmethod(lambda: os.path.join(tempfile.gettempdir(), "no-such-list.pem"))})):      # None: `import certifi` raises ImportError
         had = sys.modules.get("certifi", False)
         sys.modules["certifi"] = broken
         try:
@@ -707,7 +708,15 @@ def selftest():
         finally:
             sys.modules.pop("certifi") if had is False else sys.modules.__setitem__("certifi", had)
         assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname, "without a usable certifi the check stays on"
-    assert tls_context().verify_mode == ssl.CERT_REQUIRED and tls_context().check_hostname, "with certifi the check stays on"
+    added, real_default, had = [], ssl.create_default_context, sys.modules.get("certifi", False)
+    fake_ctx = type("Ctx", (), {"load_verify_locations": lambda self, cafile: added.append(cafile)})()
+    ssl.create_default_context = lambda: fake_ctx
+    sys.modules["certifi"] = type("certifi", (), {"where": staticmethod(lambda: "certifi.pem")})
+    try:
+        assert tls_context() is fake_ctx and added == ["certifi.pem"], "certifi's list is added to the default context"
+    finally:
+        ssl.create_default_context = real_default
+        sys.modules.pop("certifi") if had is False else sys.modules.__setitem__("certifi", had)
     ci_ok = {"check_runs": [{"name": n, "status": "completed", "conclusion": "success", "app": {"slug": CI_APP}} for n in CI_CHECKS]}
     globals()["ci_runs"] = lambda sha: ci_ok      # offline: every pull below sees CI passed, except where the CI gate itself is tested
     try:
