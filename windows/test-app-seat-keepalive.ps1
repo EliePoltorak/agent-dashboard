@@ -171,6 +171,15 @@ function Start-Sleep {}   # the retries, without their waits
     Check (@(Get-Content $asked) -notcontains 'rotate') 'asked for a renewal without a backup'
     [IO.File]::Delete("$root/backups/A")
 
+    # no reply: the run asks for nothing more, so B keeps its key for the next run
+    & $reset 'exception'
+    Run 1 '(?s)no reply.*STOPPED'
+    Check ("$(Get-Content $asked)" -ceq 'exception') 'went on asking after a lost reply'
+
+    # a reply without a new key, then a failed save: the old key still counts, so this is not SAVE FAILED
+    & $reset 'write-error'
+    Run 0 '(?s)^(?!.*SAVE FAILED).*ERROR seat A.*seat B.*snapshot updated'
+
     # stopped between the reply and the save: the old file and its backup are whole
     & $reset 'stop-before-save'
     $old = [IO.File]::ReadAllText($cfgA)
@@ -195,7 +204,7 @@ function Start-Sleep {}   # the retries, without their waits
     # a truncated sibling is never used
     [IO.File]::WriteAllText($wait, $old.Substring(0, 20))
     [IO.File]::WriteAllText($StatePath, '{}')
-    Run 0 'not a whole login'
+    Run 0 '(?s)^(?!.*older config).*not a whole login'
     Check ((& $tokens).test.refreshToken -eq 'rotated') 'truncated sibling blocked the seat'
 
     # a sibling made for another config.json is left alone and reported

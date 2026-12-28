@@ -215,8 +215,9 @@ try {
     $seats = Get-ChildItem $SeatRoot -Directory | Where-Object { $_.Name -notmatch '^\.' -and (Test-Path "$($_.FullName)\config.json") -and (Test-Path "$($_.FullName)\owner-uuid.txt") }
     if ($Seat) { $seats = $seats | Where-Object { $_.Name -ieq $Seat } }
     # A live/not-due seat is not a successful attempt. Count a refresh only after its snapshot verifies.
-    $failed = $false; $succeeded = $false; $saveFailed = $false
+    $failed = $false; $succeeded = $false; $saveFailed = $false; $noReply = $false
     foreach ($s in $seats) {
+      if ($noReply) { Write-Log 'STOPPED: no more requests in this run, so a bad connection cannot cost another seat its key. The next run goes on'; break }
       $tmp = $null; $unsaved = $false   # $unsaved: the server has replaced a key and config.json does not have the new one yet
       try {
         $owner = "$(Get-Content "$($s.FullName)\owner-uuid.txt" -Raw)".Trim()
@@ -245,8 +246,10 @@ try {
             } else { Write-Log "WARN seat $($s.Name): $tmp is not a whole login - ignored" }
             $unsaved = $false
           }
+          foreach ($f in [IO.Directory]::GetFiles($s.FullName, 'config.json.keepalive-*')) {
+            if ($f -ne $tmp) { Write-Log "NOTE seat $($s.Name): $f was made for an older config.json - not used. It can be deleted once this seat signs in without asking" }
+          }
           $tmp = $null
-          foreach ($f in [IO.Directory]::GetFiles($s.FullName, 'config.json.keepalive-*')) { Write-Log "NOTE seat $($s.Name): $f was made for an older config.json - not used" }
         }
         $cache = Unprotect-Blob $key $b64 | ConvertFrom-Json -AsHashtable
         foreach ($k in @($cache.Keys)) {
@@ -274,16 +277,16 @@ try {
           Backup-Seat $s.Name $raw   # before every request: the second one's copy holds the first one's new key
           try { $r = Invoke-Refresh $ck $e }
           catch {
-            $failed = $true
+            $failed = $true; $noReply = $true
             Write-Log "ERROR $tag : $($_.Exception.GetType().Name) - no reply. File left as is; if the server did replace the key, the next run reports DEAD"
-            continue
+            break
           }
           if ($r.StatusCode -eq 200) {
             $unsaved = $true
             $j = $r.Content | ConvertFrom-Json
             if (-not $j.access_token) { $unsaved = $false; $failed = $true; Write-Log "ERROR $tag : 200 without access_token - left as is"; continue }
             $e.token = $j.access_token
-            if ($j.refresh_token) { $e.refreshToken = $j.refresh_token }
+            if ($j.refresh_token) { $e.refreshToken = $j.refresh_token } else { $unsaved = $false }   # no new key: the old one still counts
             $e.expiresAt = $nowMs + [int64]($j.expires_in -as [int64]) * 1000   # a bad expires_in must not cost the key
             $plain = $cache | ConvertTo-Json -Compress -Depth 10
             $nb64 = Protect-Blob $key $plain
