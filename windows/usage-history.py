@@ -2534,6 +2534,8 @@ def build_provider(hist, pid, emails, now, extra):
             live = [x for x in bs.get("bankedList") or [] if x["expiresAt"] > now]
             a["banked"], a["bankedList"] = max(bs["banked"] - (len(bs.get("bankedList") or []) - len(live)), len(live)), live
         cr = ((extra.get("credits") or {}).get(label) or {}) if pid == "claude" else {}
+        if cr.get("note") == NOTE_SCOPE:    # this login can never read credits again, so an older reading would stay on the page for good (seat H showed one for 24 days)
+            cr = {"note": NOTE_SCOPE}
         if cr.get("ts"):                    # Claude's banked resets come from the read-only usage call, not from history
             a["bankedAt"] = int(cr["ts"])
             gs = sorted((g for g in cr.get("grants") or [] if g["left"] > 0 and (g["endsAt"] is None or g["endsAt"] > now)), key=lambda g: (g["endsAt"] is None, g["endsAt"] or 0))
@@ -8410,6 +8412,11 @@ def selftest():
             ("Fable reset", 2), ("Full reset", None), ("5-hour reset", None), ("5-hour reset", None), ("Full reset", None), ("Reset", None)], ba_[0]
         assert ba_[0]["bankedList"][0]["expiresAt"] == JN + 3 * DAY and ba_[0]["bankedList"][-1]["expiresAt"] is None                 # no expiry sorts last
         assert "banked" not in ba_[1] and ba_[1]["bankedAt"] == JN and "bankedAt" not in ba_[2] and ba_[2]["bankedNote"] == "Sign-in needed" and "banked" not in ba_[3]
+        # a login that cannot read credits at all (a setup-token) hides its older reading; a passing refusal keeps it
+        old_ = dict(ex["credits"]["A"], nextId="g")
+        for note_, kept_ in ((NOTE_SCOPE, False), ("rate limited", True)):
+            a_ = build([{"t": JN, "s": {"A": {"w": 0.1, "wr": JN + 9, "ts": JN}}}], JN + 10, {}, False, {"credits": {"A": dict(old_, note=note_)}, "claudeReset": True})["providers"][0]["accounts"][0]
+            assert ("banked" in a_, "bankedAt" in a_, bool(a_.get("bankedList"))) == (kept_,) * 3 and a_["bankedNote"] == cap_note(note_), a_
         # notes read as sentences on the page: a plain lowercase first word is capitalised (the stored text is not touched), a file name, code word or capital is left alone
         assert [cap_note(x) for x in ("no usable reading", "sign-in expired: run grok to sign in again", "rate limited", "Kimi isn't signed in", "muse_usage_for_dashboard.py is missing", "`muse` was not found", "", "5-hour limit")] == [
             "No usable reading", "Sign-in expired: run grok to sign in again", "Rate limited", "Kimi isn't signed in", "muse_usage_for_dashboard.py is missing", "`muse` was not found", "", "5-hour limit"]
