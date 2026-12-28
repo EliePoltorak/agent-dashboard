@@ -27,6 +27,7 @@ import ntpath
 import os
 import re
 import shutil
+import ssl
 import stat
 import subprocess
 import sys
@@ -205,12 +206,24 @@ CI_APP = "github-actions"                     # a check run of the same name fro
 CI_TIMEOUT = 10
 
 
+def tls_context():
+    """The default context (certificate and host name checked), plus certifi's CA list when that package is installed: Windows can hold an expired copy of a CA certificate,
+    which alone makes Python refuse a valid site as "certificate has expired" (GitHub, 2026-12-28)."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(certifi.where())
+    except (ImportError, OSError):      # no certifi, or its list cannot be read (ssl.SSLError is an OSError): Windows' own list alone, as before
+        pass
+    return ctx
+
+
 def ci_runs(sha):
     """GitHub's check runs for `sha` (the latest run per name), from the public API without a token. Raises on any network or HTTP error."""
     # shortcut: one page of 100 runs; the workflow has 2 jobs, page if it ever has ~100
     req = urllib.request.Request("https://api.github.com/repos/%s/commits/%s/check-runs?per_page=100" % (CI_REPO, sha),
                                  headers={"Accept": "application/vnd.github+json", "User-Agent": "rotator-sync"})
-    with urllib.request.urlopen(req, timeout=CI_TIMEOUT) as r:
+    with urllib.request.urlopen(req, timeout=CI_TIMEOUT, context=tls_context()) as r:
         return json.load(r)
 
 
@@ -686,6 +699,15 @@ def selftest():
     real_task_dir = task_dir
     globals()["task_dir"] = lambda: (DASHBOARD_TASK, None)      # fixtures never read this machine's dashboard tasks
     real_ci_runs = ci_runs
+    for broken in (None, type("certifi", (), {"where": staticmethod(lambda: os.path.join(tempfile.gettempdir(), "no-such-list.pem"))})):      # None: `import certifi` raises ImportError
+        had = sys.modules.get("certifi", False)
+        sys.modules["certifi"] = broken
+        try:
+            ctx = tls_context()
+        finally:
+            sys.modules.pop("certifi") if had is False else sys.modules.__setitem__("certifi", had)
+        assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname, "without a usable certifi the check stays on"
+    assert tls_context().verify_mode == ssl.CERT_REQUIRED and tls_context().check_hostname, "with certifi the check stays on"
     ci_ok = {"check_runs": [{"name": n, "status": "completed", "conclusion": "success", "app": {"slug": CI_APP}} for n in CI_CHECKS]}
     globals()["ci_runs"] = lambda sha: ci_ok      # offline: every pull below sees CI passed, except where the CI gate itself is tested
     try:
