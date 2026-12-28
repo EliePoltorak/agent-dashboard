@@ -2534,6 +2534,8 @@ def build_provider(hist, pid, emails, now, extra):
             live = [x for x in bs.get("bankedList") or [] if x["expiresAt"] > now]
             a["banked"], a["bankedList"] = max(bs["banked"] - (len(bs.get("bankedList") or []) - len(live)), len(live)), live
         cr = ((extra.get("credits") or {}).get(label) or {}) if pid == "claude" else {}
+        if cr.get("note") == NOTE_SCOPE:    # this login can never read credits again, so an older reading would stay on the page for good (seat H showed one for 24 days)
+            cr = {"note": NOTE_SCOPE}
         if cr.get("ts"):                    # Claude's banked resets come from the read-only usage call, not from history
             a["bankedAt"] = int(cr["ts"])
             gs = sorted((g for g in cr.get("grants") or [] if g["left"] > 0 and (g["endsAt"] is None or g["endsAt"] > now)), key=lambda g: (g["endsAt"] is None, g["endsAt"] or 0))
@@ -4091,6 +4093,9 @@ class Store:
                     e.pop("note")
             if state != "pending":
                 e.pop("pend", None)                     # the run of pending reads is over
+            if state == "scope" or e.get("note") == NOTE_SCOPE:     # a reading from before the refusal must not come back when a later failure replaces the note
+                for k in ("ts", "eligible", "grants", "nextId"):
+                    e.pop(k, None)
             if state == "ok":
                 e.update(ts=rd["ts"], eligible=rd["eligible"], grants=rd["grants"])
                 e.pop("note", None), e.pop("hold", None), e.pop("sig", None), e.pop("nextId", None)
@@ -8186,7 +8191,14 @@ def selftest():
                    "B": (403, {"type": "error", "error": {"type": "permission_error", "message": "Request not allowed"}})})
         assert st.credits_read("A", JN + 4 * CREDITS_EVERY, sc, force=True, login=lambda l: (None, None)) == "scope"
         ea = load_pcache()["credits"]["A"]
-        assert ea["note"] == "Reset credits need a full Claude login (not a setup-token)" and ea["hold"] == JN + 4 * CREDITS_EVERY + 7 * DAY and ea["grants"]
+        assert ea["note"] == "Reset credits need a full Claude login (not a setup-token)" and ea["hold"] == JN + 4 * CREDITS_EVERY + 7 * DAY
+        assert not {"ts", "eligible", "grants", "nextId"} & set(ea)         # the reading from before the refusal is gone
+        with pcache_txn() as c_:                                            # an entry stored before this rule: the next failed read drops its old reading too
+            c_["credits"]["S"] = {"ts": JN, "eligible": True, "grants": before, "nextId": "g", "note": NOTE_SCOPE, "hold": JN + 1}
+        assert st.credits_read("S", JN + 4 * CREDITS_EVERY, fake({"S": (429, {})}), force=True, login=lambda l: ("ok", "secret-S")) == "rl"
+        with pcache_txn() as c_:
+            es_ = c_["credits"].pop("S")
+        assert es_["note"] == "rate limited" and not {"ts", "eligible", "grants", "nextId"} & set(es_), es_
         assert st.credits_read("A", JN + 4 * CREDITS_EVERY + CREDITS_EVERY + 1, sc, force=True, login=lambda l: (None, None)) is None      # not asked again for a week
         assert st.credits_read("B", JN + 4 * CREDITS_EVERY, sc, force=True, login=lambda l: (None, None)) == "auth"                         # another 403 is still sign-in needed
         # the scope hold lapses when the seat's credentials change (a captured app login, a rewritten token.txt): the seat is asked again at once
@@ -8410,6 +8422,11 @@ def selftest():
             ("Fable reset", 2), ("Full reset", None), ("5-hour reset", None), ("5-hour reset", None), ("Full reset", None), ("Reset", None)], ba_[0]
         assert ba_[0]["bankedList"][0]["expiresAt"] == JN + 3 * DAY and ba_[0]["bankedList"][-1]["expiresAt"] is None                 # no expiry sorts last
         assert "banked" not in ba_[1] and ba_[1]["bankedAt"] == JN and "bankedAt" not in ba_[2] and ba_[2]["bankedNote"] == "Sign-in needed" and "banked" not in ba_[3]
+        # a login that cannot read credits at all (a setup-token) hides its older reading; a passing refusal keeps it
+        old_ = dict(ex["credits"]["A"], nextId="g")
+        for note_, kept_ in ((NOTE_SCOPE, False), ("rate limited", True)):
+            a_ = build([{"t": JN, "s": {"A": {"w": 0.1, "wr": JN + 9, "ts": JN}}}], JN + 10, {}, False, {"credits": {"A": dict(old_, note=note_)}, "claudeReset": True})["providers"][0]["accounts"][0]
+            assert ("banked" in a_, "bankedAt" in a_, bool(a_.get("bankedList"))) == (kept_,) * 3 and a_["bankedNote"] == cap_note(note_), a_
         # notes read as sentences on the page: a plain lowercase first word is capitalised (the stored text is not touched), a file name, code word or capital is left alone
         assert [cap_note(x) for x in ("no usable reading", "sign-in expired: run grok to sign in again", "rate limited", "Kimi isn't signed in", "muse_usage_for_dashboard.py is missing", "`muse` was not found", "", "5-hour limit")] == [
             "No usable reading", "Sign-in expired: run grok to sign in again", "Rate limited", "Kimi isn't signed in", "muse_usage_for_dashboard.py is missing", "`muse` was not found", "", "5-hour limit"]
@@ -8445,6 +8462,7 @@ def selftest():
     kp = build(kh, KN + 10, {}, False, kx)["providers"][0]
     assert kp["canReset"] is True and kp["accounts"][0]["resets"] == [{"kind": "fable", "left": 2, "endsAt": KN + 3 * DAY}, {"kind": "full", "left": 2, "endsAt": KN + 5 * DAY},
                                                                       {"kind": "session", "left": 2, "endsAt": None}], kp["accounts"][0]
+    assert "resets" not in build(kh, KN + 10, {}, False, dict(kx, credits={"A": dict(ke, note=NOTE_SCOPE)}))["providers"][0]["accounts"][0]      # a login that cannot read credits: no Apply from an older reading
     assert "resets" not in kp["accounts"][1] and kp["accounts"][1]["banked"] == 7                       # counted, but no Apply without the next grant
     assert "g1" not in json.dumps(kp)                                                                   # no grant id reaches the page
     # a kind with an unsettled claim is offered as a resend even when its credit is no longer listed
