@@ -145,15 +145,24 @@ function Start-Sleep {}   # the retries, without their waits
       if ($b.StartsWith('saved:')) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b.Substring(6))) | ConvertFrom-Json } else { $b } }
     $reset = { param($mode) [IO.File]::WriteAllText($StatePath, '{}'); Fixture A $mode; Fixture B 'success'; [IO.File]::Delete($asked) }
 
-    # latest backup only; copies of this seat left by older versions go, another seat's stay
+    # one backup of its own per seat; dated copies left by older versions stay
     & $reset 'rotate'
     foreach ($n in 'A','Z') { [void][IO.Directory]::CreateDirectory("$root/backups/20260101-000000/$n"); [IO.File]::WriteAllText("$root/backups/20260101-000000/$n/config.json", 'old') }
     $old = [IO.File]::ReadAllText($cfgA)
     Run 0 'snapshot updated'
     Check ([IO.File]::ReadAllText($bkA) -ceq $old) 'the backup is not the login from before the request'
     Check ((& $tokens).test.refreshToken -eq 'rotated') 'new key not saved'
-    Check (-not (Test-Path "$root/backups/20260101-000000/A") -and (Test-Path "$root/backups/20260101-000000/Z/config.json")) 'old stamped backups'
+    foreach ($n in 'A','Z') { Check ([IO.File]::ReadAllText("$root/backups/20260101-000000/$n/config.json") -ceq 'old') "older dated backup of $n deleted or changed" }
     Check (@(Get-ChildItem "$root/backups/A" -Force).Count -eq 1) 'more than one backup for a seat'
+
+    # a bad new copy never replaces the previous backup
+    $BackupRoot = Join-Path $root 'backups'
+    $before = [IO.File]::ReadAllText($bkA)
+    $refused = & {
+      function Publish-File($path, $tmp, $text) { if ($null -ne $text) { [IO.File]::WriteAllText($path, 'cut') } else { [IO.File]::Move($tmp, $path, $true) } }
+      try { Backup-Seat 'A' 'whole'; $false } catch { $true }
+    }
+    Check ($refused -and [IO.File]::ReadAllText($bkA) -ceq $before) 'a bad copy replaced the previous backup'
 
     # no backup, no request
     & $reset 'rotate'

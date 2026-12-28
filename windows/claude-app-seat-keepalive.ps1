@@ -28,7 +28,8 @@ SAFETY CONTRACT (mirrors codex_failover_review.py -> refresh_auth)
   - One lock, shared with claude-app-rotator.ps1 (.seat-write.lock, DeleteOnClose so a crash can't
     wedge it): a switch/capture never interleaves with a refresh. Busy => skip this run.
   - A seat's config.json is copied to .keepalive-backups\<seat>\ BEFORE each request; no copy, no
-    request. Only the latest copy per seat is kept (still encrypted, same parent folder as the seats).
+    request. It replaces only this seat's previous copy of that name, once read back (still encrypted,
+    same parent folder as the seats). Dated copies left by older versions are never deleted.
   - Each new key is saved as soon as its reply arrives, before the next request: written and flushed to a
     sibling file, then renamed over config.json, so either the old or the new file is whole. If the rename
     keeps failing, the sibling stays and the next run puts it in place before it asks for anything.
@@ -160,16 +161,11 @@ function Backup-Seat([string]$name, [string]$raw) {
   $dir = Join-Path $BackupRoot $name
   [void][IO.Directory]::CreateDirectory($dir)
   $bk = Join-Path $dir 'config.json'
-  Publish-File $bk "$bk.tmp" $raw
-  if ([IO.File]::ReadAllText($bk) -cne $raw) { throw 'backup does not match the seat file' }
-  # Older versions kept one copy per run in <stamp>\<seat>\. The new copy is verified, so drop this seat's.
-  foreach ($old in Get-ChildItem -LiteralPath $BackupRoot -Directory | Where-Object Name -match '^\d{8}-\d{6}$') {
-    $od = Join-Path $old.FullName $name
-    try {
-      if ([IO.Directory]::Exists($od)) { [IO.File]::Delete((Join-Path $od 'config.json')); [IO.Directory]::Delete($od) }
-      if (-not (Get-ChildItem -LiteralPath $old.FullName -Force)) { [IO.Directory]::Delete($old.FullName) }
-    } catch { Write-Log "NOTE seat ${name}: could not remove the old backup $od" }
-  }
+  # Read back before it replaces this seat's previous backup. Nothing else in $BackupRoot is touched: the
+  # dated copies older versions left there may be the only way back into an account.
+  Publish-File "$bk.new" "$bk.tmp" $raw
+  if ([IO.File]::ReadAllText("$bk.new") -cne $raw) { throw 'the new backup does not match the seat file' }
+  Publish-File $bk "$bk.new" $null
 }
 function Read-State {
   # An empty file can produce no pipeline output, not an exception. Don't unwrap [ {} ] as a valid map either.

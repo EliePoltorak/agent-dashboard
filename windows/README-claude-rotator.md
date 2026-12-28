@@ -609,7 +609,7 @@ live seat), and logs `DEAD` for a seat whose refresh chain has already expired, 
 say "Sign in again" on its next switch-in. `-Status` / `-DryRun` / `-SelfTest`; log
 `~\.claude-app-seats\.keepalive-log.txt`. It shares `.seat-write.lock` with `claude-account`, so a
 switch/capture waits for it (up to 90 s). Each refresh replaces the seat's key, so the script first copies
-the seat's `config.json` to `.keepalive-backups\<seat>\` (latest copy only) and saves each new key as soon
+the seat's `config.json` to `.keepalive-backups\<seat>\` (one copy per seat; older dated copies there are left alone) and saves each new key as soon
 as its reply arrives; `SAVE FAILED` in the log means a new key did not reach `config.json`, and says what
 to do. A reply lost on the network after the server replaced the key still costs one sign-in. Why it exists, and what it does NOT fix: the header of
 `claude-app-seat-keepalive.ps1`.
