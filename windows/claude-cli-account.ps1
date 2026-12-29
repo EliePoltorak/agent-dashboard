@@ -660,13 +660,13 @@ function Invoke-PrefetchProbe {
 # headerless non-2xx probe does not overwrite a cap still in force, so a seat in that
 # state is probed once more by the loop when its cached cap is past the TTL.
 function Prefetch-Usage {
-  param([string[]]$Labels, [bool]$Refresh, [bool]$WithFable = $true, [bool]$HonorAccessCooldown = $true, [bool]$RetryTimeout = $false)
+  param([string[]]$Labels, [bool]$Refresh, [bool]$WithFable = $true, [bool]$HonorAccessCooldown = $true, [string[]]$RetryTimeout = @())   # -RetryTimeout: the seats Invoke-PrefetchProbe may ask twice
   $models = @(@{ m='haiku'; s='' })
   if ($WithFable) { $models += @{ m='fable'; s='-fable' } }
   # The regression suite injects Probe-Usage. -Parallel would run in a clean runspace and miss
   # that fixture (and would be free to touch the network). In-process here is test-only.
   if ($env:CLAUDE_ROTATOR_SELFTEST -eq '1') {
-    foreach ($w in @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)) { Invoke-PrefetchProbe $w.l $Refresh $w.m $w.s $HonorAccessCooldown $RetryTimeout }
+    foreach ($w in @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)) { Invoke-PrefetchProbe $w.l $Refresh $w.m $w.s $HonorAccessCooldown ($RetryTimeout -contains $w.l) }
     return
   }
   $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','New-ProbeNetworkResult','Invoke-PrefetchProbe','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Get-RankingTextHash','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
@@ -674,6 +674,7 @@ function Prefetch-Usage {
   $work = @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)
   $cliVer = Get-CliVersion      # once, here: each clean runspace below would otherwise start its own `claude --version`
   $memo = $work | ForEach-Object -ThrottleLimit 12 -Parallel {
+    $retry = $using:RetryTimeout
     # Re-create what the probe needs inside the runspace: -Parallel starts a clean session,
     # so script-scope functions and variables are NOT inherited.
     $Root = $using:Root; $UsageTTL = $using:UsageTTL; $FableTTL = $using:FableTTL; $AccessCooldownSec = $using:AccessCooldownSec
@@ -681,7 +682,7 @@ function Prefetch-Usage {
     $script:UnknownProbeMemo = @{}
     $script:CliVersion = $using:cliVer
     . ([scriptblock]::Create($using:fnText))
-    Invoke-PrefetchProbe $_.l $using:Refresh $_.m $_.s $using:HonorAccessCooldown $using:RetryTimeout
+    Invoke-PrefetchProbe $_.l $using:Refresh $_.m $_.s $using:HonorAccessCooldown ($retry -contains $_.l)
     # A failed probe is memoized in this runspace only: hand it back, so the ranking below does not probe it again.
     foreach ($k in @($script:UnknownProbeMemo.Keys)) { [pscustomobject]@{ k = $k; v = $script:UnknownProbeMemo[$k] } }
   }
@@ -905,7 +906,7 @@ function Rank-Accounts {
   $cands = Get-Candidates
   if (-not $cands) { return @() }
   $appSeats = @(Get-AppSeatLabels)
-  Prefetch-Usage $cands $Refresh $WithFable $true $true
+  Prefetch-Usage $cands $Refresh $WithFable $true @($cands | Where-Object { $appSeats -notcontains $_ })      # an app seat is never a target: not worth a second wait
   # Prefetch can write fresh caches itself. Start the stability check after it, before ranking reads them.
   if ($NoTargetObservation) { $NoTargetObservation.inputs = Get-RankingInputs $NoTargetObservation.act -ObserveFableWrites }
   $rows = foreach ($l in $cands) {
@@ -914,7 +915,11 @@ function Rank-Accounts {
           else { [pscustomobject]@{ ok = $false; note = 'not probed' } }
     if (-not $u.ok) {
       $whyAccess = if ($u.access) { [string]$u.access } else { 'unknown' }
-      [pscustomobject]@{ label=$l; usable=$false; why=$u.note; access=$whyAccess; net=[bool]$u.net; timedOut=[bool]$u.timedOut; score=9 }
+      # unknown: the network gave no reading, and neither the desktop app nor a cached cap (session, weekly, or Fable: Gate C needs it) rules the seat out. The same rule as Select-RotationTarget's fallback.
+      $isApp  = ($appSeats -contains $l)
+      $capped = [bool]$u.net -and ((Test-CapCached $l 'default') -or (Test-CapCached $l 'fable'))
+      $why = if ($isApp) { 'claude-account (desktop app) is on this seat' } elseif ($capped) { "$($u.note); cached cap in force" } else { $u.note }
+      [pscustomobject]@{ label=$l; usable=$false; why=$why; access=$whyAccess; net=[bool]$u.net; unknown=([bool]$u.net -and -not $isApp -and -not $capped); score=9 }
       continue
     }
     $s5 = [double]$u.s5_util; $w7 = [double]$u.w7_util
@@ -1492,14 +1497,13 @@ function Invoke-CheckRotateCore {
     # see $overBar above) never onto one that would re-trigger next tick. Surface loudly and leave it to
     # the owner — the same boundary codex_failover_review.py draws around redeeming a reset.
     $rows = @(Rank-Accounts $false $false)
-    $app = @(Get-AppSeatLabels)      # never a target, so its silence changes nothing
-    $silent = @($rows | Where-Object { $_.timedOut -and $_.label -ne $act -and $app -notcontains $_.label }).label -join ', '
+    $silent = @($rows | Where-Object { $_.unknown -and $_.label -ne $act }).label -join ', '
     $detail = ($rows | ForEach-Object {
                  $sTxt = if ($null -eq $_.s5) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.s5*100) }
                  $wTxt = if ($null -eq $_.w7) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.w7*100) }
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
-    if ($silent) { Write-RotateLog "  no answer from $silent in time, asked twice: not known to be unusable, the next check asks again." DarkYellow }
+    if ($silent) { Write-RotateLog "  no answer from ${silent}: not known to be unusable, the next check asks again." DarkYellow }
     else { Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red }
     # Only memoize the over-bar decision: it does not depend on the active seat's omitted usage caches.
     # A process-local failed probe can hide a cache reading that the next process would see.
@@ -1728,6 +1732,11 @@ function Save-ProfileToken {
   }
 }
 
+# Why --best and --switch best have no seat to offer (`unknown`: see Rank-Accounts).
+function Get-NoSeatText($Rows) {
+  if ($Rows.unknown -contains $true) { 'No usable account answered. Try again.' } else { 'Every account is capped. Nothing to switch to.' }
+}
+
 function Resolve-Target {
   # 'best' is a KEYWORD, not a seat: --switch best / --rotate best pick the most headroom.
   # A real seat literally named 'best' still wins — it is checked first.
@@ -1735,7 +1744,7 @@ function Resolve-Target {
   if ($l -and $l -ieq 'best' -and -not (Test-Path (Join-Path $Root $l))) {
     $r = @(Rank-Accounts $true)
     $w = @($r | Where-Object usable)[0]
-    if (-not $w) { Write-Host $(if ($r.timedOut -contains $true) { 'No usable account answered in time - try again.' } else { 'Every account is capped - nothing to switch to.' }) -ForegroundColor Red; exit 1 }
+    if (-not $w) { Write-Host (Get-NoSeatText $r) -ForegroundColor Red; exit 1 }
     Write-Host ("Best headroom: {0} ({1}) - session {2}%" -f $w.label, (Profile-Email $w.label), [int][math]::Round($w.s5 * 100)) -ForegroundColor Cyan
     if ($w.fableCapped) { Write-Host "  NOTE: its FABLE window is capped - fine for Opus/Sonnet work, not for a Fable review." -ForegroundColor DarkYellow }
     return $w.label
@@ -1868,7 +1877,7 @@ switch ($mode) {
     Write-Host "Usable seats in ROTATION ORDER (soonest weekly renewal first - most perishable quota); rest by session:" -ForegroundColor Cyan
     foreach ($x in $r) {
       $mark = if ($x.label -eq $act) { '>' } else { ' ' }
-      if ($x.timedOut) { Write-Host ("  {0} {1,-8} NO ANSWER ({2})" -f $mark, $x.label, $x.why) -ForegroundColor DarkYellow; continue }
+      if ($x.unknown) { Write-Host ("  {0} {1,-8} NO ANSWER ({2})" -f $mark, $x.label, $x.why) -ForegroundColor DarkYellow; continue }
       if (-not $x.usable) { Write-Host ("  {0} {1,-8} UNUSABLE ({2})" -f $mark, $x.label, $x.why) -ForegroundColor Red; continue }
       $fs = if ($null -eq $x.fable) { 'fable  n/a' }
             else { "fable {0,3}%{1}" -f [int][math]::Round($x.fable * 100), $(if ($x.fableCapped) { ' CAPPED' } else { '' }) }
@@ -1878,7 +1887,7 @@ switch ($mode) {
     }
     $win = @($r | Where-Object usable)[0]
     Write-Host ""
-    if (-not $win) { Write-Host $(if ($r.timedOut -contains $true) { 'No usable account answered in time. Try again.' } else { 'Every account is capped. Nothing to switch to.' }) -ForegroundColor Red; exit 1 }
+    if (-not $win) { Write-Host (Get-NoSeatText $r) -ForegroundColor Red; exit 1 }
     if ($win.label -eq $act) { Write-Host "You are already on the account with the most headroom ($act)." -ForegroundColor Green }
     else { Write-Host ("Switch with:  claude-rotator --switch {0}      (or: --switch best)" -f $win.label) -ForegroundColor Green }
     break
