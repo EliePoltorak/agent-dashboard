@@ -221,7 +221,8 @@ Two things follow, and they are different fixes for different halves:
   That is the actual cause fix. Ranking the other seats does the same for a usage probe that got no answer
   within 12 s, and only for that (`Invoke-PrefetchProbe`; tested in `test-cli-access-fallback.ps1`): on
   2026-12-28 two checks ended in NO USABLE TARGET because the probes timed out. It adds one more round of probes, at most
-  about 24 s of extra waiting (48 s for both rounds), in every command that ranks the seats: the scheduled check,
+  about 24 s of extra waiting (48 s for both rounds with up to 12 probes, which is six seats for `--best` and
+  `--switch best`; longer with more), in every command that ranks the seats: the scheduled check,
   `--check-rotate --now`, `--ensure-cli-seat`, `--best` and `--switch best`. Fable probes and the desktop-app seat are not
   asked again. The log and `--best` call a seat the network gave no reading for "no answer", not unusable, unless it is the
   desktop-app seat, its last saved reading has a cap still in force, or its subscription access was refused.

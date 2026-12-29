@@ -23,6 +23,7 @@ foreach ($n in 'USERPROFILE','APPDATA','CLAUDE_ROTATOR_SELFTEST','CLAUDE_ROTATOR
   $envKeep[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) ("cli-access-" + [guid]::NewGuid().ToString('N'))
+$tempProfile = $root      # for the clean-up: the script's own $Root replaces $root
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 try {
 $env:USERPROFILE = $root
@@ -625,9 +626,9 @@ $null = Invoke-CheckRotate 0 $false $true 'test'
 Check 'the active seat keeps its own two tries, not four' ($script:probes['A'] -eq 2) "count=$($script:probes['A'])"
 # the real exception: a server that accepts the call and never answers
 $tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $tcp.Start(); $port = $tcp.LocalEndpoint.Port
-try { $ex = $null; try { $null = Invoke-WebRequest "http://127.0.0.1:$port/" -TimeoutSec 1 } catch { $ex = $_.Exception } } finally { $tcp.Stop() }
+try { $ex = $null; try { $null = Invoke-WebRequest "http://127.0.0.1:$port/" -NoProxy -TimeoutSec 1 } catch { $ex = $_.Exception } } finally { $tcp.Stop() }
 Check 'a real -TimeoutSec failure is read as a timeout' ((New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
-try { $ex = $null; $null = Invoke-WebRequest "http://127.0.0.1:$port/" -TimeoutSec 60 } catch { $ex = $_.Exception }
+try { $ex = $null; $null = Invoke-WebRequest "http://127.0.0.1:$port/" -NoProxy -TimeoutSec 60 } catch { $ex = $_.Exception }
 Check 'a refused connection is not' ($ex -and -not (New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
 
 # --- the real parallel prefetch: failures in the workers reach this process's memo, so they are not probed again ---
@@ -1619,7 +1620,7 @@ Check 'HKCU:\Environment is untouched' ($hkcuAfter -eq $hkcuBefore)
   $fail++; Write-Host "  FAIL  the run threw, so the checks after it never ran: $($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)" -ForegroundColor Red
 } finally {
   foreach ($n in $envKeep.Keys) { [Environment]::SetEnvironmentVariable($n, $envKeep[$n], 'Process') }
-  Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $tempProfile -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "`n$fail FAILED" -ForegroundColor Red; exit 1 }
 # Without a Python stand-in: setup-token, auth login, replaced marker and healthy seat all lack their token check.
