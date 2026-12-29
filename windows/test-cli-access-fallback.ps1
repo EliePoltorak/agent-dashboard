@@ -556,10 +556,17 @@ Check 'network failure is not reported as an access refusal' ($health.ok -eq $tr
 
 # --- a usage probe that timed out while ranking is sent once more; nothing else is ---
 $others = 'A','C','E','F'
-function Invoke-TimeoutCase([string]$PlanD) {     # B is active at 90%, every other seat but D is capped
-  Reset-Case; Clear-AppIdentity; Set-Active 'B'; $script:head['B'] = 0.90
+function Initialize-TimeoutCase([string]$PlanD, [string]$AppSeat, [hashtable]$SavedD) {     # B is active at 90%, every other seat but D is capped
+  Reset-Case; Clear-AppIdentity; if ($AppSeat) { Set-AppIdentity $AppSeat }; Set-Active 'B'; $script:head['B'] = 0.90
   foreach ($l in $others) { $script:plan[$l] = 'quota' }
   $script:plan['D'] = $PlanD
+  if ($SavedD) {     # D's last saved reading, too old to be served as fresh
+    @{ ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $UsageTTL - 3600; data = @{ label='D'; ok=$true; access='ok'; http=200; s5_util=0.2; w7_util=0.2; s5_stat='allowed'; w7_stat='allowed'; status='allowed' } + $SavedD } |
+      ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path (Join-Path $Root 'D') 'usage-cache.json') -Encoding UTF8
+  }
+}
+function Invoke-TimeoutCase([string]$PlanD, [string]$AppSeat, [hashtable]$SavedD) {
+  Initialize-TimeoutCase $PlanD $AppSeat $SavedD
   $script:rcT = Invoke-CheckRotate 0 $false $true 'test'
   $script:logT = Get-Content (Join-Path $Root '.rotate-log.txt') -Raw
 }
@@ -569,16 +576,43 @@ Check 'the timed-out seat was asked twice' ($script:probes['D'] -eq 2) "count=$(
 Check 'a real limit-reached answer is not asked again' (-not @($others | Where-Object { $script:probes[$_] -ne 1 })) (($others | ForEach-Object { "$_=$($script:probes[$_])" }) -join ' ')
 Invoke-TimeoutCase 'timeout'
 Check 'a seat that never answers: stays put (exit 3), asked twice and no more' ((Get-ActiveLabel) -eq 'B' -and $rcT -eq 3 -and $script:probes['D'] -eq 2) "rc=$rcT active=$(Get-ActiveLabel) count=$($script:probes['D'])"
-Check 'the log says no answer for D, and does not call every seat capped' ($logT -match 'D=sn/a/wn/a \(no answer within 12 s' -and $logT -match 'no answer from D in time' -and $logT -notmatch 'every alternative is capped') $logT
+Check 'the log says no answer for D, and does not call every seat capped' ($logT -match 'D=sn/a/wn/a \(no answer within 12 s' -and $logT -match 'no answer from D: not known to be unusable' -and $logT -notmatch 'every alternative is capped') $logT
 Check 'a timeout marks no seat disabled' (-not (Get-ChildItem $Root -Recurse -Filter 'access-disabled.json'))
-Reset-Case; Clear-AppIdentity; Set-AppIdentity 'D'; Set-Active 'B'; $script:head['B'] = 0.90; $script:plan['D'] = 'timeout'
-foreach ($l in $others) { $script:plan[$l] = 'quota' }
-$null = Invoke-CheckRotate 0 $false $true 'test'
-$logT = Get-Content (Join-Path $Root '.rotate-log.txt') -Raw
-Check 'a silent desktop-app seat is not called possibly usable' ($logT -match 'D=sn/a/wn/a \(no answer' -and $logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
-Clear-AppIdentity
+Invoke-TimeoutCase 'timeout' 'D'
+Check 'a silent desktop-app seat is not called possibly usable' ($logT -match 'D=sn/a/wn/a \(claude-account \(desktop app\)' -and $logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+Check 'a silent desktop-app seat is asked once: it is never a target' ($script:probes['D'] -eq 1) "count=$($script:probes['D'])"
+$hour = [string]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600)
+foreach ($cap in @{ s5_stat='rejected'; s5_reset=$hour }, @{ oi7_stat='rejected'; oi7_reset=$hour }) {
+  Invoke-TimeoutCase 'timeout' '' $cap
+  Check "a silent seat with a saved cap still in force ($(@($cap.Keys) -match 'stat')) is capped, not possibly usable" ($logT -match 'D=sn/a/wn/a \(no answer[^)]*cached cap in force\)' -and $logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+}
+Invoke-TimeoutCase 'timeout' '' @{ s5_stat='rejected'; s5_reset='1' }
+Check 'a saved cap that has run out does not count' ($logT -match 'no answer from D: not known') $logT
 Invoke-TimeoutCase 'network'
-Check 'another network failure is not asked again' ($rcT -eq 3 -and $script:probes['D'] -eq 1 -and $logT -match 'every alternative is capped') "rc=$rcT count=$($script:probes['D'])"
+Check 'another network failure is not asked again, and is not called capped' ($rcT -eq 3 -and $script:probes['D'] -eq 1 -and $logT -match 'no answer from D: not known' -and $logT -notmatch 'every alternative is capped') "rc=$rcT count=$($script:probes['D']) $logT"
+Invoke-TimeoutCase 'http401'
+Check 'a dead token is not called possibly usable' ($logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+
+# --best and --switch best with no seat to offer: both exit, so each runs in a child. The child gets this file's probe mock and throwaway home; --switch itself is
+# not run (it writes the real user environment once it finds a seat), only the function that resolves its 'best'.
+$kid = Join-Path $root 'best-child.ps1'
+Set-Content -LiteralPath $kid -Encoding UTF8 -Value @"
+param([string]`$How)
+`$script:probes = @{}; `$script:head = @{}; `$script:plan = @{ A='quota'; B='quota'; C='quota'; E='quota'; F='quota'; D=`$env:CLAUDE_ROTATOR_TEST_PLAN_D }
+. '$($PSScriptRoot -replace "'", "''")/claude-cli-account.ps1'
+`$global:ClaudeRotatorProbeOverride = { $($global:ClaudeRotatorProbeOverride) }
+if (`$How -eq 'best') { & '$($PSScriptRoot -replace "'", "''")/claude-cli-account.ps1' --best } else { Resolve-Target 'best' }
+"@
+$tryAgain = 'No usable account answered. Try again.'; $allCapped = 'Every account is capped. Nothing to switch to.'
+foreach ($t in @('resolve','timeout','',$tryAgain), @('resolve','timeout','D',$allCapped), @('best','network','',$tryAgain), @('best','timeout','D',$allCapped)) {
+  Initialize-TimeoutCase $t[1] $t[2]
+  $env:CLAUDE_ROTATOR_TEST_PLAN_D = $t[1]
+  $out = pwsh -NoProfile -File $kid $t[0] *>&1 | Out-String; $rcK = $LASTEXITCODE
+  $row = if ($t[0] -eq 'resolve') { $true } elseif ($t[2]) { $out -match 'D\s+UNUSABLE \(claude-account' } else { $out -match 'D\s+NO ANSWER' }
+  Check "$(if ($t[0] -eq 'best') { '--best' } else { '--switch best' }): D $($t[1])$(if ($t[2]) { ', the desktop-app seat' }) -> $($t[3])" ($rcK -eq 1 -and $out.Contains($t[3]) -and $row) "rc=$rcK $out"
+}
+$env:CLAUDE_ROTATOR_TEST_PLAN_D = $null
+Clear-AppIdentity
 Reset-Case; Clear-AppIdentity; Set-Active 'A'; $script:plan['A'] = 'timeout'
 $null = Invoke-CheckRotate 0 $false $true 'test'
 Check 'the active seat keeps its own two tries, not four' ($script:probes['A'] -eq 2) "count=$($script:probes['A'])"
@@ -613,11 +647,11 @@ function Probe-Usage { param([string]$Label, [string]$Model) <# MOCK-NO-NETWORK 
   [pscustomobject]@{ label=$Label; ok=$true; access='ok'; http=200; note=''; s5_util=0.1; w7_util=0.2; s5_stat='allowed'; w7_stat='allowed'; status='allowed' } }
 if ((Get-Command Probe-Usage -CommandType Function).Definition -notmatch 'MOCK-NO-NETWORK') { Write-Host 'ABORT: Probe-Usage is not the mock' -ForegroundColor Red; exit 2 }
 $env:CLAUDE_ROTATOR_SELFTEST = '0'
-try { Prefetch-Usage @('A','B') $true $true $true $true; Show-Usage *> $null }
+try { Prefetch-Usage @('A','B') $true $true $true @('A','B'); Show-Usage *> $null }
 finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
 $sent = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG | ForEach-Object Name | Sort-Object) -join ','
 $env:CLAUDE_ROTATOR_TEST_PROBE_LOG = $null
-Check 'workers: usage probe sent twice, Fable probe once; the usage display (C to F) asks each once' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,B_haiku_2,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
+Check 'workers: usage probe sent twice, Fable probe once; Show-Usage without -Refresh (C to F) asks each once (--usage and --status pass it, not covered here)' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,B_haiku_2,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
 $memoKeys = @($script:UnknownProbeMemo.Keys | Sort-Object) -join ','
 Check 'workers: an answered retry leaves no failure behind' ($memoKeys -eq 'A|-fable,B|-fable,C|,C|-fable,D|,D|-fable,E|,E|-fable,F|,F|-fable') $memoKeys
 
