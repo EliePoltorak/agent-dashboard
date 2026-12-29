@@ -613,12 +613,13 @@ function Probe-Usage { param([string]$Label, [string]$Model) <# MOCK-NO-NETWORK 
   [pscustomobject]@{ label=$Label; ok=$true; access='ok'; http=200; note=''; s5_util=0.1; w7_util=0.2; s5_stat='allowed'; w7_stat='allowed'; status='allowed' } }
 if ((Get-Command Probe-Usage -CommandType Function).Definition -notmatch 'MOCK-NO-NETWORK') { Write-Host 'ABORT: Probe-Usage is not the mock' -ForegroundColor Red; exit 2 }
 $env:CLAUDE_ROTATOR_SELFTEST = '0'
-try { Prefetch-Usage @('A','B') $true $true $true } finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
+try { Prefetch-Usage @('A','B') $true $true $true $true; Prefetch-Usage @('C') $true $true $true }
+finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
 $sent = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG | ForEach-Object Name | Sort-Object) -join ','
 $env:CLAUDE_ROTATOR_TEST_PROBE_LOG = $null
-Check 'workers: usage probe sent twice, Fable probe once' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,B_haiku_2') $sent
+Check 'workers: usage probe sent twice, Fable probe once; without the switch (C, a usage display) each once' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,B_haiku_2,C_fable_1,C_haiku_1') $sent
 $memoKeys = @($script:UnknownProbeMemo.Keys | Sort-Object) -join ','
-Check 'workers: an answered retry leaves no failure behind' ($memoKeys -eq 'A|-fable,B|-fable') $memoKeys
+Check 'workers: an answered retry leaves no failure behind' ($memoKeys -eq 'A|-fable,B|-fable,C|,C|-fable') $memoKeys
 
 # --- a pair the caller's memo already holds a failure for is not sent to a worker again (unless the cooldown is not honoured) ---
 $allModels = @(@{ m='haiku'; s='' }, @{ m='fable'; s='-fable' })

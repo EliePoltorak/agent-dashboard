@@ -642,12 +642,12 @@ function Get-PrefetchWork {
   } }
 }
 
-# One probe of the pre-fetch. A usage (Haiku) probe that timed out is sent once more: without an answer the ranking passes the seat over,
+# One probe of the pre-fetch. With -RetryTimeout (ranking only: a usage display just shows "no answer") a usage (Haiku) probe that timed out is sent once more: without an answer the ranking passes the seat over,
 # and on 2026-12-28 that ended in NO USABLE TARGET with seat D free. Not for Fable: a missing Fable answer never rules a seat out, and its tokens are scarce.
 function Invoke-PrefetchProbe {
-  param([string]$Label, [bool]$Refresh, [string]$Model, [string]$CacheSuffix, [bool]$HonorAccessCooldown)
+  param([string]$Label, [bool]$Refresh, [string]$Model, [string]$CacheSuffix, [bool]$HonorAccessCooldown, [bool]$RetryTimeout)
   $d = Get-UsageCached $Label $Refresh $Model $CacheSuffix $false $HonorAccessCooldown
-  if (-not $d.timedOut -or $Model -ne 'haiku') { return }
+  if (-not $RetryTimeout -or -not $d.timedOut -or $Model -ne 'haiku') { return }
   $script:UnknownProbeMemo.Remove("$Label|$CacheSuffix")      # or the retry is answered from the failure just stored
   $null = Get-UsageCached $Label $Refresh $Model $CacheSuffix $false $HonorAccessCooldown
 }
@@ -660,13 +660,13 @@ function Invoke-PrefetchProbe {
 # headerless non-2xx probe does not overwrite a cap still in force, so a seat in that
 # state is probed once more by the loop when its cached cap is past the TTL.
 function Prefetch-Usage {
-  param([string[]]$Labels, [bool]$Refresh, [bool]$WithFable = $true, [bool]$HonorAccessCooldown = $true)
+  param([string[]]$Labels, [bool]$Refresh, [bool]$WithFable = $true, [bool]$HonorAccessCooldown = $true, [bool]$RetryTimeout = $false)
   $models = @(@{ m='haiku'; s='' })
   if ($WithFable) { $models += @{ m='fable'; s='-fable' } }
   # The regression suite injects Probe-Usage. -Parallel would run in a clean runspace and miss
   # that fixture (and would be free to touch the network). In-process here is test-only.
   if ($env:CLAUDE_ROTATOR_SELFTEST -eq '1') {
-    foreach ($w in @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)) { Invoke-PrefetchProbe $w.l $Refresh $w.m $w.s $HonorAccessCooldown }
+    foreach ($w in @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)) { Invoke-PrefetchProbe $w.l $Refresh $w.m $w.s $HonorAccessCooldown $RetryTimeout }
     return
   }
   $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','New-ProbeNetworkResult','Invoke-PrefetchProbe','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Get-RankingTextHash','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
@@ -681,7 +681,7 @@ function Prefetch-Usage {
     $script:UnknownProbeMemo = @{}
     $script:CliVersion = $using:cliVer
     . ([scriptblock]::Create($using:fnText))
-    Invoke-PrefetchProbe $_.l $using:Refresh $_.m $_.s $using:HonorAccessCooldown
+    Invoke-PrefetchProbe $_.l $using:Refresh $_.m $_.s $using:HonorAccessCooldown $using:RetryTimeout
     # A failed probe is memoized in this runspace only: hand it back, so the ranking below does not probe it again.
     foreach ($k in @($script:UnknownProbeMemo.Keys)) { [pscustomobject]@{ k = $k; v = $script:UnknownProbeMemo[$k] } }
   }
@@ -905,7 +905,7 @@ function Rank-Accounts {
   $cands = Get-Candidates
   if (-not $cands) { return @() }
   $appSeats = @(Get-AppSeatLabels)
-  Prefetch-Usage $cands $Refresh $WithFable
+  Prefetch-Usage $cands $Refresh $WithFable $true $true
   # Prefetch can write fresh caches itself. Start the stability check after it, before ranking reads them.
   if ($NoTargetObservation) { $NoTargetObservation.inputs = Get-RankingInputs $NoTargetObservation.act -ObserveFableWrites }
   $rows = foreach ($l in $cands) {
