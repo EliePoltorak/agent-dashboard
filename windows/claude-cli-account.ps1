@@ -152,8 +152,14 @@ function New-AccessDisabledResult {
 function New-ProbeUnknownResult {
   # -Network marks a transport failure (timeout, DNS, reset): the one kind the access-refusal fallback may step onto.
   # An HTTP error status (a dead token's 401, a 5xx), a missing token or an unreadable catalog is not.
-  param([string]$Label, [string]$Note, [switch]$Network)
-  [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=[bool]$Network; note=(ConvertTo-SanitizedNote $Note) }
+  param([string]$Label, [string]$Note, [switch]$Network, [switch]$TimedOut)
+  [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=[bool]$Network; timedOut=[bool]$TimedOut; note=(ConvertTo-SanitizedNote $Note) }
+}
+
+# A call that ran into -TimeoutSec says nothing about the seat: say "no answer", so it does not read as a refusal or a cap.
+function New-ProbeNetworkResult([string]$Label, $Exception) {
+  if ($Exception -is [OperationCanceledException]) { return (New-ProbeUnknownResult $Label 'no answer within 12 s; not marking disabled' -Network -TimedOut) }
+  New-ProbeUnknownResult $Label ("probe failed: network; not marking disabled (" + $Exception.Message + ")") -Network
 }
 function Write-SeatHealth {
   param([bool]$Ok, [string]$Active, [string]$Reason)
@@ -348,7 +354,7 @@ function Probe-Usage {
     if ($family -notin @('haiku','fable')) { throw 'Usage probes require a family selector' }
     $cat = Invoke-WebRequest -SkipHttpErrorCheck -Method Get -Uri 'https://api.anthropic.com/v1/models?limit=100' -Headers $hdr -TimeoutSec 12
   } catch {
-    return (New-ProbeUnknownResult $Label ("probe failed: network; not marking disabled (" + $_.Exception.Message + ")") -Network)
+    return (New-ProbeNetworkResult $Label $_.Exception)
   }
   $catBody = [string]$cat.Content
   $catStatus = [int]$cat.StatusCode
@@ -374,7 +380,7 @@ function Probe-Usage {
     $r = Invoke-WebRequest -SkipHttpErrorCheck -Method Post -Uri 'https://api.anthropic.com/v1/messages' `
            -Headers $hdr -Body $body -ContentType 'application/json' -TimeoutSec 12
   } catch {
-    return (New-ProbeUnknownResult $Label ("probe failed: network; not marking disabled (" + $_.Exception.Message + ")") -Network)
+    return (New-ProbeNetworkResult $Label $_.Exception)
   }
   if (Test-SubscriptionDisabled ([int]$r.StatusCode) ([string]$r.Content)) {
     return (New-AccessDisabledResult $Label (Get-AccessCode ([string]$r.Content)) (Get-ErrorMessage ([string]$r.Content)) (Get-TokenFingerprint $tok))
@@ -636,6 +642,16 @@ function Get-PrefetchWork {
   } }
 }
 
+# One probe of the pre-fetch. A usage (Haiku) probe that timed out is sent once more: without an answer the ranking passes the seat over,
+# and on 2026-12-28 that ended in NO USABLE TARGET with seat D free. Not for Fable: a missing Fable answer never rules a seat out, and its tokens are scarce.
+function Invoke-PrefetchProbe {
+  param([string]$Label, [bool]$Refresh, [string]$Model, [string]$CacheSuffix, [bool]$HonorAccessCooldown)
+  $d = Get-UsageCached $Label $Refresh $Model $CacheSuffix $false $HonorAccessCooldown
+  if (-not $d.timedOut -or $Model -ne 'haiku') { return }
+  $script:UnknownProbeMemo.Remove("$Label|$CacheSuffix")      # or the retry is answered from the failure just stored
+  $null = Get-UsageCached $Label $Refresh $Model $CacheSuffix $false $HonorAccessCooldown
+}
+
 # Fire every probe at once instead of one at a time. Ten serial round-trips (2 per account)
 # took ~27s for 5 accounts, dominated by the fable probes' server-side queueing; concurrently
 # the wall clock is the slowest SINGLE probe (~8-11s). Each worker writes the very same cache
@@ -650,10 +666,10 @@ function Prefetch-Usage {
   # The regression suite injects Probe-Usage. -Parallel would run in a clean runspace and miss
   # that fixture (and would be free to touch the network). In-process here is test-only.
   if ($env:CLAUDE_ROTATOR_SELFTEST -eq '1') {
-    foreach ($l in $Labels) { foreach ($mm in $models) { $null = Get-UsageCached $l $Refresh $mm.m $mm.s $false $HonorAccessCooldown } }
+    foreach ($w in @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)) { Invoke-PrefetchProbe $w.l $Refresh $w.m $w.s $HonorAccessCooldown }
     return
   }
-  $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Get-RankingTextHash','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
+  $fnText = ('Profile-TokenFile','ConvertTo-SanitizedNote','Test-SubscriptionDisabled','Get-AccessCode','Get-ErrorMessage','Get-AccessMarkerPath','Get-TokenFingerprint','Read-AccessDisabled','Write-AccessDisabled','Clear-AccessDisabled','New-AccessDisabledResult','New-ProbeUnknownResult','New-ProbeNetworkResult','Invoke-PrefetchProbe','Set-FableClaimInference','Set-CacheClaimInference','Resolve-ProbeCatalogModel','Get-CliVersion','Probe-Usage','Read-UsageCacheFile','Get-CacheObservationMs','Get-LegacyFableCap','Get-FableObservationMs','Read-FableUsageCache','Get-UsableReset','Test-FableReadingCap','Get-RankingTextHash','Write-UsageCacheFile','Test-CapCached','Test-FableCapCached','Write-RotateLog','Get-UsageCached' |
     ForEach-Object { "function $_ {" + (Get-Command $_ -CommandType Function).Definition + "}" }) -join "`n"
   $work = @(Get-PrefetchWork $Labels $models $HonorAccessCooldown)
   $cliVer = Get-CliVersion      # once, here: each clean runspace below would otherwise start its own `claude --version`
@@ -665,7 +681,7 @@ function Prefetch-Usage {
     $script:UnknownProbeMemo = @{}
     $script:CliVersion = $using:cliVer
     . ([scriptblock]::Create($using:fnText))
-    $null = Get-UsageCached $_.l $using:Refresh $_.m $_.s $false $using:HonorAccessCooldown
+    Invoke-PrefetchProbe $_.l $using:Refresh $_.m $_.s $using:HonorAccessCooldown
     # A failed probe is memoized in this runspace only: hand it back, so the ranking below does not probe it again.
     foreach ($k in @($script:UnknownProbeMemo.Keys)) { [pscustomobject]@{ k = $k; v = $script:UnknownProbeMemo[$k] } }
   }
@@ -898,7 +914,7 @@ function Rank-Accounts {
           else { [pscustomobject]@{ ok = $false; note = 'not probed' } }
     if (-not $u.ok) {
       $whyAccess = if ($u.access) { [string]$u.access } else { 'unknown' }
-      [pscustomobject]@{ label=$l; usable=$false; why=$u.note; access=$whyAccess; net=[bool]$u.net; score=9 }
+      [pscustomobject]@{ label=$l; usable=$false; why=$u.note; access=$whyAccess; net=[bool]$u.net; timedOut=[bool]$u.timedOut; score=9 }
       continue
     }
     $s5 = [double]$u.s5_util; $w7 = [double]$u.w7_util
@@ -1475,12 +1491,16 @@ function Invoke-CheckRotateCore {
     # Never rotate onto a fable-capped seat to escape this, and (unless the active seat is already blocked,
     # see $overBar above) never onto one that would re-trigger next tick. Surface loudly and leave it to
     # the owner — the same boundary codex_failover_review.py draws around redeeming a reset.
-    $detail = (Rank-Accounts $false $false | ForEach-Object {
+    $rows = @(Rank-Accounts $false $false)
+    $app = @(Get-AppSeatLabels)      # never a target, so its silence changes nothing
+    $silent = @($rows | Where-Object { $_.timedOut -and $_.label -ne $act -and $app -notcontains $_.label }).label -join ', '
+    $detail = ($rows | ForEach-Object {
                  $sTxt = if ($null -eq $_.s5) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.s5*100) }
                  $wTxt = if ($null -eq $_.w7) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.w7*100) }
                  "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
-    Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red
+    if ($silent) { Write-RotateLog "  no answer from $silent in time, asked twice: not known to be unusable, the next check asks again." DarkYellow }
+    else { Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red }
     # Only memoize the over-bar decision: it does not depend on the active seat's omitted usage caches.
     # A process-local failed probe can hide a cache reading that the next process would see.
     $rankedInputs = if ($observation) { $observation.inputs }
@@ -1713,8 +1733,9 @@ function Resolve-Target {
   # A real seat literally named 'best' still wins — it is checked first.
   param([string]$l)
   if ($l -and $l -ieq 'best' -and -not (Test-Path (Join-Path $Root $l))) {
-    $w = @(Rank-Accounts $true | Where-Object usable)[0]
-    if (-not $w) { Write-Host "Every account is capped - nothing to switch to." -ForegroundColor Red; exit 1 }
+    $r = @(Rank-Accounts $true)
+    $w = @($r | Where-Object usable)[0]
+    if (-not $w) { Write-Host $(if ($r.timedOut -contains $true) { 'No usable account answered in time - try again.' } else { 'Every account is capped - nothing to switch to.' }) -ForegroundColor Red; exit 1 }
     Write-Host ("Best headroom: {0} ({1}) - session {2}%" -f $w.label, (Profile-Email $w.label), [int][math]::Round($w.s5 * 100)) -ForegroundColor Cyan
     if ($w.fableCapped) { Write-Host "  NOTE: its FABLE window is capped - fine for Opus/Sonnet work, not for a Fable review." -ForegroundColor DarkYellow }
     return $w.label
@@ -1847,6 +1868,7 @@ switch ($mode) {
     Write-Host "Usable seats in ROTATION ORDER (soonest weekly renewal first - most perishable quota); rest by session:" -ForegroundColor Cyan
     foreach ($x in $r) {
       $mark = if ($x.label -eq $act) { '>' } else { ' ' }
+      if ($x.timedOut) { Write-Host ("  {0} {1,-8} NO ANSWER ({2})" -f $mark, $x.label, $x.why) -ForegroundColor DarkYellow; continue }
       if (-not $x.usable) { Write-Host ("  {0} {1,-8} UNUSABLE ({2})" -f $mark, $x.label, $x.why) -ForegroundColor Red; continue }
       $fs = if ($null -eq $x.fable) { 'fable  n/a' }
             else { "fable {0,3}%{1}" -f [int][math]::Round($x.fable * 100), $(if ($x.fableCapped) { ' CAPPED' } else { '' }) }
@@ -1856,7 +1878,7 @@ switch ($mode) {
     }
     $win = @($r | Where-Object usable)[0]
     Write-Host ""
-    if (-not $win) { Write-Host "Every account is capped. Nothing to switch to." -ForegroundColor Red; exit 1 }
+    if (-not $win) { Write-Host $(if ($r.timedOut -contains $true) { 'No usable account answered in time. Try again.' } else { 'Every account is capped. Nothing to switch to.' }) -ForegroundColor Red; exit 1 }
     if ($win.label -eq $act) { Write-Host "You are already on the account with the most headroom ($act)." -ForegroundColor Green }
     else { Write-Host ("Switch with:  claude-rotator --switch {0}      (or: --switch best)" -f $win.label) -ForegroundColor Green }
     break
