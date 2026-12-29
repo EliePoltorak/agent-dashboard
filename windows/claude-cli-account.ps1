@@ -915,11 +915,12 @@ function Rank-Accounts {
           else { [pscustomobject]@{ ok = $false; note = 'not probed' } }
     if (-not $u.ok) {
       $whyAccess = if ($u.access) { [string]$u.access } else { 'unknown' }
-      # unknown: the network gave no reading, and neither the desktop app nor a cached cap (session, weekly, or Fable: Gate C needs it) rules the seat out. The same rule as Select-RotationTarget's fallback.
+      # unknown: the network gave no reading, and neither the desktop app, nor a cached cap (session, weekly, or Fable: Gate C needs it), nor a refusal marker (Fable's 403 beside this failed probe) rules the seat out. The same rule as Select-RotationTarget's fallback.
       $isApp  = ($appSeats -contains $l)
       $capped = [bool]$u.net -and ((Test-CapCached $l 'default') -or (Test-CapCached $l 'fable'))
-      $why = if ($isApp) { 'claude-account (desktop app) is on this seat' } elseif ($capped) { "$($u.note); cached cap in force" } else { $u.note }
-      [pscustomobject]@{ label=$l; usable=$false; why=$why; access=$whyAccess; net=[bool]$u.net; unknown=([bool]$u.net -and -not $isApp -and -not $capped); score=9 }
+      $refused = [bool]$u.net -and [bool](Read-AccessDisabled $l)
+      $why = "$(if ($isApp) { 'claude-account (desktop app) is on this seat; ' })$($u.note)$(if ($refused) { '; subscription access refused (403)' } elseif ($capped) { '; cached cap in force' })"
+      [pscustomobject]@{ label=$l; usable=$false; why=$why; access=$whyAccess; net=[bool]$u.net; unknown=([bool]$u.net -and -not $isApp -and -not $capped -and -not $refused); score=9 }
       continue
     }
     $s5 = [double]$u.s5_util; $w7 = [double]$u.w7_util

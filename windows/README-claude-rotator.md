@@ -224,7 +224,7 @@ Two things follow, and they are different fixes for different halves:
   about 24 s of extra waiting (48 s for both rounds), in every command that ranks the seats: the scheduled check,
   `--check-rotate --now`, `--ensure-cli-seat`, `--best` and `--switch best`. Fable probes and the desktop-app seat are not
   asked again. The log and `--best` call a seat the network gave no reading for "no answer", not unusable, unless it is the
-  desktop-app seat or its last saved reading has a cap still in force.
+  desktop-app seat, its last saved reading has a cap still in force, or its subscription access was refused.
 - **The bar at 85 is the margin**, not the cure: it puts ~44 minutes between the first
   trip-eligible probe and the wall at that burn rate, against the ~29-minute worst blind spell
   observed. The agent proposed 75 (~74 min, 2.5x the spell); the owner chose **85** on churn

@@ -61,7 +61,7 @@ $global:ClaudeRotatorProbeOverride = {
     if ($plan -eq 'fable-net') {     # the Fable probe alone fails on the network; the haiku one reads normally
       return [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=$true; note='probe failed: network; not marking disabled' }
     }
-    if ($plan -eq 'fable-disabled') {
+    if ($plan -in @('fable-disabled','network+fable-disabled')) {
       return [pscustomobject]@{ label=$Label; ok=$false; access='disabled'; http=403; code='oauth_org_not_allowed'; note='subscription disabled (403 oauth_org_not_allowed)' }
     }
     if ($plan -eq 'fable-overlap') {
@@ -78,7 +78,7 @@ $global:ClaudeRotatorProbeOverride = {
       note='subscription disabled (403 oauth_org_not_allowed)'; tokfp=(Get-TokenFingerprint (TokenOf $Label))     # as Probe-Usage: the token it sent
     }
   }
-  if ($plan -eq 'network') {
+  if ($plan -in @('network','network+fable-disabled')) {
     return [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=$true; note='probe failed: network; not marking disabled' }
   }
   if ($plan -eq 'timeout' -or ($plan -eq 'timeout-once' -and $script:probes[$Label] -eq 1)) {
@@ -594,6 +594,11 @@ Invoke-TimeoutCase 'network'
 Check 'another network failure is not asked again, and is not called capped' ($rcT -eq 3 -and $script:probes['D'] -eq 1 -and $logT -match 'no answer from D: not known' -and $logT -notmatch 'every alternative is capped') "rc=$rcT count=$($script:probes['D']) $logT"
 Invoke-TimeoutCase 'http401'
 Check 'a dead token is not called possibly usable' ($logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+Invoke-TimeoutCase 'http401' 'D'
+Check 'a dead token on the desktop-app seat stays visible beside the app-seat reason' ($logT -match 'D=sn/a/wn/a \(claude-account \(desktop app\) is on this seat; probe failed: http 401') $logT
+Initialize-TimeoutCase 'network+fable-disabled'
+$rows = @(Rank-Accounts $true); $d = $rows | Where-Object label -eq 'D'
+Check 'no usage reading, but Fable refused with a 403: refused, not possibly usable' (-not $d.unknown -and $d.why -match 'network.*subscription access refused \(403\)' -and (Get-NoSeatText $rows) -match '^Every account is capped') "unknown=$($d.unknown) why=$($d.why)"
 
 # --best and --switch best with no seat to offer: both exit, so each runs in a child. The child gets this file's probe mock and throwaway home; --switch itself is
 # not run (it writes the real user environment once it finds a seat), only the function that resolves its 'best'.
@@ -621,7 +626,7 @@ Check 'the active seat keeps its own two tries, not four' ($script:probes['A'] -
 # the real exception: a server that accepts the call and never answers
 $tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $tcp.Start(); $port = $tcp.LocalEndpoint.Port
 try { $ex = $null; try { $null = Invoke-WebRequest "http://127.0.0.1:$port/" -TimeoutSec 1 } catch { $ex = $_.Exception } } finally { $tcp.Stop() }
-Check 'a real -TimeoutSec failure is read as no answer' ((New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
+Check 'a real -TimeoutSec failure is read as a timeout' ((New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
 try { $ex = $null; $null = Invoke-WebRequest "http://127.0.0.1:$port/" -TimeoutSec 60 } catch { $ex = $_.Exception }
 Check 'a refused connection is not' ($ex -and -not (New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
 
@@ -649,13 +654,13 @@ function Probe-Usage { param([string]$Label, [string]$Model) <# MOCK-NO-NETWORK 
   [pscustomobject]@{ label=$Label; ok=$true; access='ok'; http=200; note=''; s5_util=0.1; w7_util=0.2; s5_stat='allowed'; w7_stat='allowed'; status='allowed' } }
 if ((Get-Command Probe-Usage -CommandType Function).Definition -notmatch 'MOCK-NO-NETWORK') { Write-Host 'ABORT: Probe-Usage is not the mock' -ForegroundColor Red; exit 2 }
 $env:CLAUDE_ROTATOR_SELFTEST = '0'
-try { Prefetch-Usage @('A','B') $true $true $true @('A','B'); Show-Usage *> $null }
+try { Prefetch-Usage @('A','B') $true $true $true @('A'); Show-Usage *> $null }
 finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
 $sent = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG | ForEach-Object Name | Sort-Object) -join ','
 $env:CLAUDE_ROTATOR_TEST_PROBE_LOG = $null
-Check 'workers: usage probe sent twice, Fable probe once; Show-Usage without -Refresh (C to F) asks each once (--usage and --status pass it, not covered here)' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,B_haiku_2,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
+Check 'workers: only the seat on the retry list (A, not B) has its usage probe sent twice, a Fable probe goes once; Show-Usage without -Refresh (C to F) asks each once (--usage and --status pass it, not covered here)' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
 $memoKeys = @($script:UnknownProbeMemo.Keys | Sort-Object) -join ','
-Check 'workers: an answered retry leaves no failure behind' ($memoKeys -eq 'A|-fable,B|-fable,C|,C|-fable,D|,D|-fable,E|,E|-fable,F|,F|-fable') $memoKeys
+Check 'workers: an answered retry (A) leaves no failure behind, an unanswered single try (B) does' ($memoKeys -eq 'A|-fable,B|,B|-fable,C|,C|-fable,D|,D|-fable,E|,E|-fable,F|,F|-fable') $memoKeys
 
 # --- a pair the caller's memo already holds a failure for is not sent to a worker again (unless the cooldown is not honoured) ---
 $allModels = @(@{ m='haiku'; s='' }, @{ m='fable'; s='-fable' })
