@@ -1380,7 +1380,7 @@ Invoke-SwitchRelaunch 'D'
       @{ n = 'r9g5'; what = 'another seat, whose departure nothing acknowledged'; left = 'C'; ns = '[]'; marker = $true; pinDep = 'x0'; note = 'Sidebar: edits on D, groups on C not synced; see report.txt'; rep = 'pending departure was dismissed; group edits the sync had saved are applied at the next switch, for any others switch to a seat' })) {
     $sc = New-Scenario $gc.n; $env:STUB_LOG = Join-Path $sc 'stub.log'
     $st = Join-Path $sc '.claude-app-seats'
-    @{ state = 'failed'; seat = 'D'; leaving = $gc.left; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+    @{ state = 'failed'; seat = $(if ($gc.left -ceq 'D') { 'C' } else { 'D' }); leaving = $gc.left; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
     New-Item -ItemType Directory -Path "$st\.sidebar-sync-work\20261001-000000" -Force | Out-Null
     ('{"not_synced":' + $gc.ns + ',"dismissed":[],"groups_redo":["' + $gc.left + '"]}') | Set-Content "$st\.sidebar-sync-work\20261001-000000\result.json"
     if ($gc.marker) { '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' | Set-Content "$st\D\sidebar-departure.json" }
