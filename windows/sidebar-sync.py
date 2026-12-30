@@ -809,10 +809,10 @@ def held_gid(copies, ba, assign):
 
 
 def stays_out(top, seat, org, cli, copies, ba, assign, gid):
-    """For a revival of `gid`: True when the log's newest word on the session is this seat's own un-grouping and no copy was put into the group since the baseline `ba` (what is
-    in it is an older second copy), so the revival does not take the session back in."""
+    """For a revival of `gid`: True when the log's newest word on the session is this seat's own un-grouping and all that is in the group is an older second copy (not the preferred
+    copy, and none put there since the baseline `ba`), so the revival does not take the session back in."""
     o = top.get(('m', org, cli))
-    return o is not None and o['op'] == 'ungroup' and o['from_seat'] == seat and not any(assign.get(r.sid) == gid and ba.get(r.sid) != gid for r in copies)
+    return o is not None and o['op'] == 'ungroup' and o['from_seat'] == seat and assign.get(copies[0].sid) != gid and not any(assign.get(r.sid) == gid and ba.get(r.sid) != gid for r in copies)
 
 
 # ---- the edit log ------------------------------------------------------------------------------------------------------------------
@@ -1012,8 +1012,10 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         # = the user edited it on the seat that still has it: revived under the SAME cid with its current full membership (leaving seat wins), and every session the delivered membership
         # had that is no longer in it goes to where it actually is now (a move to its group, or an ungroup when it has none) as a new op, so it beats any older or deferred move
         gd = gs['gdel'].setdefault(org, {}).setdefault(seat, {})
-        # the baseline leaves such a group out; for "was this copy in its group all along" (held_gid) its members count too
-        eba = {**ba, **{sid: gid for gid, E in gd.items() if gid not in bg and isinstance(E, dict) for sid in E.get('members') or []}}
+        # the baseline leaves such a group out; for "was this copy in its group all along" (held_gid) the members it was SEEN with at launch count too. Not those of a group that is gone
+        # (the delete landed: nobody took them out here) or that was never observed
+        kept = {gid: set(E.get('members') or []) for gid, E in gd.items() if gid not in bg and gid in v['names'] and isinstance(E, dict)}
+        eba = {**{sid: gid for gid, m in kept.items() if gd[gid].get('obs') or not gd[gid].get('inst') for sid in m}, **ba}
         top_m = newest_by_key(gs['ops'])
         for gid, E in sorted(gd.items()):
             if gid in bg or not df.clean or not isinstance(E, dict):
@@ -1079,7 +1081,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 continue
             bgid, ngid = pref_gid(cps, ba), held_gid(cps, eba, v['assign'])
             bcid, ncid = gm.get(bgid) if bgid else None, gm.get(ngid) if ngid else None
-            put = next((r.sid for r in cps if ngid and v['assign'].get(r.sid) == ngid and ba.get(r.sid) != ngid), None)          # a copy that was put into the group since the baseline
+            put = next((r.sid for r in cps if ngid and v['assign'].get(r.sid) == ngid and eba.get(r.sid) != ngid), None)          # a copy that was put into the group since the baseline
             last = newest_m.get(('m', org, cli))
             # the baseline's group can be the one a second copy sat in: the PREFERRED copy put there too is still a move when the log last said something else (an un-grouping, or another group)
             first = next((r.sid for r in cps if v['assign'].get(r.sid) is not None), None)
@@ -1093,8 +1095,8 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 sid = put or next(r.sid for r in cps if v['assign'].get(r.sid) == ngid)
                 if disp.get('assign', {}).get(sid) == ngid:
                     continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
-                if sid in ((gd.get(ngid) or {}).get('members') or []):
-                    continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit
+                if sid in kept.get(ngid, ()):
+                    continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit; when 1b revived the group it logged its members itself
                 if ('m', org, cli) in logged:
                     continue                                    # no baseline for this workspace: the log's op for the session stands
                 add('move', cid=ncid, cli=cli)

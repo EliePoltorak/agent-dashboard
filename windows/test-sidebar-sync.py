@@ -5,6 +5,7 @@
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -4286,6 +4287,77 @@ def r_log_c():
     return g
 
 
+def test_groups_copies():
+    """Every combination of one or two copies of a session, their groups before and now, the log's last word, a group revived / kept / gone / unobserved, and a confirmed or unconfirmed
+    visit, against ONE rule: the session's copy is the first one that is in a group before or now. That copy changed = the edit (out of its group: a copy put elsewhere counts, else an
+    un-grouping); it did not change = no edit. A revival takes in what is in the group, except an older second copy of a session this seat un-grouped."""
+    names = {'ga': 'cA', 'gb': 'cB', 'gk': 'cK'}
+
+    def run(copies, base, now, last, conf, gk, edited, members):
+        recs = {s: SS.Rec(s, 'cli1', False, 9 - i, 't1', R_ORG) for i, s in enumerate(copies)}
+        recs['local_d2'] = SS.Rec('local_d2', 'cli2', False, 2, 't2', R_ORG)
+        gs = SS.empty_gstate()
+        gs['gids'], gs['names'] = {R_ORG: {'D': {'ga': 'cA', 'gb': 'cB'}}}, {R_ORG: {'cA': 'Alpha', 'cB': 'Beta'}}
+        groups = [('ga', 'Alpha'), ('gb', 'Beta')]
+        if gk:
+            gs['gids'][R_ORG]['D']['gk'], gs['dead'] = 'cK', {R_ORG: ['cK']}
+            gs['gdel'] = {R_ORG: {'D': {'gk': {'cid': 'cK', 'name': 'Kept', 'members': members, 'dmembers': members, 'inst': True, 'obs': gk != 'unobserved', 'gen': 'g'}}}}
+            if gk != 'gone':
+                groups.append(('gk', 'Kept2' if edited else 'Kept'))
+        elif edited:
+            gs['dead'], groups[0] = {R_ORG: ['cA']}, ('ga', 'Alpha2')
+        if last:
+            SS.g_add(gs, R_ORG, last[0], last[1], 'dep0', cli='cli1', **({'cid': last[2]} if last[2] else {}))
+        n = len(gs['ops'])
+        b = {'groups': {'ga': {'name': 'Alpha', 'pos': 0}, 'gb': {'name': 'Beta', 'pos': 1}}, 'assign': {**{s: g for s, g in base.items() if g and g != 'gk'}, 'local_d2': 'gb'}}
+        SS.g_departure(gs, 'D', R_ACCT, {R_SC: b}, {R_SC: conf}, {}, {}, SS.Df(True, '', r_store(groups, {**{s: g for s, g in now.items() if g}, 'local_d2': 'gb'}), None, True),
+                       SS.View(recs), 'dep1', [], SS.GPlan())
+        ops = [o for o in gs['ops'][n:] if o.get('cli') == 'cli1']
+        return (ops[-1]['op'], ops[-1].get('cid')) if ops else None
+
+    lasts = [None, ('ungroup', 'D', None), ('ungroup', 'E', None), ('move', 'D', 'cA'), ('move', 'D', 'cB'), ('move', 'E', 'cB')]
+    bad, n = [], 0
+    for copies in (['local_d1'], ['local_d1', 'local_dx']):
+        for gk in (None, 'kept', 'gone', 'unobserved'):
+            where = [None, 'ga', 'gb'] + (['gk'] if gk else [])
+            for bv in itertools.product(where, repeat=len(copies)):
+                for nv in itertools.product([g for g in where if not (gk == 'gone' and g == 'gk')], repeat=len(copies)):
+                    base, now = dict(zip(copies, bv)), dict(zip(copies, nv))
+                    members = [s for s in copies if base[s] == 'gk']
+                    if gk == 'gone':                                    # the delete landed: at launch nobody was in it
+                        base = {s: None if g == 'gk' else g for s, g in base.items()}
+                    first = next((s for s in copies if base[s] or now[s]), None)
+                    edit = None
+                    if first and base[first] != now[first]:
+                        dest = now[first] or next((now[s] for s in copies if now[s] and now[s] != base[s]), None)
+                        edit = ('move', names[dest]) if dest else ('ungroup', None)
+                    for edited, last, conf in itertools.product((False, True) if gk != 'gone' else (False,), lasts, (True, False)):
+                        n += 1
+                        got = run(copies, base, now, last, conf, gk, edited, members)
+                        said = (last[0], last[2]) if last else None
+                        back = 'gk' if gk else 'ga'
+                        revived = gk != 'unobserved' and (edited or gk == 'kept' and sorted(s for s in copies if now[s] == 'gk') != members)
+                        why = None
+                        if edit and conf and gk != 'unobserved' and (got or said) != edit:
+                            # not logged before and still in the same group through another copy: there is nothing to correct
+                            if not (said is None and edit[0] == 'move' and got is None and edit[1] in [names.get(g) for g in base.values()]):
+                                why = 'an edit lost or wrong'
+                        elif edit and not conf and got not in (None, edit) and not revived:
+                            why = 'unconfirmed: a wrong op'
+                        elif not edit and got:
+                            in_it = back in now.values()
+                            restated = gk == 'kept' and revived and any(base[s] == 'gk' and now[s] != 'gk' for s in copies) and got == ('move', names.get(now[first]))
+                            if not restated and not (revived and in_it and got == ('move', names[back])):
+                                why = 'an op without an edit'
+                            elif not restated and last and last[:2] == ('ungroup', 'D') and now[copies[0]] != back:
+                                why = 'a revival took back a session un-grouped here'
+                        if not edit and revived and conf and now[copies[0]] == back and got != ('move', names[back]):
+                            why = 'a revival dropped a member'
+                        if why:
+                            bad.append((why, base, now, last, conf, gk, edited, got))
+    check('R-2C every combination of copies, groups, history and visit follows the one rule (%d)' % n, n > 17000 and not bad, '%d: %s' % (len(bad), bad[:3]))
+
+
 def test_groups_r1(tmp):
     # A (CR23): a delivery that touched EVERY baseline item must not turn a total loss into deletions / un-groupings
     base = {R_SC: {'groups': {'ga': {'name': 'Alpha', 'pos': 0}, 'gb': {'name': 'Beta', 'pos': 1}}, 'assign': {'local_d1': 'ga', 'local_d2': 'gb'}}}
@@ -4980,6 +5052,7 @@ def main():
             test_groups_fix3(tmp)
             test_groups_prepush(tmp)
         elif '--r1-only' in sys.argv:            # just the PR #111 round-1 fix tests
+            test_groups_copies()
             test_groups_r1(tmp)
         elif '--fix2-only' in sys.argv:            # just the fix-round-2 tests (a quick loop while working on them)
             test_groups_fix2(tmp)
@@ -4994,6 +5067,7 @@ def main():
             test_groups_fix2(tmp)
             test_groups_fix3(tmp)
             test_groups_prepush(tmp)
+            test_groups_copies()
             test_groups_r1(tmp)
     finally:
         SS.live_created = REAL_LIVE_CREATED
