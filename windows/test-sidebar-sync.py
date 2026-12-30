@@ -4324,6 +4324,32 @@ def test_groups_r1(tmp):
                        SS.Df(True, '', r_store(ab, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}), None, True), two, 'dep9', [], SS.GPlan())
         r = [(o['op'], o.get('cli'), o.get('cid')) for o in g2['ops'][n:] if o['op'] != 'order']
         check('R-2C the preferred copy put into the second copy\'s group, the log last said %s' % last['op'], r == want, str(r))
+    # ... in an unconfirmed visit the app may have put it back itself: reported, never logged; and only the second copy put there is no edit of the session's group
+    def back(conf, base_asg, now_asg, last):
+        g2, gp2, ln = dgs(), SS.GPlan(), []
+        SS.g_add(g2, R_ORG, last['op'], 'D', 'dep8', **{k: x for k, x in last.items() if k != 'op'})
+        n = len(g2['ops'])
+        SS.g_departure(g2, 'D', R_ACCT, {R_SC: {'groups': base[R_SC]['groups'], 'assign': base_asg}}, {R_SC: conf}, {}, {}, SS.Df(True, '', r_store(ab, now_asg), None, True), two, 'dep9', ln, gp2)
+        return [o['op'] for o in g2['ops'][n:] if o['op'] != 'order'], 'D' in gp2.redo and any('is back in the group' in x for x in ln)
+    r = back(False, {'local_dx': 'ga', 'local_d2': 'gb'}, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}, {'op': 'ungroup', 'cli': 'cli1'})
+    check('R-2C an unconfirmed visit with the preferred copy back in the second copy\'s group: reported, no op', r == ([], True), str(r))
+    r = back(True, {'local_d1': 'ga', 'local_d2': 'gb'}, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}, {'op': 'move', 'cli': 'cli1', 'cid': 'cB'})
+    check('R-2C only the second copy put into the session\'s group: no op, the newer move elsewhere stands', r == ([], False), str(r))
+    # ... and a group the app kept although a delivered delete should have removed it (gk, absent from the baseline)
+    def kept(now_asg, base_asg, members, name='Kept'):
+        g2 = dgs()
+        g2['gids'][R_ORG]['D']['gk'] = 'cK'
+        g2['dead'] = {R_ORG: ['cK']}
+        g2['gdel'] = {R_ORG: {'D': {'gk': {'cid': 'cK', 'name': 'Kept', 'members': members, 'dmembers': members, 'inst': True, 'obs': True, 'gen': 'g0'}}}}
+        SS.g_departure(g2, 'D', R_ACCT, {R_SC: {'groups': base[R_SC]['groups'], 'assign': base_asg}}, {R_SC: True}, {}, {}, SS.Df(True, '', r_store(ab + [('gk', name)], now_asg), None, True), two, 'dep9', [], SS.GPlan())
+        o = [(o['op'], o.get('cid')) for o in g2['ops'] if o.get('cli') == 'cli1']
+        return o[-1] if o else None
+    r = kept({'local_dx': 'ga', 'local_d2': 'gb'}, {'local_dx': 'ga', 'local_d2': 'gb'}, ['local_d1'])
+    check('R-2C taken out of a kept group, the second copy in another: an un-grouping', r == ('ungroup', None), str(r))
+    r = kept({'local_dx': 'gk', 'local_d2': 'gb'}, {'local_d1': 'ga', 'local_d2': 'gb'}, ['local_dx'], 'Kept2')
+    check('R-2C un-grouped while the second copy sits in a kept, renamed group: an un-grouping', r == ('ungroup', None), str(r))
+    r = kept({'local_d1': 'gk', 'local_d2': 'gb'}, {'local_d2': 'gb'}, ['local_d1'], 'Kept2')
+    check('R-2C (control) a genuine member of a kept, renamed group stays in it', r == ('move', 'cK'), str(r))
     # ... and a revival of the second copy's group does not take the un-grouped session with it
     g2 = dgs()
     g2['dead'] = {R_ORG: ['cA']}

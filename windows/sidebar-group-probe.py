@@ -406,6 +406,8 @@ def run_check(a):
 def undone_text(r):
     if r.get('phase', 'add') == 'add':
         return 'its Local Storage is the original again'
+    if r['phase'] == 'setup3':
+        return 'its Local Storage is as probe 2 (--remove) staged it: that removal is still queued and is sent at the next launch of the seat, and this record of it is gone'
     return 'its Local Storage is as it was before the %s step; the groups the earlier probe steps made are still there: delete them in the app' % r['phase']
 
 
