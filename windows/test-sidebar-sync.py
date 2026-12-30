@@ -5097,6 +5097,24 @@ def test_groups_r1(tmp):
         check('R-BB a delivered rename%s: every manual section of the staged store carries its group\'s name' % (' with an order op' if with_order else ''),
               g.staged and 'Alpha9' in gnm.values() and secnames == gnm and n_order == (1 if with_order else 0), str(secnames) + str(gnm) + str(n_order))
 
+    # a move into a deleted group (cX), and the session in a group of this seat: first read here = the seat's own membership is logged; known here before = the log's op stands.
+    # In both readers: a departure with no baseline for the workspace, and the target of a switch (the seat already knows its other group, and its new one has the deleted group's name)
+    for how in ('departure', 'target'):
+        for known in (False, True):
+            gs = SS.empty_gstate()
+            gs['gids'] = {R_ORG: {'D': {'ga': 'cA', **({'gb': 'cB'} if known else {})}}}
+            gs['names'] = {R_ORG: {'cA': 'Alpha', 'cB': 'Beta', 'cX': 'Beta'}}
+            SS.g_add(gs, R_ORG, 'move', 'C', 'depC', cid='cX', cli='cli1')
+            gs['dead'][R_ORG] = ['cX'] + ([] if known else ['cB'])
+            df = SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'gb'}), None, True)
+            if how == 'departure':
+                SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, df, r_view(1), 'depD', [], SS.GPlan())
+            else:
+                SS.g_target_unknown(gs, 'D', R_ACCT, df, r_view(1), 'depD', SS.GPlan())
+            top = SS.newest_by_key(gs['ops'])[('m', R_ORG, 'cli1')]
+            want = ('C', 'cX') if known else ('D', gs['gids'][R_ORG]['D']['gb'])
+            check('dead move, %s: a membership in a group %s' % (how, 'the seat already knew leaves the log as it is' if known else 'first read on the seat is logged as its own'), (top['from_seat'], top['cid']) == want, str(gs['ops']))
+
     # DD: the "read additively" report line says so when that read also seeded the initial group order
     gs, lines = SS.empty_gstate(), []
     SS.g_departure(gs, 'D', R_ACCT, {}, {}, {}, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}), None, True), r_view(1), 'depD', lines, SS.GPlan())

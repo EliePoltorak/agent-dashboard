@@ -424,7 +424,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
         if why:
             if grp_p:
                 # a first departure the group state has never read (no gdeps entry, no group baseline: a GROUP fact, whatever the pin state says) is read ADDITIVELY, like the target
-                # (S8): a group or a membership is logged only when the log has no op for that key. The read must be CLEAN; a torn one logs nothing and leaves the departure unacknowledged,
+                # (S8): a group or a membership is logged only when the log has no op for that key (or only a move into a deleted group, for a group first read here). The read must be CLEAN; a torn one logs nothing and leaves the departure unacknowledged,
                 # so the next stage tries again. A malformed baseline on a seat the group state already read keeps the old handling (acknowledged, nothing read).
                 mb = m.get('baseline')
                 boot = sp is not None and sp.ok and s not in gs['gdeps'] and not (isinstance(mb, dict) and isinstance(mb.get('g'), dict))
@@ -988,6 +988,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         # 1. new groups (identity), renames
         gd0 = gs['gdel'].get(org, {}).get(seat, {})
         disp_groups = set(disp.get('groups', []))
+        fresh_g = {gid for gid, _ in v['groups'] if gid not in gm}         # groups read on this seat for the first time (as in g_target_unknown)
         for gid, name in v['groups']:
             if gid in disp_groups and gid not in bg:
                 continue                                       # the app kept a group a delivered delete removed (disputed): not a new group
@@ -1074,7 +1075,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             lines.append('every group assignment of %s in workspace %s is gone at once: not read as un-grouping' % (seat, org))
         left_dead = set()                     # dead cids a session was taken out of on this seat: an edit of that group too
         # a workspace the baseline has no entry for (no group fields at all, or only this workspace missing) has no membership baseline: every membership it holds is UNKNOWN, read
-        # additively like the target's (a session the log already has an op for keeps that op), never as a new move that beats another seat's edit
+        # additively like the target's (a session the log already has an op for keeps that op, except a move into a deleted group when the seat's group is first read here), never as a new move that beats another seat's edit
         logged = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org} if not b else set()
         newest_m = newest_by_key(gs['ops'])
         for cli in sorted(view.by_cli):
@@ -1094,7 +1095,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                     continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
                 if sid in kept.get(ngid, ()):
                     continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit; when 1b revived the group it logged its members itself
-                if ('m', org, cli) in logged:
+                if ('m', org, cli) in logged and not (ngid in fresh_g and last['op'] == 'move' and last['cid'] in dead):
                     continue                                    # no baseline for this workspace: the log's op for the session stands
                 if rejoin and not conf:
                     # nobody saw what the app showed at launch: it may have put the copy back itself, so this is reported and never logged over the earlier change
@@ -1145,7 +1146,8 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
 
 
 def g_target_unknown(gs, target, acct, df, tview, dep, gp):
-    """The target stash's groups and memberships the log lacks become create / move ops from the target (identity rule above), so they reach other seats and never return."""
+    """The target stash's groups and memberships the log lacks become create / move ops from the target (identity rule above), so they reach other seats and never return.
+    A move into a deleted group counts as lacking for a membership in a group first read here."""
     n0 = gs['head']
     for scope in sorted(group_snapshot(df.obj, acct)):
         org = scope_org(scope)
