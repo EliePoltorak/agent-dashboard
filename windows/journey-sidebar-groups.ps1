@@ -224,13 +224,13 @@ try {
 
   # the sessions already in a group on From before anything is created: the two sessions picked now must NOT be among them (the run ends by un-grouping them, which must restore what was)
   $g0From = Get-Groups
-  $grouped0 = @(@($g0From.groups) | ForEach-Object { @($_.member_sids) })
+  $grouped0 = @(@($g0From.groups) | ForEach-Object { @($_.member_cli) })     # by the cross-seat id: another copy of the same session in a group counts too
   Say "Step 1. In the app on seat ${From}: create the group ""Journey A"" and put ONE session in it; create the group ""Journey B"" and put ANOTHER session in it. Pick two sessions that are in NO group now and that already existed on BOTH seats before this run started (a session with no copy on seat $To cannot arrive there)." 'White'
   while ($true) {     # the titles and ids are read from the app, never typed
     if (-not (Ask 'Both groups exist on this seat now?')) { Remind-Restore; return }
     $gFrom = Get-Groups; $a = G $gFrom 'Journey A'; $b = G $gFrom 'Journey B'
     if ($a -and $b -and @($a.members).Count -eq 1 -and @($b.members).Count -eq 1) {
-      $was = @(@($a.member_sids) + @($b.member_sids) | Where-Object { $grouped0 -ccontains $_ })
+      $was = @(@($a.member_cli) + @($b.member_cli) | Where-Object { $grouped0 -ccontains $_ })
       if ($was.Count -eq 0) { break }
       Say "One of those sessions was already in a group before this run (the run un-groups them at the end and could not put it back). Take it out, pick a session that was in no group, and answer again." 'Yellow'
       continue

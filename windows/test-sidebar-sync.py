@@ -4315,6 +4315,21 @@ def test_groups_r1(tmp):
         SS.g_departure(g2, 'D', R_ACCT, b2, {R_SC: True}, {}, {}, SS.Df(True, '', r_store(groups, asg), None, True), two, 'dep9', [], SS.GPlan())
         return [(o['op'], o.get('cli'), o.get('cid')) for o in g2['ops'] if o['op'] != 'order']
     ab = [('ga', 'Alpha'), ('gb', 'Beta')]
+    # ... and later the preferred copy is put into the second copy's group: the log still says un-grouped, so it is a move; with the log already saying so, nothing
+    for last, want in (({'op': 'ungroup', 'cli': 'cli1'}, [('move', 'cli1', 'cA')]), ({'op': 'move', 'cli': 'cli1', 'cid': 'cA'}, [])):
+        g2 = dgs()
+        SS.g_add(g2, R_ORG, last['op'], 'D', 'dep8', **{k: x for k, x in last.items() if k != 'op'})
+        n = len(g2['ops'])
+        SS.g_departure(g2, 'D', R_ACCT, {R_SC: {'groups': base[R_SC]['groups'], 'assign': {'local_dx': 'ga', 'local_d2': 'gb'}}}, {R_SC: True}, {}, {},
+                       SS.Df(True, '', r_store(ab, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}), None, True), two, 'dep9', [], SS.GPlan())
+        r = [(o['op'], o.get('cli'), o.get('cid')) for o in g2['ops'][n:] if o['op'] != 'order']
+        check('R-2C the preferred copy put into the second copy\'s group, the log last said %s' % last['op'], r == want, str(r))
+    # ... and a revival of the second copy's group does not take the un-grouped session with it
+    g2 = dgs()
+    g2['dead'] = {R_ORG: ['cA']}
+    SS.g_departure(g2, 'D', R_ACCT, b2, {R_SC: True}, {}, {}, SS.Df(True, '', r_store([('ga', 'Alpha7'), ('gb', 'Beta')], {'local_dx': 'ga', 'local_d2': 'gb'}), None, True), two, 'dep9', [], SS.GPlan())
+    r = [(o['op'], o.get('cli')) for o in g2['ops'] if o['op'] in ('create', 'move', 'ungroup')]
+    check('R-2C the second copy\'s group revived by a rename: the session stays un-grouped', r == [('ungroup', 'cli1'), ('create', None)], str(r))
     r = two_ops(ab, {'local_dx': 'ga', 'local_d2': 'gb'})
     check('R-2C the preferred copy un-grouped, the second copy still in its old group: an un-grouping, never a move back', r == [('ungroup', 'cli1', None)], str(r))
     r = two_ops(ab, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'})
@@ -4837,6 +4852,7 @@ def test_groups_r1(tmp):
     mir = {R_SC: {'groups': [], 'assignments': dict(both), 'order': {}}}
     ch = SS.prune_mirror(mir, r_store(gab, {'local_d1': 'gb'}), R_ACCT, r_store(gab, {}))
     check('R-W2 a delivery into a store without assignments leaves the mirror alone', ch is False and mir[R_SC]['assignments'] == both, str(mir))
+    mir = {R_SC: {'groups': [], 'assignments': dict(both), 'order': {}}}
     ch = SS.prune_mirror(mir, r_store(gab, {'local_d1': 'gb'}), R_ACCT, r_store(gab, {'local_d1': 'ga'}))
     check('R-W2 (control) a delivery into a store with assignments still prunes', ch is True and sorted(mir[R_SC]['assignments']) == ['code:local_d1'], str(mir))
 

@@ -146,6 +146,8 @@ try {
   $s3 = { param($sec, $pos) [pscustomobject]@{ groups = @([pscustomobject]@{ name = 'Journey E'; section_name = $sec; pos = $pos }) } }
   Check 'journey step 3: the group with its own section and place passes; without the section, without a place, or missing it fails' ((Test-HasSection (& $s3 'Journey E' 0) 'Journey E') -and -not (Test-HasSection (& $s3 $null $null) 'Journey E') -and -not (Test-HasSection (& $s3 'Journey E' $null) 'Journey E') -and -not (Test-HasSection (& $s3 'Journey E' 0) 'Journey X'))
   Check 'journey step 4: a session in no group passes; one moved to another group fails' ((Test-InNoGroup (& $s2 @('1') @()) '2') -and -not (Test-InNoGroup (& $s2 @('1') @('2')) '2'))
+  $jt = Get-Content $journey -Raw
+  Check 'journey: both step 3 checks use Test-HasSection; step 4 uses Test-InNoGroup in its prompt loop and in its check; step 1 compares cross-seat ids' (([regex]::Matches($jt, "t = \{ param\(\`$g\) Test-HasSection \`$g 'Journey E' \}")).Count -eq 2 -and $jt.Contains('(Test-InNoGroup $now $gone[0])) { break }') -and $jt.Contains('(Test-InNoGroup $g $cU) }') -and $jt -notmatch 'member_sids')
   Check 'journey step 2: both sessions in the renamed group and Journey B empty passes' (Test-Step2Move (& $s2 @('1', '2') @()) '1' '2')
   Check 'journey step 2: the original member lost fails' (-not (Test-Step2Move (& $s2 @('2') @()) '1' '2'))
   Check 'journey step 2: the moved session still in Journey B fails' (-not (Test-Step2Move (& $s2 @('1', '2') @('2')) '1' '2'))

@@ -23,7 +23,8 @@ copy into the server copy and uploads it (read from the claude.ai bundle of 2026
                        with s2, rename `zz3 A` -> `zz3 A2`, delete `zz3 D`) with the PLAIN marker and the app's three-way base
                        `ccd-sync-pending-base:ccd/dframe-store` = {stamp, replaced: [], base: wire(OLD)}. Pass after a launch: A2(s1),
                        T(s2), C2, N present; B and D absent; s3 ungrouped; marker and base gone.
-  --restore            only before the seat was ever launched (its stash still holds the copy this probe made): puts the backup back.
+  --restore            only before the seat was ever launched (its stash still holds the copy this probe made, or none at all because the swap
+                       was interrupted): puts the backup of the LAST probe step back and drops the probe record.
 
 Stdlib only. Run as `py -3 -I sidebar-group-probe.py ...`. `--root <dir>` = sandbox (seats in <dir>\\seats, app in <dir>\\app).
 """
@@ -402,6 +403,12 @@ def run_check(a):
     return 0
 
 
+def undone_text(r):
+    if r.get('phase', 'add') == 'add':
+        return 'its Local Storage is the original again'
+    return 'its Local Storage is as it was before the %s step; the groups the earlier probe steps made are still there: delete them in the app' % r['phase']
+
+
 def run_restore(a):
     r = load_record(a)
     seat_ls = os.path.join(a.seats, r['seat'], 'Local Storage')
@@ -414,7 +421,7 @@ def run_restore(a):
             os.rename(r['backup'], seat_ls)
             shutil.rmtree(os.path.join(a.seats, 'probe-' + r['at']), ignore_errors=True)
             os.unlink(os.path.join(a.seats, PROBE_FILE))
-            print('probe undone on seat %s: it was interrupted during the swap; its Local Storage is the original again' % r['seat'])
+            print('probe undone on seat %s: it was interrupted during the swap; %s' % (r['seat'], undone_text(r)))
             return 0
         if tree_sha(seat_ls) != r['staged_sha']:
             raise SystemExit('probe: the seat\'s Local Storage changed since the probe (it was launched); delete the probe group in the app instead')
@@ -427,7 +434,7 @@ def run_restore(a):
             raise
         shutil.rmtree(aside, ignore_errors=True)
         os.unlink(os.path.join(a.seats, PROBE_FILE))
-    print('probe undone on seat %s: its Local Storage is the original again' % r['seat'])
+    print('probe undone on seat %s: %s' % (r['seat'], undone_text(r)))
     return 0
 
 

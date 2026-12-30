@@ -799,6 +799,15 @@ def pref_gid(copies, assign):
     return None
 
 
+def held_gid(copies, ba, assign):
+    """The gid the session is in now, for a departure read against the baseline `ba`: pref_gid, but None when the preferred copy was taken out of its group and only a second copy,
+    untouched since the baseline, is left in one (that is an un-grouping, not a move to the second copy's group)."""
+    was, now = pref_gid(copies, ba), pref_gid(copies, assign)
+    if now and was and now != was and all(ba.get(r.sid) == now for r in copies if assign.get(r.sid) == now):
+        return None
+    return now
+
+
 # ---- the edit log ------------------------------------------------------------------------------------------------------------------
 
 def op_keys(o):
@@ -1018,12 +1027,12 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('rename', cid=cid, name=v['names'][gid])   # a seat that never received the delete still holds the old name
             for cli in sorted(view.by_cli):
                 cps = copies_in(view, cli, org)
-                if cps and pref_gid(cps, v['assign']) == gid:
+                if cps and held_gid(cps, ba, v['assign']) == gid:
                     add('move', cid=cid, cli=cli)
             for sid in sorted((set(E.get('members') or []) | set(E.get('dmembers') or [])) - set(now_m)):      # the launch members and the delivered ones
                 r = view.recs.get(sid)
                 cps = copies_in(view, r.cli, org) if r else []
-                dest = pref_gid(cps, v['assign']) if cps else None
+                dest = held_gid(cps, ba, v['assign']) if cps else None
                 if dest and dest != gid and dest in gm:
                     add('move', cid=gm[dest], cli=r.cli)
                 elif cps and not dest:
@@ -1053,16 +1062,19 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         # a workspace the baseline has no entry for (no group fields at all, or only this workspace missing) has no membership baseline: every membership it holds is UNKNOWN, read
         # additively like the target's (a session the log already has an op for keeps that op), never as a new move that beats another seat's edit
         logged = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org} if not b else set()
+        newest_m = newest_by_key(gs['ops'])
         for cli in sorted(view.by_cli):
             cps = copies_in(view, cli, org)
             if not cps:
                 continue
-            bgid, ngid = pref_gid(cps, ba), pref_gid(cps, v['assign'])
+            bgid, ngid = pref_gid(cps, ba), held_gid(cps, ba, v['assign'])
             bcid, ncid = gm.get(bgid) if bgid else None, gm.get(ngid) if ngid else None
-            if ngid and bgid and ngid != bgid and any(v['assign'].get(r.sid) == ngid and ba.get(r.sid) == ngid for r in cps) and not any(v['assign'].get(r.sid) == ngid and ba.get(r.sid) != ngid for r in cps):
-                ngid = ncid = None                              # only a second copy that was in that group all along is left there: the preferred copy was taken out of its group, which is an un-grouping and not a move
-            if ngid and ncid and ncid != bcid:
-                sid = next(r.sid for r in cps if v['assign'].get(r.sid) == ngid)
+            put = next((r.sid for r in cps if ngid and v['assign'].get(r.sid) == ngid and ba.get(r.sid) != ngid), None)          # a copy that was put into the group since the baseline
+            last = newest_m.get(('m', org, cli))
+            # the baseline's group can be the one a second copy sat in: a copy put there too is still a move when the log last said something else (an un-grouping, or another group)
+            rejoin = bool(b and put and last is not None and not (last['op'] == 'move' and last['cid'] == ncid))
+            if ngid and ncid and (ncid != bcid or rejoin):
+                sid = put or next(r.sid for r in cps if v['assign'].get(r.sid) == ngid)
                 if disp.get('assign', {}).get(sid) == ngid:
                     continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
                 if sid in ((gd.get(ngid) or {}).get('members') or []):
@@ -1105,7 +1117,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('create', cid=cid, name=v['names'][gid])
             for cli in sorted(view.by_cli):                        # every member, also one whose move is already logged above: a move before the create finds no group on a seat that took the delete
                 cps = copies_in(view, cli, org)
-                if cps and pref_gid(cps, v['assign']) == gid:
+                if cps and held_gid(cps, ba, v['assign']) == gid:
                     add('move', cid=cid, cli=cli)
             gp.stat('log:revived', '%s (%s won over a deletion elsewhere)' % (v['names'][gid], seat))
     return gs['head'] - n0

@@ -207,6 +207,7 @@ def in_process(root0):
     shutil.rmtree(seat_ls)
     rc, out = call(P, root, '--restore')
     assert (rc == 0 or rc is None) and P.tree_sha(seat_ls) == original and not os.path.exists(pf), (rc, out)
+    assert 'the original again' in P.undone_text({'phase': 'add'}) and 'still there' in P.undone_text({'phase': 'remove'})
 
     # U: --check picks its source, and copies or reads it, under ONE hold of the seat lock
     for live, label in ((ACCT, 'live'), (OTHER, 'stash')):
