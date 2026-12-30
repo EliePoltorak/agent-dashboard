@@ -218,7 +218,14 @@ Two things follow, and they are different fixes for different halves:
 - **The probe now retries once before the watcher goes blind**, and its back-off uses
   `$SessionProbeSec` rather than a bare 300 — that 300 was the tick race from the success path
   living on in the failure path, turning one failed probe into ten minutes blind instead of five.
-  That is the actual cause fix.
+  That is the actual cause fix. Ranking the other seats does the same for a usage probe that got no answer
+  within 12 s, and only for that (`Invoke-PrefetchProbe`; tested in `test-cli-access-fallback.ps1`): on
+  2026-12-28 two checks ended in NO USABLE TARGET because the probes timed out. It adds one more round of probes, at most
+  about 24 s of extra waiting (48 s for both rounds with up to 12 probes, which is six seats for `--best` and
+  `--switch best`; longer with more), in every command that ranks the seats: the scheduled check,
+  `--check-rotate --now`, `--ensure-cli-seat`, `--best` and `--switch best`. Fable probes and the desktop-app seat are not
+  asked again. The log and `--best` call a seat the network gave no reading for "no answer", not unusable, unless it is the
+  desktop-app seat, its last saved reading has a cap still in force, or its subscription access was refused.
 - **The bar at 85 is the margin**, not the cure: it puts ~44 minutes between the first
   trip-eligible probe and the wall at that burn rate, against the ~29-minute worst blind spell
   observed. The agent proposed 75 (~74 min, 2.5x the spell); the owner chose **85** on churn

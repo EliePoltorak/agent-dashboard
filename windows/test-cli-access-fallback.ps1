@@ -23,6 +23,7 @@ foreach ($n in 'USERPROFILE','APPDATA','CLAUDE_ROTATOR_SELFTEST','CLAUDE_ROTATOR
   $envKeep[$n] = [Environment]::GetEnvironmentVariable($n, 'Process')
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) ("cli-access-" + [guid]::NewGuid().ToString('N'))
+$tempProfile = $root      # for the clean-up: the script's own $Root replaces $root
 New-Item -ItemType Directory -Path $root -Force | Out-Null
 try {
 $env:USERPROFILE = $root
@@ -37,7 +38,7 @@ $global:ClaudeRotatorProbeOverride = {
   if ($Model -eq 'haiku') { $script:probes[$Label]++ }
   $plan = $script:plan[$Label]
   if (-not $plan) { $plan = 'ok' }
-  if ($Model -eq 'fable' -and $plan -notin @('network','http401')) {     # a seat the network or its token fails fails both probes, as Probe-Usage does
+  if ($Model -eq 'fable' -and $plan -notin @('network','http401','timeout')) {     # a seat the network or its token fails fails both probes, as Probe-Usage does
     if ($plan -in @('fable-500','both-500','live-default+fable-500')) {     # Probe-Usage's ok=$true for a non-2xx with no usage headers
       return [pscustomobject]@{ label=$Label; ok=$true; access='ok'; http=500; note='http 500: api_error: Overloaded' }
     }
@@ -61,7 +62,7 @@ $global:ClaudeRotatorProbeOverride = {
     if ($plan -eq 'fable-net') {     # the Fable probe alone fails on the network; the haiku one reads normally
       return [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=$true; note='probe failed: network; not marking disabled' }
     }
-    if ($plan -eq 'fable-disabled') {
+    if ($plan -in @('fable-disabled','network+fable-disabled')) {
       return [pscustomobject]@{ label=$Label; ok=$false; access='disabled'; http=403; code='oauth_org_not_allowed'; note='subscription disabled (403 oauth_org_not_allowed)' }
     }
     if ($plan -eq 'fable-overlap') {
@@ -78,8 +79,11 @@ $global:ClaudeRotatorProbeOverride = {
       note='subscription disabled (403 oauth_org_not_allowed)'; tokfp=(Get-TokenFingerprint (TokenOf $Label))     # as Probe-Usage: the token it sent
     }
   }
-  if ($plan -eq 'network') {
+  if ($plan -in @('network','network+fable-disabled')) {
     return [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=$true; note='probe failed: network; not marking disabled' }
+  }
+  if ($plan -eq 'timeout' -or ($plan -eq 'timeout-once' -and $script:probes[$Label] -eq 1)) {
+    return (New-ProbeNetworkResult $Label ([Threading.Tasks.TaskCanceledException]::new('The request was canceled due to the configured HttpClient.Timeout of 12 seconds elapsing.')))
   }
   if ($plan -eq 'http401') {     # Probe-Usage's result for a dead token: an HTTP failure, not a network one
     return [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=$false; note='probe failed: http 401: authentication_error: invalid token; not marking disabled' }
@@ -551,6 +555,82 @@ Check 'network failure wrote no disabled markers' ($marked.Count -eq 0) ("count=
 $health = Get-Content (Join-Path $Root '.seat-health.json') -Raw | ConvertFrom-Json
 Check 'network failure is not reported as an access refusal' ($health.ok -eq $true -and $health.reason -eq 'probe_transient') "$($health.ok) $($health.reason)"
 
+# --- a usage probe that timed out while ranking is sent once more; nothing else is ---
+$others = 'A','C','E','F'
+function Initialize-TimeoutCase([string]$PlanD, [string]$AppSeat, [hashtable]$SavedD) {     # B is active at 90%, every other seat but D is capped
+  Reset-Case; Clear-AppIdentity; if ($AppSeat) { Set-AppIdentity $AppSeat }; Set-Active 'B'; $script:head['B'] = 0.90
+  foreach ($l in $others) { $script:plan[$l] = 'quota' }
+  $script:plan['D'] = $PlanD
+  if ($SavedD) {     # D's last saved reading, too old to be served as fresh
+    $d = @{ label='D'; ok=$true; access='ok'; http=200; s5_util=0.2; w7_util=0.2; s5_stat='allowed'; w7_stat='allowed'; status='allowed' }
+    foreach ($k in $SavedD.Keys) { $d[$k] = $SavedD[$k] }
+    @{ ts = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $UsageTTL - 3600; data = $d } |
+      ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path (Join-Path $Root 'D') $(if ($SavedD.oi7_stat) { 'usage-cache-fable.json' } else { 'usage-cache.json' })) -Encoding UTF8
+  }
+}
+function Invoke-TimeoutCase([string]$PlanD, [string]$AppSeat, [hashtable]$SavedD) {
+  Initialize-TimeoutCase $PlanD $AppSeat $SavedD
+  $script:rcT = Invoke-CheckRotate 0 $false $true 'test'
+  $script:logT = Get-Content (Join-Path $Root '.rotate-log.txt') -Raw
+}
+Invoke-TimeoutCase 'timeout-once'
+Check 'a seat that answers the second time is the target' ((Get-ActiveLabel) -eq 'D' -and $rcT -eq 0) "rc=$rcT active=$(Get-ActiveLabel)"
+Check 'the timed-out seat was asked twice' ($script:probes['D'] -eq 2) "count=$($script:probes['D'])"
+Check 'a real limit-reached answer is not asked again' (-not @($others | Where-Object { $script:probes[$_] -ne 1 })) (($others | ForEach-Object { "$_=$($script:probes[$_])" }) -join ' ')
+Invoke-TimeoutCase 'timeout'
+Check 'a seat that never answers: stays put (exit 3), asked twice and no more' ((Get-ActiveLabel) -eq 'B' -and $rcT -eq 3 -and $script:probes['D'] -eq 2) "rc=$rcT active=$(Get-ActiveLabel) count=$($script:probes['D'])"
+Check 'the log says no answer for D, and does not call every seat capped' ($logT -match 'D=sn/a/wn/a \(no answer within 12 s' -and $logT -match 'no answer from D: not known to be unusable' -and $logT -notmatch 'every alternative is capped') $logT
+Check 'a timeout marks no seat disabled' (-not (Get-ChildItem $Root -Recurse -Filter 'access-disabled.json'))
+Invoke-TimeoutCase 'timeout' 'D'
+Check 'a silent desktop-app seat is not called possibly usable' ($logT -match 'D=sn/a/wn/a \(claude-account \(desktop app\)' -and $logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+Check 'a silent desktop-app seat is asked once: it is never a target' ($script:probes['D'] -eq 1) "count=$($script:probes['D'])"
+$hour = [string]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() + 3600)
+foreach ($cap in @{ s5_stat='rejected'; s5_reset=$hour }, @{ oi7_stat='rejected'; oi7_reset=$hour }) {
+  Invoke-TimeoutCase 'timeout' '' $cap
+  Check "a silent seat with a saved cap still in force ($(@($cap.Keys) -match 'stat')) is capped, not possibly usable" ($logT -match 'D=sn/a/wn/a \(no answer[^)]*cached cap in force\)' -and $logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+}
+Invoke-TimeoutCase 'timeout' '' @{ s5_stat='rejected'; s5_reset='1' }
+Check 'a saved cap that has run out does not count' ($logT -match 'no answer from D: not known') $logT
+Invoke-TimeoutCase 'network'
+Check 'another network failure is not asked again, and is not called capped' ($rcT -eq 3 -and $script:probes['D'] -eq 1 -and $logT -match 'no answer from D: not known' -and $logT -notmatch 'every alternative is capped') "rc=$rcT count=$($script:probes['D']) $logT"
+Invoke-TimeoutCase 'http401'
+Check 'a dead token is not called possibly usable' ($logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+Invoke-TimeoutCase 'http401' 'D'
+Check 'a dead token on the desktop-app seat stays visible beside the app-seat reason' ($logT -match 'D=sn/a/wn/a \(claude-account \(desktop app\) is on this seat; probe failed: http 401') $logT
+Initialize-TimeoutCase 'network+fable-disabled'
+$rows = @(Rank-Accounts $true); $d = $rows | Where-Object label -eq 'D'
+Check 'no usage reading, but Fable refused with a 403: refused, not possibly usable' (-not $d.unknown -and $d.why -match 'network.*subscription access refused \(403\)' -and (Get-NoSeatText $rows) -match '^Every account is capped') "unknown=$($d.unknown) why=$($d.why)"
+
+# --best and --switch best with no seat to offer: both exit, so each runs in a child. The child gets this file's probe mock and throwaway home; --switch itself is
+# not run (it writes the real user environment once it finds a seat), only the function that resolves its 'best'.
+$kid = Join-Path $env:USERPROFILE 'best-child.ps1'      # not $root: the script's own $Root has replaced it, and Reset-Case empties that
+Set-Content -LiteralPath $kid -Encoding UTF8 -Value @"
+param([string]`$How)
+`$global:probes = @{}; `$global:head = @{}; `$global:plan = @{ A='quota'; B='quota'; C='quota'; E='quota'; F='quota'; D=`$env:CLAUDE_ROTATOR_TEST_PLAN_D }
+. '$($PSScriptRoot -replace "'", "''")/claude-cli-account.ps1'
+`$global:ClaudeRotatorProbeOverride = { $($global:ClaudeRotatorProbeOverride -replace '\$script:', '$$global:') }
+if (`$How -eq 'best') { & '$($PSScriptRoot -replace "'", "''")/claude-cli-account.ps1' --best; exit `$LASTEXITCODE } else { Resolve-Target 'best' }
+"@
+$tryAgain = 'No usable account answered. Try again.'; $allCapped = 'Every account is capped. Nothing to switch to.'
+foreach ($t in @('resolve','timeout','',$tryAgain), @('resolve','timeout','D',$allCapped), @('best','network','',$tryAgain), @('best','timeout','D',$allCapped)) {
+  Initialize-TimeoutCase $t[1] $t[2]
+  $env:CLAUDE_ROTATOR_TEST_PLAN_D = $t[1]
+  $out = pwsh -NoProfile -File $kid $t[0] *>&1 | Out-String; $rcK = $LASTEXITCODE
+  $row = if ($t[0] -eq 'resolve') { $true } elseif ($t[2]) { $out -match 'D\s+UNUSABLE \(claude-account' } else { $out -match 'D\s+NO ANSWER' }
+  Check "$(if ($t[0] -eq 'best') { '--best' } else { '--switch best' }): D $($t[1])$(if ($t[2]) { ', the desktop-app seat' }) -> $($t[3])" ($rcK -eq 1 -and $out.Contains($t[3]) -and $row) "rc=$rcK $out"
+}
+$env:CLAUDE_ROTATOR_TEST_PLAN_D = $null
+Clear-AppIdentity
+Reset-Case; Clear-AppIdentity; Set-Active 'A'; $script:plan['A'] = 'timeout'
+$null = Invoke-CheckRotate 0 $false $true 'test'
+Check 'the active seat keeps its own two tries, not four' ($script:probes['A'] -eq 2) "count=$($script:probes['A'])"
+# the real exception: a server that accepts the call and never answers
+$tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $tcp.Start(); $port = $tcp.LocalEndpoint.Port
+try { $ex = $null; try { $null = Invoke-WebRequest "http://127.0.0.1:$port/" -NoProxy -TimeoutSec 1 } catch { $ex = $_.Exception } } finally { $tcp.Stop() }
+Check 'a real -TimeoutSec failure is read as a timeout' ((New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
+try { $ex = $null; $null = Invoke-WebRequest "http://127.0.0.1:$port/" -NoProxy -TimeoutSec 60 } catch { $ex = $_.Exception }
+Check 'a refused connection is not' ($ex -and -not (New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
+
 # --- the real parallel prefetch: failures in the workers reach this process's memo, so they are not probed again ---
 # Probe-Usage itself is replaced (the workers copy its definition), so nothing can reach the network.
 Reset-Case
@@ -562,6 +642,26 @@ try { Prefetch-Usage @('A','B') $true $true $true } finally { $env:CLAUDE_ROTATO
 $memoKeys = @($script:UnknownProbeMemo.Keys | Sort-Object)
 Check 'parallel probe failures land in the caller memo' (($memoKeys -join ',') -eq 'A|,A|-fable,B|,B|-fable') ($memoKeys -join ',')
 Check 'Probe-Usage is the real one again' ((Get-Command Probe-Usage -CommandType Function).Definition -notmatch 'MOCK-NO-NETWORK')
+
+# the retry works in the real workers too (each call is its own file; the usage probe answers the second time), and a Fable timeout is not retried
+Reset-Case
+$env:CLAUDE_ROTATOR_TEST_PROBE_LOG = Join-Path $root 'retry-probes'
+$null = New-Item -ItemType Directory -Force -Path $env:CLAUDE_ROTATOR_TEST_PROBE_LOG
+$origProbe = ${function:Probe-Usage}
+function Probe-Usage { param([string]$Label, [string]$Model) <# MOCK-NO-NETWORK #>
+  $n = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG -Filter "$Label`_$Model`_*").Count + 1
+  Set-Content -LiteralPath (Join-Path $env:CLAUDE_ROTATOR_TEST_PROBE_LOG "$Label`_$Model`_$n") -Value ''
+  if ($n -eq 1) { return (New-ProbeNetworkResult $Label ([Threading.Tasks.TaskCanceledException]::new('t'))) }
+  [pscustomobject]@{ label=$Label; ok=$true; access='ok'; http=200; note=''; s5_util=0.1; w7_util=0.2; s5_stat='allowed'; w7_stat='allowed'; status='allowed' } }
+if ((Get-Command Probe-Usage -CommandType Function).Definition -notmatch 'MOCK-NO-NETWORK') { Write-Host 'ABORT: Probe-Usage is not the mock' -ForegroundColor Red; exit 2 }
+$env:CLAUDE_ROTATOR_SELFTEST = '0'
+try { Prefetch-Usage @('A','B') $true $true $true @('A'); Show-Usage *> $null }
+finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
+$sent = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG | ForEach-Object Name | Sort-Object) -join ','
+$env:CLAUDE_ROTATOR_TEST_PROBE_LOG = $null
+Check 'workers: only the seat on the retry list (A, not B) has its usage probe sent twice, a Fable probe goes once; Show-Usage without -Refresh (C to F) asks each once (--usage and --status pass it, not covered here)' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
+$memoKeys = @($script:UnknownProbeMemo.Keys | Sort-Object) -join ','
+Check 'workers: an answered retry (A) leaves no failure behind, an unanswered single try (B) does' ($memoKeys -eq 'A|-fable,B|,B|-fable,C|,C|-fable,D|,D|-fable,E|,E|-fable,F|,F|-fable') $memoKeys
 
 # --- a pair the caller's memo already holds a failure for is not sent to a worker again (unless the cooldown is not honoured) ---
 $allModels = @(@{ m='haiku'; s='' }, @{ m='fable'; s='-fable' })
@@ -1520,7 +1620,7 @@ Check 'HKCU:\Environment is untouched' ($hkcuAfter -eq $hkcuBefore)
   $fail++; Write-Host "  FAIL  the run threw, so the checks after it never ran: $($_.Exception.Message) at $($_.InvocationInfo.PositionMessage)" -ForegroundColor Red
 } finally {
   foreach ($n in $envKeep.Keys) { [Environment]::SetEnvironmentVariable($n, $envKeep[$n], 'Process') }
-  Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item -LiteralPath $tempProfile -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($fail) { Write-Host "`n$fail FAILED" -ForegroundColor Red; exit 1 }
 # Without a Python stand-in: setup-token, auth login, replaced marker and healthy seat all lack their token check.
