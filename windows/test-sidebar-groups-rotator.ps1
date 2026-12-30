@@ -55,16 +55,16 @@ try {
     $a = Get-FailedInstallPinNote $n $false $true; $b = Get-FailedInstallPinNote $n $true $true; $c2 = Get-CombinedPinNote $n30 $n $false $true
     Check "failed-install notes with dropped group edits of '$n' fit and name the seat" ($a.Length -le 80 -and $b.Length -le 80 -and $c2.Length -le 80 -and $a.StartsWith("Sidebar: group edits on $($n[0])") -and $b.StartsWith("Sidebar: edits on $($n[0])") -and $c2 -match ", groups on $($n[0]).* not synced; see report.txt$" -and (Get-CombinedPinNote $n30 $n $true $true) -match ", $($n[0]).* not synced; see report.txt$" -and $a -match 'install failed: see report.txt$') "[$a] [$b] [$c2]"
   }
-  $p1 = Get-PendingGroupsNote $n30 $n30; $p2 = Get-PendingGroupsNote 'C' 'D'; $p3 = Get-PendingGroupsNote 'C' ''
-  Check 'repair path, groups pending: the seat whose edits were lost stays named, within 80 characters' ($p1.Length -le 80 -and $p2 -ceq 'Sidebar: groups on C pending; D not synced; see report.txt' -and $p3 -ceq 'Sidebar: group edits on C pending; see report.txt') "[$p1] [$p2] [$p3]"
+  $p1 = Get-PendingGroupsNote $n30 $n30; $p2 = Get-PendingGroupsNote 'C' 'D'; $p3 = Get-PendingGroupsNote 'C' ''; $p4 = Get-PendingGroupsNote $n30 $n30 $true
+  Check 'repair path, groups pending: the seat whose edits were lost stays named, within 80 characters' ($p1.Length -le 80 -and $p4.Length -le 80 -and $p4 -match '; edits on a' -and $p2 -ceq 'Sidebar: groups on C pending; groups on D not synced; see report.txt' -and $p3 -ceq 'Sidebar: group edits on C pending; see report.txt') "[$p1] [$p2] [$p3]"
   Check 'failed-install notes without dropped group edits are unchanged' ((Get-FailedInstallPinNote 'D' $true) -ceq 'Sidebar: skipped (install failed; redo pins made on D)' -and (Get-FailedInstallPinNote 'D' $false $false) -ceq 'Sidebar: skipped (install failed; pins from D: see report.txt)' -and (Get-CombinedPinNote 'C' 'D' $true $false) -ceq 'Sidebar: edits on C not synced; redo pins on D; see report.txt')
   $py = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'sidebar-sync.py') -Raw
   Check 'both scripts give the same advice for dropped group edits' ($py -match "(?m)^GREDO = '([^']+)'" -and (Get-Content -LiteralPath $script_ -Raw).Contains($Matches[1]))
 
   # 0c. a stage cut short: the report line from its decision.json
   Check 'cut short: no decision.json, or one that names nobody -> nothing added' ((Get-CutShortLine $null) -ceq '' -and (Get-CutShortLine @{ not_synced = @(); dismissed = @() }) -ceq '')
-  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq "; group edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits: $GroupRedoAdvice")
-  Check 'cut short: a seat in both lists is named once, with the group advice' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq "; edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits: $GroupRedoAdvice")
+  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq "; group edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice")
+  Check 'cut short: a seat in both lists is named once, with the group advice' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq "; edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice")
   Check 'cut short: not_synced only -> no word about groups' ((Get-CutShortLine @{ not_synced = @('D') }) -ceq '; edits on D were not synced (the stage was cut short; its state commit may not have happened)')
   Check 'the advice names no word of the last line (it is reworded and cut at 80 characters)' ($GroupRedoAdvice -notmatch 'skipped|partial|last line')
 

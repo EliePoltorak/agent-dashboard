@@ -1371,6 +1371,25 @@ Invoke-SwitchRelaunch 'D'
   $mk = Get-Content "$st\D\sidebar-departure.json" -Raw | ConvertFrom-Json
   $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
   Check 'repair path, only the group log lagging: the marker is dismissed as before, and the report says the group edits may be pending (pins merged), not that edits were not synced' ($r.rc -eq 0 -and $mk.dismissed -eq $true -and $rep -match 'group edits on D from before its last departure may still be pending' -and $rep -match 'its pins were merged' -and $rep -notmatch 'were not synced' -and $r.out -match 'Sidebar: group edits on D pending' -and $r.out -notmatch 'edits on D not synced') "rc=$($r.rc) report=[$rep] $($r.out)"
+  # groups on, and the failed switch's stage dropped group edits of the seat that was left (groups_redo in its result.json): the call sites pass the right seat and the right loss.
+  # D is entered in every case; `left` is the seat that was left, `pinDep` the departure of D the pin state has (x1 = only the group log lags).
+  foreach ($gc in @(
+      @{ n = 'r9g3'; what = 'back into the seat that was left, its pins lost too'; left = 'D'; ns = '["D"]'; marker = $false; pinDep = 'x1'; note = 'Sidebar: edits on D not synced; install failed: see report.txt'; rep = 'pin and group edits made on D before the failed switch were not synced: switch to a seat' },
+      @{ n = 'r9g4'; what = 'another seat, whose group log lags'; left = 'C'; ns = '[]'; marker = $true; pinDep = 'x1'; note = 'Sidebar: groups on D pending; groups on C not synced; see report.txt'; rep = 'group edits made on C before the failed switch were not synced: switch to a seat' },
+      @{ n = 'r9g5'; what = 'another seat, whose departure nothing acknowledged'; left = 'C'; ns = '[]'; marker = $true; pinDep = 'x0'; note = 'Sidebar: edits on D, groups on C not synced; see report.txt'; rep = 'pending departure was dismissed; group edits the sync had saved are applied at the next switch, for any others switch to a seat' })) {
+    $sc = New-Scenario $gc.n; $env:STUB_LOG = Join-Path $sc 'stub.log'
+    $st = Join-Path $sc '.claude-app-seats'
+    @{ state = 'failed'; seat = 'D'; leaving = $gc.left; gen = '20261001-000000'; backup = "$st\.swap-backups\20261001-000000"; at = 1; attempts = @() } | ConvertTo-Json -Compress | Set-Content "$st\.install-failed.json"
+    New-Item -ItemType Directory -Path "$st\.sidebar-sync-work\20261001-000000" -Force | Out-Null
+    ('{"not_synced":' + $gc.ns + ',"dismissed":[],"groups_redo":["' + $gc.left + '"]}') | Set-Content "$st\.sidebar-sync-work\20261001-000000\result.json"
+    if ($gc.marker) { '{"dep":"x1","at":1,"baseline":{"gen":"b","pins":[],"manifest":{"ls":1,"idb":1},"created":{"ls":1,"idb":1}},"created":{"ls":1,"idb":1}}' | Set-Content "$st\D\sidebar-departure.json" }
+    ('{"version":2,"gen":"g0","pins":[],"seats":{"D":{"dep":"' + $gc.pinDep + '"}}}') | Set-Content "$st\.sidebar-sync-state.json"
+    '{"version":1,"head":0,"ops":[],"cursor":{},"deferred":{},"gdeps":{},"gids":{},"names":{},"dead":{},"gpending":{}}' | Set-Content "$st\.sidebar-groups-state.json"
+    '{"sidebarGroups":true}' | Set-Content "$sc\rotator.local.json"
+    $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GROUPS = '1' }
+    $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
+    Check "repair path with dropped group edits, $($gc.what): the last line and report.txt name the seat and the loss" ($r.rc -eq 0 -and $r.out.Contains($gc.note) -and "$rep".Contains($gc.rep)) "rc=$($r.rc) report=[$rep] $($r.out)"
+  }
   # a sentinel that cannot be removed after a COMPLETE install: red line, and the relaunch's last line says so (200 characters at most)
   $sc = New-Scenario 'r9h'; $env:STUB_LOG = Join-Path $sc 'stub.log'
   $st = Join-Path $sc '.claude-app-seats'
