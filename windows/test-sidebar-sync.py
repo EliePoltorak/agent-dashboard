@@ -3645,6 +3645,25 @@ def test_groups_fix1(tmp):
     eo = gen_df(g).obj if g.staged else seat_df(w, 'E')
     check('dead move: moved on C, its new group deleted on D: E, which never got the move, takes it out of its old group', at_d == {'local_d1': 'Beta', 'local_d2': 'Beta'} and gmembers(seat_df(w, 'E'), scE).get('local_e1') == 'Alpha'
           and gnames(eo, scE) == ['Alpha'] and gmembers(eo, scE) == {}, str((at_d, gnames(eo, scE), gmembers(eo, scE), ops_of(w))) + g.out)
+    check('dead move: the report says why it left its group', 'C moved it to a group that was then deleted' in g.f('report.txt'), g.f('report.txt'))
+
+    # ... but on a seat entered for the first time, whose own groups (one of the same name as the deleted one, one that is still synced) were never read, its own memberships stay and reach the others
+    w = synced()
+    for s in 'CD':
+        clear_touched(w, s)
+    w.rec('ae', 'local_e1', 'cli1')
+    w.rec('ae', 'local_e2', 'cli2')
+    put_df(w, 'E', mk_df(scE, [('cg-ea', 'Alpha'), ('cg-eb', 'Beta')], {'local_e1': 'cg-ea', 'local_e2': 'cg-eb'}))
+    leave(w, 'C', c1_to_beta, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')
+    clear_touched(w, 'D')
+    leave(w, 'D', d_deletes_beta, dep='d1', at=4)
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else seat_df(w, 'E')
+    g = w.stage('E', 'D', 'g5', groups=True)
+    do = gen_df(g).obj if g.staged else seat_df(w, 'D')
+    check('dead move: a seat entered for the first time keeps its own memberships, and they reach the others', gmembers(eo, scE) == {'local_e1': 'Alpha', 'local_e2': 'Beta'} and gmembers(do, scD) == {'local_d1': 'Alpha', 'local_d2': 'Beta'},
+          str((gmembers(eo, scE), gmembers(do, scD), ops_of(w))) + g.out)
 
     for how in ('fallback',):
         w = synced()

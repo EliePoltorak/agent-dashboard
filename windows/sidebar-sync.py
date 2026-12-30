@@ -1153,17 +1153,20 @@ def g_target_unknown(gs, target, acct, df, tview, dep, gp):
         if v is None:
             continue
         gm = gs['gids'].setdefault(org, {}).setdefault(target, {})
+        first = {gid for gid, _ in v['groups'] if gid not in gm}            # groups read here for the first time: who is in them was decided on this seat, not left over from an older delivery
         for gid, name in v['groups']:
             if gid not in gm:
                 cid, is_new = g_identity(gs, org, target, gid, name)
                 if is_new:
                     g_add(gs, org, 'create', target, dep, cid=cid, name=name)
                     gp.stat('elsewhere', 'group %s already on %s, not yet synced' % (name, target))
-        keys = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org}
+        keys = {k: o for k, o in newest_by_key(gs['ops']).items() if k[0] == 'm' and k[1] == org}
+        dead = set(gs['dead'].get(org, []))
         for cli in sorted(tview.by_cli):
             cps = copies_in(tview, cli, org)
             gid = pref_gid(cps, v['assign']) if cps else None
-            if gid and gid in gm and ('m', org, cli) not in keys:
+            o = keys.get(('m', org, cli))
+            if gid and gid in gm and (o is None or (gid in first and o['op'] == 'move' and o['cid'] in dead)):      # a move into a deleted group says nothing against a group first read here
                 g_add(gs, org, 'move', target, dep, cid=gm[gid], cli=cli)
         cur_o = [gm[g] for g in v['order'] if g in gm]
         if len(cur_o) >= 2 and not any(o['op'] == 'order' and o['org'] == org for o in gs['ops']):
@@ -1319,7 +1322,7 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
                     deferred.append(o['seq'])
                     gp.stat('deferred', 'no copy of "%s" on %s yet (its group comes at a later switch)' % (o['cli'], target))
                 elif cid:
-                    deferred.append(o['seq'])                                  # a move into a deleted group: it waits too, the group may be revived before the session gets here
+                    deferred.append(o['seq'])                                  # a move into a deleted group: it waits too, and is a move again if the group is back on this seat by the time the session gets here
                 delivered.append(o['seq'])
                 continue
             if k == 'move':
@@ -1341,7 +1344,7 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
                         del asg[key]
                         _drop_key(order, key)
                         touched['sids'].append(r.sid)
-                        gp.stat('ungrouped', '%s (from %s)' % (r.title, o['from_seat']))
+                        gp.stat('ungrouped', ('%s (%s moved it to a group that was then deleted)' if cid else '%s (from %s)') % (r.title, o['from_seat']))
                         changed = True
         elif k == 'delete':
             if grp and gid in gdel and gdel[gid].get('cid') == cid and gdel[gid].get('gen') in installed:
