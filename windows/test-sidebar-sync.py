@@ -3179,6 +3179,25 @@ def test_groups_fix1(tmp):
     g = replayed(w, del_beta)
     check('F1 (a3) a delete of a group with a member the saved read has just logged is not also reported as dropped', any(o['op'] == 'delete' and o['from_seat'] == 'D' for o in gstate_of(w)['ops'])
           and g.staged and 'Beta' not in gnames(gen_df(g).obj, scC) and 'groups_redo' not in g.result and 'not synced' not in g.out, g.out + str(g.result) + str(ops_of(w)))
+    # (a3b) ... but the delete stands for the members only while the group is gone: the server brought it back and the user un-grouped its member on the unconfirmed visit
+    w = synced()
+    clear_touched(w, 'D')
+    leave(w, 'D', del_beta, dep='d1', at=2)
+    with gwrites(1):
+        w.stage('D', 'C', 'g2', groups=True)
+    leave(w, 'C', None, dep='c1', at=3)
+
+    def back_ungrouped(o):
+        st = o['state']['customGroupsByScope'][scD]
+        st['groups'].append({'id': beta_id, 'name': 'Beta', 'mode': 'code'})
+    beta_id = next(g_ for g_, i in json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))['g'][scD]['groups'].items() if i['name'] == 'Beta')
+    revisit(w, 'C', 'D', 'g3', live_edit=back_ungrouped, allow=1)
+    bd = json.load(open(bp := os.path.join(w.seats, 'D', SS.BASELINE)))
+    bd['gconf'] = {scD: False}
+    json.dump(bd, open(bp, 'w'))
+    depart_live(w, 'D', 'd2', 4)
+    g = w.stage('D', 'C', 'g4', groups=True)
+    check('F1 (a3b) the deleted group is back in the store without its member: the un-grouping IS reported as dropped', g.result.get('groups_redo') == ['D'] and 'un-grouped sessions' in open(os.path.join(g.dir, 'report.txt')).read(), g.out + str(g.result) + str(ops_of(w)))
     # (a4) ... and for an un-grouping
     w = synced()
     clear_touched(w, 'D')
@@ -3817,13 +3836,13 @@ def test_groups_fix2(tmp):
     w.stage('D', 'C', 'g20', groups=True)
     check('F2r2-4 a fourth departure: the first one\'s rename (restored by the server) is still logged', names_of(w, 'D', 'rename') == ['Beta3'] and gstate_of(w)['gdeps'].get('D') == 'd4' and 'D' not in gstate_of(w)['gpending'], str(ops_of(w)) + str(gstate_of(w)['gpending'].keys()))
 
-    # 5. a departure acknowledged WITHOUT being read ("redo them") replays the pending entries and clears them: a stale saved rename is never logged later, as the newest
+    # 5. a departure acknowledged WITHOUT being read replays the pending entries and clears them: a stale saved rename is never logged later, as the newest
     w, v = unacked_world(restore=True)                                   # d1: rename Beta -> Beta3 saved, never acknowledged
     L.append_batch(os.path.join(w.seats, 'D', 'Local Storage', 'leveldb'), [(L.ls_key(SS.DF_NAME), L.ls_encode('{not json'))])
     w.marker('D', json.load(open(os.path.join(w.seats, 'D', SS.BASELINE))), dep='d2', at=4)         # d2: the stash cannot be read
     g = w.stage('D', 'C', 'g4', groups=True)
     gs = gstate_of(w)
-    check('F2r2-5 the unreadable departure is acknowledged with "redo them"; the pending d1 is replayed (logged) and cleared', gs['gdeps'].get('D') == 'd2' and 'D' not in gs['gpending'] and names_of(w, 'D', 'rename') == ['Beta3'] and 'redo them' in open(os.path.join(g.dir, 'report.txt')).read(), str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
+    check('F2r2-5 the unreadable departure is acknowledged with the advice for lost group edits; the pending d1 is replayed (logged) and cleared', gs['gdeps'].get('D') == 'd2' and 'D' not in gs['gpending'] and names_of(w, 'D', 'rename') == ['Beta3'] and 'make them on another seat' in open(os.path.join(g.dir, 'report.txt')).read(), str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
     leave(w, 'C', rename_to('Beta', 'Beta9', scC), dep='c2', at=5)
     w.stage('C', 'E', 'g5', groups=True)                                 # another seat renames the same group, later
     depart_live(w, 'D', 'd3', 6)
@@ -3886,26 +3905,24 @@ def test_groups_fix2(tmp):
     w.state({'cli9': True})
     w.marker('C', gbaseline(w, 'C', seat_df(w, 'C')), dep='d1', at=1)
     planted = []
-    real_text = SS.write_text
+    real_compute = SS.compute
 
-    def plant_late(p, s):
-        real_text(p, s)
-        if os.path.basename(p) == SS.DECISION + '.tmp':
-            gp = next(x for x in plans if x.state is not None)
-            gp.state['zz'], gp.dirty = 'Zeta\ud83d', True
+    def plant(*a_, **k_):
+        plan = real_compute(*a_, **k_)
+        if plan.g is not None and plan.g.state is not None:
+            plan.g.state['zz'], plan.g.dirty = 'Zeta\ud83d', True
+            plan.g.redo = {'C'}
             planted.append(1)
-    plans, real_init = [], SS.GPlan.__init__
-
-    def init(self, *a_, **k_):
-        real_init(self, *a_, **k_)
-        plans.append(self)
-    SS.GPlan.__init__, SS.write_text = init, plant_late
+        return plan
+    SS.compute = plant
     try:
         g = w.stage('C', 'D', 'g1', groups=True)
     finally:
-        SS.GPlan.__init__, SS.write_text = real_init, real_text
+        SS.compute = real_compute
     check('F2r2-9c an unsaveable value in the group state right before the commit: the pins still sync and nothing of the group part is committed', planted and g.rc == 0 and g.staged and g.pins() == ['local_d9']
           and bool(g.result.get('gerror')) and 'zz' not in (gstate_of(w) or {}) and not (gstate_of(w) or {}).get('ops') and not (gstate_of(w) or {}).get('gdeps'), g.out + str(g.result))
+    check('R5-6 a group half that was dropped names no dropped group edits, in result.json or decision.json: the next stage reads that departure again', planted and 'groups_redo' not in g.result
+          and 'groups_redo' not in json.load(open(os.path.join(g.dir, SS.DECISION))), str(g.result))
 
 
 def test_groups_fix3(tmp):
@@ -4573,6 +4590,7 @@ def test_groups_r1(tmp):
         check('R2-3 an unconfirmed visit %s' % ('with a rename: the last line names its GROUP edits, result.json lists it apart from not_synced (its pins merged), the departure is still acknowledged' if edited else 'left untouched: nothing is said'),
               g.result['not_synced'] == [] and g.result.get('groups_redo') == (['D'] if edited else None) and ('; group edits on D not synced - see' in g.out) is edited and g.result.get('groups_status') == 'complete'
               and gstate_of(w)['gdeps'].get('D') == 'd1', g.out + str(g.result))
+        check('R5-1 the advice for a dropped group edit is to make it on ANOTHER seat', ('make them on another seat that does not have them yet' in open(os.path.join(g.dir, 'report.txt')).read()) is edited, '')
 
     # R4: the notice survives a target whose own delivery is skipped (the departure is acknowledged all the same), and a stage killed after its commit (decision.json)
     def unconfirmed_rename(name, edited=True):

@@ -36,13 +36,23 @@ try {
   foreach ($c in @(@{ f = 'result.json'; j = '{"not_synced":[],"dismissed":[],"groups_redo":["D"]}'; pins = $false; groups = $true },
                    @{ f = 'decision.json'; j = '{"not_synced":[],"dismissed":[],"groups_redo":["D"]}'; pins = $false; groups = $true },
                    @{ f = 'result.json'; j = '{"not_synced":[],"dismissed":[]}'; pins = $false; groups = $false },
-                   @{ f = 'result.json'; j = '{"not_synced":["D"],"dismissed":[]}'; pins = $true; groups = $false })) {
+                   @{ f = 'result.json'; j = '{"not_synced":["D"],"dismissed":[]}'; pins = $true; groups = $false },
+                   @{ f = 'result.json'; j = '{"not_synced":["D"],"dismissed":[],"groups_redo":["D"]}'; pins = $true; groups = $true })) {
     $SidebarWork = Join-Path $root "work-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path (Join-Path $SidebarWork 'gx') -Force | Out-Null
     $c.j | Set-Content -LiteralPath (Join-Path $SidebarWork "gx\$($c.f)".Replace('\', [IO.Path]::DirectorySeparatorChar))
     $fj = @{ gen = 'gx'; leaving = 'D'; attempts = @() }
     Check "failed install, $($c.f) $($c.j): pins redo $($c.pins), group edits redo $($c.groups)" ((Test-LeavingNeedsRedo $fj) -eq $c.pins -and (Test-LeavingNeedsRedo $fj @('groups_redo')) -eq $c.groups)
+    Check "failed install, $($c.f) $($c.j): the report sentence is $(if ($c.groups) { 'there' } else { 'empty' })" (((Get-LeavingGroupsLost $fj) -match 'made on D before .* make them on another seat') -eq $c.groups -and ($c.groups -or (Get-LeavingGroupsLost $fj) -ceq ''))
   }
+
+  $SidebarWork = Join-Path $root 'work-none'
+  Check 'failed install, no stage file readable: no group sentence (nothing names the seat)' ((Get-LeavingGroupsLost @{ gen = 'gx'; leaving = 'D'; attempts = @() }) -ceq '')
+
+  # 0c. a stage cut short: the report line from its decision.json
+  Check 'cut short: no decision.json, or one that names nobody -> nothing added' ((Get-CutShortLine $null) -ceq '' -and (Get-CutShortLine @{ not_synced = @(); dismissed = @() }) -ceq '')
+  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq '; group edits on D were not synced (the stage was cut short; its state commit may not have happened)')
+  Check 'cut short: a seat in both lists is named once' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq '; edits on D were not synced (the stage was cut short; its state commit may not have happened)')
 
   # 1. the switch: default off, true only when the file says so
   $script:RotatorLocalJson = Join-Path $root 'rotator.local.json'

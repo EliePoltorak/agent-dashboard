@@ -765,11 +765,11 @@ function Read-InstallFailed {
   try { if ($j['unreadableKept'] -is [string]) { $o.unreadableKept = [string]$j['unreadableKept'] } elseif ($j['unreadableKept']) { $o.unreadableKept = (Get-InstallFailedPath) + '.unreadable' } } catch {}          # a record written before the per-gen names has a boolean: its copy had the fixed name
   $o
 }
-function Test-LeavingNeedsRedo($fj, [string[]]$keys = @('not_synced', 'dismissed')) {
+function Test-LeavingNeedsRedo($fj, [string[]]$keys = @('not_synced', 'dismissed'), [bool]$whenUnread = $true) {
   # Do the leaving seat's pin changes need to be REDONE? The stage that handled the leaving seat ran in the FIRST failed attempt, so every gen named in the sentinel's `attempts` (and the
   # latest gen) is read. Each gen's result.json is read, or its decision.json when the stage was cut short before result.json (same not_synced / dismissed lists). $true when any of those lists the leaving seat as `not_synced` (its departure was unreadable) or as `dismissed` (the stage's own list of FULL markers with `baseline: null`, a first departure without a
   # baseline: nothing to compare), or when NONE of them could be read (unknown: say redo). $false only when at least one was read and none lists the seat.
-  # $keys = 'groups_redo' asks the same about group edits only (their pins were merged); ask it only after the default question said $false, so at least one file was readable.
+  # $keys = 'groups_redo' asks the same about group edits only; $whenUnread is the answer when no file could be read.
   $gens = @()
   foreach ($a in @($fj.attempts)) { try { if ($a -is [System.Collections.IDictionary] -and $a['gen']) { $gens += [string]$a['gen'] } } catch {} }
   if ($fj.gen) { $gens += [string]$fj.gen }
@@ -785,7 +785,20 @@ function Test-LeavingNeedsRedo($fj, [string[]]$keys = @('not_synced', 'dismissed
       if ($l -contains $fj.leaving) { return $true }
     }
   }
-  $read -eq 0
+  ($read -eq 0) -and $whenUnread
+}
+function Get-LeavingGroupsLost($fj) {
+  # The report sentence for group edits the failed switch's stage dropped ('' when there are none, always with group sync off). Only a file that names the seat counts: '' when none could be read.
+  if (-not $fj.leaving -or -not (Test-LeavingNeedsRedo $fj @('groups_redo') $false)) { return '' }
+  "; group edits (renames, deletes or un-groupings) made on $($fj.leaving) before the failed switch were not synced: make them on another seat that does not have them yet"
+}
+function Get-CutShortLine($dec) {
+  # The report text for the seats a cut-short stage's decision.json names ('' when there is none)
+  $decNs = @(try { $dec['not_synced'] } catch { @() })
+  $line = if ($decNs.Count) { "; edits on $($decNs -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" } else { '' }
+  $decGr = @(try { $dec['groups_redo'] } catch { @() }) | Where-Object { $_ -and $decNs -notcontains $_ }          # group sync on only
+  if ($decGr) { $line += "; group edits on $(@($decGr) -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" }
+  $line
 }
 function Add-NotePrefix([string]$text, [string]$prefix) {
   # 'Sidebar: ' + $prefix + the rest of the note, by string concatenation (never -replace: a seat name with '$0' or '$&' in it would be read as a substitution)
@@ -1035,7 +1048,7 @@ function Register-NotSyncedSeats([string]$note, $res) {
   $ns = if ($res -and $res['not_synced']) { @($res['not_synced']) } else { @() }
   # ONE list: the stage's seats join the rotator's own (LostDepartures) as a unique set, and Set-SidebarNote adds the single "edits on ... not synced" prefix
   foreach ($x in $ns) { if ($script:LostDepartures -notcontains [string]$x) { $script:LostDepartures += [string]$x } }
-  # `groups_redo` (group sync on only): the seat's departure was read and its pins merged, only some of its group edits were dropped, so it is worded apart and never asks to redo pins
+  # `groups_redo` (group sync on only): the seat's departure was read and its pins merged (when the stage was cut short, only if its commit happened: that line says `skipped`), only some of its group edits were dropped, so it is worded apart and never asks to redo pins
   $gr = @(if ($res -and $res['groups_redo']) { @($res['groups_redo']) | Where-Object { $ns -notcontains $_ } })
   if ($gr.Count) { $note = Add-NotePrefix $note "group edits on $($gr -join ', ') not synced; " }
   $note
@@ -1802,20 +1815,20 @@ function Invoke-Switch([string]$label) {
         # A's departure was merged by the failed switch's stage (the state is committed BEFORE the install), or A's marker is still pending and the next stage merges it: those
         # pin changes are applied to THIS seat at its next switch in. "Redo" is said when ANY failed attempt's result.json (or its decision.json, when the stage was cut short before writing result.json) lists the leaving seat as not synced or dismissed, or when none
         # could be read (Test-LeavingNeedsRedo); otherwise the note promises nothing (the later sync can still report them). Nothing at all when the
-        # seat entered IS the one that was left (its stash holds them).
+        # seat entered IS the one that was left (its stash holds them). Dropped GROUP edits are named in every case: that stage acknowledged the departure, so no later sync sends them.
         if ($fj -and $fj.leaving -and $fj.leaving -ne $label) {
           if (Test-LeavingNeedsRedo $fj) {
-            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them"
+            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them$(Get-LeavingGroupsLost $fj)"
             Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $true) $gdir $rl
             $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $true
           } else {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) were handed to the sync by the failed switch; $label gets them at its next switch in unless that sync reports them as not synced"
-            if (Test-LeavingNeedsRedo $fj @('groups_redo')) { $rl += "; group edits (renames, deletes or un-groupings) made on $($fj.leaving) before the failed switch were not synced: redo them" }          # group sync on only
+            $rl += Get-LeavingGroupsLost $fj
             Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $false) $gdir $rl
             $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $false
           }
         } else {
-          Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline"
+          Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline$(if ($fj) { Get-LeavingGroupsLost $fj })"
         }
       }
       elseif (-not $prev) { Set-SidebarNote "Sidebar: skipped (the live login is no captured seat)" $gdir "skipped: the live login is no captured seat; edits made on seat $label during this visit will not sync (no baseline is written for it)" }
@@ -2096,10 +2109,7 @@ function Invoke-Switch([string]$label) {
           $nb = if ($baselineFailed) { '; the baseline could not be saved' } else { '' }
           # the stage did not finish (its state commit may not have happened): its decision.json still names the seats whose departure could not be read
           $dec = Read-StageDecision $gdir $label $gen
-          $decNs = @(try { $dec['not_synced'] } catch { @() })
-          $decLine = if ($decNs.Count) { "; edits on $($decNs -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" } else { '' }
-          $decGr = @(try { $dec['groups_redo'] } catch { @() }) | Where-Object { $_ -and $decNs -notcontains $_ }          # group sync on only
-          if ($decGr) { $decLine += "; group edits on $(@($decGr) -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" }
+          $decLine = Get-CutShortLine $dec
           Set-SidebarNote (Register-NotSyncedSeats "Sidebar: skipped ($($stage.reason)$nb)" $dec) $gdir "skipped: $($stage.reason)$nb$decLine"
         }
         elseif ($partial) { Set-SidebarNote (Register-NotSyncedSeats "Sidebar: partial ($partial)" $res) $gdir '' }

@@ -50,6 +50,7 @@ STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
 DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed (and, groups on, groups_redo) seats, written just BEFORE the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
+GREDO = 'make them on another seat that does not have them yet (this one has them already, so repeating them here syncs nothing)'          # the advice for dropped GROUP edits: the seat's next baseline is its own stash
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
 LS_DIR = ('Local Storage', 'leveldb')
@@ -448,7 +449,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
             df = g['dfs'].get(s)
             if df is None or not df.ok:
                 plan.not_synced_seats.append(s)
-                plan.not_synced.append('group edits made on %s were not synced: %s; redo them' % (s, df.why if df else 'its store was not read'))
+                plan.not_synced.append('group edits made on %s were not synced: %s; %s' % (s, df.why if df else 'its store was not read', GREDO))
                 gs = ack_unread(s, m)
             elif not df.clean:
                 # a readable but TORN store (the app was mid-write when it was copied) is no clean evidence: nothing of it reaches the log and the departure stays unacknowledged. A copy that is torn stays torn: its edits are read when the seat is next entered and left
@@ -926,10 +927,10 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                                                             for g, i in bg.items()) else []) +
                       (['deleted groups'] if any(g not in v['names'] and not in_log(('x', org, gm.get(g)), 'delete') for g in bg) else []) +
                       (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup')
-                                                           and not in_log(('x', org, gm.get(ba[sid])), 'delete') for sid in ba) else [])          # a logged delete stands for its members too: they get no op of their own
+                                                           and not (ba[sid] not in v['names'] and in_log(('x', org, gm.get(ba[sid])), 'delete')) for sid in ba) else [])          # a logged delete stands for its members too: they get no op of their own
                        if bg or ba]
             if undone and b:
-                lines.append('edits on %s that undo a synced change were not synced (%s); redo them' % (seat, ', '.join(undone)))
+                lines.append('edits on %s that undo a synced change were not synced (%s); %s' % (seat, ', '.join(undone), GREDO))
                 gp.redo.add(seat)
         unmapped = [sid for sid in v['assign'] if sid not in view.recs]
         if unmapped:
@@ -1756,6 +1757,12 @@ def run_stage(a):
                 why_ = {'empty': 'its owner-uuid.txt is empty', 'unreadable': 'its owner-uuid.txt cannot be read'}.get(owner_file_state(seats_root, a.leaving), 'it has no owner-uuid.txt')
                 plan.not_synced_seats.append(a.leaving)
                 plan.not_synced.append('edits made on %s were not synced: %s; redo them' % (a.leaving, why_))
+            gp = plan.g
+            if gp is not None and gp.dirty:
+                try:
+                    jdump(gp.state).encode('utf-8')                     # strict: a value contributed by the leaving seat or the target that cannot be saved degrades to pins only
+                except (UnicodeError, ValueError, TypeError) as e:
+                    gp.fail(e)
             # the decision is complete: write decision.json BEFORE the commit (atomic, like verify.txt), so a stage killed at the rotator's timeout or crashing anywhere from the commit on
             # still leaves the not-synced seats the commit is about to record as dismissed. A write that fails is said on stderr, never swallowed.
             try:
@@ -1765,12 +1772,6 @@ def run_stage(a):
                 os.replace(dj + '.tmp', dj)
             except OSError as e:
                 sys.stderr.write('sidebar-sync: could not write %s (%s); the not-synced seats are in result.json only\n' % (DECISION, e))
-            gp = plan.g
-            if gp is not None and gp.dirty:
-                try:
-                    jdump(gp.state).encode('utf-8')                     # strict: a value contributed by the leaving seat or the target that cannot be saved degrades to pins only
-                except (UnicodeError, ValueError, TypeError) as e:
-                    gp.fail(e)
             if gp is not None and gp.dirty:
                 write_gstate(gpath, gp.state)       # S25: the group state first; a failed write skips the stage BEFORE the pin commit, so nothing is half-committed
             write_state(spath, plan.state)          # THE COMMIT: the merged departures and what was read from the target; nothing here depends on the install
