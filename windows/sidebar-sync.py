@@ -935,11 +935,11 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 # the log's newest op for the item is this seat's own (typically from the saved read of an earlier departure, replayed just before this one) and says what the store shows: that edit did sync
                 o = top.get(key)
                 return o is not None and o['from_seat'] == seat and o['op'] == op
-            # what the last switch itself delivered there and is no longer as delivered: the app may not have kept it, so it is never called the user's edit (`odd`)
+            # what the last switch itself delivered there and is no longer as delivered: the app may not have kept it, so it is not called the user's edit (`odd`). Not a session that is in another group now: 3. below logs that as a move, in any visit
             renamed = [g for g, i in bg.items() if g in v['names'] and v['names'][g] != i.get('name') and not (in_log(('n', org, gm.get(g)), 'rename') and names.get(gm.get(g)) == v['names'][g])]
             lost = [g for g in bg if g not in v['names'] and not in_log(('x', org, gm.get(g)), 'delete')]
             out = [sid for sid in ba if sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup')
-                   and not (ba[sid] not in v['names'] and in_log(('x', org, gm.get(ba[sid])), 'delete'))]          # a logged delete stands for its members too: they get no op of their own
+                   and not (ba[sid] not in v['names'] and (ba[sid] in lost or in_log(('x', org, gm.get(ba[sid])), 'delete')))]          # a missing group stands for its members too, and so does a logged delete: they are not named apart
             undone, odd = [], []
             for items, tset, mine, theirs in ((renamed, tgids, 'renamed groups', 'a group name'), (lost, tgids, 'deleted groups', 'a missing group'), (out, tsids, 'un-grouped sessions', 'a session no longer in its group')):
                 if any(x not in tset for x in items):

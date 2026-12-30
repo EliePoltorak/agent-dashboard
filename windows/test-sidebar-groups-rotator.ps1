@@ -63,9 +63,10 @@ try {
 
   # 0c. a stage cut short: the report line from its decision.json
   Check 'cut short: no decision.json, or one that names nobody -> nothing added' ((Get-CutShortLine $null) -ceq '' -and (Get-CutShortLine @{ not_synced = @(); dismissed = @() }) -ceq '')
-  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq "; group edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice")
-  Check 'cut short: a seat in both lists is named once, with the group advice' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq "; edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice")
+  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq "; group edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice$GroupRedoIf")
+  Check 'cut short: a seat in both lists is named once, with the group advice' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq "; edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice$GroupRedoIf")
   Check 'cut short: not_synced only -> no word about groups' ((Get-CutShortLine @{ not_synced = @('D') }) -ceq '; edits on D were not synced (the stage was cut short; its state commit may not have happened)')
+  Check 'every group line built from groups_redo says when there is nothing to redo' ($GroupRedoIf -match 'changed no groups there, leave them as they are' -and ([regex]::Matches((Get-Content -LiteralPath $script_ -Raw), '\$GroupRedoAdvice\$GroupRedoIf').Count -eq 3))
   Check 'the advice names no word of the last line (it is reworded and cut at 80 characters)' ($GroupRedoAdvice -notmatch 'skipped|partial|last line')
 
   # 1. the switch: default off, true only when the file says so

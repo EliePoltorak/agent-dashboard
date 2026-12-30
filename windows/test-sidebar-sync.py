@@ -2995,6 +2995,17 @@ def test_groups(tmp):
             check('G S18: an unconfirmed visit, %s, %s by the last switch: %s' % (mine, 'delivered' if delivered else 'not delivered', 'reported without claiming an edit' if delivered else 'reported as edits to redo'),
                   ('edits on D that undo a synced change were not synced (' in rep) == (not delivered) and (mine in rep) == (not delivered) and
                   ('not as the last switch delivered them (' in rep and theirs in rep) == delivered and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
+    # the last switch delivered only the group (a rename), not its member: the missing group's line covers the member, which is never called the user's un-grouping
+    w = synced()
+    clear_touched(w, 'D')
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b['gconf'] = {k: False for k in b['gconf']}
+    b['gtouched'] = {scD: {'gids': [g_ for g_, i in b['g'][scD]['groups'].items() if i['name'] == 'Beta'], 'sids': [], 'order': False}}
+    json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    leave(w, 'D', drop_beta, dep='d1', at=3)
+    g = w.stage('D', 'E', 'g3', groups=True)
+    rep = open(os.path.join(g.dir, 'report.txt')).read()
+    check('G S18: a delivered group that is missing covers its untouched members', len(b['gtouched'][scD]['gids']) == 1 and 'delivered them (a missing group)' in rep and 'edits on D that undo' not in rep, str(g.result) + rep)
 
     # a reorder of untouched groups in an unconfirmed visit is dropped too (the order was seeded long ago): the seat is named, never a clean switch
     for conf_, moved in ((False, True), (False, False), (True, True)):
