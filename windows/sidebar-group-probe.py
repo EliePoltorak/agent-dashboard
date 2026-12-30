@@ -266,11 +266,14 @@ def run_remove(a):
             raise SystemExit('probe: the app is on seat %s; switch away first' % r['seat'])
         if tree_sha(seat_ls) == r['staged_sha']:
             raise SystemExit('probe: seat %s was never launched with the first probe; --restore instead' % r['seat'])
+        before = read_state(os.path.join(seat_ls, 'leveldb'), None)
+        if before['marker'] or before['base']:        # as in --prepare: the app's own queued upload would be sent without its base
+            raise SystemExit('probe: seat %s still has an upload the app has not taken (a pending marker or base is set); launch the app on it once, let it upload, then try again' % r['seat'])
         snap = L.read_snapshot(os.path.join(seat_ls, 'leveldb'))
         if snap.damaged_mid:
             raise SystemExit('probe: Local Storage is damaged mid-log; try again')
         gid = r['group_id']
-        record = {**r, 'phase': 'remove', 'pins_before': read_state(os.path.join(seat_ls, 'leveldb'), None)['pins'], 'first_backup': r['backup']}
+        record = {**r, 'phase': 'remove', 'pins_before': before['pins'], 'first_backup': r['backup']}
         backup = stage_and_swap(a, seat_ls, remove_puts(snap.entries, r['scope'], gid),
                                 lambda got: got['marker'] == r['scope'] and not any(g['id'] == gid for g in (got['groups'] or {}).get('groups', [])),
                                 record, pf)

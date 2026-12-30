@@ -24,7 +24,7 @@ Steps (seats From = C, To = D):
   1b a LATER visit: switch to From and back to To touching nothing, so the two journey groups are delivered, confirmed and untouched
   2  on To (that later visit): rename "Journey A" to "journey a" (case only), MOVE the session of B into A, REVERSE the order of the two groups (the script reads the
      order they have and names the one to make)   -> switch to From: all three arrived, and the reversed order is the one shown
-  3  ELSEWHERE EDIT + A REAL UPLOAD: while the app is on From, you also REVERSE the order of "journey a" and "Journey B" there (a group edit of the departing seat), and on
+  3  (first an untouched round trip to To and back, so the two groups count as untouched on From) ELSEWHERE EDIT + A REAL UPLOAD: while the app is on From, you also REVERSE the order of "journey a" and "Journey B" there (a group edit of the departing seat), and on
      ANOTHER device or client of To's account create "Journey E" (it changes the server's groups AND sections), then switch to To (its stash is older than that edit): the switch
      must install a group upload (the generation's result.json shows group edits delivered) that the app takes, and BOTH edits must survive on To (at both phases); Journey E
      must then reach From. Not checked: whether a group is collapsed; the app keeps that per device (its merge of the server copy puts the local value back)
@@ -256,6 +256,15 @@ try {
     @{ n = "step 2: the reversed order arrived ($want2)"; t = { param($g) (Rel-Order $g 'journey a' 'Journey B') -eq $(if ($bAbove) { 'second' } else { 'first' }) } })
   $null = Check-Switch $From $gen $step2
 
+  # The switch to $From has just delivered both groups there, and the sync does not read a new order of groups a delivery touched in the same visit: one untouched round trip first
+  # (as step 1b), or step 3's reorder would never be uploaded. No result rows of its own; a check that is not clean stops the run.
+  Say "Before step 3: I switch to seat $To and back to seat $From. Do not touch the app." 'White'
+  foreach ($s3 in @($To, $From)) {
+    $gen = Switch-To $s3
+    $v = Wait-Verify $s3 $gen
+    if (-not $v.ok) { Incomplete "before step 3: the check for the visit to $s3 (gen $gen)" $v.text; return }
+  }
+
   # The app hides a group with no visible session on that device (its "Empty groups" option is off by default), and the journey's sessions exist only on this PC.
   Say "First, on the OTHER device: look at the ACCOUNT the app shows. It must be seat ${To}'s own account; a seat switch there can report success and leave the app on another account. If it is not, sign the app in to it." 'Yellow'
   Say "Then show empty groups there: on the heading above the ungrouped sessions, the ""Group and sort"" button > Show > ""Empty groups"" (or ask Claude in a Code session there: ""use the sidebar set_view tool to set show_empty_groups to true""). You must see ""journey a"" and ""Journey B"" before you go on. Leave it on until the end." 'White'
@@ -271,7 +280,7 @@ try {
   }
   $gen = Switch-To $To
   $up = Get-GroupUpload $To $gen
-  Record "step 3: THIS switch (gen $gen) installed a group upload: the stage delivered group edits (gn > 0) as a staged pair" $up.ok "group edits delivered: $($up.gn)"
+  Record "step 3: THIS switch (gen $gen) staged a group upload: the stage delivered group edits (gn > 0) as a staged pair" $up.ok "group edits delivered: $($up.gn)"
   $step3 = @(
     @{ n = 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there)'; t = { param($g) (G $g 'Journey E') -ne $null } },
     @{ n = "step 3: the departing seat's order edit SURVIVED on the target ($want3)"; t = { param($g) (Rel-Order $g 'journey a' 'Journey B') -eq $(if ($o3 -eq 'first') { 'second' } else { 'first' }) } })

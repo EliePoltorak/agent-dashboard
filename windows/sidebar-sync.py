@@ -451,8 +451,8 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                 plan.not_synced.append('group edits made on %s were not synced: %s; redo them' % (s, df.why if df else 'its store was not read'))
                 gs = ack_unread(s, m)
             elif not df.clean:
-                # a readable but TORN store (the app was mid-write when it was copied) is no clean evidence: nothing of it reaches the log and the departure stays unacknowledged, so the next stage reads it again
-                gp.skips.append('groups of %s: its departure could not be read cleanly (torn while the app wrote); tried again at the next stage' % s)
+                # a readable but TORN store (the app was mid-write when it was copied) is no clean evidence: nothing of it reaches the log and the departure stays unacknowledged. A copy that is torn stays torn: its edits are read when the seat is next entered and left
+                gp.skips.append('groups of %s: its departure could not be read cleanly (torn while the app wrote); its edits are picked up after the seat is next entered and left' % s)
             else:
                 # the baseline's own group fields, whenever it has them (a continued lineage keeps them: the rotator copies the stash baseline's only for an acknowledged departure)
                 bsnap = base.get('g') if isinstance(base.get('g'), dict) else {}
@@ -465,6 +465,8 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                     g_departure(gs, s, seats[s], bsnap, bconf, btouch, bdisp, df, views[s], m['dep'], gp.lines, gp)
                     gs['gdeps'][s] = m['dep']
                     gs['gpending'].pop(s, None)
+                    if s in gp.redo:
+                        plan.not_synced_seats.append(s)          # acknowledged, but some of its edits were dropped: said on the last line, not only in report.txt
                 except Exception as e:           # the group half must never kill the pin stage: it is dropped as a whole (nothing of it committed) and reported
                     gs = None
                     gp.fail(e)
@@ -679,18 +681,25 @@ def own_scopes(obj, acct):
     return sorted(s for s in (obj['state'].get('customGroupsByScope') or {}) if isinstance(s, str) and s.casefold().startswith(acct.casefold() + '/'))
 
 
-def prune_mirror(mirror, obj, acct):
+def prune_mirror(mirror, obj, acct, was=None):
     """Drop from the app's groups `mirror` ({scope: {groups, assignments, order}}, in place) every assignment the account's own scopes in the store `obj` no longer hold.
     At launch the app ADDS what a mirror still holds to the store (it never takes a group from it), so a mirror older than the store undoes an un-grouping. A scope whose store holds
-    no assignment at all is left alone (a wipe looks the same). -> changed"""
+    no assignment at all is left alone (a wipe looks the same), except for the ones this delivery itself took out: those `was`, the store before the delivery, still holds. -> changed"""
     changed = False
     for scope in own_scopes(obj, acct):
         s = obj['state']['customGroupsByScope'][scope]
         m = mirror.get(scope) if isinstance(mirror, dict) else None
         asg = m.get('assignments') if isinstance(m, dict) else None
         held = s.get('assignments') if isinstance(s, dict) else None
-        if isinstance(held, dict) and held and isinstance(asg, dict) and not asg.keys() <= held.keys():          # a store with NO assignments at all is not evidence of un-groupings (it looks like a wiped one)
-            m['assignments'] = {k: v for k, v in asg.items() if k in held}
+        if not isinstance(held, dict) or not isinstance(asg, dict):
+            continue
+        gone = asg.keys() - held.keys()
+        if not held:          # a store with NO assignments at all is not evidence of un-groupings (it looks like a wiped one): only what this delivery removed goes
+            w = (was['state'].get('customGroupsByScope') or {}).get(scope) if was is not None else None
+            wa = w.get('assignments') if isinstance(w, dict) else None
+            gone &= wa.keys() if isinstance(wa, dict) else set()
+        if gone:
+            m['assignments'] = {k: v for k, v in asg.items() if k not in gone}
             changed = True
     return changed
 
@@ -699,7 +708,7 @@ def mirror_put(df, obj, acct):
     """[the Local Storage put that brings the seat's own mirror in line with the new store `obj`], or [] when it already is, is absent or is unreadable."""
     try:
         j = json.loads(L.ls_decode(df.mirror)) if df.mirror else None
-        if not isinstance(j, dict) or not prune_mirror(j.get('value'), obj, acct):
+        if not isinstance(j, dict) or not prune_mirror(j.get('value'), obj, acct, df.obj):
             return []
     except (L.LdbError, ValueError):
         return []
@@ -853,6 +862,7 @@ class GPlan:
         self.stats = {}              # report counts by kind -> [text]
         self.n = 0
         self.projected = None        # (scope, new obj)
+        self.redo = set()            # seats whose renames, deletes or un-groupings were read additively and so did not sync: the switch's last line names them
         self.error = ''              # set when the group half raised: it is dropped as a whole and the stage goes on with the pins
 
     def fail(self, e):
@@ -912,6 +922,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                       (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] for sid in ba) else []) if bg or ba]
             if undone and b:
                 lines.append('edits on %s that undo a synced change were not synced (%s); redo them' % (seat, ', '.join(undone)))
+                gp.redo.add(seat)
         unmapped = [sid for sid in v['assign'] if sid not in view.recs]
         if unmapped:
             lines.append('%d group assignment(s) of %s in workspace %s name sessions with no record here: left alone' % (len(unmapped), seat, org))
@@ -997,8 +1008,9 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             lines.append('every group assignment of %s in workspace %s is gone at once: not read as un-grouping' % (seat, org))
         left_dead = set()                     # dead cids a session was taken out of on this seat: an edit of that group too
         # a workspace the baseline has no entry for (no group fields at all, or only this workspace missing) has no membership baseline: every membership it holds is UNKNOWN, read
-        # additively like the target's (a session the log already has an op for keeps that op), never as a new move that beats another seat's edit
-        logged = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org} if not b else set()
+        # additively like the target's (a session whose newest op is another seat's keeps that op), never as a new move that beats another seat's edit. This seat's own newest op (an
+        # older saved departure replayed a moment ago) does not hold back its newer read
+        logged = {k: o for k, o in newest_by_key(gs['ops']).items() if k[0] == 'm' and k[1] == org} if not b else {}
         for cli in sorted(view.by_cli):
             cps = copies_in(view, cli, org)
             if not cps:
@@ -1011,7 +1023,8 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                     continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
                 if sid in ((gd.get(ngid) or {}).get('members') or []):
                     continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit
-                if ('m', org, cli) in logged:
+                lo = logged.get(('m', org, cli))
+                if lo is not None and (lo['from_seat'] != seat or lo.get('cid') == ncid):
                     continue                                    # no baseline for this workspace: the log's op for the session stands
                 add('move', cid=ncid, cli=cli)
                 if bcid in dead:
@@ -1490,8 +1503,8 @@ def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known
     return views, stash
 
 
-def new_config_bytes(app_dir, pins, obj=None, acct=''):
-    """`obj`: the group store that goes in with it (None: groups off), for the config's groups mirror. -> None when the config already matches, else (sha256 of the config read, new file bytes). Skip when the file's
+def new_config_bytes(app_dir, pins, obj=None, acct='', was=None):
+    """`obj`: the group store that goes in with it (None: groups off), for the config's groups mirror; `was`: that store before a group delivery (None: nothing delivered). -> None when the config already matches, else (sha256 of the config read, new file bytes). Skip when the file's
     shape cannot be verified (it must round-trip byte for byte through json with indent 2)."""
     p = os.path.join(app_dir, 'claude_desktop_config.json')
     try:
@@ -1505,7 +1518,7 @@ def new_config_bytes(app_dir, pins, obj=None, acct=''):
             raise ValueError('pin list has an unknown shape')
     except (OSError, ValueError, KeyError, TypeError) as e:
         raise Skip('config not changed (%s)' % e)
-    pruned = obj is not None and prune_mirror(prefs.get(CFG_GROUPS), obj, acct)
+    pruned = obj is not None and prune_mirror(prefs.get(CFG_GROUPS), obj, acct, was)
     if set(cur) == set(pins):
         if not pruned:
             return None
@@ -1590,7 +1603,7 @@ def baseline_obj(gen, pins, manifest):
     return {'gen': gen, 'pins': list(pins), 'manifest': manifest}
 
 
-def prepare_config(app_dir, pins, gdir, name, pair, obj=None, acct=''):
+def prepare_config(app_dir, pins, gdir, name, pair, obj=None, acct='', was=None):
     """The shared config's outcome for a pin list and the group store `obj`: 'match', 'prepared' (<gen>\\<name> written, naming `pair`) or 'refused: <why>'. Any older file of that name goes."""
     path = os.path.join(gdir, name)
     try:
@@ -1598,7 +1611,7 @@ def prepare_config(app_dir, pins, gdir, name, pair, obj=None, acct=''):
     except OSError:
         pass
     try:
-        cfg = new_config_bytes(app_dir, pins, obj, acct)
+        cfg = new_config_bytes(app_dir, pins, obj, acct, was)
     except Skip as e:
         return 'refused: %s' % e
     if cfg is None:
@@ -1777,7 +1790,7 @@ def run_stage(a):
                         write_text(os.path.join(gdir, 'baseline.json'), jdump(bobj))
                         if gp is not None and gp.plan_file:
                             write_text(os.path.join(gdir, GPLAN), jdump(gp.plan_file))
-                        config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged', gp.projected[1] if gputs else gobj, seats[a.target]), 'staged'
+                        config_outcome, config_pair = prepare_config(app_dir, plan.new_list, gdir, 'config.json', 'staged', gp.projected[1] if gputs else gobj, seats[a.target], gobj if gputs else None), 'staged'
                     except Skip as e:
                         plan.skips.append(str(e))
                         n = 0
@@ -2288,12 +2301,12 @@ def pending_blocks(df, scope):
 
 def confirm_groups(a, seats, inst, df, b, gs, view):
     """The Confirmation of the plan, for the seat's baseline `b` against the LIVE store `df` (a clean read). -> (new gdisp, new gconf, lines, stats) where stats are
-    {'disputed': [..], 'elsewhere': [..], 'redo': [..]}. Per scope: a difference on an item a delivered op touched is DISPUTED (the app did not keep it: reported, not re-sent,
+    {'disputed': [..], 'elsewhere': [..], 'redo': [..], 'lost': [org, ..]} ('lost': everything vanished at once and a delivery had touched some of it). Per scope: a difference on an item a delivered op touched is DISPUTED (the app did not keep it: reported, not re-sent,
     and at departure a value equal to it is not evidence); a difference on any other item is an edit made elsewhere (the baseline keeps the pre-sync value, so the departure
     turns it into ops); except one that undoes an op this seat logged at its own last departure (H2). A scope whose pending upload the app has not taken yet, or whose
     groups all vanished at once, stays unconfirmed."""
     acct = seats[a.target]
-    lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': []}
+    lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': [], 'lost': []}
     # A second read must earn its own confirmation. A missing workspace or a pending upload
     # cannot inherit "confirmed" from the first read, even when every other workspace is clean.
     gdisp, gconf, posfix = {}, dict.fromkeys(b.get('g') or {}, False), {}
@@ -2316,9 +2329,13 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         untouched = [g for g in bg if g not in tg]
         if (bg and all(g not in lv['names'] for g in bg)) or (untouched and all(g not in lv['names'] for g in untouched)):
             lines.append('groups: every group of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
+            if any(g in tgd for g in bg):
+                stats['lost'].append(org)
             continue
         if all_assign_gone(ba, ts, lv['assign'], view.recs):
             lines.append('groups: every group assignment of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
+            if any(x in tsd for x in ba):
+                stats['lost'].append(org)
             continue
         gm = gs['gids'].get(org, {}).get(a.target, {})
         seen_names = {}
@@ -2506,6 +2523,7 @@ def group_check(a, seats, inst, recopy, cur, sleep):
             if why_ not in (None, GSUPERSEDED):
                 incomplete.append('the earlier group confirmation could not be withdrawn')
     for rnd in range(2):
+        incomplete.clear()                 # the last round decides: a write it completes, or a delivery it finds, is no longer missing
         if rnd:
             sleep(getattr(a, 'regroup', 0))
             recopy()
@@ -2542,6 +2560,8 @@ def group_check(a, seats, inst, recopy, cur, sleep):
             confirmed = list(b['g'])
         elif why != GSUPERSEDED:
             incomplete.append('the confirmation could not be saved')
+        for org in stats['lost']:          # the app kept nothing of what was delivered: no evidence of an edit, but never a clean check either
+            incomplete.append('the groups delivered to workspace %s are not in the live store' % org)
         lines = gl + group_report_lines(stats) + ['groups: the baseline was not updated (%s)' % why if why else 'groups: confirmed %d of %d workspaces' % (sum(1 for v in gconf.values() if v), len(b['g']))]
         if not why:                        # a confirmation that was not written (superseded, or a write that failed) moves nothing
             cl, cfail = advance_cursor(a, inst, df, b, acct, seats)
@@ -2814,11 +2834,12 @@ def run_forget(a):
         print('forget: %s is not a seat' % a.forget)
         return 1
     d = os.path.join(a.seats, a.forget)
-    deleted = False
+    deleted, advice = False, 'nothing was deleted; try again when any sync has finished'
     try:
         # the seat lock, then the sync lock (the maintenance order), and the group state must be readable, BEFORE anything is deleted: a refusal changes nothing
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'), Lock(os.path.join(a.seats, SYNC_LOCK), wait=0):
             gpath = os.path.join(a.seats, GSTATE)
+            advice = 'nothing was deleted; waiting does not help: --reset clears the sync state of every seat, the damaged file included'
             gs = load_gstate(gpath) if os.path.exists(gpath) else None          # the seat's group baseline goes with its baseline file; its log position goes here (the next entry is a bootstrap)
             deleted = True
             for f in (BASELINE, DEPARTURE):
@@ -2833,7 +2854,7 @@ def run_forget(a):
                     org.pop(a.forget, None)
                 write_gstate(gpath, gs)
     except Skip as e:
-        print('forget refused: %s; %s' % (e, 'the baseline and marker are already gone; run it again to finish the group state' if deleted else 'nothing was deleted; try again when any sync has finished'))
+        print('forget refused: %s; %s' % (e, 'the baseline and marker are already gone; run it again to finish the group state' if deleted else advice))
         return 1
     print('forgot the sidebar baseline and departure marker of seat %s (its next departure has nothing to compare and contributes nothing; its pins sync again after the next switch in)' % a.forget)
     return 0

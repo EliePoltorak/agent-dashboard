@@ -956,7 +956,7 @@ function Write-DepartureMarker([string]$seat, $marker, [string]$directory = '') 
   Write-JsonAtomic (Join-Path $directory 'sidebar-departure.json') $marker
 }
 $script:RotatorLocalJson = Join-Path $PSScriptRoot 'rotator.local.json'
-$script:SwitchGroupsOn = $null          # the setting as read ONCE at the start of a switch (Invoke-Switch); $null outside one: Get-SidebarGroupsOn then reads the file
+$script:SwitchGroupsOn = $null          # the setting as read ONCE at the start of a switch (Invoke-Switch); $null before the first one: Get-SidebarGroupsOn then reads the file; each switch reads it afresh
 function Get-SidebarGroupsOn {
   # One switch uses ONE answer: the stage, the verify, the baseline, the marker acknowledgment and the repair-path wording all see the value read at the start of Invoke-Switch
   # (a file edited or briefly unreadable mid-switch must not change it half-way; an unreadable file reads as off).

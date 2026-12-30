@@ -107,6 +107,18 @@ def in_process(root0):
         rc, out = call(P, root, '--prepare', '--seat', 'F')
         assert rc not in (0, None) and 'upload' in str(rc) and L.read_db(ls) == before and not os.path.exists(os.path.join(root, 'seats', '.sidebar-group-probe.json')), (key, rc, out)
 
+    # Z2 for --remove: a launched probe whose seat has an upload queued again is refused, nothing written, the record kept
+    for key, val in (('ccd-sync-pending:ccd/dframe-store', SCOPE), ('ccd-sync-pending-base:ccd/dframe-store', '{"stamp":"x"}')):
+        root, seat, ls = fresh('z2r-' + key.split(':')[0][-6:])
+        rc, out = call(P, root, '--prepare', '--seat', 'F')
+        assert rc == 0, (rc, out)
+        pf = os.path.join(root, 'seats', '.sidebar-group-probe.json')
+        L.append_batch(ls, [(L.ls_key('ccd-sync-pending:ccd/dframe-store'), L.ls_encode(''))])      # the app's launch
+        L.append_batch(ls, [(L.ls_key(key), L.ls_encode(val))])
+        before, rec = L.read_db(ls), open(pf).read()
+        rc, out = call(P, root, '--remove')
+        assert rc not in (0, None) and 'has not taken' in str(rc) and L.read_db(ls) == before and open(pf).read() == rec, (key, rc, out)
+
     # T: a record that appears after the first look but before the locks are taken is still refused, and is left alone
     root, seat, ls = fresh('t')
     pf = os.path.join(root, 'seats', '.sidebar-group-probe.json')
