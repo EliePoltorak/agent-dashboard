@@ -50,7 +50,9 @@ STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
 DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed (and, groups on, groups_redo) seats, written just BEFORE the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
-GREDO = 'make them on another seat that does not have them yet (this one has them already, so repeating them here syncs nothing)'          # the advice for dropped GROUP edits: the seat's next baseline is its own stash
+# the ONE advice for dropped GROUP edits, true on every path (the rotator's Get-LeavingGroupsLost says the same). Not on the seat that has them: its next baseline is its own stash, so repeating them there is no change.
+# Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too.
+GREDO = 'make them again on a seat that does not have them yet, three minutes or more after a switch into it whose last line says neither skipped nor partial'
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
 LS_DIR = ('Local Storage', 'leveldb')
@@ -434,23 +436,32 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                         gp.fail(e)
                 else:
                     gp.skips.append('groups of %s: its first departure could not be read cleanly (%s); its groups are read after the seat is next entered and left' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
+            glost = grp_p and not boot and gs is not None          # acknowledged without being read: whatever was edited in its groups is dropped
+            if glost:
+                gp.redo.add(s)
+            gline = 'group edits made on %s were not synced: %s; %s' % (s, why, GREDO)
             if not pin_p:
+                if glost:
+                    plan.not_synced.append(gline)
                 continue
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again
             if why == 'it has no baseline' and s not in state['seats']:
                 plan.dismissed_seats.append(s)
                 plan.lines.append('first departure of %s: it has no baseline yet (it was never entered through this sync), so there is nothing to compare' % s)
+                if glost:
+                    plan.not_synced.append(gline)
             else:
                 plan.not_synced_seats.append(s)
-                plan.not_synced.append('edits made on %s were not synced: %s; redo them' % (s, why))
+                plan.not_synced.append('edits made on %s were not synced: %s; redo them%s' % (s, why, '; group edits: ' + GREDO if glost else ''))
             continue
         base = m['baseline']
         if grp_p:
             df = g['dfs'].get(s)
             if df is None or not df.ok:
-                plan.not_synced_seats.append(s)
-                plan.not_synced.append('group edits made on %s were not synced: %s; %s' % (s, df.why if df else 'its store was not read', GREDO))
                 gs = ack_unread(s, m)
+                if gs is not None:
+                    gp.redo.add(s)               # its pins are merged below, so it is no `not_synced` seat
+                    plan.not_synced.append('group edits made on %s were not synced: %s; %s' % (s, df.why if df else 'its store was not read', GREDO))
             elif not df.clean:
                 # a readable but TORN store (the app was mid-write when it was copied) is no clean evidence: nothing of it reaches the log and the departure stays unacknowledged. A copy that is torn stays torn: its edits are read when the seat is next entered and left
                 gp.skips.append('groups of %s: its departure could not be read cleanly (torn while the app wrote); its edits are picked up after the seat is next entered and left' % s)
@@ -861,7 +872,7 @@ class GPlan:
         self.stats = {}              # report counts by kind -> [text]
         self.n = 0
         self.projected = None        # (scope, new obj)
-        self.redo = set()            # seats whose renames, deletes or un-groupings were read additively and so did not sync (their pins did): result.json `groups_redo`, named on the switch's last line
+        self.redo = set()            # seats with group edits that did not sync (renames, deletes or un-groupings read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too: result.json `groups_redo`, named on the switch's last line
         self.error = ''              # set when the group half raised: it is dropped as a whole and the stage goes on with the pins
 
     def fail(self, e):
@@ -1756,7 +1767,10 @@ def run_stage(a):
                 # the leaving seat is not a seat with a readable owner-uuid.txt, so its departure marker was never loaded: say so instead of ignoring its edits
                 why_ = {'empty': 'its owner-uuid.txt is empty', 'unreadable': 'its owner-uuid.txt cannot be read'}.get(owner_file_state(seats_root, a.leaving), 'it has no owner-uuid.txt')
                 plan.not_synced_seats.append(a.leaving)
-                plan.not_synced.append('edits made on %s were not synced: %s; redo them' % (a.leaving, why_))
+                glost_ = plan.g is not None and not plan.g.error
+                if glost_:
+                    plan.g.redo.add(a.leaving)
+                plan.not_synced.append('edits made on %s were not synced: %s; redo them%s' % (a.leaving, why_, '; group edits: ' + GREDO if glost_ else ''))
             gp = plan.g
             if gp is not None and gp.dirty:
                 try:

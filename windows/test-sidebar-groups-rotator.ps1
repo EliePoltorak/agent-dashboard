@@ -43,11 +43,21 @@ try {
     $c.j | Set-Content -LiteralPath (Join-Path $SidebarWork "gx\$($c.f)".Replace('\', [IO.Path]::DirectorySeparatorChar))
     $fj = @{ gen = 'gx'; leaving = 'D'; attempts = @() }
     Check "failed install, $($c.f) $($c.j): pins redo $($c.pins), group edits redo $($c.groups)" ((Test-LeavingNeedsRedo $fj) -eq $c.pins -and (Test-LeavingNeedsRedo $fj @('groups_redo')) -eq $c.groups)
-    Check "failed install, $($c.f) $($c.j): the report sentence is $(if ($c.groups) { 'there' } else { 'empty' })" (((Get-LeavingGroupsLost $fj) -match 'made on D before .* make them on another seat') -eq $c.groups -and ($c.groups -or (Get-LeavingGroupsLost $fj) -ceq ''))
+    Check "failed install, $($c.f) $($c.j): the report sentence is $(if ($c.groups) { 'there' } else { 'empty' })" (((Get-LeavingGroupsLost $fj) -match 'made on D before .* make them again on a seat') -eq $c.groups -and ($c.groups -or (Get-LeavingGroupsLost $fj) -ceq ''))
   }
 
   $SidebarWork = Join-Path $root 'work-none'
   Check 'failed install, no stage file readable: no group sentence (nothing names the seat)' ((Get-LeavingGroupsLost @{ gen = 'gx'; leaving = 'D'; attempts = @() }) -ceq '')
+
+  # 0d. the visible notes after a failed install: with dropped group edits the seat is named within 80 characters whatever its name; without them the texts are the old ones
+  $n30 = 'abcdefghijklmnopqrstuvwxyz0123'
+  foreach ($n in @('D', $n30)) {
+    $a = Get-FailedInstallPinNote $n $false $true; $b = Get-FailedInstallPinNote $n $true $true; $c2 = Get-CombinedPinNote $n30 $n $false $true
+    Check "failed-install notes with dropped group edits of '$n' fit and name the seat" ($a.Length -le 80 -and $b.Length -le 80 -and $c2.Length -le 80 -and $a.StartsWith("Sidebar: group edits on $($n[0])") -and $b.StartsWith("Sidebar: edits on $($n[0])") -and $c2 -match ", $($n[0]).* not synced; see report.txt$" -and $a -match 'install failed: see report.txt$') "[$a] [$b] [$c2]"
+  }
+  Check 'failed-install notes without dropped group edits are unchanged' ((Get-FailedInstallPinNote 'D' $true) -ceq 'Sidebar: skipped (install failed; redo pins made on D)' -and (Get-FailedInstallPinNote 'D' $false $false) -ceq 'Sidebar: skipped (install failed; pins from D: see report.txt)' -and (Get-CombinedPinNote 'C' 'D' $true $false) -ceq 'Sidebar: edits on C not synced; redo pins on D; see report.txt')
+  $py = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'sidebar-sync.py') -Raw
+  Check 'both scripts give the same advice for dropped group edits' ($py -match "(?m)^GREDO = '([^']+)'" -and (Get-Content -LiteralPath $script_ -Raw).Contains($Matches[1]))
 
   # 0c. a stage cut short: the report line from its decision.json
   Check 'cut short: no decision.json, or one that names nobody -> nothing added' ((Get-CutShortLine $null) -ceq '' -and (Get-CutShortLine @{ not_synced = @(); dismissed = @() }) -ceq '')

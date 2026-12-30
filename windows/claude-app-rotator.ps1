@@ -790,7 +790,7 @@ function Test-LeavingNeedsRedo($fj, [string[]]$keys = @('not_synced', 'dismissed
 function Get-LeavingGroupsLost($fj) {
   # The report sentence for group edits the failed switch's stage dropped ('' when there are none, always with group sync off). Only a file that names the seat counts: '' when none could be read.
   if (-not $fj.leaving -or -not (Test-LeavingNeedsRedo $fj @('groups_redo') $false)) { return '' }
-  "; group edits (renames, deletes or un-groupings) made on $($fj.leaving) before the failed switch were not synced: make them on another seat that does not have them yet"
+  "; group edits made on $($fj.leaving) before the failed switch were not synced: make them again on a seat that does not have them yet, three minutes or more after a switch into it whose last line says neither skipped nor partial"          # the same advice as GREDO in sidebar-sync.py
 }
 function Get-CutShortLine($dec) {
   # The report text for the seats a cut-short stage's decision.json names ('' when there is none)
@@ -808,13 +808,17 @@ function Get-ShortSeatName([string]$n, [int]$max = 16) {
   # a seat name as the dashboard's note may carry it: at most $max characters (the end replaced by ...), so the note's length does not depend on how long a seat is called
   if ($n.Length -le $max) { $n } else { $n.Substring(0, [Math]::Max(1, $max - 3)) + '...' }
 }
-function Get-CombinedPinNote([string]$label, [string]$leaving, [bool]$redo) {
+function Get-CombinedPinNote([string]$label, [string]$leaving, [bool]$redo, [bool]$groups = $false) {
   # the repair path's note when the entered seat's pending departure was dismissed AND the pin note applies: both seats stay named, each cut to 10 characters (Get-ShortSeatName: a longer name keeps its start and ends in ...) so the line is at most 80
   $a = Get-ShortSeatName $label 10
-  if ($leaving) { $b = Get-ShortSeatName $leaving 10; "Sidebar: edits on $a not synced; $(if ($redo) { 'redo pins on' } else { 'pins from' }) $b; see report.txt" }
+  # $groups (group sync on only): <leaving> has dropped group edits too, so both seats are named as not synced
+  if ($leaving -and $groups) { "Sidebar: edits on $a, $(Get-ShortSeatName $leaving 10) not synced; see report.txt" }
+  elseif ($leaving) { $b = Get-ShortSeatName $leaving 10; "Sidebar: edits on $a not synced; $(if ($redo) { 'redo pins on' } else { 'pins from' }) $b; see report.txt" }
   else { "Sidebar: edits on $a not synced; see report.txt" }
 }
-function Get-FailedInstallPinNote([string]$leaving, [bool]$redo) {
+function Get-FailedInstallPinNote([string]$leaving, [bool]$redo, [bool]$groups = $false) {
+  # $groups (group sync on only): the failed switch dropped group edits of <leaving>; with $redo its pin changes were lost too, so the note says edits
+  if ($groups) { return "Sidebar: $(if (-not $redo) { 'group ' })edits on $(Get-ShortSeatName $leaving 13) not synced; install failed: see report.txt" }
   $leaving = Get-ShortSeatName $leaving 16
   # The sidebar note a retry shows when seat <leaving> was left by a failed switch. It is what the dashboard shows (80 characters, a longer one is cut at its END, which would drop
   # the part that matters), so it states no promise and fits with a 16-character seat name (the long wording is in report.txt). $redo = the changes must be made again.
@@ -1048,7 +1052,7 @@ function Register-NotSyncedSeats([string]$note, $res) {
   $ns = if ($res -and $res['not_synced']) { @($res['not_synced']) } else { @() }
   # ONE list: the stage's seats join the rotator's own (LostDepartures) as a unique set, and Set-SidebarNote adds the single "edits on ... not synced" prefix
   foreach ($x in $ns) { if ($script:LostDepartures -notcontains [string]$x) { $script:LostDepartures += [string]$x } }
-  # `groups_redo` (group sync on only): the seat's departure was read and its pins merged (when the stage was cut short, only if its commit happened: that line says `skipped`), only some of its group edits were dropped, so it is worded apart and never asks to redo pins
+  # `groups_redo` (group sync on only): the seat's pins were merged (when the stage was cut short, only if its commit happened: that line says `skipped`) and only group edits were dropped, so it is worded apart; a seat in both lists is named once, by the first and never asks to redo pins
   $gr = @(if ($res -and $res['groups_redo']) { @($res['groups_redo']) | Where-Object { $ns -notcontains $_ } })
   if ($gr.Count) { $note = Add-NotePrefix $note "group edits on $($gr -join ', ') not synced; " }
   $note
@@ -1704,7 +1708,7 @@ function Invoke-Switch([string]$label) {
   Assert-Closed
   # --relaunch already holds the lock (taken before the app was closed); otherwise take it here.
   if (-not ($script:LockOwnedByRelaunch -and $script:SeatLockHeld)) { $script:SeatLockHeld = Enter-SeatLock }
-  $script:RecaptureRefused = ''; $script:Uncaptured = $false; $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
+  $script:RecaptureRefused = ''; $script:Uncaptured = $false; $script:SidebarCreated = New-Object System.Collections.Generic.List[string]; $script:ProfileIntact = $true; $script:RestoreNote = ''; $script:VerifyNoteGen = $null; $script:VerifyFragment = $null; $script:PinNoteLeaving = ''; $script:PinNoteRedo = $false; $script:PinNoteGroups = $false; $script:SidebarNote = ''; $script:SidebarWarn = $false; $script:LostDepartures = @(); $script:LostWhy = @(); $script:TwoVisits = @(); $script:SentinelPrev = $null; $script:SwitchError = ''; $script:LastWarn = ''; $script:SwitchFailedLate = $false
   $bk = $null; $baselineOk = $false; $completed = $false; $installed = $false; $step = 'a step before the install'; $leavingGood = ''; $leavingBad = ''; $gdir = $null
   try {
     # Both checks again UNDER the lock, before anything is re-captured, staged or published: a switch that waited for the lock may now find the app
@@ -1816,19 +1820,21 @@ function Invoke-Switch([string]$label) {
         # pin changes are applied to THIS seat at its next switch in. "Redo" is said when ANY failed attempt's result.json (or its decision.json, when the stage was cut short before writing result.json) lists the leaving seat as not synced or dismissed, or when none
         # could be read (Test-LeavingNeedsRedo); otherwise the note promises nothing (the later sync can still report them). Nothing at all when the
         # seat entered IS the one that was left (its stash holds them). Dropped GROUP edits are named in every case: that stage acknowledged the departure, so no later sync sends them.
+        $gl = if ($fj) { Get-LeavingGroupsLost $fj } else { '' }
+        $script:PinNoteGroups = [bool]$gl
         if ($fj -and $fj.leaving -and $fj.leaving -ne $label) {
           if (Test-LeavingNeedsRedo $fj) {
-            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them$(Get-LeavingGroupsLost $fj)"
-            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $true) $gdir $rl
+            $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) before the failed switch were not synced: redo them$gl"
+            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $true ([bool]$gl)) $gdir $rl
             $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $true
           } else {
             $rl = "skipped: an earlier install failed (gen $($fj.gen)), so the live profile was not saved over any seat and this visit starts without a baseline; pin changes made on $($fj.leaving) were handed to the sync by the failed switch; $label gets them at its next switch in unless that sync reports them as not synced"
-            $rl += Get-LeavingGroupsLost $fj
-            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $false) $gdir $rl
+            $rl += $gl
+            Set-SidebarNote (Get-FailedInstallPinNote $fj.leaving $false ([bool]$gl)) $gdir $rl
             $script:PinNoteLeaving = $fj.leaving; $script:PinNoteRedo = $false
           }
         } else {
-          Set-SidebarNote "Sidebar: skipped (an earlier install failed; no baseline for this visit)" $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline$(if ($fj) { Get-LeavingGroupsLost $fj })"
+          Set-SidebarNote $(if ($gl) { Get-FailedInstallPinNote $fj.leaving $false $true } else { "Sidebar: skipped (an earlier install failed; no baseline for this visit)" }) $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline$gl"
         }
       }
       elseif (-not $prev) { Set-SidebarNote "Sidebar: skipped (the live login is no captured seat)" $gdir "skipped: the live login is no captured seat; edits made on seat $label during this visit will not sync (no baseline is written for it)" }
@@ -1984,7 +1990,7 @@ function Invoke-Switch([string]$label) {
               # the sidebar note and report.txt were written earlier in this switch: this adds the dismissal to both
               try { Add-Content -LiteralPath (Join-Path $gdir 'report.txt') -Value $dl -Encoding UTF8 } catch {}
               $nn = Add-NotePrefix $script:SidebarNote $(if ($pinAck) { "group edits on $label pending; " } else { "edits on $label not synced; " })
-              if ($nn.Length -gt 80) { $nn = if ($pinAck) { "Sidebar: group edits on $(Get-ShortSeatName $label 10) pending; see report.txt" } else { Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo } }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
+              if ($nn.Length -gt 80) { $nn = if ($pinAck) { "Sidebar: group edits on $(Get-ShortSeatName $label 10) pending; see report.txt" } else { Get-CombinedPinNote $label $script:PinNoteLeaving $script:PinNoteRedo $script:PinNoteGroups } }          # the detail is in report.txt: a cut at 80 would drop the end of the note, not the part that matters
               $script:SidebarNote = $nn; $script:SidebarWarn = $true
             }
             catch { Write-Host "  (sidebar: could not dismiss the pending departure of '$label': $($_.Exception.Message))" -ForegroundColor DarkYellow }

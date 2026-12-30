@@ -3842,7 +3842,7 @@ def test_groups_fix2(tmp):
     w.marker('D', json.load(open(os.path.join(w.seats, 'D', SS.BASELINE))), dep='d2', at=4)         # d2: the stash cannot be read
     g = w.stage('D', 'C', 'g4', groups=True)
     gs = gstate_of(w)
-    check('F2r2-5 the unreadable departure is acknowledged with the advice for lost group edits; the pending d1 is replayed (logged) and cleared', gs['gdeps'].get('D') == 'd2' and 'D' not in gs['gpending'] and names_of(w, 'D', 'rename') == ['Beta3'] and 'make them on another seat' in open(os.path.join(g.dir, 'report.txt')).read(), str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
+    check('F2r2-5 the unreadable departure is acknowledged with the advice for lost group edits; the pending d1 is replayed (logged) and cleared', gs['gdeps'].get('D') == 'd2' and 'D' not in gs['gpending'] and names_of(w, 'D', 'rename') == ['Beta3'] and 'make them again on a seat' in open(os.path.join(g.dir, 'report.txt')).read(), str(gs['gdeps']) + str(gs['gpending'].keys()) + str(ops_of(w)))
     leave(w, 'C', rename_to('Beta', 'Beta9', scC), dep='c2', at=5)
     w.stage('C', 'E', 'g5', groups=True)                                 # another seat renames the same group, later
     depart_live(w, 'D', 'd3', 6)
@@ -4590,7 +4590,39 @@ def test_groups_r1(tmp):
         check('R2-3 an unconfirmed visit %s' % ('with a rename: the last line names its GROUP edits, result.json lists it apart from not_synced (its pins merged), the departure is still acknowledged' if edited else 'left untouched: nothing is said'),
               g.result['not_synced'] == [] and g.result.get('groups_redo') == (['D'] if edited else None) and ('; group edits on D not synced - see' in g.out) is edited and g.result.get('groups_status') == 'complete'
               and gstate_of(w)['gdeps'].get('D') == 'd1', g.out + str(g.result))
-        check('R5-1 the advice for a dropped group edit is to make it on ANOTHER seat', ('make them on another seat that does not have them yet' in open(os.path.join(g.dir, 'report.txt')).read()) is edited, '')
+        check('R5-1 the advice for a dropped group edit is to make it on ANOTHER seat', ('make them again on a seat that does not have them yet' in open(os.path.join(g.dir, 'report.txt')).read()) is edited, '')
+
+    # R6: every way a departure's group edits are dropped names the seat in groups_redo and gives the one advice; "redo them" alone is for pins
+    def rename_beta(seat):
+        def f(o):
+            next(x for x in o['state']['customGroupsByScope'][gscope(seat)]['groups'] if x['name'] == 'Beta')['name'] = 'Beta2'
+        return f
+    for on in (True, False):
+        w = synced_world(os.path.join(tmp, 'r6-nobase-%s' % on))
+        leave(w, 'D', None, dep='d0b', at=2)
+        w.stage('D', 'C', 'g2', groups=on)          # D has left once before, so this is no first departure
+        leave(w, 'D', rename_beta('D'), dep='d1', at=3)
+        w.marker('D', None, dep='d1', at=3)          # the visit after a failed install: no baseline
+        g = w.stage('D', 'C', 'g3', groups=on)
+        rep = open(os.path.join(g.dir, 'report.txt')).read()
+        check('R6-1 a departure without a baseline, groups %s: %s' % (('on', 'the group advice is added to the pin one') if on else ('off', 'no word about groups')),
+              g.result.get('groups_redo') == (['D'] if on else None) and ('group edits: ' + SS.GREDO in rep) is on and (on or 'group' not in rep), g.out + str(g.result) + rep)
+    w = synced_world(os.path.join(tmp, 'r6-nostore'))
+    leave(w, 'D', None, dep='d1', at=3)
+    real_dfs = SS.read_df
+    SS.read_df = lambda path, *a_, **k_: SS.Df(False, 'planted', None, None, False) if os.sep + 'D' + os.sep in str(path) else real_dfs(path, *a_, **k_)
+    try:
+        g = w.stage('D', 'C', 'g3', groups=True)
+    finally:
+        SS.read_df = real_dfs
+    rep = open(os.path.join(g.dir, 'report.txt')).read()
+    check('R6-2 pins read, the group store did not: the seat is in groups_redo only (its pins were merged)', g.result['not_synced'] == [] and g.result.get('groups_redo') == ['D'] and SS.GREDO in rep, g.out + str(g.result) + rep)
+    # the advice works: the edit dropped on D is made on C in a confirmed visit, and is logged
+    w = synced_world(os.path.join(tmp, 'r6-advice'))
+    clear_touched(w, 'C')
+    leave(w, 'C', rename_beta('C'), dep='c1', at=4)
+    g = w.stage('C', 'D', 'g4', groups=True)
+    check('R6-3 the same edit made on another seat in a confirmed visit is synced', [o['value'].get('name') if isinstance(o.get('value'), dict) else o.get('name') for o in gstate_of(w)['ops'] if o['op'] == 'rename' and o['from_seat'] == 'C'] == ['Beta2'] and 'groups_redo' not in g.result, g.out + str(ops_of(w)))
 
     # R4: the notice survives a target whose own delivery is skipped (the departure is acknowledged all the same), and a stage killed after its commit (decision.json)
     def unconfirmed_rename(name, edited=True):
