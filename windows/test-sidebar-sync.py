@@ -3002,7 +3002,7 @@ def test_groups(tmp):
     leave(w, 'D', reorder, dep='d1', at=3)
     g = w.stage('D', 'E', 'g3', groups=True)
     rep = open(os.path.join(g.dir, 'report.txt')).read()
-    check('G S18: an order that differs from a delivered one is reported without claiming a reorder', 'not the one the last switch delivered' in rep and 'reordered groups' not in rep and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
+    check('G S18: an order that differs from a delivered one is reported without claiming a reorder', 'not the one the last switch delivered' in rep and 'reordered groups' not in rep and 'edits on D that undo' not in rep and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
 
     w = synced()
     clear_touched(w, 'D')

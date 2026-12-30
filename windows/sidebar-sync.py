@@ -946,8 +946,12 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             was_o = sorted(now_o, key=lambda g: bg[g]['pos'])
             o_top = top.get(('o', org))
             if o_top is not None and now_o != was_o and disp.get('order') != now_o and not (in_log(('o', org), 'order') and _same_rel_order([gm.get(g) for g in now_o], o_top.get('order'))):
-                # an order the last switch delivered and the app did not keep looks the same as a reorder made here: say so, never 'you reordered'
-                undone.append('the group order is not the one the last switch delivered: redo it only if you moved groups' if tch.get('order') else 'reordered groups')
+                if b and tch.get('order'):
+                    # an order the last switch delivered and the app did not keep looks the same as a reorder made here: its own line, which claims no edit
+                    lines.append('the group order on %s is not the one the last switch delivered: either the app did not keep it, or groups were moved there and that was not synced. Only if you moved them: %s' % (seat, GREDO))
+                    gp.redo.add(seat)
+                else:
+                    undone.append('reordered groups')
             if undone and b:
                 lines.append('edits on %s that undo a synced change were not synced (%s); %s' % (seat, ', '.join(undone), GREDO))
                 gp.redo.add(seat)

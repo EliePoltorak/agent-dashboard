@@ -134,6 +134,7 @@ try {
   Check 'journey: a result row names the Journey groups with member COUNTS only (no unrelated group or session title)' ($det -ceq 'Journey A[1 sessions]; journey a[0 sessions]' -and $det -notmatch 'private|secret|Taxes|Rome') $det
   Check 'journey: Rel-Order reads the relative order of two groups (first above second, or the reverse; a missing group is $null)' ((Rel-Order $snap 'Journey A' 'journey a') -eq 'first' -and (Rel-Order $snap 'journey a' 'Journey A') -eq 'second' -and $null -eq (Rel-Order $snap 'Journey A' 'nope'))
   Check 'journey: a store that cannot be read puts no error text in a result row' ((GroupsDetail ([pscustomobject]@{ error = 'C:\Users\someone\x: denied' })) -ceq 'no groups could be read from the live store')
+  Check 'journey: a store read cleanly with no groups is not called a failed read' ((GroupsDetail ('{"seat":"D","groups":[]}' | ConvertFrom-Json)) -ceq 'the live store holds no groups')
   # step 2: both sides of the move
   $s2 = { param([string[]]$inA, [string[]]$inB) [pscustomobject]@{ groups = @([pscustomobject]@{ name = 'journey a'; members = $inA; member_cli = $inA }, [pscustomobject]@{ name = 'Journey B'; members = $inB; member_cli = $inB }) } }
   Check 'journey step 2: both sessions in the renamed group and Journey B empty passes' (Test-Step2Move (& $s2 @('1', '2') @()) '1' '2')
