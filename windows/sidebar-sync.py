@@ -1013,9 +1013,11 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         # had that is no longer in it goes to where it actually is now (a move to its group, or an ungroup when it has none) as a new op, so it beats any older or deferred move
         gd = gs['gdel'].setdefault(org, {}).setdefault(seat, {})
         # the baseline leaves such a group out; for "was this copy in its group all along" (held_gid) the members it was SEEN with at launch count too. Not those of a group that is gone
-        # (the delete landed: nobody took them out here) or that was never observed
+        # (the delete landed: nobody took them out here) or that was installed but never observed
         kept = {gid: set(E.get('members') or []) for gid, E in gd.items() if gid not in bg and gid in v['names'] and isinstance(E, dict)}
         eba = {**{sid: gid for gid, m in kept.items() if gd[gid].get('obs') or not gd[gid].get('inst') for sid in m}, **ba}
+        # ... and for an untouched copy (held_gid, stays_out) also the members an unobserved one was delivered with and still has
+        wba = {**{sid: gid for gid, m in kept.items() for sid in m if v['assign'].get(sid) == gid}, **eba}
         top_m = newest_by_key(gs['ops'])
         for gid, E in sorted(gd.items()):
             if gid in bg or not df.clean or not isinstance(E, dict):
@@ -1039,12 +1041,12 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('rename', cid=cid, name=v['names'][gid])   # a seat that never received the delete still holds the old name
             for cli in sorted(view.by_cli):
                 cps = copies_in(view, cli, org)
-                if cps and held_gid(cps, eba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, eba, v['assign'], gid):
+                if cps and held_gid(cps, wba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, wba, v['assign'], gid):
                     add('move', cid=cid, cli=cli)
             for sid in sorted((set(E.get('members') or []) | set(E.get('dmembers') or [])) - set(now_m)):      # the launch members and the delivered ones
                 r = view.recs.get(sid)
                 cps = copies_in(view, r.cli, org) if r else []
-                dest = held_gid(cps, eba, v['assign']) if cps else None
+                dest = held_gid(cps, wba, v['assign']) if cps else None
                 if dest and dest != gid and dest in gm:
                     add('move', cid=gm[dest], cli=r.cli)
                 elif cps and not dest:
@@ -1079,7 +1081,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             cps = copies_in(view, cli, org)
             if not cps:
                 continue
-            bgid, ngid = pref_gid(cps, ba), held_gid(cps, eba, v['assign'])
+            bgid, ngid = pref_gid(cps, ba), held_gid(cps, wba, v['assign'])
             bcid, ncid = gm.get(bgid) if bgid else None, gm.get(ngid) if ngid else None
             put = next((r.sid for r in cps if ngid and v['assign'].get(r.sid) == ngid and eba.get(r.sid) != ngid), None)          # a copy that was put into the group since the baseline
             last = newest_m.get(('m', org, cli))
@@ -1136,7 +1138,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('create', cid=cid, name=v['names'][gid])
             for cli in sorted(view.by_cli):                        # every member (but see stays_out), also one whose move is already logged above: a move before the create finds no group on a seat that took the delete
                 cps = copies_in(view, cli, org)
-                if cps and held_gid(cps, eba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, eba, v['assign'], gid):
+                if cps and held_gid(cps, wba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, wba, v['assign'], gid):
                     add('move', cid=cid, cli=cli)
             gp.stat('log:revived', '%s (%s won over a deletion elsewhere)' % (v['names'][gid], seat))
     return gs['head'] - n0

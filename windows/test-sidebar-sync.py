@@ -4290,10 +4290,12 @@ def r_log_c():
 def test_groups_copies():
     """Every combination of one or two copies of a session, their groups before and now, the log's last word, a group revived / kept / gone / unobserved, and a confirmed or unconfirmed
     visit, against ONE rule: the session's copy is the first one that is in a group before or now. That copy changed = the edit (out of its group: a copy put elsewhere counts, else an
-    un-grouping); it did not change = no edit. A revival takes in what is in the group, except an older second copy of a session this seat un-grouped."""
+    un-grouping); it did not change = no edit. A revival takes in what is in the group, except an older second copy of a session this seat un-grouped. `joined`: another session was
+    moved into the group (a revival too). `disputed`: the copy's group is the app's own value, so it is no edit and is not reported.
+    Not judged: leaving a group whose delete was never observed (nothing is known of it), and in an unconfirmed visit an edit that is not logged, except a move into a group new to the session."""
     names = {'ga': 'cA', 'gb': 'cB', 'gk': 'cK'}
 
-    def run(copies, base, now, last, conf, gk, edited, members):
+    def run(copies, base, now, last, conf, gk, edited, members, joined, disp):
         recs = {s: SS.Rec(s, 'cli1', False, 9 - i, 't1', R_ORG) for i, s in enumerate(copies)}
         recs['local_d2'] = SS.Rec('local_d2', 'cli2', False, 2, 't2', R_ORG)
         gs = SS.empty_gstate()
@@ -4304,16 +4306,17 @@ def test_groups_copies():
             gs['gdel'] = {R_ORG: {'D': {'gk': {'cid': 'cK', 'name': 'Kept', 'members': members, 'dmembers': members, 'inst': True, 'obs': gk != 'unobserved', 'gen': 'g'}}}}
             if gk != 'gone':
                 groups.append(('gk', 'Kept2' if edited else 'Kept'))
-        elif edited:
-            gs['dead'], groups[0] = {R_ORG: ['cA']}, ('ga', 'Alpha2')
+        elif edited or joined:
+            gs['dead'], groups[0] = {R_ORG: ['cA']}, ('ga', 'Alpha2' if edited else 'Alpha')
         if last:
             SS.g_add(gs, R_ORG, last[0], last[1], 'dep0', cli='cli1', **({'cid': last[2]} if last[2] else {}))
         n = len(gs['ops'])
         b = {'groups': {'ga': {'name': 'Alpha', 'pos': 0}, 'gb': {'name': 'Beta', 'pos': 1}}, 'assign': {**{s: g for s, g in base.items() if g and g != 'gk'}, 'local_d2': 'gb'}}
-        SS.g_departure(gs, 'D', R_ACCT, {R_SC: b}, {R_SC: conf}, {}, {}, SS.Df(True, '', r_store(groups, {**{s: g for s, g in now.items() if g}, 'local_d2': 'gb'}), None, True),
-                       SS.View(recs), 'dep1', [], SS.GPlan())
+        lines = []
+        SS.g_departure(gs, 'D', R_ACCT, {R_SC: b}, {R_SC: conf}, {}, {R_SC: {'assign': disp}}, SS.Df(True, '', r_store(groups, {**{s: g for s, g in now.items() if g}, 'local_d2': ('gk' if gk else 'ga') if joined else 'gb'}), None, True),
+                       SS.View(recs), 'dep1', lines, SS.GPlan())
         ops = [o for o in gs['ops'][n:] if o.get('cli') == 'cli1']
-        return (ops[-1]['op'], ops[-1].get('cid')) if ops else None
+        return (ops[-1]['op'], ops[-1].get('cid')) if ops else None, any('is back in the group' in x for x in lines)
 
     lasts = [None, ('ungroup', 'D', None), ('ungroup', 'E', None), ('move', 'D', 'cA'), ('move', 'D', 'cB'), ('move', 'E', 'cB')]
     bad, n = [], 0
@@ -4331,20 +4334,27 @@ def test_groups_copies():
                     if first and base[first] != now[first]:
                         dest = now[first] or next((now[s] for s in copies if now[s] and now[s] != base[s]), None)
                         edit = ('move', names[dest]) if dest else ('ungroup', None)
-                    for edited, last, conf in itertools.product((False, True) if gk != 'gone' else (False,), lasts, (True, False)):
+                    left_unseen = gk == 'unobserved' and first and base[first] == 'gk' and not now[first]
+                    for (edited, joined, disputed), last, conf in itertools.product([(False, False, False), (True, False, False), (False, True, False), (False, False, True)], lasts, (True, False)):
+                        if gk == 'gone' and (edited or joined) or disputed and (gk or not edit):
+                            continue
                         n += 1
-                        got = run(copies, base, now, last, conf, gk, edited, members)
+                        got, told = run(copies, base, now, last, conf, gk, edited, members, joined, {first: now[first]} if disputed else {})
+                        if disputed:
+                            if now[first] and (got or told) or not now[first] and edit == ('ungroup', None) and got:
+                                bad.append(('a disputed value read as an edit', base, now, last, conf, got, told))
+                            continue
                         said = (last[0], last[2]) if last else None
                         back = 'gk' if gk else 'ga'
-                        revived = gk != 'unobserved' and (edited or gk == 'kept' and sorted(s for s in copies if now[s] == 'gk') != members)
+                        revived = joined or gk == 'unobserved' and edit == ('move', 'cK') or gk != 'unobserved' and (edited or gk == 'kept' and sorted(s for s in copies if now[s] == 'gk') != members)
                         why = None
-                        if edit and conf and gk != 'unobserved' and (got or said) != edit:
+                        if edit and conf and not left_unseen and (got or said) != edit:
                             # not logged before and still in the same group through another copy: there is nothing to correct
                             if not (said is None and edit[0] == 'move' and got is None and edit[1] in [names.get(g) for g in base.values()]):
                                 why = 'an edit lost or wrong'
                         elif edit and not conf and got not in (None, edit) and not revived:
                             why = 'unconfirmed: a wrong op'
-                        elif edit and edit[0] == 'move' and not conf and gk != 'unobserved' and edit[1] not in [names.get(g) for g in base.values()] and got != edit:
+                        elif edit and edit[0] == 'move' and not conf and edit[1] not in [names.get(g) for g in base.values()] and got != edit:
                             why = 'unconfirmed: a move lost'                # additive: a session put into a group none of its copies was in is always logged
                         elif not edit and got:
                             in_it = back in now.values()
@@ -4355,6 +4365,8 @@ def test_groups_copies():
                                 why = 'a revival took back a session un-grouped here'
                         if not edit and revived and conf and now[copies[0]] == back and got != ('move', names[back]):
                             why = 'a revival dropped a member'
+                        elif not edit and revived and conf and first and now[first] == back and not (last and last[:2] == ('ungroup', 'D')) and got != ('move', names[back]):
+                            why = 'a revival dropped a session whose second copy is in the group'
                         if why:
                             bad.append((why, base, now, last, conf, gk, edited, got))
     check('R-2C every combination of copies, groups, history and visit follows the one rule (%d)' % n, n > 17000 and not bad, '%d: %s' % (len(bad), bad[:3]))
@@ -4438,6 +4450,14 @@ def test_groups_r1(tmp):
     check('R-2C un-grouped while the second copy sits in a kept, renamed group: an un-grouping', r == ('ungroup', None), str(r))
     r = kept({'local_d1': 'gk', 'local_d2': 'gb'}, {'local_d2': 'gb'}, ['local_d1'], 'Kept2')
     check('R-2C (control) a genuine member of a kept, renamed group stays in it', r == ('move', 'cK'), str(r))
+    # ... a kept group that is in the baseline again: a session moved into it is an edit, although it was one of its members before the delete
+    g2 = dgs()
+    g2['gids'][R_ORG]['D']['gk'] = 'cK'
+    g2['gdel'] = {R_ORG: {'D': {'gk': {'cid': 'cK', 'name': 'Kept', 'members': ['local_d1'], 'dmembers': ['local_d1'], 'inst': True, 'obs': True, 'gen': 'g0'}}}}
+    SS.g_departure(g2, 'D', R_ACCT, {R_SC: {'groups': {**base[R_SC]['groups'], 'gk': {'name': 'Kept', 'pos': 2}}, 'assign': {'local_d1': 'ga', 'local_d2': 'gb'}}}, {R_SC: True}, {}, {},
+                   SS.Df(True, '', r_store(ab + [('gk', 'Kept')], {'local_d1': 'gk', 'local_d2': 'gb'}), None, True), two, 'dep9', [], SS.GPlan())
+    r = [(o['op'], o.get('cid')) for o in g2['ops'] if o.get('cli') == 'cli1']
+    check('R-2C a move back into a kept group that is in the baseline is logged', r == [('move', 'cK')], str(r))
     # ... and a revival of the second copy's group does not take the un-grouped session with it
     g2 = dgs()
     g2['dead'] = {R_ORG: ['cA']}
