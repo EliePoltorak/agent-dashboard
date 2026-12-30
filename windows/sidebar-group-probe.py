@@ -19,7 +19,7 @@ copy into the server copy and uploads it (read from the claude.ai bundle of 2026
                        `zz3 C`, `zz3 D` to the staged store, keeping probe 2's plain marker, so the launch makes the server hold exactly
                        that store (OLD, kept in the record). The owner then, in the app on that visit: creates `zz3 N`, deletes `zz3 B`,
                        renames `zz3 C` to `zz3 C2` (newer server edits), and leaves the seat.
-  --stage3             probe 3, step 2 (the seat ran since --setup3, holds no pending marker): stages OLD + the tool's edits (create `zz3 T`
+  --stage3             probe 3, step 2 (the seat ran since --setup3, holds no pending marker or base): stages OLD + the tool's edits (create `zz3 T`
                        with s2, rename `zz3 A` -> `zz3 A2`, delete `zz3 D`) with the PLAIN marker and the app's three-way base
                        `ccd-sync-pending-base:ccd/dframe-store` = {stamp, replaced: [], base: wire(OLD)}. Pass after a launch: A2(s1),
                        T(s2), C2, N present; B and D absent; s3 ungrouped; marker and base gone.

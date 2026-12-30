@@ -2992,6 +2992,17 @@ def test_groups(tmp):
         check('G S18: a reorder is reported as not synced only when it was made in an unconfirmed visit (confirmed %s, reordered %s)' % (conf_, moved),
               ('(reordered groups)' in rep) == want and (g.result.get('groups_redo') == ['D']) == want and
               any(o[0] == 'order' and o[1] == 'D' for o in ops_of(w)) == (moved and conf_), str(g.result) + rep + str(ops_of(w)))
+    # the last switch delivered an order there: the app may not have kept it, so the report does not claim the user reordered
+    w = synced()
+    clear_touched(w, 'D')
+    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+    b['gconf'] = {k: False for k in b['gconf']}
+    b['gtouched'] = {k: {'gids': [], 'sids': [], 'order': True} for k in b['gconf']}
+    json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+    leave(w, 'D', reorder, dep='d1', at=3)
+    g = w.stage('D', 'E', 'g3', groups=True)
+    rep = open(os.path.join(g.dir, 'report.txt')).read()
+    check('G S18: an order that differs from a delivered one is reported without claiming a reorder', 'not the one the last switch delivered' in rep and 'reordered groups' not in rep and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
 
     w = synced()
     clear_touched(w, 'D')
@@ -4826,12 +4837,30 @@ def test_groups_r1(tmp):
     check('R-DD a first additive read that seeds the group order says so in its report line (and logs exactly one order op)',
           'and the initial group order' in add_ln and 'memberships only' not in add_ln and len([o for o in gs['ops'] if o['op'] == 'order']) == 1, str(lines))
 
+    # the unconfirmed-visit reorder report, and what silences it: the log already has that order from this seat, a delivered op touched the group, or it is the order the check disputed
+    for label, frm, saved, touch, disp, want in (('a reorder', 'C', ['cA', 'cB'], {}, {}, True), ('the same order already logged from this seat', 'D', ['cB', 'cA'], {}, {}, False),
+                                                 ('another order logged from this seat', 'D', ['cA', 'cB'], {}, {}, True), ('a group a delivery touched', 'C', ['cA', 'cB'], {'gids': ['ga']}, {}, False),
+                                                 ('the order the check disputed', 'C', ['cA', 'cB'], {}, {'order': ['gb', 'ga']}, False)):
+        gs, lines, gp = SS.empty_gstate(), [], SS.GPlan()
+        gs['gids'] = {R_ORG: {'D': {'ga': 'cA', 'gb': 'cB'}}}
+        gs['names'] = {R_ORG: {'cA': 'Alpha', 'cB': 'Beta'}}
+        SS.g_add(gs, R_ORG, 'order', frm, 'dep0', order=saved)
+        base = {R_SC: {'groups': {'ga': {'name': 'Alpha', 'pos': 0}, 'gb': {'name': 'Beta', 'pos': 1}}, 'assign': {}}}
+        SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: False}, {R_SC: touch}, {R_SC: disp}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {}, ['gb', 'ga']), None, True), r_view(1), 'depD', lines, gp)
+        check('R-DE unconfirmed visit, %s: %s' % (label, 'reported' if want else 'not reported'), any('(reordered groups)' in x for x in lines) == want and ('D' in gp.redo) == want, str(lines))
+
 
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
         import ctypes
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000040)
+        from ctypes import wintypes
+        k = ctypes.WinDLL('kernel32')
+        k.GetCurrentProcess.restype = wintypes.HANDLE               # the pseudo handle is -1: as a plain int it can arrive cut to 32 bits
+        k.GetPriorityClass.argtypes = (wintypes.HANDLE,)
+        k.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x40)
+        assert k.GetPriorityClass(k.GetCurrentProcess()) == 0x40, 'not at idle priority'
 
 
 def main():

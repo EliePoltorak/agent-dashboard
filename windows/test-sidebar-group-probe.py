@@ -231,7 +231,13 @@ def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
         import ctypes
-        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000040)
+        from ctypes import wintypes
+        k = ctypes.WinDLL('kernel32')
+        k.GetCurrentProcess.restype = wintypes.HANDLE               # the pseudo handle is -1: as a plain int it can arrive cut to 32 bits
+        k.GetPriorityClass.argtypes = (wintypes.HANDLE,)
+        k.SetPriorityClass.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        k.SetPriorityClass(k.GetCurrentProcess(), 0x40)
+        assert k.GetPriorityClass(k.GetCurrentProcess()) == 0x40, 'not at idle priority'
 
 
 def main():

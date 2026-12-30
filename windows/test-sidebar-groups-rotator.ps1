@@ -133,6 +133,7 @@ try {
   $det = GroupsDetail $snap
   Check 'journey: a result row names the Journey groups with member COUNTS only (no unrelated group or session title)' ($det -ceq 'Journey A[1 sessions]; journey a[0 sessions]' -and $det -notmatch 'private|secret|Taxes|Rome') $det
   Check 'journey: Rel-Order reads the relative order of two groups (first above second, or the reverse; a missing group is $null)' ((Rel-Order $snap 'Journey A' 'journey a') -eq 'first' -and (Rel-Order $snap 'journey a' 'Journey A') -eq 'second' -and $null -eq (Rel-Order $snap 'Journey A' 'nope'))
+  Check 'journey: a store that cannot be read puts no error text in a result row' ((GroupsDetail ([pscustomobject]@{ error = 'C:\Users\someone\x: denied' })) -ceq 'no groups could be read from the live store')
   # step 2: both sides of the move
   $s2 = { param([string[]]$inA, [string[]]$inB) [pscustomobject]@{ groups = @([pscustomobject]@{ name = 'journey a'; members = $inA; member_cli = $inA }, [pscustomobject]@{ name = 'Journey B'; members = $inB; member_cli = $inB }) } }
   Check 'journey step 2: both sessions in the renamed group and Journey B empty passes' (Test-Step2Move (& $s2 @('1', '2') @()) '1' '2')
@@ -168,6 +169,12 @@ try {
   ($clean + 'groups, changed elsewhere: session My tax return is in group Taxes 2026; group Taxes 2026, disputed (the app did not keep it)') | Set-Content -LiteralPath $report -NoNewline
   $w = Wait-Verify C $gen
   Check 'journey: the pasted text of a check holds counts and fixed phrases only, never a title from the report' (-not $w.ok -and $w.text -notmatch 'tax' -and $w.text -match 'differences=0.*2 of 2.*the check says: disputed;.*verify\.txt') $w.text
+  ($clean + 'groups, changed elsewhere: group Skipped lessons') | Set-Content -LiteralPath $report -NoNewline
+  $w = Wait-Verify C $gen
+  Check 'journey: a word in any case that makes the check unclean is named in the pasted text' (-not $w.ok -and $w.text -cmatch 'the check says: skipped;' -and $w.text -notmatch 'lessons') $w.text
+  $clean.Replace('seat C', 'seat D') | Set-Content -LiteralPath $report -NoNewline
+  $w = Wait-Verify C $gen
+  Check 'journey: a check for another seat says so in the pasted text' (-not $w.ok -and $w.text -match 'for another seat or switch') $w.text
   $d = 'DIFFERS (app revert or an edit within 75 s)'
   $pinsOnly = $clean.Replace('differences=0', 'differences=3').Replace('Local Storage: OK', "Local Storage: $d").Replace('IndexedDB: OK', "IndexedDB: $d").Replace('config: OK', "config: $d")
   $pinsOnly | Set-Content -LiteralPath $report -NoNewline

@@ -116,10 +116,11 @@ function Wait-Verify([string]$seat, [string]$gen) {
         $note = '; group stage did not report completion (see report.txt)'
       }
       # This text goes into the RESULT block, which is pasted into a public PR comment: fixed phrases and counts only. The report itself can hold titles of sessions and groups.
-      $said = @([regex]::Matches($t, $dirty) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+      $said = @([regex]::Matches($t, $dirty, 'IgnoreCase') | ForEach-Object { $_.Value.ToLowerInvariant() } | Sort-Object -Unique)      # any case, as -notmatch above
       $dm = [regex]::Match($t, '(?m)^differences=(\d+|-)\r?$')
       $sum = "differences=$(if ($dm.Success) { $dm.Groups[1].Value } else { '?' }), pin stores that differ: $pins, workspaces confirmed: $(if ($cm.Count) { $cm[0].Groups[1].Value + ' of ' + $cm[0].Groups[2].Value } else { 'none' })"
       if ($said.Count) { $sum += "; the check says: $($said -join ', ')" }
+      if ($lines[0] -cne "seat $seat" -or $lines[1] -cne "gen $gen") { $sum += '; the check is for another seat or switch' }
       return @{ dir = $d; ok = $ok; text = "$sum$note; full text, NOT for pasting: .sidebar-sync-work\$gen\verify.txt" }
     }
     Start-Sleep -Seconds 5
@@ -129,7 +130,7 @@ function Wait-Verify([string]$seat, [string]$gen) {
 function GroupsText($g) { if ($g.groups) { ($g.groups | ForEach-Object { "$($_.name)[$($_.members -join ',')]" }) -join '; ' } else { $g.error } }
 # the detail of a RESULT row (it is pasted into a public PR comment): only the Journey test groups and a member COUNT, never a title of a session or a group this run did not make
 function GroupsDetail($g) {
-  if (-not $g.groups) { return $g.error }
+  if (-not $g.groups) { return 'no groups could be read from the live store' }      # never the error text: it can hold a path of this PC
   $j = @($g.groups | Where-Object { @('Journey A', 'journey a', 'Journey B', 'Journey E') -ccontains $_.name })
   if ($j.Count -eq 0) { return 'no Journey group shown' }
   ($j | ForEach-Object { "$($_.name)[$(@($_.member_cli).Count) sessions]" }) -join '; '
