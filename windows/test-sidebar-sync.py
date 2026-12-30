@@ -4335,6 +4335,20 @@ def test_groups_r1(tmp):
     check('R-2C an unconfirmed visit with the preferred copy back in the second copy\'s group: reported, no op', r == ([], True), str(r))
     r = back(True, {'local_d1': 'ga', 'local_d2': 'gb'}, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}, {'op': 'move', 'cli': 'cli1', 'cid': 'cB'})
     check('R-2C only the second copy put into the session\'s group: no op, the newer move elsewhere stands', r == ([], False), str(r))
+    r = back(True, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}, {'local_dx': 'ga', 'local_d2': 'gb'}, {'op': 'move', 'cli': 'cli1', 'cid': 'cA'})
+    check('R-2C both copies in one group, the preferred one taken out again: an un-grouping', r == (['ungroup'], False), str(r))
+    r = back(True, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'}, {'local_d1': 'ga', 'local_d2': 'gb'}, {'op': 'move', 'cli': 'cli1', 'cid': 'cA'})
+    check('R-2C (control) both copies in one group, only the second one taken out: no op', r == ([], False), str(r))
+    # ... a LATER visit revives the second copy's group: the seat's own un-grouping stands, unless a copy was put into the group since; another seat's un-grouping does not hold a member back
+    for who, asg0, want in (('D', {'local_dx': 'ga'}, []), ('D', {}, ['move']), ('E', {'local_dx': 'ga'}, ['move'])):
+        g2 = dgs()
+        g2['dead'] = {R_ORG: ['cA']}
+        SS.g_add(g2, R_ORG, 'ungroup', who, 'dep8', cli='cli1')
+        n = len(g2['ops'])
+        SS.g_departure(g2, 'D', R_ACCT, {R_SC: {'groups': base[R_SC]['groups'], 'assign': {**asg0, 'local_d2': 'gb'}}}, {R_SC: True}, {}, {},
+                       SS.Df(True, '', r_store([('ga', 'Alpha7'), ('gb', 'Beta')], {'local_dx': 'ga', 'local_d2': 'gb'}), None, True), two, 'dep9', [], SS.GPlan())
+        r = sorted({o['op'] for o in g2['ops'][n:] if o.get('cli') == 'cli1'})
+        check('R-2C a later revival, un-grouped by %s, %s' % (who, 'an older second copy in the group' if asg0 else 'a copy put there since'), r == want, str(r))
     # ... and a group the app kept although a delivered delete should have removed it (gk, absent from the baseline)
     def kept(now_asg, base_asg, members, name='Kept'):
         g2 = dgs()
@@ -4900,7 +4914,7 @@ def test_groups_r1(tmp):
     except (ValueError, StopIteration, KeyError):
         jg, alpha = {}, {}
     check('R-P --journey groups: each group lists its members\' titles AND their session ids (local ids and the cross-seat cli ids) and the group\'s section name',
-          rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_sids') == ['local_d1'] and alpha.get('member_cli') == ['cli1'] and alpha.get('section_name') == 'Alpha', jout.getvalue())
+          rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_cli') == ['cli1'] and alpha.get('section_name') == 'Alpha', jout.getvalue())
 
     # BB: a delivered rename renames the group's manual section too (the app always keeps the two names equal), with and without an order op delivered beside it
     for with_order in (False, True):

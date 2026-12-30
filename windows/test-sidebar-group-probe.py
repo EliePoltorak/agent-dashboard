@@ -207,6 +207,16 @@ def in_process(root0):
     shutil.rmtree(seat_ls)
     rc, out = call(P, root, '--restore')
     assert (rc == 0 or rc is None) and P.tree_sha(seat_ls) == original and not os.path.exists(pf), (rc, out)
+    assert 'the original again' in out, out
+    for cut in (True, False):                     # both ways out of --restore print the text for the record's own phase
+        rc, out = call(P, root, '--prepare', '--seat', 'F')
+        assert rc == 0, (rc, out)
+        rec = json.load(open(pf, encoding='utf-8'))
+        json.dump({**rec, 'phase': 'setup3'}, open(pf, 'w', encoding='utf-8'))
+        if cut:
+            shutil.rmtree(seat_ls)
+        rc, out = call(P, root, '--restore')
+        assert (rc == 0 or rc is None) and 'still queued' in out and 'the original' not in out, (cut, rc, out)
     assert 'the original again' in P.undone_text({'phase': 'add'}) and 'still there' in P.undone_text({'phase': 'remove'}) and 'still queued' in P.undone_text({'phase': 'setup3'})
 
     # U: --check picks its source, and copies or reads it, under ONE hold of the seat lock

@@ -800,12 +800,19 @@ def pref_gid(copies, assign):
 
 
 def held_gid(copies, ba, assign):
-    """The gid the session is in now, for a departure read against the baseline `ba`: pref_gid, but None when the preferred copy was taken out of its group and only a second copy,
-    untouched since the baseline, is left in one (that is an un-grouping, not a move to the second copy's group)."""
-    was, now = pref_gid(copies, ba), pref_gid(copies, assign)
-    if now and was and now != was and all(ba.get(r.sid) == now for r in copies if assign.get(r.sid) == now):
+    """The gid the session is in now, for a departure read against the baseline `ba`: pref_gid, but None when the copy the baseline went by was taken out of its group and only
+    another copy, untouched since the baseline, is left in one, the same group or another (that is an un-grouping, not a move to the other copy's group)."""
+    was, now = next((r.sid for r in copies if ba.get(r.sid) is not None), None), pref_gid(copies, assign)
+    if now and was and assign.get(was) is None and all(ba.get(r.sid) == now for r in copies if assign.get(r.sid) == now):
         return None
     return now
+
+
+def stays_out(top, seat, org, cli, copies, ba, assign, gid):
+    """For a revival of `gid`: True when the log's newest word on the session is this seat's own un-grouping and no copy was put into the group since the baseline `ba` (what is
+    in it is an older second copy), so the revival does not take the session back in."""
+    o = top.get(('m', org, cli))
+    return o is not None and o['op'] == 'ungroup' and o['from_seat'] == seat and not any(assign.get(r.sid) == gid and ba.get(r.sid) != gid for r in copies)
 
 
 # ---- the edit log ------------------------------------------------------------------------------------------------------------------
@@ -1007,6 +1014,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         gd = gs['gdel'].setdefault(org, {}).setdefault(seat, {})
         # the baseline leaves such a group out; for "was this copy in its group all along" (held_gid) its members count too
         eba = {**ba, **{sid: gid for gid, E in gd.items() if gid not in bg and isinstance(E, dict) for sid in E.get('members') or []}}
+        top_m = newest_by_key(gs['ops'])
         for gid, E in sorted(gd.items()):
             if gid in bg or not df.clean or not isinstance(E, dict):
                 continue
@@ -1029,7 +1037,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('rename', cid=cid, name=v['names'][gid])   # a seat that never received the delete still holds the old name
             for cli in sorted(view.by_cli):
                 cps = copies_in(view, cli, org)
-                if cps and held_gid(cps, eba, v['assign']) == gid:
+                if cps and held_gid(cps, eba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, eba, v['assign'], gid):
                     add('move', cid=cid, cli=cli)
             for sid in sorted((set(E.get('members') or []) | set(E.get('dmembers') or [])) - set(now_m)):      # the launch members and the delivered ones
                 r = view.recs.get(sid)
@@ -1116,6 +1124,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 lines[add_line] = lines[add_line].replace('new groups and memberships only', 'new groups and memberships, and the initial group order')
         # 5. the leaving seat wins: editing a dead cid revives it, with that seat's name and every member it holds now
         for cid in sorted({o['cid'] for o in new_ops if o['op'] in ('rename', 'move') and o['cid'] in dead} | left_dead):
+            top_m = newest_by_key(gs['ops'])
             gid = next((g for g, c in gm.items() if c == cid and g in v['names']), None)
             if gid is None or gid not in v['names']:
                 continue
@@ -1125,7 +1134,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             add('create', cid=cid, name=v['names'][gid])
             for cli in sorted(view.by_cli):                        # every member, also one whose move is already logged above: a move before the create finds no group on a seat that took the delete
                 cps = copies_in(view, cli, org)
-                if cps and held_gid(cps, eba, v['assign']) == gid:
+                if cps and held_gid(cps, eba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, eba, v['assign'], gid):
                     add('move', cid=cid, cli=cli)
             gp.stat('log:revived', '%s (%s won over a deletion elsewhere)' % (v['names'][gid], seat))
     return gs['head'] - n0
@@ -2993,7 +3002,7 @@ def run_journey(a):
     tmp = tempfile.mkdtemp(prefix='sidebar-journey-')
     try:
         if a.journey == 'groups':
-            # the LIVE app's groups for the workspace it shows: names, member session titles (for display) and ids (`member_sids` this seat's local ids, `member_cli` the cross-seat CLI ids: a journey compares ids, never titles), section order (read from a snapshot copy, never the live files)
+            # the LIVE app's groups for the workspace it shows: names, member session titles (for display) and ids (`member_cli`, the cross-seat CLI ids: a journey compares ids, never titles), section order (read from a snapshot copy, never the live files)
             live_u = live_account(a.app)
             seat = next((s for s, u in seats.items() if live_u and same_uuid(u, live_u)), '')
             ls, _ = snapshot_live_locked(a.seats, a.app, tmp)
@@ -3011,14 +3020,13 @@ def run_journey(a):
                 return 0
             view = read_view(a.app, seats[seat])
             titles = {r.sid: r.title for r in view.recs.values()}
-            members, member_sids, member_cli = {}, {}, {}
+            members, member_cli = {}, {}
             for sid, gid in v['assign'].items():
                 members.setdefault(gid, []).append(titles.get(sid, sid))
-                member_sids.setdefault(gid, []).append(sid)
                 member_cli.setdefault(gid, []).append(view.recs[sid].cli if sid in view.recs else sid)
             secs = {x.get('id'): x for x in (((df.obj['state'].get('codeSidebarByScope') or {}).get(scope) or {}).get('sections') or []) if isinstance(x, dict)}
             print(json.dumps({'seat': seat, 'scope': scope, 'marker': df.marker, 'base_pending': df.base is not None,
-                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'member_sids': sorted(member_sids.get(g, [])), 'member_cli': sorted(member_cli.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None,
+                              'groups': [{'name': n, 'members': sorted(members.get(g, [])), 'member_cli': sorted(member_cli.get(g, [])), 'pos': v['order'].index(g) if g in v['order'] else None,
                                           'section_name': (secs.get(g) or {}).get('name') if (secs.get(g) or {}).get('kind') == 'manual' else None,
                                           'collapsed': (secs.get(g) or {}).get('collapsed'), 'show': (secs.get(g) or {}).get('show')} for g, n in v['groups']]}))   # ASCII-only JSON: the console codepage cannot garble a Hebrew title
             return 0
