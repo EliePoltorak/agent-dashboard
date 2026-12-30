@@ -25,6 +25,13 @@ try {
   New-Item -ItemType Directory -Path $env:APPDATA, $env:LOCALAPPDATA -Force | Out-Null
   . $script_          # functions only (the dot-source guard returns before any mode runs)
 
+  # 0. the last line: a group-only loss (`groups_redo`) is worded apart and never joins the seats whose pins were not synced; without it the note is unchanged
+  $script:LostDepartures = @()
+  Check 'note: no groups_redo -> the note is unchanged' ((Register-NotSyncedSeats 'Sidebar: synced 1 pins.' @{ not_synced = @() }) -ceq 'Sidebar: synced 1 pins.' -and (Register-NotSyncedSeats 'Sidebar: nothing to sync.' $null) -ceq 'Sidebar: nothing to sync.')
+  Check 'note: groups_redo -> group edits named first, the seat is not a lost departure' ((Register-NotSyncedSeats 'Sidebar: synced 1 pins.' @{ not_synced = @(); groups_redo = @('D') }) -ceq 'Sidebar: group edits on D not synced; synced 1 pins.' -and $script:LostDepartures.Count -eq 0)
+  Check 'note: a seat in both lists is named once, as a lost departure' ((Register-NotSyncedSeats 'Sidebar: synced 1 pins.' @{ not_synced = @('D'); groups_redo = @('D') }) -ceq 'Sidebar: synced 1 pins.' -and @($script:LostDepartures) -ccontains 'D')
+  $script:LostDepartures = @()
+
   # 1. the switch: default off, true only when the file says so
   $script:RotatorLocalJson = Join-Path $root 'rotator.local.json'
   Check 'switch: no rotator.local.json -> off' (-not (Get-SidebarGroupsOn))
@@ -104,6 +111,7 @@ try {
     '{"target":"C","gen":"g-1","status":"nothing","groups_status":["complete"],"not_synced":[]}',
     '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","gerror":"group step failed"}',
     '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","not_synced":["D"]}',
+    '{"target":"C","gen":"g-1","status":"synced","groups_status":"complete","not_synced":[],"groups_redo":["D"]}',
     '{"target":"C","gen":"g-2","status":"nothing","groups_status":"complete"}'
   )) {
     $result | Set-Content -LiteralPath $stageFile

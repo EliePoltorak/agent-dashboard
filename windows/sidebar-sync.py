@@ -432,7 +432,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                         gs = None
                         gp.fail(e)
                 else:
-                    gp.skips.append('groups of %s: its first departure could not be read cleanly (%s); tried again at the next stage' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
+                    gp.skips.append('groups of %s: its first departure could not be read cleanly (%s); its groups are read after the seat is next entered and left' % (s, df.why if df is not None and not df.ok else 'torn while the app wrote'))
             if not pin_p:
                 continue
             merged[s] = {'dep': m['dep']}                   # dismissed: it can never become valid, so it is not looked at again
@@ -465,8 +465,6 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                     g_departure(gs, s, seats[s], bsnap, bconf, btouch, bdisp, df, views[s], m['dep'], gp.lines, gp)
                     gs['gdeps'][s] = m['dep']
                     gs['gpending'].pop(s, None)
-                    if s in gp.redo:
-                        plan.not_synced_seats.append(s)          # acknowledged, but some of its edits were dropped: said on the last line, not only in report.txt
                 except Exception as e:           # the group half must never kill the pin stage: it is dropped as a whole (nothing of it committed) and reported
                     gs = None
                     gp.fail(e)
@@ -748,7 +746,7 @@ def replay_pending(gs, seat, acct, pe, view, dep, lines, gp):
 def save_pending(gs, seat, acct, m, df, view):
     """gpending[seat]: this departure's own group read, saved at the departure itself (the stash can be overwritten by a server restore before the departure is acknowledged).
     One entry per unacknowledged departure, newest last, each self-contained: the store read, and the baseline fields it is to be compared against. A seat keeps the last 3; the oldest
-    one pushed out is logged into the group log RIGHT HERE (replayed, the newer entries' values still win on a key both changed, because they are logged after it), so no unacknowledged
+    one pushed out is logged into the group log RIGHT HERE (replayed, the newer entries' values still win on a key both changed, because they are logged after it; a membership in a workspace the baseline has no entry for is the exception: there the op already in the log stands), so no unacknowledged
     edit is lost. -> True when gs changed."""
     b = m['baseline']
     entry = {'dep': m['dep'], 'pend': bool(df.marker or df.base), 'store': g_store(df.obj, acct), 'base': b.get('g') if isinstance(b.get('g'), dict) else {}, 'gconf': b.get('gconf') or {},
@@ -862,7 +860,7 @@ class GPlan:
         self.stats = {}              # report counts by kind -> [text]
         self.n = 0
         self.projected = None        # (scope, new obj)
-        self.redo = set()            # seats whose renames, deletes or un-groupings were read additively and so did not sync: the switch's last line names them
+        self.redo = set()            # seats whose renames, deletes or un-groupings were read additively and so did not sync (their pins did): result.json `groups_redo`, named on the switch's last line
         self.error = ''              # set when the group half raised: it is dropped as a whole and the stage goes on with the pins
 
     def fail(self, e):
@@ -917,9 +915,16 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         if not conf:
             add_line = len(lines)
             lines.append('groups of %s in workspace %s: read additively (new groups and memberships only; the baseline is %s)' % (seat, org, 'missing' if not b else 'unconfirmed'))
-            undone = [n for n in (['renamed groups'] if any(g in v['names'] and v['names'][g] != i.get('name') for g, i in bg.items()) else []) +
-                      (['deleted groups'] if any(g not in v['names'] for g in bg) else []) +
-                      (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] for sid in ba) else []) if bg or ba]
+            top = newest_by_key(gs['ops'])
+
+            def in_log(key, op):
+                # the log's newest op for the item is this seat's own and says what the store shows (a saved read of this departure was just replayed): that edit did sync
+                o = top.get(key)
+                return o is not None and o['from_seat'] == seat and o['op'] == op
+            undone = [n for n in (['renamed groups'] if any(g in v['names'] and v['names'][g] != i.get('name') and not (in_log(('n', org, gm.get(g)), 'rename') and names.get(gm.get(g)) == v['names'][g])
+                                                            for g, i in bg.items()) else []) +
+                      (['deleted groups'] if any(g not in v['names'] and not in_log(('x', org, gm.get(g)), 'delete') for g in bg) else []) +
+                      (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup') for sid in ba) else []) if bg or ba]
             if undone and b:
                 lines.append('edits on %s that undo a synced change were not synced (%s); redo them' % (seat, ', '.join(undone)))
                 gp.redo.add(seat)
@@ -1008,9 +1013,8 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             lines.append('every group assignment of %s in workspace %s is gone at once: not read as un-grouping' % (seat, org))
         left_dead = set()                     # dead cids a session was taken out of on this seat: an edit of that group too
         # a workspace the baseline has no entry for (no group fields at all, or only this workspace missing) has no membership baseline: every membership it holds is UNKNOWN, read
-        # additively like the target's (a session whose newest op is another seat's keeps that op), never as a new move that beats another seat's edit. This seat's own newest op (an
-        # older saved departure replayed a moment ago) does not hold back its newer read
-        logged = {k: o for k, o in newest_by_key(gs['ops']).items() if k[0] == 'm' and k[1] == org} if not b else {}
+        # additively like the target's (a session the log already has an op for keeps that op), never as a new move that beats another seat's edit
+        logged = {k for k in newest_by_key(gs['ops']) if k[0] == 'm' and k[1] == org} if not b else set()
         for cli in sorted(view.by_cli):
             cps = copies_in(view, cli, org)
             if not cps:
@@ -1023,8 +1027,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                     continue                                    # the app's own value of a membership a delivered op wanted otherwise: not evidence
                 if sid in ((gd.get(ngid) or {}).get('members') or []):
                     continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit
-                lo = logged.get(('m', org, cli))
-                if lo is not None and (lo['from_seat'] != seat or lo.get('cid') == ncid):
+                if ('m', org, cli) in logged:
                     continue                                    # no baseline for this workspace: the log's op for the session stands
                 add('move', cid=ncid, cli=cli)
                 if bcid in dead:
@@ -1827,6 +1830,8 @@ def run_stage(a):
     # the rotator installs a staged pair only when this names ITS target, ITS generation and the pair that exists
     res.update({'config': config_outcome, 'config_pair': config_pair, 'not_synced': sorted(set(plan.not_synced_seats)) if plan else [],
                 'dismissed': sorted(set(plan.dismissed_seats)) if plan else []})
+    if plan is not None and plan.g is not None and plan.g.redo and not res.get('gerror'):          # groups on only
+        res['groups_redo'] = sorted(plan.g.redo)
     res.update({'target': a.target, 'gen': gen, 'pair': 'staged' if (os.path.isdir(os.path.join(gdir, LS_DIR[0])) and os.path.isdir(os.path.join(gdir, IDB_DIR[0]))
                                                                       and os.path.exists(os.path.join(gdir, 'baseline.json'))) else 'stash'})
     write_text(os.path.join(gdir, 'result.json'), jdump(res))
@@ -1836,7 +1841,9 @@ def run_stage(a):
 
 def summary_line(res, report):
     ns = res.get('not_synced') or []
-    tail = '; edits on %s not synced - see %s' % (', '.join(ns), report) if ns else ''
+    gr = [s for s in res.get('groups_redo') or [] if s not in ns]
+    lost = (['edits on %s not synced' % ', '.join(ns)] if ns else []) + (['group edits on %s not synced' % ', '.join(gr)] if gr else [])
+    tail = '; %s - see %s' % ('; '.join(lost), report) if lost else ''
     gtail = '; groups skipped (see %s)' % report if res.get('gerror') else ''
     if res['status'] == 'synced':
         gn = res.get('gn') or 0
@@ -2301,12 +2308,13 @@ def pending_blocks(df, scope):
 
 def confirm_groups(a, seats, inst, df, b, gs, view):
     """The Confirmation of the plan, for the seat's baseline `b` against the LIVE store `df` (a clean read). -> (new gdisp, new gconf, lines, stats) where stats are
-    {'disputed': [..], 'elsewhere': [..], 'redo': [..], 'lost': [org, ..]} ('lost': everything vanished at once and a delivery had touched some of it). Per scope: a difference on an item a delivered op touched is DISPUTED (the app did not keep it: reported, not re-sent,
+    {'disputed': [..], 'elsewhere': [..], 'redo': [..], 'lost': {scope: bool}} ('lost': for a workspace that could be judged, whether something a delivery put there is missing from a
+    store that lost everything at once; a workspace left unjudged, its upload still pending, has no entry). Per scope: a difference on an item a delivered op touched is DISPUTED (the app did not keep it: reported, not re-sent,
     and at departure a value equal to it is not evidence); a difference on any other item is an edit made elsewhere (the baseline keeps the pre-sync value, so the departure
     turns it into ops); except one that undoes an op this seat logged at its own last departure (H2). A scope whose pending upload the app has not taken yet, or whose
     groups all vanished at once, stays unconfirmed."""
     acct = seats[a.target]
-    lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': [], 'lost': []}
+    lines, stats = [], {'disputed': [], 'elsewhere': [], 'redo': [], 'lost': {}}
     # A second read must earn its own confirmation. A missing workspace or a pending upload
     # cannot inherit "confirmed" from the first read, even when every other workspace is clean.
     gdisp, gconf, posfix = {}, dict.fromkeys(b.get('g') or {}, False), {}
@@ -2315,8 +2323,17 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
     for scope, bs in (b.get('g') or {}).items():
         org = scope_org(scope)
         lv = gview(df.obj, scope) if scope in own_scopes(df.obj, acct) else None
+
+        def missing(names, assign):
+            """Is anything a delivered op put into this workspace absent from the live store? (An order op alone: every group it placed.)"""
+            t = (b.get('gtouched') or {}).get(scope, {})
+            tg_, ts_ = [g for g in t.get('gids', []) if g in bs.get('groups', {})], [s for s in t.get('sids', []) if s in bs.get('assign', {}) and s in view.recs]
+            if t.get('order') and not tg_ and not ts_:
+                return bool(bs.get('groups')) and all(g not in names for g in bs['groups'])
+            return any(g not in names for g in tg_) or any(not assign.get(s) for s in ts_)
         if lv is None:
             lines.append('groups: workspace %s is not in the live store yet; not confirmed' % org)
+            stats['lost'][scope] = missing({}, {})
             continue
         if (scope == b.get('gscope') and (df.marker is not None or df.base is not None)) or pending_blocks(df, scope):          # the install's own workspace, or any workspace the app's pending marker / base names (a stash or pins-only pair has no gscope)
             lines.append('groups: the app has not taken the pending upload of workspace %s yet (marker or base still set); not confirmed' % org)
@@ -2329,13 +2346,11 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
         untouched = [g for g in bg if g not in tg]
         if (bg and all(g not in lv['names'] for g in bg)) or (untouched and all(g not in lv['names'] for g in untouched)):
             lines.append('groups: every group of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
-            if any(g in tgd for g in bg):
-                stats['lost'].append(org)
+            stats['lost'][scope] = missing(lv['names'], lv['assign'])
             continue
         if all_assign_gone(ba, ts, lv['assign'], view.recs):
             lines.append('groups: every group assignment of workspace %s is gone from the live store at once; no evidence, not confirmed' % org)
-            if any(x in tsd for x in ba):
-                stats['lost'].append(org)
+            stats['lost'][scope] = missing(lv['names'], lv['assign'])
             continue
         gm = gs['gids'].get(org, {}).get(a.target, {})
         seen_names = {}
@@ -2412,6 +2427,7 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
             stats['disputed'].append('the group order of workspace %s: this seat\'s edit was replaced by the server\'s value in the live store' % org)
         gdisp[scope] = disp
         gconf[scope] = True
+        stats['lost'][scope] = False                                 # what is missing here is reported item by item
     return gdisp, gconf, posfix, lines, stats
 
 
@@ -2505,8 +2521,9 @@ def advance_cursor(a, inst, df, b, acct, seats):
 def group_check(a, seats, inst, recopy, cur, sleep):
     """The verify's group half: read the live store, confirm (twice: after the first settle and again ~3 minutes in), write the confirmation to the baseline, advance the cursor.
     -> (lines, differences, incomplete): `incomplete` lists what stopped the group check from being finished (a second read that failed, a confirmation or a log position that
-    could not be saved); a superseded install is not one of them."""
+    could not be saved, a delivery missing from a store that lost everything at once); a superseded install is not one of them."""
     lines, diffs, incomplete = [], 0, []
+    lost = {}                              # workspace -> is a delivery missing there, by the last round that could judge it
     acct = seats[a.target]
     confirmed = None                       # the baseline's group scopes a first round confirmed (a later round that cannot read must take that back)
     read_failed = False                    # the LAST round could not read the live store: an unread look is not a clean one
@@ -2523,7 +2540,7 @@ def group_check(a, seats, inst, recopy, cur, sleep):
             if why_ not in (None, GSUPERSEDED):
                 incomplete.append('the earlier group confirmation could not be withdrawn')
     for rnd in range(2):
-        incomplete.clear()                 # the last round decides: a write it completes, or a delivery it finds, is no longer missing
+        incomplete.clear()                 # a write the last round completes is no longer missing
         if rnd:
             sleep(getattr(a, 'regroup', 0))
             recopy()
@@ -2560,8 +2577,7 @@ def group_check(a, seats, inst, recopy, cur, sleep):
             confirmed = list(b['g'])
         elif why != GSUPERSEDED:
             incomplete.append('the confirmation could not be saved')
-        for org in stats['lost']:          # the app kept nothing of what was delivered: no evidence of an edit, but never a clean check either
-            incomplete.append('the groups delivered to workspace %s are not in the live store' % org)
+        lost.update(stats['lost'])
         lines = gl + group_report_lines(stats) + ['groups: the baseline was not updated (%s)' % why if why else 'groups: confirmed %d of %d workspaces' % (sum(1 for v in gconf.values() if v), len(b['g']))]
         if not why:                        # a confirmation that was not written (superseded, or a write that failed) moves nothing
             cl, cfail = advance_cursor(a, inst, df, b, acct, seats)
@@ -2571,6 +2587,8 @@ def group_check(a, seats, inst, recopy, cur, sleep):
         diffs = len(stats['disputed']) + len(stats['redo'])
     if read_failed:
         incomplete.append('the group read failed')
+    for scope in sorted(s for s, v in lost.items() if v):          # no evidence of an edit, but never a clean check either
+        incomplete.append('something delivered to workspace %s is not in the live store' % scope_org(scope))
     return [x for x in lines if x], diffs, incomplete
 
 
@@ -2839,7 +2857,7 @@ def run_forget(a):
         # the seat lock, then the sync lock (the maintenance order), and the group state must be readable, BEFORE anything is deleted: a refusal changes nothing
         with Lock(os.path.join(a.seats, '.seat-write.lock'), wait=0, why='a seat switch, capture or keep-alive holds the seat lock'), Lock(os.path.join(a.seats, SYNC_LOCK), wait=0):
             gpath = os.path.join(a.seats, GSTATE)
-            advice = 'nothing was deleted; waiting does not help: --reset clears the sync state of every seat, the damaged file included'
+            advice = 'nothing was deleted; try once more, and if it says this again the file is damaged: --reset removes it, with the sync state of every seat'
             gs = load_gstate(gpath) if os.path.exists(gpath) else None          # the seat's group baseline goes with its baseline file; its log position goes here (the next entry is a bootstrap)
             deleted = True
             for f in (BASELINE, DEPARTURE):

@@ -1030,10 +1030,13 @@ function Read-StageFile([string]$gdir, [string]$name, [string]$label, [string]$g
 }
 function Register-NotSyncedSeats([string]$note, $res) {
   # SIDE EFFECT: adds the seats the stage lists in result.json `not_synced` to $script:LostDepartures (a unique set), which Set-SidebarNote turns into the ONE "edits on ... not synced" prefix of the
-  # line the dashboard shows (a departure that could not be read is part of that line, first, not only of report.txt). Returns $note unchanged.
+  # line the dashboard shows (a departure that could not be read is part of that line, first, not only of report.txt). Returns $note, with the group-only losses in front of it when there are any.
   $ns = if ($res -and $res['not_synced']) { @($res['not_synced']) } else { @() }
   # ONE list: the stage's seats join the rotator's own (LostDepartures) as a unique set, and Set-SidebarNote adds the single "edits on ... not synced" prefix
   foreach ($x in $ns) { if ($script:LostDepartures -notcontains [string]$x) { $script:LostDepartures += [string]$x } }
+  # `groups_redo` (group sync on only): the seat's departure was read and its pins merged, only some of its group edits were dropped, so it is worded apart and never asks to redo pins
+  $gr = @(if ($res -and $res['groups_redo']) { @($res['groups_redo']) | Where-Object { $ns -notcontains $_ } })
+  if ($gr.Count) { $note = Add-NotePrefix $note "group edits on $($gr -join ', ') not synced; " }
   $note
 }
 function Read-StageDecision([string]$gdir, [string]$target, [string]$gen) {

@@ -107,7 +107,7 @@ function Wait-Verify([string]$seat, [string]$gen) {
       # In particular an unchanged log in step 6 proves nothing unless all three stages ran.
       $stage = try { Get-Content -LiteralPath (Join-Path $d 'result.json') -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { $null }
       if (-not ($stage -is [System.Collections.IDictionary] -and $stage['gen'] -ceq $gen -and $stage['target'] -ceq $seat -and
-                $stage['status'] -cin @('synced', 'nothing') -and -not $stage['gerror'] -and -not $stage['not_synced'])) {
+                $stage['status'] -cin @('synced', 'nothing') -and -not $stage['gerror'] -and -not $stage['not_synced'] -and -not $stage['groups_redo'])) {
         $ok = $false
         $t += ' (stage result missing, mismatched, skipped or incomplete; see report.txt)'
       } elseif (-not ($stage['groups_status'] -is [string] -and $stage['groups_status'] -ceq 'complete')) {
