@@ -4306,6 +4306,21 @@ def test_groups_r1(tmp):
           not any(o['op'] == 'ungroup' for o in gs['ops']) and any('assignment' in x and 'gone at once' in x for x in lines), str(gs['ops']) + str(lines))
     gs = dgs()
     SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), None, True), r_view(), 'dep9', [], SS.GPlan())
+    # two copies of one session (cli1): a delivered move changed only the preferred one, the other stayed in its old group
+    two = SS.View({'local_d1': SS.Rec('local_d1', 'cli1', False, 9, 't1', R_ORG), 'local_dx': SS.Rec('local_dx', 'cli1', False, 1, 't1', R_ORG), 'local_d2': SS.Rec('local_d2', 'cli2', False, 2, 't2', R_ORG)})
+    b2 = {R_SC: {'groups': base[R_SC]['groups'], 'assign': {'local_d1': 'gb', 'local_dx': 'ga', 'local_d2': 'gb'}}}
+
+    def two_ops(groups, asg):
+        g2 = dgs()
+        SS.g_departure(g2, 'D', R_ACCT, b2, {R_SC: True}, {}, {}, SS.Df(True, '', r_store(groups, asg), None, True), two, 'dep9', [], SS.GPlan())
+        return [(o['op'], o.get('cli'), o.get('cid')) for o in g2['ops'] if o['op'] != 'order']
+    ab = [('ga', 'Alpha'), ('gb', 'Beta')]
+    r = two_ops(ab, {'local_dx': 'ga', 'local_d2': 'gb'})
+    check('R-2C the preferred copy un-grouped, the second copy still in its old group: an un-grouping, never a move back', r == [('ungroup', 'cli1', None)], str(r))
+    r = two_ops(ab, {'local_d1': 'ga', 'local_dx': 'ga', 'local_d2': 'gb'})
+    check('R-2C (control) the preferred copy moved into the second copy\'s group: a move', r == [('move', 'cli1', 'cA')], str(r))
+    r = two_ops([('ga', 'Alpha')], {'local_dx': 'ga'})
+    check('R-2C the preferred copy\'s group deleted: the delete alone, no move back', r == [('delete', None, 'cB')], str(r))
     check('R-A3 one real un-grouping among delivered assignments still syncs', any(o['op'] == 'ungroup' and o.get('cli') == 'cli2' for o in gs['ops']), str(gs['ops']))
     # A on the confirmation side: a baseline whose items a delivery all touched, then a live store that lost them all, is not confirmed
     for what in ('assignments', 'groups'):
@@ -4815,6 +4830,15 @@ def test_groups_r1(tmp):
     mir = {R_SC: {'groups': [], 'assignments': {'code:local_d1': 'ga', 'code:local_d2': 'gb'}, 'order': {}}}
     ch = SS.prune_mirror(mir, r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), R_ACCT)
     check('R-W (control) a store that still holds some assignments prunes the ones it lost', ch is True and sorted(mir[R_SC]['assignments']) == ['code:local_d1'], str(mir))
+
+    # ... and a store that held NO assignments before the delivery is no evidence either once the delivery has added one: only the mirror's stale copy may still know the others
+    both = {'code:local_d1': 'ga', 'code:local_d2': 'gb'}
+    gab = [('ga', 'Alpha'), ('gb', 'Beta')]
+    mir = {R_SC: {'groups': [], 'assignments': dict(both), 'order': {}}}
+    ch = SS.prune_mirror(mir, r_store(gab, {'local_d1': 'gb'}), R_ACCT, r_store(gab, {}))
+    check('R-W2 a delivery into a store without assignments leaves the mirror alone', ch is False and mir[R_SC]['assignments'] == both, str(mir))
+    ch = SS.prune_mirror(mir, r_store(gab, {'local_d1': 'gb'}), R_ACCT, r_store(gab, {'local_d1': 'ga'}))
+    check('R-W2 (control) a delivery into a store with assignments still prunes', ch is True and sorted(mir[R_SC]['assignments']) == ['code:local_d1'], str(mir))
 
     # P (CR5): `--journey groups` emits each member's session ids beside the titles (the journey compares ids, never titles)
     w = synced_world(os.path.join(tmp, 'r1-P'))

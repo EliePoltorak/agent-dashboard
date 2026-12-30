@@ -197,6 +197,17 @@ def in_process(root0):
     assert rc == 0 or rc is None, (rc, out)
     assert not os.path.exists(pf)
 
+    # W: a probe interrupted between its two renames leaves the seat without its Local Storage: --restore puts the original back from the recorded backup
+    root, seat, ls = fresh('w')
+    pf = os.path.join(root, 'seats', '.sidebar-group-probe.json')
+    seat_ls = os.path.join(seat, 'Local Storage')
+    original = P.tree_sha(seat_ls)
+    rc, out = call(P, root, '--prepare', '--seat', 'F')
+    assert rc == 0, (rc, out)
+    shutil.rmtree(seat_ls)
+    rc, out = call(P, root, '--restore')
+    assert (rc == 0 or rc is None) and P.tree_sha(seat_ls) == original and not os.path.exists(pf), (rc, out)
+
     # U: --check picks its source, and copies or reads it, under ONE hold of the seat lock
     for live, label in ((ACCT, 'live'), (OTHER, 'stash')):
         root, seat, ls = fresh('u-' + label, live=OTHER)

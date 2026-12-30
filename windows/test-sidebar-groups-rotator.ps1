@@ -124,7 +124,7 @@ try {
   $errors = $null
   $ast = [System.Management.Automation.Language.Parser]::ParseFile($journey, [ref]$null, [ref]$errors)
   if ($errors) { throw ($errors -join '; ') }
-  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText', 'GroupsDetail', 'G', 'Rel-Order', 'Test-Step2Move') {
+  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText', 'GroupsDetail', 'G', 'Rel-Order', 'Test-Step2Move', 'Test-HasSection', 'Test-InNoGroup') {
     $def = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fn }, $false)
     . ([scriptblock]::Create($def.Extent.Text))
   }
@@ -142,6 +142,10 @@ try {
   Check 'journey: the prompt text of a seat with no groups says so, and an error stays an error' ((GroupsText ('{"seat":"D","groups":[]}' | ConvertFrom-Json)) -ceq 'no groups' -and (GroupsText ([pscustomobject]@{ error = 'x' })) -ceq 'x' -and (GroupsText $snap) -match '^Journey A\[')
   # step 2: both sides of the move
   $s2 = { param([string[]]$inA, [string[]]$inB) [pscustomobject]@{ groups = @([pscustomobject]@{ name = 'journey a'; members = $inA; member_cli = $inA }, [pscustomobject]@{ name = 'Journey B'; members = $inB; member_cli = $inB }) } }
+  # step 3 (a group made elsewhere keeps its section) and step 4 (un-grouped = in no group at all)
+  $s3 = { param($sec, $pos) [pscustomobject]@{ groups = @([pscustomobject]@{ name = 'Journey E'; section_name = $sec; pos = $pos }) } }
+  Check 'journey step 3: the group with its own section and place passes; without the section, without a place, or missing it fails' ((Test-HasSection (& $s3 'Journey E' 0) 'Journey E') -and -not (Test-HasSection (& $s3 $null $null) 'Journey E') -and -not (Test-HasSection (& $s3 'Journey E' $null) 'Journey E') -and -not (Test-HasSection (& $s3 'Journey E' 0) 'Journey X'))
+  Check 'journey step 4: a session in no group passes; one moved to another group fails' ((Test-InNoGroup (& $s2 @('1') @()) '2') -and -not (Test-InNoGroup (& $s2 @('1') @('2')) '2'))
   Check 'journey step 2: both sessions in the renamed group and Journey B empty passes' (Test-Step2Move (& $s2 @('1', '2') @()) '1' '2')
   Check 'journey step 2: the original member lost fails' (-not (Test-Step2Move (& $s2 @('2') @()) '1' '2'))
   Check 'journey step 2: the moved session still in Journey B fails' (-not (Test-Step2Move (& $s2 @('1', '2') @('2')) '1' '2'))

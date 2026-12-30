@@ -409,6 +409,13 @@ def run_restore(a):
     with lk1, lk2:
         if live_is(a.app, r['account']):
             raise SystemExit('probe: the app is on seat %s; restore only applies before the seat was launched' % r['seat'])
+        if not os.path.exists(seat_ls) and os.path.isdir(r['backup']):
+            # the probe was interrupted between its two renames: the original is only in the backup, and the staged copy never went in
+            os.rename(r['backup'], seat_ls)
+            shutil.rmtree(os.path.join(a.seats, 'probe-' + r['at']), ignore_errors=True)
+            os.unlink(os.path.join(a.seats, PROBE_FILE))
+            print('probe undone on seat %s: it was interrupted during the swap; its Local Storage is the original again' % r['seat'])
+            return 0
         if tree_sha(seat_ls) != r['staged_sha']:
             raise SystemExit('probe: the seat\'s Local Storage changed since the probe (it was launched); delete the probe group in the app instead')
         aside = seat_ls + '.probe-undone'

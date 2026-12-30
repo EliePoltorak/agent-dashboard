@@ -198,6 +198,10 @@ function Test-Step2Move([object]$g, [string]$cA, [string]$cB) {
   $a = G $g 'journey a'; $b = G $g 'Journey B'
   [bool]($a -and $b -and ($a.member_cli -ccontains $cA) -and ($a.member_cli -ccontains $cB) -and @($b.members).Count -eq 0 -and $null -eq (G $g 'Journey A'))
 }
+# step 3's group made elsewhere: it is there WITH its own section and place, not only in the group list (the app's merge handles the two separately)
+function Test-HasSection([object]$g, [string]$name) { $x = G $g $name; [bool]($x -and $x.section_name -ceq $x.name -and $null -ne $x.pos) }
+# step 4's un-grouping: the session is in NO group at all (moved to another group is not un-grouped)
+function Test-InNoGroup([object]$g, [string]$cli) { @(@($g.groups) | Where-Object { $_.member_cli -ccontains $cli }).Count -eq 0 }
 # the rank of a group among the groups BOTH seats have (by position), -1 when it has no position
 function Rank([object]$g, [string]$name, [string[]]$common) {
   $ordered = @($g.groups | Where-Object { $null -ne $_.pos -and ($common -ccontains $_.name) } | Sort-Object { [int]$_.pos } | ForEach-Object { $_.name })
@@ -294,26 +298,26 @@ try {
   $up = Get-GroupUpload $To $gen
   Record "step 3: THIS switch (gen $gen) staged a group upload: the stage delivered group edits (gn > 0) as a staged pair" $up.ok "group edits delivered: $($up.gn)"
   $step3 = @(
-    @{ n = 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there)'; t = { param($g) (G $g 'Journey E') -ne $null } },
+    @{ n = 'step 3: the elsewhere edit SURVIVED on the target (Journey E is there, with its own section)'; t = { param($g) Test-HasSection $g 'Journey E' } },
     @{ n = "step 3: the departing seat's order edit SURVIVED on the target ($want3)"; t = { param($g) (Rel-Order $g 'journey a' 'Journey B') -eq $(if ($o3 -eq 'first') { 'second' } else { 'first' }) } })
   $null = Check-Switch $To $gen $step3
   $gen = Switch-To $From
-  $null = Check-Switch $From $gen @(@{ n = 'step 3: Journey E reached the other seat'; t = { param($g) (G $g 'Journey E') -ne $null } })
+  $null = Check-Switch $From $gen @(@{ n = 'step 3: Journey E reached the other seat, with its own section'; t = { param($g) Test-HasSection $g 'Journey E' } })
 
   Say "If ""Journey B"" is not shown (it is empty now): open ""Group and sort"" in the Code sidebar and tick Show > ""Empty groups""." 'White'
-  Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it)." 'White'
+  Say "Step 4. On seat ${From}: DELETE ""Journey B"" and take one session out of ""journey a"" (un-group it; do not move it to another group)." 'White'
   $before = @((G (Get-Groups) 'journey a').member_cli)
   while ($true) {
     if (-not (Ask 'Done?')) { Remind-Restore; return }
     $now = Get-Groups; $j = G $now 'journey a'
     $gone = @($before | Where-Object { $j -and $j.member_cli -cnotcontains $_ })
-    if ($gone.Count -eq 1 -and -not (G $now 'Journey B')) { break }
+    if ($gone.Count -eq 1 -and -not (G $now 'Journey B') -and (Test-InNoGroup $now $gone[0])) { break }
     Say "The app does not show exactly that yet (it saves with a short delay). It shows: $(GroupsText $now). Fix it or wait 10 seconds, then answer again." 'Yellow'
   }
   $cU = $gone[0]                                             # the un-grouped session's id (the same on both seats)
   Say "Un-grouped one session of ""journey a""." 'DarkGray'
   $gen = Switch-To $To
-  $null = Check-Switch $To $gen @(@{ n = 'step 4: the deletion and the un-grouping arrived (Journey B gone, journey a exists without that session)'; t = { param($g) $j = G $g 'journey a'; (G $g 'Journey B') -eq $null -and $j -and -not ($j.member_cli -ccontains $cU) } })
+  $null = Check-Switch $To $gen @(@{ n = 'step 4: the deletion and the un-grouping arrived (Journey B gone, journey a exists, that session in no group)'; t = { param($g) (G $g 'Journey B') -eq $null -and (G $g 'journey a') -and (Test-InNoGroup $g $cU) } })
   Say 'Note: a reorder made elsewhere since the stash was taken may be lost here (expected, README: Sidebar groups, Sections).' 'DarkGray'
 
   Say "Step 5. ELSEWHERE DELETE. On the other device or client delete ""Journey E"". Wait ~3 minutes, then I switch to $From and back to $To." 'White'

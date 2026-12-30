@@ -701,7 +701,8 @@ def own_scopes(obj, acct):
 def prune_mirror(mirror, obj, acct, was=None):
     """Drop from the app's groups `mirror` ({scope: {groups, assignments, order}}, in place) every assignment the account's own scopes in the store `obj` no longer hold.
     At launch the app ADDS what a mirror still holds to the store (it never takes a group from it), so a mirror older than the store undoes an un-grouping. A scope whose store holds
-    no assignment at all is left alone (a wipe looks the same), except for the ones this delivery itself took out: those `was`, the store before the delivery, still holds. -> changed"""
+    no assignment at all, or held none before the delivery (`was`, the store before it), is left alone (a wipe looks the same), except for the ones this delivery itself took out:
+    those `was` still holds. -> changed"""
     changed = False
     for scope in own_scopes(obj, acct):
         s = obj['state']['customGroupsByScope'][scope]
@@ -711,10 +712,11 @@ def prune_mirror(mirror, obj, acct, was=None):
         if not isinstance(held, dict) or not isinstance(asg, dict):
             continue
         gone = asg.keys() - held.keys()
-        if not held:          # a store with NO assignments at all is not evidence of un-groupings (it looks like a wiped one): only what this delivery removed goes
-            w = (was['state'].get('customGroupsByScope') or {}).get(scope) if was is not None else None
-            wa = w.get('assignments') if isinstance(w, dict) else None
-            gone &= wa.keys() if isinstance(wa, dict) else set()
+        w = (was['state'].get('customGroupsByScope') or {}).get(scope) if was is not None else None
+        wa = w.get('assignments') if isinstance(w, dict) else None
+        wa = wa if isinstance(wa, dict) else {}
+        if not held or (was is not None and not wa):          # a store with NO assignments at all (now, or before this delivery added some) is not evidence of un-groupings (it looks like a wiped one): only what this delivery removed goes
+            gone &= wa.keys()
         if gone:
             m['assignments'] = {k: v for k, v in asg.items() if k not in gone}
             changed = True
@@ -1057,6 +1059,8 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 continue
             bgid, ngid = pref_gid(cps, ba), pref_gid(cps, v['assign'])
             bcid, ncid = gm.get(bgid) if bgid else None, gm.get(ngid) if ngid else None
+            if ngid and bgid and ngid != bgid and any(v['assign'].get(r.sid) == ngid and ba.get(r.sid) == ngid for r in cps) and not any(v['assign'].get(r.sid) == ngid and ba.get(r.sid) != ngid for r in cps):
+                ngid = ncid = None                              # only a second copy that was in that group all along is left there: the preferred copy was taken out of its group, which is an un-grouping and not a move
             if ngid and ncid and ncid != bcid:
                 sid = next(r.sid for r in cps if v['assign'].get(r.sid) == ngid)
                 if disp.get('assign', {}).get(sid) == ngid:
