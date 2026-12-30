@@ -800,12 +800,12 @@ def pref_gid(copies, assign):
 
 
 def held_gid(copies, ba, assign):
-    """The gid the session is in now, for a departure read against the baseline `ba`: pref_gid, but None when the copy the baseline went by was taken out of its group and only
-    another copy, untouched since the baseline, is left in one, the same group or another (that is an un-grouping, not a move to the other copy's group)."""
-    was, now = next((r.sid for r in copies if ba.get(r.sid) is not None), None), pref_gid(copies, assign)
-    if now and was and assign.get(was) is None and all(ba.get(r.sid) == now for r in copies if assign.get(r.sid) == now):
-        return None
-    return now
+    """The gid the session is in now, for a departure read against the baseline `ba`: pref_gid, but when the copy the baseline went by was taken out of its group, only a
+    copy put into a group since the baseline counts. None when the others are untouched, in the same group or another (an un-grouping, not a move to the other copy's group)."""
+    was = next((r.sid for r in copies if ba.get(r.sid) is not None), None)
+    if was and assign.get(was) is None:
+        return next((assign[r.sid] for r in copies if assign.get(r.sid) not in (None, ba.get(r.sid))), None)
+    return pref_gid(copies, assign)
 
 
 def stays_out(top, seat, org, cli, copies, ba, assign, gid):
@@ -1012,11 +1012,11 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
         # = the user edited it on the seat that still has it: revived under the SAME cid with its current full membership (leaving seat wins), and every session the delivered membership
         # had that is no longer in it goes to where it actually is now (a move to its group, or an ungroup when it has none) as a new op, so it beats any older or deferred move
         gd = gs['gdel'].setdefault(org, {}).setdefault(seat, {})
-        # the baseline leaves such a group out; for "was this copy in its group all along" (held_gid) the members it was SEEN with at launch count too. Not those of a group that is gone
+        # the baseline leaves such a group out; for "was this copy put into its group since" (put) the members it was SEEN with at launch count as there before. Not those of a group that is gone
         # (the delete landed: nobody took them out here) or that was installed but never observed
         kept = {gid: set(E.get('members') or []) for gid, E in gd.items() if gid not in bg and gid in v['names'] and isinstance(E, dict)}
         eba = {**{sid: gid for gid, m in kept.items() if gd[gid].get('obs') or not gd[gid].get('inst') for sid in m}, **ba}
-        # ... and for an untouched copy (held_gid, stays_out) also the members an unobserved one was delivered with and still has
+        # ... and for "which group is the session in" (held_gid, stays_out) also the members an unobserved one was delivered with and still has. `put` leaves those out: step 3 skips them by `kept`
         wba = {**{sid: gid for gid, m in kept.items() for sid in m if v['assign'].get(sid) == gid}, **eba}
         top_m = newest_by_key(gs['ops'])
         for gid, E in sorted(gd.items()):
