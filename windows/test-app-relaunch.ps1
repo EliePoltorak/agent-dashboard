@@ -1376,6 +1376,7 @@ Invoke-SwitchRelaunch 'D'
   foreach ($gc in @(
       @{ n = 'r9g3'; what = 'back into the seat that was left, its pins lost too'; left = 'D'; ns = '["D"]'; marker = $false; pinDep = 'x1'; note = 'Sidebar: edits on D not synced; install failed: see report.txt'; rep = 'pin and group edits made on D before the failed switch were not synced: switch to a seat' },
       @{ n = 'r9g4'; what = 'another seat, whose group log lags'; left = 'C'; ns = '[]'; marker = $true; pinDep = 'x1'; note = 'Sidebar: groups on D pending; groups on C not synced; see report.txt'; rep = 'group edits made on C before the failed switch were not synced: switch to a seat' },
+      @{ n = 'r9g6'; what = 'another seat, whose group log lags, the left seat''s pins lost too'; left = 'C'; ns = '["C"]'; marker = $true; pinDep = 'x1'; note = 'Sidebar: groups on D pending; edits on C not synced; see report.txt'; rep = 'pin changes made on C before the failed switch were not synced: redo them; group edits made on C' },
       @{ n = 'r9g5'; what = 'another seat, whose departure nothing acknowledged'; left = 'C'; ns = '[]'; marker = $true; pinDep = 'x0'; note = 'Sidebar: edits on D, groups on C not synced; see report.txt'; rep = 'pending departure was dismissed; group edits the sync had saved are applied at the next switch, for any others switch to a seat' })) {
     $sc = New-Scenario $gc.n; $env:STUB_LOG = Join-Path $sc 'stub.log'
     $st = Join-Path $sc '.claude-app-seats'
