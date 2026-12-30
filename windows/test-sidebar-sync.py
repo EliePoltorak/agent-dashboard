@@ -4344,6 +4344,8 @@ def test_groups_copies():
                                 why = 'an edit lost or wrong'
                         elif edit and not conf and got not in (None, edit) and not revived:
                             why = 'unconfirmed: a wrong op'
+                        elif edit and edit[0] == 'move' and not conf and gk != 'unobserved' and edit[1] not in [names.get(g) for g in base.values()] and got != edit:
+                            why = 'unconfirmed: a move lost'                # additive: a session put into a group none of its copies was in is always logged
                         elif not edit and got:
                             in_it = back in now.values()
                             restated = gk == 'kept' and revived and any(base[s] == 'gk' and now[s] != 'gk' for s in copies) and got == ('move', names.get(now[first]))
@@ -4985,7 +4987,7 @@ def test_groups_r1(tmp):
         alpha = next(x for x in jg['groups'] if x['name'] == 'Alpha')
     except (ValueError, StopIteration, KeyError):
         jg, alpha = {}, {}
-    check('R-P --journey groups: each group lists its members\' titles AND their session ids (local ids and the cross-seat cli ids) and the group\'s section name',
+    check('R-P --journey groups: each group lists its members\' titles AND their session ids (the cross-seat cli ids) and the group\'s section name',
           rcj == 0 and alpha.get('members') == ['t-local_d1'] and alpha.get('member_cli') == ['cli1'] and alpha.get('section_name') == 'Alpha', jout.getvalue())
 
     # BB: a delivered rename renames the group's manual section too (the app always keeps the two names equal), with and without an order op delivered beside it

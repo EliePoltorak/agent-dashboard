@@ -897,7 +897,7 @@ class GPlan:
         self.stats = {}              # report counts by kind -> [text]
         self.n = 0
         self.projected = None        # (scope, new obj)
-        self.redo = set()            # seats with group edits that did not sync (renames, deletes, un-groupings or a reorder read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too (or in `dismissed`, for a first departure): result.json `groups_redo`, named on the switch's last line
+        self.redo = set()            # seats with group edits that did not sync (renames, deletes, un-groupings, a reorder, or a session back in its second copy's group read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too (or in `dismissed`, for a first departure): result.json `groups_redo`, named on the switch's last line
         self.error = ''              # set when the group half raised: it is dropped as a whole and the stage goes on with the pins
 
     def fail(self, e):
@@ -1086,11 +1086,6 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             # the baseline's group can be the one a second copy sat in: the PREFERRED copy put there too is still a move when the log last said something else (an un-grouping, or another group)
             first = next((r.sid for r in cps if v['assign'].get(r.sid) is not None), None)
             rejoin = bool(b and ncid and ncid == bcid and put and first == put and last is not None and not (last['op'] == 'move' and last['cid'] == ncid))
-            if rejoin and not conf:
-                # nobody saw what the app showed at launch: it may have put the copy back itself, so this is reported and never logged over the earlier change
-                lines.append('%r is back in the group %r on %s: either the app did not keep an earlier change to it, or it was put back there and that was not synced. If you changed nothing there, do nothing. To redo changes of your own: %s' % (cps[0].title, v['names'].get(ngid), seat, GREDO))
-                gp.redo.add(seat)
-                continue
             if ngid and ncid and (ncid != bcid or rejoin):
                 sid = put or next(r.sid for r in cps if v['assign'].get(r.sid) == ngid)
                 if disp.get('assign', {}).get(sid) == ngid:
@@ -1099,6 +1094,11 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                     continue                                    # a member of a group a delivered delete should have removed, as delivered: the app kept it (not seen yet), not an edit; when 1b revived the group it logged its members itself
                 if ('m', org, cli) in logged:
                     continue                                    # no baseline for this workspace: the log's op for the session stands
+                if rejoin and not conf:
+                    # nobody saw what the app showed at launch: it may have put the copy back itself, so this is reported and never logged over the earlier change
+                    lines.append('%r is back in the group %r on %s: either the app did not keep an earlier change to it, or it was put back there and that was not synced. If you changed nothing there, do nothing. To redo changes of your own: %s' % (cps[0].title, v['names'].get(ngid), seat, GREDO))
+                    gp.redo.add(seat)
+                    continue
                 add('move', cid=ncid, cli=cli)
                 if bcid in dead:
                     left_dead.add(bcid)
@@ -1124,7 +1124,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             lines.append('groups of %s in workspace %s: the initial group order was logged (the first read of a workspace seeds it once)' % (seat, org))
             if add_line is not None:
                 lines[add_line] = lines[add_line].replace('new groups and memberships only', 'new groups and memberships, and the initial group order')
-        # 5. the leaving seat wins: editing a dead cid revives it, with that seat's name and every member it holds now
+        # 5. the leaving seat wins: editing a dead cid revives it, with that seat's name and every member it holds now (but see stays_out)
         for cid in sorted({o['cid'] for o in new_ops if o['op'] in ('rename', 'move') and o['cid'] in dead} | left_dead):
             top_m = newest_by_key(gs['ops'])
             gid = next((g for g, c in gm.items() if c == cid and g in v['names']), None)
@@ -1134,7 +1134,7 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             gd.pop(gid, None)                                      # a kept group its own seat revives is no longer one a delete is waiting on
             names[cid] = v['names'][gid]
             add('create', cid=cid, name=v['names'][gid])
-            for cli in sorted(view.by_cli):                        # every member, also one whose move is already logged above: a move before the create finds no group on a seat that took the delete
+            for cli in sorted(view.by_cli):                        # every member (but see stays_out), also one whose move is already logged above: a move before the create finds no group on a seat that took the delete
                 cps = copies_in(view, cli, org)
                 if cps and held_gid(cps, eba, v['assign']) == gid and not stays_out(top_m, seat, org, cli, cps, eba, v['assign'], gid):
                     add('move', cid=cid, cli=cli)
