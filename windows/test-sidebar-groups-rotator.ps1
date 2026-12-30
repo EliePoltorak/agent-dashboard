@@ -120,7 +120,7 @@ try {
   $errors = $null
   $ast = [System.Management.Automation.Language.Parser]::ParseFile($journey, [ref]$null, [ref]$errors)
   if ($errors) { throw ($errors -join '; ') }
-  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText', 'GroupsDetail', 'G', 'Rel-Order') {
+  foreach ($fn in 'Wait-Verify', 'Check-Switch', 'Test-Row', 'GroupsText', 'GroupsDetail', 'G', 'Rel-Order', 'Test-Step2Move') {
     $def = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fn }, $false)
     . ([scriptblock]::Create($def.Extent.Text))
   }
@@ -128,10 +128,17 @@ try {
   $snap = [pscustomobject]@{ seat = 'C'; groups = @(
       [pscustomobject]@{ name = 'Journey A'; members = @('my private title'); member_cli = @('cli-1'); pos = 0 },
       [pscustomobject]@{ name = 'Taxes 2026'; members = @('secret session'); member_cli = @('cli-2', 'cli-3'); pos = 1 },
-      [pscustomobject]@{ name = 'journey a2'; members = @(); member_cli = @(); pos = 2 }) }
+      [pscustomobject]@{ name = 'journey a'; members = @(); member_cli = @(); pos = 2 },
+      [pscustomobject]@{ name = 'Journey to Rome'; members = @('trip'); member_cli = @('cli-4'); pos = 3 }) }
   $det = GroupsDetail $snap
-  Check 'journey: a result row names the Journey groups with member COUNTS only (no unrelated group or session title)' ($det -ceq 'Journey A[1 sessions]; journey a2[0 sessions]' -and $det -notmatch 'private|secret|Taxes') $det
-  Check 'journey: Rel-Order reads the relative order of two groups (first above second, or the reverse; a missing group is $null)' ((Rel-Order $snap 'Journey A' 'journey a2') -eq 'first' -and (Rel-Order $snap 'journey a2' 'Journey A') -eq 'second' -and $null -eq (Rel-Order $snap 'Journey A' 'nope'))
+  Check 'journey: a result row names the Journey groups with member COUNTS only (no unrelated group or session title)' ($det -ceq 'Journey A[1 sessions]; journey a[0 sessions]' -and $det -notmatch 'private|secret|Taxes|Rome') $det
+  Check 'journey: Rel-Order reads the relative order of two groups (first above second, or the reverse; a missing group is $null)' ((Rel-Order $snap 'Journey A' 'journey a') -eq 'first' -and (Rel-Order $snap 'journey a' 'Journey A') -eq 'second' -and $null -eq (Rel-Order $snap 'Journey A' 'nope'))
+  # step 2: both sides of the move
+  $s2 = { param([string[]]$inA, [string[]]$inB) [pscustomobject]@{ groups = @([pscustomobject]@{ name = 'journey a'; members = $inA; member_cli = $inA }, [pscustomobject]@{ name = 'Journey B'; members = $inB; member_cli = $inB }) } }
+  Check 'journey step 2: both sessions in the renamed group and Journey B empty passes' (Test-Step2Move (& $s2 @('1', '2') @()) '1' '2')
+  Check 'journey step 2: the original member lost fails' (-not (Test-Step2Move (& $s2 @('2') @()) '1' '2'))
+  Check 'journey step 2: the moved session still in Journey B fails' (-not (Test-Step2Move (& $s2 @('1', '2') @('2')) '1' '2'))
+  Check 'journey step 2: Journey B missing fails' (-not (Test-Step2Move ([pscustomobject]@{ groups = @((& $s2 @('1', '2') @()).groups[0]) }) '1' '2'))
   $work = Join-Path $root 'work'
   $gen = 'g-1'
   $report = Join-Path (New-Item -ItemType Directory -Path (Join-Path $work $gen) -Force).FullName 'verify.txt'
@@ -158,6 +165,9 @@ try {
     $clean.Replace("`n", $sep) | Set-Content -LiteralPath $report -NoNewline
     Check 'journey: a clean report for this generation and seat passes' (Wait-Verify C $gen).ok
   }
+  ($clean + 'groups, changed elsewhere: session My tax return is in group Taxes 2026; group Taxes 2026, disputed (the app did not keep it)') | Set-Content -LiteralPath $report -NoNewline
+  $w = Wait-Verify C $gen
+  Check 'journey: the pasted text of a check holds counts and fixed phrases only, never a title from the report' (-not $w.ok -and $w.text -notmatch 'tax' -and $w.text -match 'differences=0.*2 of 2.*the check says: disputed;.*verify\.txt') $w.text
   $d = 'DIFFERS (app revert or an edit within 75 s)'
   $pinsOnly = $clean.Replace('differences=0', 'differences=3').Replace('Local Storage: OK', "Local Storage: $d").Replace('IndexedDB: OK', "IndexedDB: $d").Replace('config: OK', "config: $d")
   $pinsOnly | Set-Content -LiteralPath $report -NoNewline

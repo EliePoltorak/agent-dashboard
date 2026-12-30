@@ -88,7 +88,8 @@ function Switch-To([string]$seat) {
 }
 # verify.txt of THIS switch (same gen, same seat), written after the check's second read: clean evidence only
 function Wait-Verify([string]$seat, [string]$gen) {
-  $d = Join-Path $work $gen; $v = Join-Path $d 'verify.txt'
+  $d = Join-Path $work $gen; $v = Join-Path $d 'verify.txt'; $note = ''
+  $dirty = 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped|disputed|did not reach the server|not confirmed|log position (did not move|could not be saved)'
   $end = (Get-Date).AddMinutes(6)
   if (-not (Test-Path $v)) { Say "Waiting for the sync's own check on seat $seat (3 to 6 minutes, nothing is printed meanwhile). STILL RUNNING: do not close this window." 'Yellow' }
   while ((Get-Date) -lt $end) {
@@ -102,19 +103,24 @@ function Wait-Verify([string]$seat, [string]$gen) {
       $cm = [regex]::Matches($t, '(?m)^groups: confirmed (\d+) of (\d+) workspaces\r?$')
       $ok = ($lines[0] -ceq "seat $seat") -and ($lines[1] -ceq "gen $gen") -and ($lines[2] -ceq "differences=$pins") -and
             ($cm.Count -eq 1) -and ($cm[0].Groups[1].Value -eq $cm[0].Groups[2].Value) -and ([int]$cm[0].Groups[1].Value -gt 0) -and
-            ($t -notmatch 'could not read|could not be read cleanly|could not check|incomplete|nothing to confirm|skipped|disputed|did not reach the server|not confirmed|log position (did not move|could not be saved)')
+            ($t -notmatch $dirty)
       # Even a skipped or failed stage can leave a stash baseline that the app later confirms.
       # In particular an unchanged log in step 6 proves nothing unless all three stages ran.
       $stage = try { Get-Content -LiteralPath (Join-Path $d 'result.json') -Raw -ErrorAction Stop | ConvertFrom-Json -AsHashtable -ErrorAction Stop } catch { $null }
       if (-not ($stage -is [System.Collections.IDictionary] -and $stage['gen'] -ceq $gen -and $stage['target'] -ceq $seat -and
                 $stage['status'] -cin @('synced', 'nothing') -and -not $stage['gerror'] -and -not $stage['not_synced'] -and -not $stage['groups_redo'])) {
         $ok = $false
-        $t += ' (stage result missing, mismatched, skipped or incomplete; see report.txt)'
+        $note = '; stage result missing, mismatched, skipped or incomplete (see report.txt)'
       } elseif (-not ($stage['groups_status'] -is [string] -and $stage['groups_status'] -ceq 'complete')) {
         $ok = $false
-        $t += ' (group stage did not report completion; see report.txt)'
+        $note = '; group stage did not report completion (see report.txt)'
       }
-      return @{ dir = $d; ok = $ok; text = ($t -replace "\s+", ' ') }
+      # This text goes into the RESULT block, which is pasted into a public PR comment: fixed phrases and counts only. The report itself can hold titles of sessions and groups.
+      $said = @([regex]::Matches($t, $dirty) | ForEach-Object { $_.Value } | Sort-Object -Unique)
+      $dm = [regex]::Match($t, '(?m)^differences=(\d+|-)\r?$')
+      $sum = "differences=$(if ($dm.Success) { $dm.Groups[1].Value } else { '?' }), pin stores that differ: $pins, workspaces confirmed: $(if ($cm.Count) { $cm[0].Groups[1].Value + ' of ' + $cm[0].Groups[2].Value } else { 'none' })"
+      if ($said.Count) { $sum += "; the check says: $($said -join ', ')" }
+      return @{ dir = $d; ok = $ok; text = "$sum$note; full text, NOT for pasting: .sidebar-sync-work\$gen\verify.txt" }
     }
     Start-Sleep -Seconds 5
   }
@@ -124,7 +130,7 @@ function GroupsText($g) { if ($g.groups) { ($g.groups | ForEach-Object { "$($_.n
 # the detail of a RESULT row (it is pasted into a public PR comment): only the Journey test groups and a member COUNT, never a title of a session or a group this run did not make
 function GroupsDetail($g) {
   if (-not $g.groups) { return $g.error }
-  $j = @($g.groups | Where-Object { $_.name -cmatch '^[Jj]ourney' })
+  $j = @($g.groups | Where-Object { @('Journey A', 'journey a', 'Journey B', 'Journey E') -ccontains $_.name })
   if ($j.Count -eq 0) { return 'no Journey group shown' }
   ($j | ForEach-Object { "$($_.name)[$(@($_.member_cli).Count) sessions]" }) -join '; '
 }
@@ -186,6 +192,11 @@ function Check-Switch([string]$seat, [string]$gen, [object[]]$tests) {
   $post
 }
 function G([object]$g, [string]$name) { @($g.groups | Where-Object { $_.name -ceq $name }) | Select-Object -First 1 }
+# step 2's move, both sides of it: the renamed group holds BOTH sessions, and Journey B is still there and empty
+function Test-Step2Move([object]$g, [string]$cA, [string]$cB) {
+  $a = G $g 'journey a'; $b = G $g 'Journey B'
+  [bool]($a -and $b -and ($a.member_cli -ccontains $cA) -and ($a.member_cli -ccontains $cB) -and @($b.members).Count -eq 0 -and $null -eq (G $g 'Journey A'))
+}
 # the rank of a group among the groups BOTH seats have (by position), -1 when it has no position
 function Rank([object]$g, [string]$name, [string[]]$common) {
   $ordered = @($g.groups | Where-Object { $null -ne $_.pos -and ($common -ccontains $_.name) } | Sort-Object { [int]$_.pos } | ForEach-Object { $_.name })
@@ -251,7 +262,7 @@ try {
   if (-not (Ask 'Done?')) { Remind-Restore; return }
   $gen = Switch-To $From
   $step2 = @(
-    @{ n = 'step 2: the case-only rename and the move arrived on the origin seat'; t = { param($g) $a = G $g 'journey a'; $a -and ($a.member_cli -ccontains $cB) -and (G $g 'Journey A') -eq $null } },
+    @{ n = 'step 2: the case-only rename and the move arrived on the origin seat'; t = { param($g) Test-Step2Move $g $cA $cB } },
     @{ n = 'step 2: the group''s own section carries the new name too (section name = group name)'; t = { param($g) $a = G $g 'journey a'; $a -and $a.section_name -ceq $a.name } },
     @{ n = "step 2: the reversed order arrived ($want2)"; t = { param($g) (Rel-Order $g 'journey a' 'Journey B') -eq $(if ($bAbove) { 'second' } else { 'first' }) } })
   $null = Check-Switch $From $gen $step2

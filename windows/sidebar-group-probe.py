@@ -334,7 +334,8 @@ def run_stage3(a):
         snap = L.read_snapshot(os.path.join(seat_ls, 'leveldb'))
         if snap.damaged_mid:
             raise SystemExit('probe: Local Storage is damaged mid-log; try again')
-        if ls_get(snap.entries, MARKER) not in (None, L.ls_encode('')) and L.ls_decode(ls_get(snap.entries, MARKER)):
+        before = read_state(os.path.join(seat_ls, 'leveldb'), None)
+        if before['marker'] or before['base']:        # as in --prepare: the base alone also means an upload the app has not finished
             raise SystemExit('probe: the seat still has a pending upload; launch it online once more first')
         old, cur = store_of(snap.entries)
         scope, z = r['scope'], r['z3']
@@ -354,7 +355,7 @@ def run_stage3(a):
         base = json.dumps({'stamp': scope, 'replaced': [], 'base': wire_base(base_state, scope)}, separators=(',', ':'), ensure_ascii=False)
         if S.wire_length(base) > 100000:
             raise SystemExit('probe: the base is over the app\'s 100,000-character limit')
-        record = {**r, 'phase': 'stage3', 'z3': {**z, 'T': tid}, 'pins_before': read_state(os.path.join(seat_ls, 'leveldb'), None)['pins']}
+        record = {**r, 'phase': 'stage3', 'z3': {**z, 'T': tid}, 'pins_before': before['pins']}
         backup = stage_and_swap(a, seat_ls, [(L.ls_key(STORE), encode_like(old, text)), (L.ls_key(MARKER), L.ls_encode(scope)), (L.ls_key(BASE_KEY), L.ls_encode(base))],
                                 lambda got: got['marker'] == scope and any(g['id'] == tid for g in (got['groups'] or {}).get('groups', [])), record, pf)
     print('probe 3 staged on seat %s: OLD + (T, A->A2, -D), plain marker and three-way base; backup %s' % (r['seat'], backup))

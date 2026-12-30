@@ -227,7 +227,15 @@ def in_process(root0):
         assert not os.path.exists(lock_path)
 
 
+def idle_priority():
+    """Owner rule 10e: the test and every child it starts run at IDLE priority."""
+    if os.name == 'nt':
+        import ctypes
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00000040)
+
+
 def main():
+    idle_priority()
     root = os.path.join(tempfile.gettempdir(), 'probe-test-%d' % os.getpid())      # not mkdtemp: its own owner-only ACL would hide the check on the seat folder's permissions
     os.mkdir(root)
     try:
@@ -293,6 +301,12 @@ def main():
                                             'assignments': {k: v for k, v in sc['assignments'].items() if v != ids['zz3 B']}}
         st['codeSidebarByScope'] = {SCOPE: {'sections': [{'id': 'pinned', 'kind': 'pinned'}, {'id': ids['zz3 D'], 'kind': 'manual', 'members': []}]}}
         L.append_batch(ls, [(L.ls_key('dframe-store'), L.ls_encode(json.dumps({'state': st, 'version': 1}))), (L.ls_key('ccd-sync-pending:ccd/dframe-store'), L.ls_encode(''))])
+        base_key = L.ls_key('ccd-sync-pending-base:ccd/dframe-store')
+        L.append_batch(ls, [(base_key, L.ls_encode('{"stamp":"x"}'))])                                 # the marker is clear but the app's base is not: still a queued upload
+        held = L.read_db(ls)
+        rc, out = run(root, '--stage3')
+        assert rc != 0 and 'pending upload' in out and L.read_db(ls) == held, out
+        L.append_batch(ls, [(base_key, L.ls_encode(''))])
         rc, out = run(root, '--stage3')
         assert rc == 0, out
         db = L.read_db(ls)

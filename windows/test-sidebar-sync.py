@@ -2733,6 +2733,22 @@ def test_groups(tmp):
     check('G S7/S20/F6: editing a dead group revives it (create with the leaving seat\'s name + a move for every member it holds)', ('create', 'D', 'Beta5') in ops and ('move', 'D', 'cli2') in ops and gstate_of(w)['dead'].get(ORG) == [], str(ops))
     check('G revive: the revived group reaches C with its member', g.staged and 'Beta5' in gnames(gen_df(g).obj, scC) and gmembers(gen_df(g).obj, scC).get('local_c2') == 'Beta5', g.out)
 
+    # 9b. revived by a session moved INTO it: that session arrives as well, on a seat where the delete landed (its move is logged before the create, so it is logged again after it)
+    w = synced()
+    clear_touched(w, 'C')
+    leave(w, 'C', c_deletes_beta, dep='c1', at=3)
+    w.stage('C', 'E', 'g3', groups=True)
+    clear_touched(w, 'D')
+    def into_beta(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['assignments']['code:local_d3'] = gb
+        st['order'].setdefault(gb, []).append('code:local_d3')
+    leave(w, 'D', into_beta, dep='d1', at=4)
+    g = w.stage('D', 'C', 'g4', groups=True)
+    got = gmembers(gen_df(g).obj, scC)
+    check('G revive: the session whose move revived the group arrives with it', g.staged and got.get('local_c2') == 'Beta' and got.get('local_c3') == 'Beta', str(got) + str(ops_of(w)))
+
     # 10. newest op per key, a move into a dead cid, never sent back (unit level, on the log)
     gs = SS.empty_gstate()
     for (op, seat, kw) in (('create', 'C', {'cid': 'X', 'name': 'one'}), ('rename', 'C', {'cid': 'X', 'name': 'two'}), ('rename', 'E', {'cid': 'X', 'name': 'three'}), ('move', 'C', {'cid': 'X', 'cli': 'cli1'}),
@@ -2961,6 +2977,21 @@ def test_groups(tmp):
     leave(w, 'D', rename_to('Alpha', 'Alpha7', scD), dep='d1', at=3)
     g = w.stage('D', 'E', 'g3', groups=True)
     check('G S18: an unconfirmed baseline reports "edits on X that undo a synced change were not synced; redo them"', 'that undo a synced change were not synced' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+
+    # a reorder of untouched groups in an unconfirmed visit is dropped too (the order was seeded long ago): the seat is named, never a clean switch
+    for conf_, moved in ((False, True), (False, False), (True, True)):
+        w = synced()
+        clear_touched(w, 'D')
+        b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+        b['gconf'] = {k: conf_ for k in b['gconf']}
+        json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+        leave(w, 'D', reorder if moved else (lambda o: None), dep='d1', at=3)
+        g = w.stage('D', 'E', 'g3', groups=True)
+        rep = open(os.path.join(g.dir, 'report.txt')).read()
+        want = moved and not conf_
+        check('G S18: a reorder is reported as not synced only when it was made in an unconfirmed visit (confirmed %s, reordered %s)' % (conf_, moved),
+              ('(reordered groups)' in rep) == want and (g.result.get('groups_redo') == ['D']) == want and
+              any(o[0] == 'order' and o[1] == 'D' for o in ops_of(w)) == (moved and conf_), str(g.result) + rep + str(ops_of(w)))
 
     w = synced()
     clear_touched(w, 'D')

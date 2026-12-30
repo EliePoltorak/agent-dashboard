@@ -873,7 +873,7 @@ class GPlan:
         self.stats = {}              # report counts by kind -> [text]
         self.n = 0
         self.projected = None        # (scope, new obj)
-        self.redo = set()            # seats with group edits that did not sync (renames, deletes or un-groupings read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too (or in `dismissed`, for a first departure): result.json `groups_redo`, named on the switch's last line
+        self.redo = set()            # seats with group edits that did not sync (renames, deletes, un-groupings or a reorder read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too (or in `dismissed`, for a first departure): result.json `groups_redo`, named on the switch's last line
         self.error = ''              # set when the group half raised: it is dropped as a whole and the stage goes on with the pins
 
     def fail(self, e):
@@ -941,6 +941,12 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                       (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup')
                                                            and not (ba[sid] not in v['names'] and in_log(('x', org, gm.get(ba[sid])), 'delete')) for sid in ba) else [])          # a logged delete stands for its members too: they get no op of their own
                        if bg or ba]
+            # the relative order of the groups no delivered op touched, as in 4. below; a workspace whose order was never logged gets its order seeded there, so nothing is lost
+            now_o = [g for g in v['order'] if g in bg and bg[g].get('pos') is not None and g not in tgids]
+            was_o = sorted(now_o, key=lambda g: bg[g]['pos'])
+            o_top = top.get(('o', org))
+            if o_top is not None and now_o != was_o and disp.get('order') != now_o and not (in_log(('o', org), 'order') and _same_rel_order([gm.get(g) for g in now_o], o_top.get('order'))):
+                undone.append('reordered groups')
             if undone and b:
                 lines.append('edits on %s that undo a synced change were not synced (%s); %s' % (seat, ', '.join(undone), GREDO))
                 gp.redo.add(seat)
@@ -1079,10 +1085,9 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             gd.pop(gid, None)                                      # a kept group its own seat revives is no longer one a delete is waiting on
             names[cid] = v['names'][gid]
             add('create', cid=cid, name=v['names'][gid])
-            have = {o['cli'] for o in new_ops if o['op'] == 'move' and o['cid'] == cid}
-            for cli in sorted(view.by_cli):
+            for cli in sorted(view.by_cli):                        # every member, also one whose move is already logged above: a move before the create finds no group on a seat that took the delete
                 cps = copies_in(view, cli, org)
-                if cps and pref_gid(cps, v['assign']) == gid and cli not in have:
+                if cps and pref_gid(cps, v['assign']) == gid:
                     add('move', cid=cid, cli=cli)
             gp.stat('log:revived', '%s (%s won over a deletion elsewhere)' % (v['names'][gid], seat))
     return gs['head'] - n0
