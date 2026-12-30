@@ -51,9 +51,9 @@ WORK = '.sidebar-sync-work'
 DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed (and, groups on, groups_redo) seats, written just BEFORE the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
 # the ONE advice for dropped GROUP edits, true on every path (the rotator's $GroupRedoAdvice is the same text). Not on the seat that has them: its next baseline is its own stash, so repeating them there is no change.
-# Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too. It asks for a NEW switch without a problem (away and back: a switch to the seat the app is on swaps nothing and saves no baseline) instead of naming words of
+# Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too. It asks for a NEW switch without a problem (to another seat and back: a switch to the seat the app is on saves no baseline) instead of naming words of
 # the last line, which is reworded and cut at 80 characters. Five minutes: the check's second group read comes a little after three (--settle + --regroup, plus start-up and lock waits).
-GREDO = 'switch to a seat that does not have them yet (if the app is on it now, or that switch reports a problem, switch away and back), leave the app open for five minutes, then make them there'
+GREDO = 'switch to a seat that does not have them yet (if the app is on it now, or that switch reports a problem, switch to another seat and then to it again), leave the app open for five minutes, then make them there'
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
 LS_DIR = ('Local Storage', 'leveldb')

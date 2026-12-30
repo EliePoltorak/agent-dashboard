@@ -787,7 +787,7 @@ function Test-LeavingNeedsRedo($fj, [string[]]$keys = @('not_synced', 'dismissed
   }
   ($read -eq 0) -and $whenUnread
 }
-$GroupRedoAdvice = 'switch to a seat that does not have them yet (if the app is on it now, or that switch reports a problem, switch away and back), leave the app open for five minutes, then make them there'          # the same text as GREDO in sidebar-sync.py (why: there)
+$GroupRedoAdvice = 'switch to a seat that does not have them yet (if the app is on it now, or that switch reports a problem, switch to another seat and then to it again), leave the app open for five minutes, then make them there'          # the same text as GREDO in sidebar-sync.py (why: there)
 function Get-LeavingGroupsLost($fj) {
   # The report sentence for group edits the failed switch's stage dropped ('' when there are none, always with group sync off). Only a file that names the seat counts: '' when none could be read.
   if (-not $fj.leaving -or -not (Test-LeavingNeedsRedo $fj @('groups_redo') $false)) { return '' }
