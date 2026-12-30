@@ -214,7 +214,7 @@ def is_quota_rejection(status, headers):
 
 
 @contextmanager
-def lock_cache(stream):
+def lock_cache(stream, tries=None):
     """Take the same byte-range lock as the PowerShell cache writer."""
     stream.seek(0)
     if os.name == "nt":
@@ -225,12 +225,13 @@ def lock_cache(stream):
         import fcntl
         acquire = lambda: fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
         release = lambda: fcntl.lockf(stream, fcntl.LOCK_UN, 1)
-    for attempt in range(CACHE_LOCK_TRIES):
+    tries = tries or CACHE_LOCK_TRIES
+    for attempt in range(tries):
         try:
             acquire()
             break
         except OSError:
-            if attempt == CACHE_LOCK_TRIES - 1:
+            if attempt == tries - 1:
                 raise
             time.sleep(0.025)
     try:
@@ -401,8 +402,10 @@ def write_cache(label, data):
             if not rejected and (mono - _state["failed"].get(key, never) < WRITE_EVERY or (
                     not suffix and mono - _state["written"].get(key, never) < WRITE_EVERY)):
                 continue
+            # In the pause after a failed write a rejection tries the lock once: queued ones must not each wait it out.
+            paused = mono - _state["failed"].get(key, never) < WRITE_EVERY
             try:
-                with open(path + ".lock", "a+b") as guard, lock_cache(guard):
+                with open(path + ".lock", "a+b") as guard, lock_cache(guard, 1 if paused else None):
                     prior = read_cache_for_update(path)
                     effective = (prior.get("fable_cap") if suffix else None) or prior
                     if suffix:
@@ -973,6 +976,13 @@ def cache_self_test():
             assert not os.path.exists(path), "an allowance bypassed the failed-write pause"
             write_cache("T", {"ok": True, "http": 429, "s5_stat": "rejected"})
             assert os.path.exists(path) and load(path)["data"]["s5_stat"] == "rejected", "the pause lost a rejection"
+            if os.name == "nt":   # fcntl locks do not exclude the same process
+                _state["failed"].pop("T", None)
+                with open(path + ".lock", "a+b") as held, lock_cache(held), patch.object(time, "sleep") as nap:
+                    write_cache("T", {"ok": True, "http": 429, "s5_stat": "rejected"})
+                    waits = nap.call_count
+                    write_cache("T", {"ok": True, "http": 429, "s5_stat": "rejected"})
+                assert waits == CACHE_LOCK_TRIES - 1 and nap.call_count == waits, "a queued rejection waited out the lock again"
     finally:
         time.time_ns = real_ns
         _state["written"].clear(); _state["failed"].clear(); _state["fable_capped"].clear()
