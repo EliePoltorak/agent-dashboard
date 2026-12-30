@@ -50,9 +50,10 @@ STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
 DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed (and, groups on, groups_redo) seats, written just BEFORE the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
-# the ONE advice for dropped GROUP edits, true on every path (the rotator's Get-LeavingGroupsLost says the same). Not on the seat that has them: its next baseline is its own stash, so repeating them there is no change.
-# Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too.
-GREDO = 'make them again on a seat that does not have them yet, three minutes or more after a switch into it whose last line says neither skipped nor partial'
+# the ONE advice for dropped GROUP edits, true on every path (the rotator's $GroupRedoAdvice is the same text). Not on the seat that has them: its next baseline is its own stash, so repeating them there is no change.
+# Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too. It asks for a NEW switch instead of naming words of
+# the last line, which is reworded and cut at 80 characters.
+GREDO = 'switch to a seat that does not have them yet (a new switch, not the visit the app is in now), leave the app open for three minutes, then make them there'
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
 LS_DIR = ('Local Storage', 'leveldb')
@@ -872,7 +873,7 @@ class GPlan:
         self.stats = {}              # report counts by kind -> [text]
         self.n = 0
         self.projected = None        # (scope, new obj)
-        self.redo = set()            # seats with group edits that did not sync (renames, deletes or un-groupings read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too: result.json `groups_redo`, named on the switch's last line
+        self.redo = set()            # seats with group edits that did not sync (renames, deletes or un-groupings read additively, or a departure acknowledged unread); a seat whose pins did not sync either is in `not_synced` too (or in `dismissed`, for a first departure): result.json `groups_redo`, named on the switch's last line
         self.error = ''              # set when the group half raised: it is dropped as a whole and the stage goes on with the pins
 
     def fail(self, e):
