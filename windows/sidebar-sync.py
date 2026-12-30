@@ -841,7 +841,7 @@ def newest_by_key(ops):
 
 def deliverable(gs, target, org):
     """The ops to deliver to `target` in `org`, oldest first: per key only the newest op of the whole log counts; not from the target; after its cursor or deferred; a move
-    into a cid that is dead at the log head is dropped."""
+    into a cid that is dead at the log head comes as an un-grouping that keeps its `cid`: the session left its older group, and the group it went to is gone."""
     cur = gs['cursor'].get(target, {}).get(org, 0)
     dfr = set(gs['deferred'].get(target, {}).get(org, []))
     dead = set(gs['dead'].get(org, []))
@@ -850,7 +850,7 @@ def deliverable(gs, target, org):
         if o['org'] != org or o['from_seat'] == target or not (o['seq'] > cur or o['seq'] in dfr):
             continue
         if o['op'] == 'move' and o['cid'] in dead:
-            continue
+            o = {**o, 'op': 'ungroup'}
         out[o['seq']] = o
     return [out[k] for k in sorted(out)]
 
@@ -1318,6 +1318,8 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
                 if k == 'move':
                     deferred.append(o['seq'])
                     gp.stat('deferred', 'no copy of "%s" on %s yet (its group comes at a later switch)' % (o['cli'], target))
+                elif cid:
+                    deferred.append(o['seq'])                                  # a move into a deleted group: it waits too, the group may be revived before the session gets here
                 delivered.append(o['seq'])
                 continue
             if k == 'move':
@@ -1335,7 +1337,7 @@ def g_project(gs, target, scope, obj, tview, ops, gp, gen='', installed=()):
             else:
                 for r in cps:
                     key = 'code:' + r.sid
-                    if key in asg:
+                    if key in asg and not (grp and asg[key] == gid):             # a session already in the deleted group (`cid`) goes with that group's delete, or stays with it when it is kept
                         del asg[key]
                         _drop_key(order, key)
                         touched['sids'].append(r.sid)

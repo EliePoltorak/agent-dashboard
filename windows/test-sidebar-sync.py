@@ -2757,12 +2757,12 @@ def test_groups(tmp):
         SS.g_add(gs, ORG, op, seat, 'd', **kw)
     gs['dead'][ORG] = ['Y']
     dl = SS.deliverable(gs, 'D', ORG)
-    check('G F2: per key only the newest op of the whole log counts (create X, rename E=three, move E=cli1, delete Y)', [(o['op'], o['from_seat']) for o in dl] == [('create', 'C'), ('rename', 'E'), ('move', 'E'), ('delete', 'E')], str([(o['seq'], o['op'], o['from_seat']) for o in dl]))
-    check('G F2: a move into a cid dead at the log head is dropped', not any(o['op'] == 'move' and o['cid'] == 'Y' for o in dl))
+    check('G F2: per key only the newest op of the whole log counts (create X, rename E=three, move E=cli1, delete Y)', [(o['op'], o['from_seat']) for o in dl] == [('create', 'C'), ('rename', 'E'), ('move', 'E'), ('delete', 'E'), ('ungroup', 'C')], str([(o['seq'], o['op'], o['from_seat']) for o in dl]))
+    check('G F2: a move into a cid dead at the log head is not delivered as a move', not any(o['op'] == 'move' and o['cid'] == 'Y' for o in dl))
     check('G S28/F2: ops are never delivered back to the seat that made them (E gets none of E\'s, C gets none of C\'s)', all(o['from_seat'] != 'E' for o in SS.deliverable(gs, 'E', ORG)) and all(o['from_seat'] != 'C' for o in SS.deliverable(gs, 'C', ORG)))
     gs['cursor'] = {'D': {ORG: 3}}
     gs['deferred'] = {'D': {ORG: [4]}}
-    check('G G2: only ops after the cursor, or in `deferred` and still newest, are delivered', [o['seq'] for o in SS.deliverable(gs, 'D', ORG)] == [5, 7], str([o['seq'] for o in SS.deliverable(gs, 'D', ORG)]))
+    check('G G2: only ops after the cursor, or in `deferred` and still newest, are delivered', [o['seq'] for o in SS.deliverable(gs, 'D', ORG)] == [5, 7, 8], str([o['seq'] for o in SS.deliverable(gs, 'D', ORG)]))
 
     # 11. identity: same name ignoring case is one group; a second same-named group on one seat stays apart
     w = fresh()
@@ -3622,6 +3622,30 @@ def test_groups_fix1(tmp):
     def no_create_from(w, seat):
         return not any(o['op'] == 'create' and o['from_seat'] == seat for o in gstate_of(w)['ops'] if o['seq'] > 0)
 
+    # a session moved into a group that is deleted before a third seat got the move: that seat takes it out of its old group too
+    def c1_to_beta(o):
+        st = o['state']['customGroupsByScope'][scC]
+        st['assignments']['code:local_c1'] = gb = gid_of(o, scC, 'Beta')
+        st['order'] = {gb: ['code:local_c2', 'code:local_c1']}
+
+    def d_deletes_beta(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+        st['order'].pop(gb, None)
+        o['state']['codeSidebarByScope'][scD]['sections'] = [x for x in o['state']['codeSidebarByScope'][scD]['sections'] if x['id'] != gb]
+    w = world_e()
+    leave(w, 'C', c1_to_beta, dep='c1', at=3)
+    enter(w, 'C', 'D', 'g3')
+    clear_touched(w, 'D')
+    at_d = gmembers(seat_df(w, 'D'), scD)
+    leave(w, 'D', d_deletes_beta, dep='d1', at=4)
+    g = w.stage('D', 'E', 'g4', groups=True)
+    eo = gen_df(g).obj if g.staged else seat_df(w, 'E')
+    check('dead move: moved on C, its new group deleted on D: E, which never got the move, takes it out of its old group', at_d == {'local_d1': 'Beta', 'local_d2': 'Beta'} and gmembers(seat_df(w, 'E'), scE).get('local_e1') == 'Alpha'
+          and gnames(eo, scE) == ['Alpha'] and gmembers(eo, scE) == {}, str((at_d, gnames(eo, scE), gmembers(eo, scE), ops_of(w))) + g.out)
+
     for how in ('fallback',):
         w = synced()
         clear_touched(w, 'D')
@@ -4394,6 +4418,15 @@ def test_groups_r1(tmp):
           not any(o['op'] == 'ungroup' for o in gs['ops']) and any('assignment' in x and 'gone at once' in x for x in lines), str(gs['ops']) + str(lines))
     gs = dgs()
     SS.g_departure(gs, 'D', R_ACCT, base, {R_SC: True}, touched, {}, SS.Df(True, '', r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga'}), None, True), r_view(), 'dep9', [], SS.GPlan())
+    # a move into a deleted group (cB), on a seat that never got it
+    for (what, cli, want) in (('in its old group is taken out of it', 'cli1', ({'code:local_d2': 'gb'}, ['local_d1'], [])), ('already in the deleted group is left to the delete', 'cli2', ({'code:local_d1': 'ga', 'code:local_d2': 'gb'}, [], [])),
+                              ('with no copy here keeps waiting', 'cli9', ({'code:local_d1': 'ga', 'code:local_d2': 'gb'}, [], [1]))):
+        g1 = dgs()
+        SS.g_add(g1, R_ORG, 'move', 'C', 'depC', cid='cB', cli=cli)
+        g1['dead'][R_ORG] = ['cB']
+        new, tch, _done, later, _ch = SS.g_project(g1, 'D', R_SC, r_store([('ga', 'Alpha'), ('gb', 'Beta')], {'local_d1': 'ga', 'local_d2': 'gb'}), r_view(), SS.deliverable(g1, 'D', R_ORG), SS.GPlan())
+        got = (new['state']['customGroupsByScope'][R_SC]['assignments'], tch['sids'], later)
+        check('dead move: a session ' + what, got == want, str(got))
     # two copies of one session (cli1): a delivered move changed only the preferred one, the other stayed in its old group
     two = SS.View({'local_d1': SS.Rec('local_d1', 'cli1', False, 9, 't1', R_ORG), 'local_dx': SS.Rec('local_dx', 'cli1', False, 1, 't1', R_ORG), 'local_d2': SS.Rec('local_d2', 'cli2', False, 2, 't2', R_ORG)})
     b2 = {R_SC: {'groups': base[R_SC]['groups'], 'assign': {'local_d1': 'gb', 'local_dx': 'ga', 'local_d2': 'gb'}}}
