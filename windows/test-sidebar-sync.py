@@ -4371,7 +4371,7 @@ def test_groups_copies():
                             why = 'a revival dropped a session whose second copy is in the group'
                         if why:
                             bad.append((why, base, now, last, conf, gk, edited, got))
-    check('R-2C every combination of copies, groups, history and visit follows the one rule (%d)' % n, n > 17000 and not bad, '%d: %s' % (len(bad), bad[:3]))
+    check('R-2C every combination of one or two copies (three: confirmed, no history), groups, history and visit follows the one rule (%d)' % n, n > 36000 and not bad, '%d: %s' % (len(bad), bad[:3]))
 
 
 def test_groups_r1(tmp):
