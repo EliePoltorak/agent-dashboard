@@ -2970,13 +2970,31 @@ def test_groups(tmp):
         SS.read_df = real_rd
     check('G S9/S21: a group staging that fails its read-back skips only the group part: the pin still stages, the marker is not set', g.staged and g.pins() == ['local_d9'] and not gen_df(g).marker and 'groups on D' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
 
-    w = synced()
-    b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
-    b['gconf'] = {k: False for k in b['gconf']}
-    json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
-    leave(w, 'D', rename_to('Alpha', 'Alpha7', scD), dep='d1', at=3)
-    g = w.stage('D', 'E', 'g3', groups=True)
-    check('G S18: an unconfirmed baseline reports "edits on X that undo a synced change were not synced; redo them"', 'that undo a synced change were not synced' in open(os.path.join(g.dir, 'report.txt')).read(), g.out)
+    # an unconfirmed visit: a change to an item the last switch did NOT deliver is the user's lost edit; one to an item it delivered may be the app's doing, so the report does not call it an edit
+    def drop_beta(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['groups'] = [x for x in st['groups'] if x['id'] != gb]
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+
+    def out_of_beta(o):
+        st = o['state']['customGroupsByScope'][scD]
+        gb = gid_of(o, scD, 'Beta')
+        st['assignments'] = {k: v for k, v in st['assignments'].items() if v != gb}
+    for fn, mine, theirs in ((rename_to('Alpha', 'Alpha7', scD), 'renamed groups', 'a group name'), (drop_beta, 'deleted groups', 'a missing group'), (out_of_beta, 'un-grouped sessions', 'a session no longer in its group')):
+        for delivered in (False, True):
+            w = synced()
+            if not delivered:
+                clear_touched(w, 'D')
+            b = json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))
+            b['gconf'] = {k: False for k in b['gconf']}
+            json.dump(b, open(os.path.join(w.seats, 'D', SS.BASELINE), 'w'))
+            leave(w, 'D', fn, dep='d1', at=3)
+            g = w.stage('D', 'E', 'g3', groups=True)
+            rep = open(os.path.join(g.dir, 'report.txt')).read()
+            check('G S18: an unconfirmed visit, %s, %s by the last switch: %s' % (mine, 'delivered' if delivered else 'not delivered', 'reported without claiming an edit' if delivered else 'reported as edits to redo'),
+                  ('edits on D that undo a synced change were not synced (' in rep) == (not delivered) and (mine in rep) == (not delivered) and
+                  ('not as the last switch delivered them (' in rep and theirs in rep) == delivered and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
 
     # a reorder of untouched groups in an unconfirmed visit is dropped too (the order was seeded long ago): the seat is named, never a clean switch
     for conf_, moved in ((False, True), (False, False), (True, True)):
@@ -3002,7 +3020,7 @@ def test_groups(tmp):
     leave(w, 'D', reorder, dep='d1', at=3)
     g = w.stage('D', 'E', 'g3', groups=True)
     rep = open(os.path.join(g.dir, 'report.txt')).read()
-    check('G S18: an order that differs from a delivered one is reported without claiming a reorder', 'not the one the last switch delivered' in rep and 'reordered groups' not in rep and 'edits on D that undo' not in rep and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
+    check('G S18: an order that differs from a delivered one is reported without claiming a reorder', 'not as the last switch delivered them (the group order)' in rep and 'reordered groups' not in rep and 'edits on D that undo' not in rep and g.result.get('groups_redo') == ['D'], str(g.result) + rep)
 
     w = synced()
     clear_touched(w, 'D')

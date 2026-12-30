@@ -935,23 +935,26 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
                 # the log's newest op for the item is this seat's own (typically from the saved read of an earlier departure, replayed just before this one) and says what the store shows: that edit did sync
                 o = top.get(key)
                 return o is not None and o['from_seat'] == seat and o['op'] == op
-            undone = [n for n in (['renamed groups'] if any(g in v['names'] and v['names'][g] != i.get('name') and not (in_log(('n', org, gm.get(g)), 'rename') and names.get(gm.get(g)) == v['names'][g])
-                                                            for g, i in bg.items()) else []) +
-                      (['deleted groups'] if any(g not in v['names'] and not in_log(('x', org, gm.get(g)), 'delete') for g in bg) else []) +
-                      (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup')
-                                                           and not (ba[sid] not in v['names'] and in_log(('x', org, gm.get(ba[sid])), 'delete')) for sid in ba) else [])          # a logged delete stands for its members too: they get no op of their own
-                       if bg or ba]
+            # what the last switch itself delivered there and is no longer as delivered: the app may not have kept it, so it is never called the user's edit (`odd`)
+            renamed = [g for g, i in bg.items() if g in v['names'] and v['names'][g] != i.get('name') and not (in_log(('n', org, gm.get(g)), 'rename') and names.get(gm.get(g)) == v['names'][g])]
+            lost = [g for g in bg if g not in v['names'] and not in_log(('x', org, gm.get(g)), 'delete')]
+            out = [sid for sid in ba if sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup')
+                   and not (ba[sid] not in v['names'] and in_log(('x', org, gm.get(ba[sid])), 'delete'))]          # a logged delete stands for its members too: they get no op of their own
+            undone, odd = [], []
+            for items, tset, mine, theirs in ((renamed, tgids, 'renamed groups', 'a group name'), (lost, tgids, 'deleted groups', 'a missing group'), (out, tsids, 'un-grouped sessions', 'a session no longer in its group')):
+                if any(x not in tset for x in items):
+                    undone.append(mine)
+                if any(x in tset for x in items):
+                    odd.append(theirs)
             # the relative order of the groups no delivered op touched, as in 4. below; a workspace whose order was never logged gets its order seeded there, so nothing is lost
             now_o = [g for g in v['order'] if g in bg and bg[g].get('pos') is not None and g not in tgids]
             was_o = sorted(now_o, key=lambda g: bg[g]['pos'])
             o_top = top.get(('o', org))
             if o_top is not None and now_o != was_o and disp.get('order') != now_o and not (in_log(('o', org), 'order') and _same_rel_order([gm.get(g) for g in now_o], o_top.get('order'))):
-                if b and tch.get('order'):
-                    # an order the last switch delivered and the app did not keep looks the same as a reorder made here: its own line, which claims no edit
-                    lines.append('the group order on %s is not the one the last switch delivered: either the app did not keep it, or groups were moved there and that was not synced. Only if you moved them: %s' % (seat, GREDO))
-                    gp.redo.add(seat)
-                else:
-                    undone.append('reordered groups')
+                (odd if tch.get('order') else undone).append('the group order' if tch.get('order') else 'reordered groups')
+            if odd and b:
+                lines.append('groups on %s are not as the last switch delivered them (%s): either the app did not keep that, or it was changed there and the change was not synced. If you changed nothing there, do nothing. To redo changes of your own: %s' % (seat, ', '.join(odd), GREDO))
+                gp.redo.add(seat)
             if undone and b:
                 lines.append('edits on %s that undo a synced change were not synced (%s); %s' % (seat, ', '.join(undone), GREDO))
                 gp.redo.add(seat)

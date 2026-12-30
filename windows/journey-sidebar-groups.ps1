@@ -127,12 +127,12 @@ function Wait-Verify([string]$seat, [string]$gen) {
   }
   return @{ dir = $d; ok = $false; text = 'no verify.txt within 6 min' }
 }
-function GroupsText($g) { if ($g.groups) { ($g.groups | ForEach-Object { "$($_.name)[$($_.members -join ',')]" }) -join '; ' } else { $g.error } }
+function GroupsText($g) { if (-not $g.error) { if (-not @($g.groups).Count) { return 'no groups' }; ($g.groups | ForEach-Object { "$($_.name)[$($_.members -join ',')]" }) -join '; ' } else { $g.error } }
 # the detail of a RESULT row (it is pasted into a public PR comment): only the Journey test groups and a member COUNT, never a title of a session or a group this run did not make
 function GroupsDetail($g) {
   if ($g.error) { return 'no groups could be read from the live store' }      # never the error text: it can hold a path of this PC
   $j = @($g.groups | Where-Object { @('Journey A', 'journey a', 'Journey B', 'Journey E') -ccontains $_.name })
-  if ($j.Count -eq 0) { return $(if (@($g.groups).Count) { 'no Journey group shown' } else { 'the live store holds no groups' }) }
+  if ($j.Count -eq 0) { return $(if (@($g.groups).Count) { 'no Journey group shown' } else { 'the active workspace holds no groups' }) }
   ($j | ForEach-Object { "$($_.name)[$(@($_.member_cli).Count) sessions]" }) -join '; '
 }
 # the relative order of two groups on one snapshot: 'first' when $first is shown above $second, 'second' when below, $null when either is missing or has no position
