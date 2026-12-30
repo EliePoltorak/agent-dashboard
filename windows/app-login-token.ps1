@@ -23,14 +23,15 @@ It never refreshes a token and never writes any file. Output, one line of JSON o
                                                   passing failure, not "no login"
   {"state":"unreadable","why":"..."}              a login is saved and was read but could not be decrypted (not the same as none: the
                                                   caller must not treat it as "no login")
-  app-login-token.ps1 -Seat A [-Org <organization uuid>]
+  app-login-token.ps1 -Seat A [-Org <organization uuid>] [-KeepPriority]
+  -KeepPriority                                   keep the launch priority instead of dropping to Idle
   app-login-token.ps1 -SelfTest                   no real file is read: a throwaway key and login in a temp folder
 #>
 param([string]$Seat, [string]$AppDir = (Join-Path $env:APPDATA 'Claude'), [string]$SeatRoot = (Join-Path $env:USERPROFILE '.claude-app-seats'),
-      [long]$NowMs = 0, [string]$Org = '', [switch]$SelfTest)
+      [long]$NowMs = 0, [string]$Org = '', [switch]$SelfTest, [switch]$KeepPriority)
 
 $ErrorActionPreference = 'Stop'
-(Get-Process -Id $PID).PriorityClass = 'Idle'
+if (-not $KeepPriority) { (Get-Process -Id $PID).PriorityClass = 'Idle' }
 
 function Get-AppKey($ls) {           # $ls: Local State, already read and checked by the caller
   Add-Type -AssemblyName System.Security

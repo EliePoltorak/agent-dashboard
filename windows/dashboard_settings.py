@@ -705,7 +705,8 @@ class Settings:
             other = next((o for o in self.codex_homes() if self.codex_email(os.path.join(self.homes, o)).lower() == em.lower()), None)
             if other:
                 self.move_out([(self.homes, l)], ".pending")
-                raise Bad("That account is already seat %s. The new copy was moved to Removed seats (a second login can sign the first out); use seat %s." % (other, other))
+                raise Bad("That account is already seat %s. The new copy was moved to Removed seats (a second login can sign the first out); use seat %s. "
+                          "If seat %s stops working, remove it, then restore the new copy from Removed seats." % (other, other, other))
             if os.path.exists(live):
                 raise Bad("Codex seat %s already exists. Pick a new name." % l, 409)
             try:
