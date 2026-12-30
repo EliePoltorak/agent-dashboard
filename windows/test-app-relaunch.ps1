@@ -1389,7 +1389,7 @@ Invoke-SwitchRelaunch 'D'
     '{"sidebarGroups":true}' | Set-Content "$sc\rotator.local.json"
     $r = Invoke-Scenario $sc "Invoke-Switch 'D'" @{ STUB_MODE = 'staged'; STUB_LOG = $env:STUB_LOG; STUB_CONFIG = '1'; STUB_GROUPS = '1' }
     $rep = Rdf "$st\.sidebar-sync-work\$gen\report.txt"
-    Check "repair path with dropped group edits, $($gc.what): the last line and report.txt name the seat and the loss" ($r.rc -eq 0 -and $r.out.Contains($gc.note) -and "$rep".Contains($gc.rep)) "rc=$($r.rc) report=[$rep] $($r.out)"
+    Check "repair path with dropped group edits, $($gc.what): the last line and report.txt name the seat and the loss" ($r.rc -eq 0 -and $r.out.Contains($gc.note) -and "$rep".Contains($gc.rep) -and "$rep".Contains("If you changed no groups on $($gc.left), leave the groups on $($gc.left) as they are")) "rc=$($r.rc) report=[$rep] $($r.out)"
   }
   # a sentinel that cannot be removed after a COMPLETE install: red line, and the relaunch's last line says so (200 characters at most)
   $sc = New-Scenario 'r9h'; $env:STUB_LOG = Join-Path $sc 'stub.log'

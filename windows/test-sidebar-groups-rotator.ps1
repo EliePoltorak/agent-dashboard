@@ -43,7 +43,7 @@ try {
     $c.j | Set-Content -LiteralPath (Join-Path $SidebarWork "gx\$($c.f)".Replace('\', [IO.Path]::DirectorySeparatorChar))
     $fj = @{ gen = 'gx'; leaving = 'D'; attempts = @() }
     Check "failed install, $($c.f) $($c.j): pins redo $($c.pins), group edits redo $($c.groups)" ((Test-LeavingNeedsRedo $fj) -eq $c.pins -and (Test-LeavingNeedsRedo $fj @('groups_redo')) -eq $c.groups)
-    Check "failed install, $($c.f) $($c.j): the report sentence is $(if ($c.groups) { 'there' } else { 'empty' })" (((Get-LeavingGroupsLost $fj) -match 'made on D before .* switch to a seat that does not') -eq $c.groups -and ($c.groups -or (Get-LeavingGroupsLost $fj) -ceq ''))
+    Check "failed install, $($c.f) $($c.j): the report sentence is $(if ($c.groups) { 'there' } else { 'empty' })" (((Get-LeavingGroupsLost $fj) -cmatch 'made on D before .* switch to a seat that does not .*\. If you changed no groups on D, leave the groups on D as they are$') -eq $c.groups -and ($c.groups -or (Get-LeavingGroupsLost $fj) -ceq ''))
   }
 
   $SidebarWork = Join-Path $root 'work-none'
