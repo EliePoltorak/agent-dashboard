@@ -48,7 +48,7 @@ import sidebar_ldb as L  # noqa: E402
 
 STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
-DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed seats, written just BEFORE the state commit (before the databases are staged)
+DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed (and, groups on, groups_redo) seats, written just BEFORE the state commit (before the databases are staged)
 SYNC_LOCK = '.sidebar-sync.lock'
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
@@ -867,6 +867,7 @@ class GPlan:
         """An unexpected error in the group half (not a Skip): nothing of it is committed or staged (the stage continues with the pins only), and it is reported."""
         self.error = '%s: %s' % (type(e).__name__, e)
         self.state, self.dirty, self.puts, self.baseline, self.stash_baseline, self.plan_file, self.projected, self.n, self.stats = None, False, None, None, None, None, None, 0, {}
+        self.redo = set()                 # the departure stays unacknowledged: the next stage reads it again and names what it drops
         self.skips.append('%s; the group part of this stage was skipped, the pins were staged as usual' % self.error)
 
     def stat(self, kind, text):
@@ -918,13 +919,15 @@ def g_departure(gs, seat, acct, base, bconf, btouch, bdisp, df, view, dep, lines
             top = newest_by_key(gs['ops'])
 
             def in_log(key, op):
-                # the log's newest op for the item is this seat's own and says what the store shows (a saved read of this departure was just replayed): that edit did sync
+                # the log's newest op for the item is this seat's own (typically from the saved read of an earlier departure, replayed just before this one) and says what the store shows: that edit did sync
                 o = top.get(key)
                 return o is not None and o['from_seat'] == seat and o['op'] == op
             undone = [n for n in (['renamed groups'] if any(g in v['names'] and v['names'][g] != i.get('name') and not (in_log(('n', org, gm.get(g)), 'rename') and names.get(gm.get(g)) == v['names'][g])
                                                             for g, i in bg.items()) else []) +
                       (['deleted groups'] if any(g not in v['names'] and not in_log(('x', org, gm.get(g)), 'delete') for g in bg) else []) +
-                      (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup') for sid in ba) else []) if bg or ba]
+                      (['un-grouped sessions'] if any(sid in view.recs and sid not in v['assign'] and not in_log(('m', org, view.recs[sid].cli), 'ungroup')
+                                                           and not in_log(('x', org, gm.get(ba[sid])), 'delete') for sid in ba) else [])          # a logged delete stands for its members too: they get no op of their own
+                       if bg or ba]
             if undone and b:
                 lines.append('edits on %s that undo a synced change were not synced (%s); redo them' % (seat, ', '.join(undone)))
                 gp.redo.add(seat)
@@ -1757,7 +1760,8 @@ def run_stage(a):
             # still leaves the not-synced seats the commit is about to record as dismissed. A write that fails is said on stderr, never swallowed.
             try:
                 dj = os.path.join(gdir, DECISION)
-                write_text(dj + '.tmp', jdump({'target': a.target, 'gen': gen, 'not_synced': sorted(set(plan.not_synced_seats)), 'dismissed': sorted(set(plan.dismissed_seats))}))
+                write_text(dj + '.tmp', jdump(dict({'target': a.target, 'gen': gen, 'not_synced': sorted(set(plan.not_synced_seats)), 'dismissed': sorted(set(plan.dismissed_seats))},
+                                                 **({'groups_redo': sorted(plan.g.redo)} if plan.g is not None and plan.g.redo else {}))))
                 os.replace(dj + '.tmp', dj)
             except OSError as e:
                 sys.stderr.write('sidebar-sync: could not write %s (%s); the not-synced seats are in result.json only\n' % (DECISION, e))
@@ -1830,7 +1834,7 @@ def run_stage(a):
     # the rotator installs a staged pair only when this names ITS target, ITS generation and the pair that exists
     res.update({'config': config_outcome, 'config_pair': config_pair, 'not_synced': sorted(set(plan.not_synced_seats)) if plan else [],
                 'dismissed': sorted(set(plan.dismissed_seats)) if plan else []})
-    if plan is not None and plan.g is not None and plan.g.redo and not res.get('gerror'):          # groups on only
+    if plan is not None and plan.g is not None and plan.g.redo:          # groups on only; also when the target's group delivery was skipped (gerror): the departure is acknowledged all the same
         res['groups_redo'] = sorted(plan.g.redo)
     res.update({'target': a.target, 'gen': gen, 'pair': 'staged' if (os.path.isdir(os.path.join(gdir, LS_DIR[0])) and os.path.isdir(os.path.join(gdir, IDB_DIR[0]))
                                                                       and os.path.exists(os.path.join(gdir, 'baseline.json'))) else 'stash'})
@@ -2331,11 +2335,13 @@ def confirm_groups(a, seats, inst, df, b, gs, view):
             if t.get('order') and not tg_ and not ts_:
                 return bool(bs.get('groups')) and all(g not in names for g in bs['groups'])
             return any(g not in names for g in tg_) or any(not assign.get(s) for s in ts_)
+        pending = (scope == b.get('gscope') and (df.marker is not None or df.base is not None)) or pending_blocks(df, scope)
         if lv is None:
             lines.append('groups: workspace %s is not in the live store yet; not confirmed' % org)
-            stats['lost'][scope] = missing({}, {})
+            if not pending:
+                stats['lost'][scope] = missing({}, {})
             continue
-        if (scope == b.get('gscope') and (df.marker is not None or df.base is not None)) or pending_blocks(df, scope):          # the install's own workspace, or any workspace the app's pending marker / base names (a stash or pins-only pair has no gscope)
+        if pending:          # the install's own workspace, or any workspace the app's pending marker / base names (a stash or pins-only pair has no gscope)
             lines.append('groups: the app has not taken the pending upload of workspace %s yet (marker or base still set); not confirmed' % org)
             continue
         tch = (b.get('gtouched') or {}).get(scope, {})

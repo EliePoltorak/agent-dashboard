@@ -7,7 +7,7 @@ journey-sidebar-groups.ps1 -- the OWNER-run pre-merge journey for the sidebar GR
   pwsh -NoProfile -File windows\journey-sidebar-groups.ps1 [-From C] [-To D]
 
 PREREQUISITE: rotator.local.json on THIS machine has  "sidebarGroups": true  (the journey checks and refuses otherwise; it never edits that file).
-START WITH THE APP ON THE -From SEAT. Use two seats of DIFFERENT accounts in the same workspace (organisation). The PR stays a DRAFT until this passes, and it is
+START WITH THE APP ON THE -From SEAT. Use two seats of DIFFERENT accounts in the same workspace (organisation). Leave sidebarGroups off everywhere else until this passes; it is
 run again after every Claude desktop app update (the app's merge code can change).
 
 After every relaunch the journey reads the LIVE app's groups (read-only snapshot) TWICE: a LAUNCH snapshot once the app has taken the staged upload (its pending marker and base

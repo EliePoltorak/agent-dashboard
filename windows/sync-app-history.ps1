@@ -140,7 +140,7 @@
     transcript are left alone.
   - Archive/pin flags (isArchived, isStarred) are copied across seats only while the app is closed;
     changed records are backed up to ~/.claude-app-seats\.flag-sync-backups\<ts>\ (newest 10 kept).
-    Sidebar groups are not synced; the sidebar pin LIST is synced at the seat switch by sidebar-sync.py (agent-dashboard issue #10).
+    Sidebar groups are not synced by this script; the sidebar pin LIST (and, with sidebarGroups on, the groups) is synced at the seat switch by sidebar-sync.py (agent-dashboard issue #10).
   - One run at a time (~/.claude-app-seats\.sync-history.lock): an interactive run waits up to 3 min for it;
     -Quiet (the scheduled task) skips at once; so does -NoWait, which keeps every output line (a seat switch that already gave up
     waiting for the lock, 3 min in its session carry, runs the sync with it). The flag step runs only when -Cwd has transcripts.
@@ -817,7 +817,7 @@ Add-Stage 'pass1.4'
 # cliSessionId, whatever their cwd. Each folder's archived-sessions.idx is kept in step with its records
 # (after pass 2). The sidebar pin LIST is NOT synced here: the app keeps it in three stores (IndexedDB, Local Storage and the shared
 # claude_desktop_config.json), and claude-app-rotator.ps1 syncs it at the seat switch through sidebar-sync.py (agent-dashboard issue #10).
-# Sidebar groups are not synced at all yet.
+# Sidebar groups are not synced by this script (sidebar-sync.py does it at the seat switch, when sidebarGroups is on).
 # Old sessions are archived here too (AUTO-ARCHIVE in the header), so they get the same writes and baseline.
 # Runs only while the app is closed: the live app holds its records in memory and rewrites them,
 # so a flag we set under it would be lost and then read back as the user's own change ($appUp, above pass 1).

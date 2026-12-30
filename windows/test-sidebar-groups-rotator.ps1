@@ -32,6 +32,18 @@ try {
   Check 'note: a seat in both lists is named once, as a lost departure' ((Register-NotSyncedSeats 'Sidebar: synced 1 pins.' @{ not_synced = @('D'); groups_redo = @('D') }) -ceq 'Sidebar: synced 1 pins.' -and @($script:LostDepartures) -ccontains 'D')
   $script:LostDepartures = @()
 
+  # 0b. after a failed install: the failed attempt's result.json (or decision.json) is asked for dropped group edits apart from the pins
+  foreach ($c in @(@{ f = 'result.json'; j = '{"not_synced":[],"dismissed":[],"groups_redo":["D"]}'; pins = $false; groups = $true },
+                   @{ f = 'decision.json'; j = '{"not_synced":[],"dismissed":[],"groups_redo":["D"]}'; pins = $false; groups = $true },
+                   @{ f = 'result.json'; j = '{"not_synced":[],"dismissed":[]}'; pins = $false; groups = $false },
+                   @{ f = 'result.json'; j = '{"not_synced":["D"],"dismissed":[]}'; pins = $true; groups = $false })) {
+    $SidebarWork = Join-Path $root "work-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path (Join-Path $SidebarWork 'gx') -Force | Out-Null
+    $c.j | Set-Content -LiteralPath (Join-Path $SidebarWork "gx\$($c.f)".Replace('\', [IO.Path]::DirectorySeparatorChar))
+    $fj = @{ gen = 'gx'; leaving = 'D'; attempts = @() }
+    Check "failed install, $($c.f) $($c.j): pins redo $($c.pins), group edits redo $($c.groups)" ((Test-LeavingNeedsRedo $fj) -eq $c.pins -and (Test-LeavingNeedsRedo $fj @('groups_redo')) -eq $c.groups)
+  }
+
   # 1. the switch: default off, true only when the file says so
   $script:RotatorLocalJson = Join-Path $root 'rotator.local.json'
   Check 'switch: no rotator.local.json -> off' (-not (Get-SidebarGroupsOn))

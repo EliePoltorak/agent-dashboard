@@ -3153,6 +3153,46 @@ def test_groups_fix1(tmp):
     g = w.stage('D', 'C', 'g4', groups=True)
     check('F1 (a2) a rename the saved read has just logged is not also reported as dropped', names_of(w, 'D', 'rename') == ['Beta3'] and g.staged and 'groups_redo' not in g.result and 'not synced' not in g.out, g.out + str(g.result))
 
+    # (a3) the same for a deleted group that had a member: the log has one `delete` and no op for the member, which is not a dropped un-grouping
+    w = synced()
+    clear_touched(w, 'D')
+
+    def del_beta(o):
+        st, side = o['state']['customGroupsByScope'][scD], o['state']['codeSidebarByScope'][scD]
+        gid = next(x['gid'] if 'gid' in x else x['id'] for x in st['groups'] if x['name'] == 'Beta')
+        assert gid in st['assignments'].values()
+        st['groups'] = [x for x in st['groups'] if x['name'] != 'Beta']
+        st['assignments'] = {k: v_ for k, v_ in st['assignments'].items() if v_ != gid}
+        side['sections'] = [x for x in side['sections'] if gid not in json.dumps(x)]
+
+    def replayed(w, edit):
+        leave(w, 'D', edit, dep='d1', at=2)
+        with gwrites(1):
+            w.stage('D', 'C', 'g2', groups=True)
+        leave(w, 'C', None, dep='c1', at=3)
+        revisit(w, 'C', 'D', 'g3', allow=1)
+        bd = json.load(open(bp := os.path.join(w.seats, 'D', SS.BASELINE)))
+        bd['gconf'] = {scD: False}
+        json.dump(bd, open(bp, 'w'))
+        depart_live(w, 'D', 'd2', 4)
+        return w.stage('D', 'C', 'g4', groups=True)
+    g = replayed(w, del_beta)
+    check('F1 (a3) a delete of a group with a member the saved read has just logged is not also reported as dropped', any(o['op'] == 'delete' and o['from_seat'] == 'D' for o in gstate_of(w)['ops'])
+          and g.staged and 'Beta' not in gnames(gen_df(g).obj, scC) and 'groups_redo' not in g.result and 'not synced' not in g.out, g.out + str(g.result) + str(ops_of(w)))
+    # (a4) ... and for an un-grouping
+    w = synced()
+    clear_touched(w, 'D')
+
+    def ungroup_one(o):
+        st = o['state']['customGroupsByScope'][scD]
+        k = next(k for k, v_ in st['assignments'].items() if v_ == next(x['id'] for x in st['groups'] if x['name'] == 'Beta'))
+        gid = st['assignments'].pop(k)
+        if gid in st.get('order', {}):
+            st['order'][gid] = [x for x in st['order'][gid] if x != k]
+    g = replayed(w, ungroup_one)
+    check('F1 (a4) an un-grouping the saved read has just logged is not also reported as dropped', any(o['op'] == 'ungroup' and o['from_seat'] == 'D' for o in gstate_of(w)['ops'])
+          and 'groups_redo' not in g.result and 'not synced' not in g.out, g.out + str(g.result) + str(ops_of(w)))
+
     w, v = unacked_world()
     depart_live(w, 'D', 'd2', 4, edit=rename_to('Beta', 'Beta4', scD))        # (b) the user renames again on the new visit
     g = w.stage('D', 'C', 'g4', groups=True)
@@ -4265,6 +4305,14 @@ def test_groups_r1(tmp):
         v, n_ = between(w, after)
         check('R3-2 a delivery missing in the first round, %s: %s' % (name, 'still incomplete' if want else 'clean'), n_ == 2
               and (('differences=-' in v and 'something delivered to workspace' in v) if want else ('differences=0' in v and 'something delivered' not in v)), v)
+    w, scD = touched_world('rounds-late', 'gs')
+    mark = [(L.ls_key(SS.PEND_MARK), L.ls_encode(scD))]
+    app_ls = os.path.join(w.app, 'Local Storage', 'leveldb')
+    live_app(w, 'D', lambda o: no_scope(o, scD))
+    L.append_batch(app_ls, mark)
+    v, n_ = between(w, lambda: (live_app(w, 'D'), L.append_batch(app_ls, mark)))
+    check('R4-4 the workspace is not there yet while its upload is pending, then it is, still pending: unconfirmed, never a missing delivery', n_ == 2
+          and 'not confirmed' in v and 'something delivered' not in v and json.load(open(os.path.join(w.seats, 'D', SS.BASELINE)))['gconf'][scD] is False, v)
     w, scD = touched_world('rounds-write', 'gs')
     live_app(w, 'D')
     v, n_ = between(w, None, fail_first=True)
@@ -4525,6 +4573,72 @@ def test_groups_r1(tmp):
         check('R2-3 an unconfirmed visit %s' % ('with a rename: the last line names its GROUP edits, result.json lists it apart from not_synced (its pins merged), the departure is still acknowledged' if edited else 'left untouched: nothing is said'),
               g.result['not_synced'] == [] and g.result.get('groups_redo') == (['D'] if edited else None) and ('; group edits on D not synced - see' in g.out) is edited and g.result.get('groups_status') == 'complete'
               and gstate_of(w)['gdeps'].get('D') == 'd1', g.out + str(g.result))
+
+    # R4: the notice survives a target whose own delivery is skipped (the departure is acknowledged all the same), and a stage killed after its commit (decision.json)
+    def unconfirmed_rename(name, edited=True):
+        w = synced_world(os.path.join(tmp, 'r4-' + name))
+        bp = os.path.join(w.seats, 'D', SS.BASELINE)
+        b0 = json.load(open(bp))
+        b0['gconf'] = {gscope('D'): False}
+        json.dump(b0, open(bp, 'w'))
+
+        def ren(o):
+            st = o['state']['customGroupsByScope'][gscope('D')]
+            next(x for x in st['groups'] if x['name'] == 'Beta')['name'] = 'Beta2'
+            st['groups'].append({'id': 'cg-new', 'name': 'Gamma', 'mode': 'code'})          # a new group IS synced, so there is something to deliver
+        leave(w, 'D', ren if edited else None, dep='d1', at=3)
+        return w
+    w = unconfirmed_rename('pending')
+    L.append_batch(os.path.join(w.seats, 'C', 'Local Storage', 'leveldb'), [(L.ls_key(SS.PEND_MARK), L.ls_encode(gscope('C')))])
+    g = w.stage('D', 'C', 'g3', groups=True)
+    check('R4-1 the target has its own upload pending: the last line says groups skipped AND names the dropped group edits, which are acknowledged', g.result.get('gerror') and g.result.get('groups_redo') == ['D']
+          and 'groups skipped' in g.out and 'group edits on D not synced' in g.out and gstate_of(w)['gdeps'].get('D') == 'd1', g.out + str(g.result))
+    for edited in (True, False):
+        w = unconfirmed_rename('kill-%s' % edited, edited)
+        real_ws = SS.write_state
+
+        def killed(path, st):
+            raise KeyboardInterrupt('killed after the group commit')
+        SS.write_state = killed
+        try:
+            w.stage('D', 'C', 'g3', groups=True)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            SS.write_state = real_ws
+        gd = os.path.join(w.seats, SS.WORK, 'g3')
+        dec = json.load(open(os.path.join(gd, SS.DECISION)))
+        check('R4-3 a stage killed after the group commit: decision.json %s' % ('names the dropped group edits' if edited else '(control, no edit) has no groups_redo'),
+              not os.path.exists(os.path.join(gd, 'result.json')) and dec['not_synced'] == [] and dec.get('groups_redo') == (['D'] if edited else None) and gstate_of(w)['gdeps'].get('D') == 'd1', str(dec))
+
+    # S3: with no baseline for the workspace, the log's op for a session stands, also when it is the seat's OWN older one (letting the newer read win lets a server-restored value beat the saved edit; #129 item 19)
+    for moved in (True, False):
+        w = synced_world(os.path.join(tmp, 's3-own-%s' % moved))
+        scD = gscope('D')
+        w.rec('ad', 'local_d3', 'cli3')
+
+        def put3(name):
+            def f(o, scD=scD):
+                cg = o['state']['customGroupsByScope'][scD]
+                cg['assignments']['code:local_d3'] = next(x['id'] for x in cg['groups'] if x['name'] == name)
+            return f
+
+        def bare():
+            bp = os.path.join(w.seats, 'D', SS.BASELINE)
+            b0 = json.load(open(bp))
+            b0['g'], b0['gconf'] = {}, {}
+            json.dump(b0, open(bp, 'w'))
+        bare()
+        leave(w, 'D', put3('Alpha'), dep='d1', at=3)
+        w.stage('D', 'C', 'g3', groups=True)
+        n1 = [o for o in gstate_of(w)['ops'] if o.get('cli') == 'cli3']
+        bare()
+        leave(w, 'D', put3('Beta') if moved else None, dep='d2', at=4)
+        g = w.stage('D', 'C', 'g4', groups=True)
+        gs = gstate_of(w)
+        n2 = [o for o in gs['ops'] if o.get('cli') == 'cli3']
+        check('S3 no baseline, %s: the op the log holds stands' % ('another membership on the next visit' if moved else 'an unchanged membership'),
+              len(n1) == 1 and gs['gdeps'].get('D') == 'd2' and n2 == n1, g.out + str(n1) + str(n2))
 
     # R2-1: the journey's step 3. A reorder in the visit that DELIVERED both groups is not read as an edit; after one untouched round trip it is, and it is uploaded
     for trip in (False, True):

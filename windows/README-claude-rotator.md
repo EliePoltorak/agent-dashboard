@@ -627,7 +627,7 @@ The result is the last line of the switch output, which the dashboard shows: `Si
 `Sidebar: partial (<reason>)` (the pins were installed but the shared config was refused or could not be updated, so no baseline is written for
 this activation and its departure is not read as your edits) or `Sidebar: skipped (<reason>)`. The note is cut at 80 characters (the full reason is in `report.txt`)
 and carries no report path (the dashboard shows only 200 characters of the line; a skip or partial reason may still quote an OS error text): the report path is printed on an
-indented `sidebar report:` line just before it, and a note that needs attention goes FIRST on the last line. When a departure could not be read the line says so first: `Sidebar: edits on D not synced; <rest of the note>` (the notice comes first and has no path; the report path is on the indented `sidebar report:` line above it).
+indented `sidebar report:` line just before it, and a note that needs attention goes FIRST on the last line. When a departure could not be read the line says so first: `Sidebar: edits on D not synced; <rest of the note>`, or `Sidebar: group edits on D not synced; <rest of the note>` when only group edits were dropped (the notice comes first and has no path; the report path is on the indented `sidebar report:` line above it).
 
 **Where things are** (under `~\.claude-app-seats`): `.sidebar-sync-state.json` (the global intent: version 2, `pins`, and per seat the last departure
 merged or dismissed, `{dep, base, observed}`), per seat `sidebar-baseline.json` (its pins as installed, with the creation time of the databases just installed;
@@ -836,6 +836,9 @@ The verify moves the seat's log position (`cursor`) to the log head recorded at 
 
 **Commit order.** The group state is written first, then the pin state; a failed group write skips the stage before the pin commit; a departure the group state acknowledged and the pin state lacks is re-read for pins only. With groups on a marker is
 replaced or dismissed only when **both** state files acknowledge it. A group state that cannot be read skips only the group part.
+
+**`group edits on <seat> not synced`** (`groups_redo` in `result.json`): that seat's pins and new groups were synced, but its last visit was never confirmed, so group renames, deletes or un-groupings
+made there were not. `report.txt` says which kinds; make them again on that seat after its next visit is confirmed (about three minutes after launch).
 
 **Known limits (residuals).**
 - **Sections.** The app takes every section position from the staged list whenever the upload touches sections. A reorder made elsewhere since the seat's stash was taken is therefore lost when an order op, a delete or a rename is delivered with it; a created group lands at the app's default spot when no order op places it (reported as disputed, not sent again).
