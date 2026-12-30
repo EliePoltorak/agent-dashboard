@@ -54,6 +54,12 @@ SYNC_LOCK = '.sidebar-sync.lock'
 # Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too. It asks for a NEW switch without a problem (to another seat and back: a switch to the seat the app is on saves no baseline) instead of naming words of
 # the last line, which is reworded and cut at 80 characters. Five minutes: the check's second group read comes a little after three (--settle + --regroup, plus start-up and lock waits).
 GREDO = 'switch to a seat that does not have them yet (if the app is on it now, or that switch reports a problem, switch to another seat and then to it again), leave the app open for five minutes, then make them there'
+
+
+def gredo_if(seat):
+    # Ends every line that names a seat whose group edits MAY have been dropped (its visit was not compared): the same text as Get-GroupRedoIf in claude-app-rotator.ps1.
+    return '. If you changed no groups on %s, leave the groups on %s as they are' % (seat, seat)
+
 HIST_LOCK = '.sync-history.lock'
 BASELINE, DEPARTURE = 'sidebar-baseline.json', 'sidebar-departure.json'
 LS_DIR = ('Local Storage', 'leveldb')
@@ -440,7 +446,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
             glost = grp_p and not boot and gs is not None          # acknowledged without being read: whatever was edited in its groups is dropped
             if glost:
                 gp.redo.add(s)
-            gline = 'group edits made on %s were not synced: %s; %s' % (s, why, GREDO)
+            gline = 'group edits made on %s were not synced: %s; %s' % (s, why, GREDO + gredo_if(s))
             if not pin_p:
                 if glost:
                     plan.not_synced.append(gline)
@@ -453,7 +459,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                     plan.not_synced.append(gline)
             else:
                 plan.not_synced_seats.append(s)
-                plan.not_synced.append('edits made on %s were not synced: %s; redo them%s' % (s, why, '; group edits: ' + GREDO if glost else ''))
+                plan.not_synced.append('edits made on %s were not synced: %s; redo them%s' % (s, why, '; group edits: ' + GREDO + gredo_if(s) if glost else ''))
             continue
         base = m['baseline']
         if grp_p:
@@ -462,7 +468,7 @@ def compute(seats, views, state, markers, stash_pins, target, gen, g=None):
                 gs = ack_unread(s, m)
                 if gs is not None:
                     gp.redo.add(s)               # its pins are merged below, so it is no `not_synced` seat
-                    plan.not_synced.append('group edits made on %s were not synced: %s; %s' % (s, df.why if df else 'its store was not read', GREDO))
+                    plan.not_synced.append('group edits made on %s were not synced: %s; %s' % (s, df.why if df else 'its store was not read', GREDO + gredo_if(s)))
             elif not df.clean:
                 # a readable but TORN store (the app was mid-write when it was copied) is no clean evidence: nothing of it reaches the log and the departure stays unacknowledged. A copy that is torn stays torn: its edits are read when the seat is next entered and left
                 gp.skips.append('groups of %s: its departure could not be read cleanly (torn while the app wrote); its edits are picked up after the seat is next entered and left' % s)
@@ -1784,7 +1790,7 @@ def run_stage(a):
                 glost_ = plan.g is not None and not plan.g.error
                 if glost_:
                     plan.g.redo.add(a.leaving)
-                plan.not_synced.append('edits made on %s were not synced: %s; redo them%s' % (a.leaving, why_, '; group edits: ' + GREDO if glost_ else ''))
+                plan.not_synced.append('edits made on %s were not synced: %s; redo them%s' % (a.leaving, why_, '; group edits: ' + GREDO + gredo_if(a.leaving) if glost_ else ''))
             gp = plan.g
             if gp is not None and gp.dirty:
                 try:

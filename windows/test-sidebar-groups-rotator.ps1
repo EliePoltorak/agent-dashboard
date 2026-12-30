@@ -63,10 +63,13 @@ try {
 
   # 0c. a stage cut short: the report line from its decision.json
   Check 'cut short: no decision.json, or one that names nobody -> nothing added' ((Get-CutShortLine $null) -ceq '' -and (Get-CutShortLine @{ not_synced = @(); dismissed = @() }) -ceq '')
-  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq "; group edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice$GroupRedoIf")
-  Check 'cut short: a seat in both lists is named once, with the group advice' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq "; edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice$GroupRedoIf")
+  Check 'cut short: groups_redo -> the group edits are named, not the pins' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('D') }) -ceq "; group edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice. If you changed no groups on D, leave the groups on D as they are")
+  Check 'cut short: a seat in both lists is named once, with the group advice' ((Get-CutShortLine @{ not_synced = @('D'); groups_redo = @('D') }) -ceq "; edits on D were not synced (the stage was cut short; its state commit may not have happened); group edits, unless the next switch syncs them: $GroupRedoAdvice. If you changed no groups on D, leave the groups on D as they are")
   Check 'cut short: not_synced only -> no word about groups' ((Get-CutShortLine @{ not_synced = @('D') }) -ceq '; edits on D were not synced (the stage was cut short; its state commit may not have happened)')
-  Check 'every group line built from groups_redo says when there is nothing to redo' ($GroupRedoIf -match 'changed no groups there, leave them as they are' -and ([regex]::Matches((Get-Content -LiteralPath $script_ -Raw), '\$GroupRedoAdvice\$GroupRedoIf').Count -eq 3))
+  Check 'cut short: two seats -> the condition names both' ((Get-CutShortLine @{ not_synced = @(); groups_redo = @('C', 'D') }).EndsWith('. If you changed no groups on C or D, leave the groups on C or D as they are'))
+  $src_ = Get-Content -LiteralPath $script_ -Raw          # each use of the advice: the definition's own name aside, it is followed by the condition, but for the dismissed-departure line ("for any others ...")
+  Check 'every report line built from groups_redo says when there is nothing to redo' (([regex]::Matches($src_, '\$GroupRedoAdvice\$\(Get-GroupRedoIf ')).Count -eq 3 -and ([regex]::Matches($src_, '\$GroupRedoAdvice(?! = |\$\(Get-GroupRedoIf )')).Count -eq 1 -and $src_ -match 'for any others \$GroupRedoAdvice"')
+  Check 'both scripts word that condition the same' ($py.Contains("'" + (Get-GroupRedoIf '%s') + "' % (seat, seat)"))
   Check 'the advice names no word of the last line (it is reworded and cut at 80 characters)' ($GroupRedoAdvice -notmatch 'skipped|partial|last line')
 
   # 1. the switch: default off, true only when the file says so

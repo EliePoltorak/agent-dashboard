@@ -788,12 +788,12 @@ function Test-LeavingNeedsRedo($fj, [string[]]$keys = @('not_synced', 'dismissed
   ($read -eq 0) -and $whenUnread
 }
 $GroupRedoAdvice = 'switch to a seat that does not have them yet (if the app is on it now, or that switch reports a problem, switch to another seat and then to it again), leave the app open for five minutes, then make them there'          # the same text as GREDO in sidebar-sync.py (why: there)
-# groups_redo also names a seat whose groups were only not as the last switch delivered them (the app may not have kept them), and does not say which: so every line built from it ends in this
-$GroupRedoIf = '. If you changed no groups there, leave them as they are'
+# groups_redo also names a seat whose groups were only not as the last switch delivered them (the app may not have kept them), and does not say which: so every report.txt line built from it ends in this, with the seat named (`there` would read as the seat the advice sends you to). The same text as gredo_if in sidebar-sync.py
+function Get-GroupRedoIf($seats) { $s = @($seats) -join ' or '; ". If you changed no groups on $s, leave the groups on $s as they are" }
 function Get-LeavingGroupsLost($fj) {
   # The report sentence for group edits the failed switch's stage dropped ('' when there are none, always with group sync off). Only a file that names the seat counts: '' when none could be read.
   if (-not $fj.leaving -or -not (Test-LeavingNeedsRedo $fj @('groups_redo') $false)) { return '' }
-  "; group edits made on $($fj.leaving) before the failed switch were not synced: $GroupRedoAdvice$GroupRedoIf"
+  "; group edits made on $($fj.leaving) before the failed switch were not synced: $GroupRedoAdvice$(Get-GroupRedoIf $fj.leaving)"
 }
 function Get-CutShortLine($dec) {
   # The report text for the seats a cut-short stage's decision.json names ('' when there is none)
@@ -802,7 +802,7 @@ function Get-CutShortLine($dec) {
   $decGr = @(@(try { $dec['groups_redo'] } catch { @() }) | Where-Object { $_ })          # group sync on only
   $only = @($decGr | Where-Object { $decNs -notcontains $_ })
   if ($only.Count) { $line += "; group edits on $($only -join ', ') were not synced (the stage was cut short; its state commit may not have happened)" }
-  if ($decGr.Count) { $line += "; group edits, unless the next switch syncs them: $GroupRedoAdvice$GroupRedoIf" }
+  if ($decGr.Count) { $line += "; group edits, unless the next switch syncs them: $GroupRedoAdvice$(Get-GroupRedoIf $decGr)" }
   $line
 }
 function Add-NotePrefix([string]$text, [string]$prefix) {
@@ -1845,7 +1845,7 @@ function Invoke-Switch([string]$label) {
           }
         } else {
           $gp = $gl -and (Test-LeavingNeedsRedo $fj)          # with dropped group edits the note also says whether the seat's pins were lost
-          if ($gp) { $gl = "; pin and group edits made on $($fj.leaving) before the failed switch were not synced: $GroupRedoAdvice$GroupRedoIf" }          # the advice holds for pins too: this seat has them already
+          if ($gp) { $gl = "; pin and group edits made on $($fj.leaving) before the failed switch were not synced: $GroupRedoAdvice$(Get-GroupRedoIf $fj.leaving)" }          # the advice holds for pins too: this seat has them already
           Set-SidebarNote $(if ($gl) { Get-FailedInstallPinNote $fj.leaving $gp $true } else { "Sidebar: skipped (an earlier install failed; no baseline for this visit)" }) $gdir "skipped: an earlier install failed (gen $(if ($fj) { $fj.gen })), so the live profile was not saved over any seat and this visit starts without a baseline$gl"
         }
       }

@@ -4677,7 +4677,7 @@ def test_groups_r1(tmp):
         g = w.stage('D', 'C', 'g3', groups=on)
         rep = open(os.path.join(g.dir, 'report.txt')).read()
         check('R6-1 a departure without a baseline, groups %s: %s' % (('on', 'the group advice is added to the pin one') if on else ('off', 'no word about groups')),
-              g.result.get('groups_redo') == (['D'] if on else None) and ('group edits: ' + SS.GREDO in rep) is on and (on or 'group' not in rep), g.out + str(g.result) + rep)
+              g.result.get('groups_redo') == (['D'] if on else None) and ('group edits: ' + SS.GREDO + SS.gredo_if('D') in rep) is on and (on or 'group' not in rep), g.out + str(g.result) + rep)
     w = synced_world(os.path.join(tmp, 'r6-nostore'))
     leave(w, 'D', None, dep='d1', at=3)
     real_dfs = SS.read_df
@@ -4687,7 +4687,7 @@ def test_groups_r1(tmp):
     finally:
         SS.read_df = real_dfs
     rep = open(os.path.join(g.dir, 'report.txt')).read()
-    check('R6-2 pins read, the group store did not: the seat is in groups_redo only (its pins were merged)', g.result['not_synced'] == [] and g.result.get('groups_redo') == ['D'] and SS.GREDO in rep, g.out + str(g.result) + rep)
+    check('R6-2 pins read, the group store did not: the seat is in groups_redo only (its pins were merged)', g.result['not_synced'] == [] and g.result.get('groups_redo') == ['D'] and SS.GREDO + SS.gredo_if('D') in rep, g.out + str(g.result) + rep)
     for case in ('pins-acknowledged', 'first-for-the-pins', 'no-owner-file'):
         w = synced_world(os.path.join(tmp, 'r6-' + case))
         leave(w, 'D', None, dep='d0b', at=2)
@@ -4705,7 +4705,7 @@ def test_groups_r1(tmp):
             open(os.path.join(w.seats, 'D', 'owner-uuid.txt'), 'w').close()
         g = w.stage('D', 'C', 'g3', groups=True)
         rep = open(os.path.join(g.dir, 'report.txt')).read()
-        check('R6-4 %s: the dropped group edits are named with the advice' % case, g.result.get('groups_redo') == ['D'] and g.result['not_synced'] == (['D'] if case == 'no-owner-file' else []) and SS.GREDO in rep, g.out + str(g.result) + rep)
+        check('R6-4 %s: the dropped group edits are named with the advice' % case, g.result.get('groups_redo') == ['D'] and g.result['not_synced'] == (['D'] if case == 'no-owner-file' else []) and SS.GREDO + SS.gredo_if('D') in rep, g.out + str(g.result) + rep)
     # the advice works: an edit made on C in a confirmed visit is logged
     w = synced_world(os.path.join(tmp, 'r6-advice'))
     clear_touched(w, 'C')
