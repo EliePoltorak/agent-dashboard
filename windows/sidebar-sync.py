@@ -1652,7 +1652,7 @@ def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known
     pending = {s for s, m in markers.items() if merged.get(s, {}).get('dep') != m['dep'] or (gstate is not None and gstate['gdeps'].get(s) != m['dep'])}
     views, stash = {}, {}
     needed = [s for s in seats if s == target or s in pending or s in (extra or {})]
-    for s, acct in seats.items():                # every seat's records before any pin database: records are indexed as they are read, so a stage that is cut off keeps them
+    for s, acct in seats.items():                # every seat's records before the other seats' pin databases (the target's were read first): records are indexed as they are read, so a stage that is cut off keeps them
         if s in needed or s == leaving:
             views[s] = read_view(app_dir, acct, index)
             done('chat records of %s: %d sessions, %s' % (s, len(views[s].recs), '%d records read from disk' % index.read if index else 'no index'))
