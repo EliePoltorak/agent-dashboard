@@ -409,7 +409,7 @@ function Get-Class($file) {
       if ($n -le 40 -and $null -eq $fi) { $fi = Get-Instruction $line }
       $asst += [regex]::Count($line, '"type":"assistant"')
       # Nothing further down changes a default run's answer (merged and clean serve -KeepResumable only). A seat switch waits on
-      # this with the app closed: 3 GB of changed transcripts read to the end took it 6 to 11 minutes.
+      # this with the app closed: reading the changed ones to the end took 6 and 11 minutes (2026-12-29, 12-28).
       if (-not $KeepResumable -and $asst -ge $MinAssistant -and ($null -ne $fi -or $n -ge 40)) { $prefix = 'start'; break }
       if (-not $merged -and $line -match '(?i)merged pull request|"merged"\s*:\s*true') { $merged = $true }
       if ($line -match '"type":\s*"(user|assistant)"') {
