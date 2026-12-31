@@ -318,6 +318,24 @@ Check 'rotate log has no token' (NoSecrets (Join-Path $Root '.rotate-log.txt'))
 Check 'marker has no token' (NoSecrets (Join-Path (Join-Path $Root 'B') 'access-disabled.json'))
 Check 'health is ready on the new seat' ((Get-Content (Join-Path $Root '.seat-health.json') -Raw | ConvertFrom-Json).ok -eq $true)
 
+# --- #142: the check lock is free while sessions are notified, and the switch is already made and logged ---
+Reset-Case; Clear-AppIdentity; Set-Active 'B'; $script:plan['B'] = 'disabled'; $script:head['A'] = 0.05
+$mockPing = ${function:Ping-ActiveSessions}; $script:during = $null; $pingsBefore = @($script:pings).Count
+function Ping-ActiveSessions { param([string]$Message) <# MOCK-NO-MACHINE-STATE #>
+  $script:pings += $Message
+  # a second check, on a thread of its own (the lock is re-entrant on this one): the real Invoke-CheckRotate around a stub core
+  $ps = [powershell]::Create().AddScript({ param($body) function Write-RotateLog {}; function Invoke-CheckRotateCore { 42 }; Set-Item function:Invoke-CheckRotate ([scriptblock]::Create($body)); Invoke-CheckRotate }).AddArgument("${function:Invoke-CheckRotate}")
+  try { $second = $ps.Invoke() } finally { $ps.Dispose() }
+  $script:during = @{ second = "$second"; active = (Get-ActiveLabel); log = (Get-Content (Join-Path $Root '.rotate-log.txt') -Raw) }
+}
+$rc = Invoke-CheckRotate 0 $false $true 'test'
+${function:Ping-ActiveSessions} = $mockPing
+Check '#142 a second check gets the lock while the notification still runs' ($script:during -and $script:during.second -eq '42') "second=$($script:during.second)"
+Check '#142 ... and the switch is made and logged before it starts' ($rc -eq 0 -and $script:during.active -eq 'A' -and $script:during.log -match "ROTATED 'B'") "active=$($script:during.active)"
+Check '#142 ... and sessions are notified once' (@($script:pings).Count -eq $pingsBefore + 1) ("pings=$(@($script:pings).Count)")
+Set-Active 'A'; $null = Invoke-CheckRotate 0 $false $true 'test'
+Check '#142 a check that does not rotate notifies nobody' (@($script:pings).Count -eq $pingsBefore + 1) ("pings=$(@($script:pings).Count)")
+
 # --- the same 403 while the app identity IS A: A is excluded, C is the target ---
 Reset-Case
 Set-AppIdentity 'A'

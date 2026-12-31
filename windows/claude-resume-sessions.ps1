@@ -141,6 +141,10 @@ function VSCodeWindowHwnd([int]$pid_) {
   if ($c) { return $c.MainWindowHandle } else { return [IntPtr]::Zero }
 }
 
+# Claude Code's own search helper (#142): each session starts one as `rg --ant-search-server`, under the image name claude.exe, with no console
+# and no session file. Matched on the FIRST argument only, so a real session whose prompt or path mentions the switch is never left out.
+function Test-SearchHelper([string]$cmd) { $cmd -match '^\s*("[^"]*"|\S+)\s+--ant-search-server(\s|$)' }
+
 # interactive TUI = claude.exe, NOT the Electron desktop app, NOT a headless/bridge invocation
 $targets = $procs | Where-Object {
   ($_.Name -eq 'claude.exe' -or ($IsLinux -and $_.Name -eq 'claude')) -and $_.CommandLine -and   # LINUX-PORT: binary has no .exe
@@ -150,6 +154,7 @@ $targets = $procs | Where-Object {
   $_.CommandLine -notlike '* -p *' -and
   $_.CommandLine -notlike '*mcp serve*' -and
   $_.CommandLine -notlike '*setup-token*' -and
+  -not (Test-SearchHelper $_.CommandLine) -and
   # Exclude the Electron desktop app in BOTH install flavours. Its main process carries
   # no --type= switch, so without these it passes every filter above and gets treated as
   # an interactive CLI session to kill and resume. MSIX build removed 2026-08-09; the
