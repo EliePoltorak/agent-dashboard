@@ -115,11 +115,11 @@ FIELDS = {"status": RL + "status", "s5_util": RL + "5h-utilization", "s5_stat": 
           "oi7_stat": RL + "7d_oi-status", "oi7_reset": RL + "7d_oi-reset",
           "claim": RL + "representative-claim", "org": "anthropic-organization-id"}
 WRITE_EVERY = 5        # s between cache writes per seat. A rejection skips it, and so does a Fable reading while this
-                       # proxy last saw a Fable rejection in that file. After a failed write, nothing is written for this long.
+                       # proxy last saw a Fable rejection in that file. Only rejections skip the pause after a failed write.
 CACHE_LOCK_TRIES = 40  # x 25 ms: a cold PowerShell writer can hold the cache lock for over 100 ms
 ROTATE_COOLDOWN = 20   # s: after a rotation attempt that changed nothing, don't ask again yet
 LOG_MAX = 1_000_000
-MAX_BODY = 32 * 1024 * 1024   # the Messages API's own request limit; a larger body is refused here, never buffered
+MAX_BODY = 32 * 1024 * 1024   # Apply the Messages API limit on every path to bound memory used to buffer request bodies.
 CLIENT_TIMEOUT = 120          # s a client may stall on its socket (request line, headers, body, or reading the reply)
 
 _lock = threading.Lock()          # tokens and log
@@ -214,7 +214,7 @@ def is_quota_rejection(status, headers):
 
 
 @contextmanager
-def lock_cache(stream):
+def lock_cache(stream, tries=None):
     """Take the same byte-range lock as the PowerShell cache writer."""
     stream.seek(0)
     if os.name == "nt":
@@ -225,12 +225,13 @@ def lock_cache(stream):
         import fcntl
         acquire = lambda: fcntl.lockf(stream, fcntl.LOCK_EX | fcntl.LOCK_NB, 1)
         release = lambda: fcntl.lockf(stream, fcntl.LOCK_UN, 1)
-    for attempt in range(CACHE_LOCK_TRIES):
+    tries = tries or CACHE_LOCK_TRIES
+    for attempt in range(tries):
         try:
             acquire()
             break
         except OSError:
-            if attempt == CACHE_LOCK_TRIES - 1:
+            if attempt == tries - 1:
                 raise
             time.sleep(0.025)
     try:
@@ -307,6 +308,31 @@ def other_limit_rejection(data):
     return data.get("claim") != FABLE_CLAIM
 
 
+def should_carry_fable(cap, after_ms=None):
+    """Keep a prior observation only if it is newer than any incoming Fable reading and still valid."""
+    if not cap:
+        return False
+    now_ms = time.time_ns() // 1_000_000
+    at = observed_ms(cap)
+    if at > now_ms or (after_ms is not None and at <= after_ms):
+        return False
+    if cap["data"].get("oi7_stat") != "rejected":
+        return True
+
+    # Match Get-UsableReset and Test-FableReadingCap in claude-cli-account.ps1.
+    def epoch(value):
+        # Even the last usable epoch (year 9999) has only 12 digits.
+        match = re.fullmatch(r"\s*\+?0*([0-9]{1,12})\s*", str(value), re.ASCII)
+        return int(match[1]) if match else 0
+
+    now = now_ms // 1000
+    reset = epoch(cap["data"].get("oi7_reset"))
+    if 0 < reset <= 253402300799:
+        return reset > now
+    sampled = epoch(cap.get("ts"))
+    return sampled > 0 and 0 <= now - sampled < 7 * 86400
+
+
 def cache_entry(prior, suffix, entry, has_fable):
     if suffix:
         # Keep the last measurement and its timestamp for the watcher and usage history.
@@ -321,7 +347,7 @@ def cache_entry(prior, suffix, entry, has_fable):
         # the Fable cap, or with no Fable status its claim names another window or is missing, e.g. five_hour with no 5h fields) is
         # stored at the top level, where default-cap readers see it.
         nested = prior.get("fable_cap")
-        if nested and entry["observed_ms"] < observed_ms(nested) <= time.time_ns() // 1_000_000:
+        if should_carry_fable(nested, entry["observed_ms"]):
             return prior
         return {**prior, "fable_cap": entry}
     elif not has_fable:
@@ -330,16 +356,23 @@ def cache_entry(prior, suffix, entry, has_fable):
         # Fable-only response.
         cap = default_fable_observation(prior)
         # A future-dated cap (a clock set back) is dropped, or it would come back once the clock passes it.
-        if cap and observed_ms(cap) <= time.time_ns() // 1_000_000:   # not future-dated; a newer cap is kept
+        if should_carry_fable(cap):
             entry["fable_cap"] = cap
     else:
         # A full Fable reading, or a Fable-only response with no default reading to nest under (stored at the top
         # level), is the newer Fable word, unless a Fable observation it raced (nested a moment later by another
         # response) is newer still and not future-dated: keep that one.
         cap = default_fable_observation(prior)
-        if cap and entry["observed_ms"] < observed_ms(cap) <= time.time_ns() // 1_000_000:
+        if should_carry_fable(cap, entry["observed_ms"]):
             entry["fable_cap"] = cap
     return entry
+
+
+def remove_temp(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def write_cache(label, data):
@@ -354,8 +387,8 @@ def write_cache(label, data):
             continue
         key = label + suffix
         # Throttle before any lock or file read: this runs before the response reaches the client.
-        if mono - _state["failed"].get(key, never) < WRITE_EVERY:
-            continue   # the lock was just stuck: at most one lock wait per WRITE_EVERY, whatever the reading
+        if not rejected and mono - _state["failed"].get(key, never) < WRITE_EVERY:
+            continue
         if (not rejected and mono - _state["written"].get(key, never) < WRITE_EVERY
                 and not (suffix and key in _state["fable_capped"])):
             continue
@@ -365,12 +398,14 @@ def write_cache(label, data):
             local_guard = _cache_locks.setdefault(path, threading.Lock())
         failure = None
         with local_guard:
-            # Re-checked here: threads queued behind a failed write must not each wait out the lock again.
-            if mono - _state["failed"].get(key, never) < WRITE_EVERY or (
-                    not rejected and not suffix and mono - _state["written"].get(key, never) < WRITE_EVERY):
+            # Re-check for ordinary readings queued behind a failed write.
+            if not rejected and (mono - _state["failed"].get(key, never) < WRITE_EVERY or (
+                    not suffix and mono - _state["written"].get(key, never) < WRITE_EVERY)):
                 continue
+            # In the pause after a failed write a rejection tries the lock once: queued ones must not each wait it out.
+            paused = mono - _state["failed"].get(key, never) < WRITE_EVERY
             try:
-                with open(path + ".lock", "a+b") as guard, lock_cache(guard):
+                with open(path + ".lock", "a+b") as guard, lock_cache(guard, 1 if paused else None):
                     prior = read_cache_for_update(path)
                     effective = (prior.get("fable_cap") if suffix else None) or prior
                     if suffix:
@@ -402,6 +437,7 @@ def write_cache(label, data):
                         else:
                             _state["fable_capped"].discard(key)
             except Exception as e:   # a cache write must never stop the response from being relayed
+                remove_temp(tmp)
                 _state["failed"][key] = mono   # recorded before the next queued thread can take the lock
                 failure = e
         if failure:
@@ -463,6 +499,7 @@ def write_access_disabled(label, code, tok=None):
             json.dump(payload, handle)
         os.replace(tmp, path)
     except OSError as exc:
+        remove_temp(tmp)
         log("access marker write failed for %s: %s" % (label, exc))
 
 
@@ -475,6 +512,7 @@ def write_health(ok, label, reason):
             json.dump(payload, handle)
         os.replace(tmp, path)
     except OSError as exc:
+        remove_temp(tmp)
         log("health write failed: %s" % exc)
 
 
@@ -833,6 +871,7 @@ def self_test():
 def cache_self_test():
     """write_cache against a sandbox root: repair of malformed metadata, same-millisecond ties, carried allowances."""
     import shutil, tempfile
+    from unittest.mock import patch
     global ROOT, LOG
     saved, ROOT = ROOT, tempfile.mkdtemp(prefix="crp-cache-")
     saved_log, LOG = LOG, os.path.join(ROOT, ".proxy-log.txt")
@@ -911,6 +950,39 @@ def cache_self_test():
         assert stored["data"].get("status") == "rejected" and "fable_cap" not in stored,             "a rejection that names no window and no claim was nested out of the default readers' sight"
         fable_util_only = {"ts": now // 1000, "observed_ms": now, "data": dict(util_only["data"], claim="seven_day_overage_included")}
         assert cache_entry(dict(prior), "", dict(fable_util_only), True)["fable_cap"]["data"]["claim"] == "seven_day_overage_included",             "a Fable-claimed rejection was not nested as the Fable backup"
+
+        # The reset takes precedence over age. Without one, use the original sample's seven-day window.
+        sec = now // 1000
+        week_ago = sec - 7 * 86400
+        caps = [dict(nested, ts=week_ago, data=dict(nested["data"], oi7_reset=str(sec + 1))),
+                dict(nested, data=dict(nested["data"], oi7_reset=str(sec))),
+                dict(nested, ts=week_ago + 1), dict(nested, ts=week_ago)]
+        with patch.object(time, "time_ns", return_value=now * 1_000_000):
+            carried = [cache_entry(dict(prior, fable_cap=cap), "", dict(late), False).get("fable_cap") for cap in caps]
+            assert carried == [caps[0], None, caps[2], None], carried
+
+        os.mkdir(os.path.join(ROOT, "T"))
+        path = os.path.join(ROOT, "T", "usage-cache.json")
+        allowance = {"ok": True, "status": "allowed", "s5_util": "0.2"}
+        with patch.object(time, "monotonic", return_value=100):
+            with patch.object(os, "replace", side_effect=PermissionError):
+                write_cache("T", allowance)
+                write_access_disabled("T", "subscription_disabled")
+                write_health(False, "T", "exhausted")
+            leftovers = [name for _, _, files in os.walk(ROOT) for name in files if ".tmp-" in name]
+            assert not leftovers, leftovers
+            assert "T" in _state["failed"]
+            write_cache("T", allowance)
+            assert not os.path.exists(path), "an allowance bypassed the failed-write pause"
+            write_cache("T", {"ok": True, "http": 429, "s5_stat": "rejected"})
+            assert os.path.exists(path) and load(path)["data"]["s5_stat"] == "rejected", "the pause lost a rejection"
+            if os.name == "nt":   # fcntl locks do not exclude the same process
+                _state["failed"].pop("T", None)
+                with open(path + ".lock", "a+b") as held, lock_cache(held), patch.object(time, "sleep") as nap:
+                    write_cache("T", {"ok": True, "http": 429, "s5_stat": "rejected"})
+                    waits = nap.call_count
+                    write_cache("T", {"ok": True, "http": 429, "s5_stat": "rejected"})
+                assert waits == CACHE_LOCK_TRIES - 1 and nap.call_count == waits, "a queued rejection waited out the lock again"
     finally:
         time.time_ns = real_ns
         _state["written"].clear(); _state["failed"].clear(); _state["fable_capped"].clear()
