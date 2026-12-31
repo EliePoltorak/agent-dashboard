@@ -331,7 +331,7 @@ function ConvertTo-UtcStamp($t) {
   return [DateTimeOffset]::Parse([string]$t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal)
 }
 function Test-ParkedLockAnswered {
-  # The transcript read runs inside the synchronous ping loop, under the
+  # The transcript read runs inside the synchronous ping loop, under the rotation mutex and the
   # proxy's 150 s wait on a held request (a 217 MB transcript took about two minutes). BudgetSec is
   # this process's CPU time for the scan (a live 37 MB transcript took 3.4-4.6 s at idle priority on a
   # loaded machine; it is mostly the per-line pre-filters, and still rises somewhat under load);
@@ -340,8 +340,8 @@ function Test-ParkedLockAnswered {
   # this check. Both are read before every JSON parse and every 512 lines. If the CPU time cannot be
   # read, only the wall clock bounds the scan.
   # PassSec bounds the transcript scans of one resume pass (the launcher calls are outside it):
-  # claude-resume-sessions.ps1 checks every window in one process, one after another, and a second
-  # notification waits for the first (#142), so the scans' wall time is summed across calls in this process
+  # claude-resume-sessions.ps1 checks every window in one process, one after another, inside the
+  # rotation mutex, so the scans' wall time is summed across calls in this process
   # ($script:ParkedScanPassSpent). Once the pass has spent PassSec, each further parked window whose
   # lock and transcript give evidence to read counts as answered without a scan (fail-open, pinged);
   # one with no evidence (no session or park stamp, no transcript) stays parked, as it would scanned.
