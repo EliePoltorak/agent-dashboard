@@ -974,6 +974,8 @@ class Settings:
             check(self.now(), force=True, fetch=True)
             self.rebuild()
             i = self.update_info() or {}
+            if i.get("checkFailed"):
+                return {"outcome": "error", "text": "The update check failed: %s. It runs again by itself within about 30 minutes." % i.get("fetchError")}
             if not i.get("checked") or i.get("checked") == before:
                 return {"outcome": "error", "text": "The check did not finish (GitHub could not be reached, or the check is missing). Try again in a minute."}
             if i.get("fetchFailed"):      # the compare ran, but against the clone as the last fetch left it: that is not "up to date with GitHub"

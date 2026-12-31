@@ -249,6 +249,7 @@
       : u.restart ? 'Updating… the dashboard restarts and reloads by itself.'      // installed; the restart is on its way (a page that did not start the update sees it too)
       : u.state === 'restart_failed' ? u.text      // installed, but the restart could not happen: the server's own sentence says so
       : u.state === 'failed' ? 'The last update did not install: ' + u.text
+      : u.checkFailed ? 'The last update check (' + when(u.fetchFailedAt) + ') failed: ' + u.fetchError + '. It runs again by itself within about 30 minutes.'      // nothing was compared
       : u.fetchFailed ? 'The last attempt to reach GitHub' + (u.fetchFailedAt ? ' (' + when(u.fetchFailedAt) + ')' : '') + ' failed' + (u.fetchError ? ': ' + u.fetchError : '') + '; compared with the local copy' + (u.fetched ? ' from ' + when(u.fetched) : '') + '.' + (n ? ' ' + n + ' file' + (n === 1 ? '' : 's') + ' differ from it: ' + u.differing.join(', ') + '.' : '')      // the check ran against the clone as the last fetch left it, so it must not say "up to date with GitHub"
       : n ? n + ' file' + (n === 1 ? '' : 's') + ' differ from GitHub: ' + u.differing.join(', ') + '.'
       : u.checked ? 'Up to date with GitHub.' : 'Not checked yet.';

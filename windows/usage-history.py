@@ -78,6 +78,7 @@ DAY = 86400
 WINDOWS = (1, 3, 6, 24)     # hours of history a burn rate is measured over
 BUCKET = 900                # hist is thinned to one point per 15 minutes
 DRIFT_EVERY = 6 * 3600      # rotator-sync --check runs at most this often
+DRIFT_RETRY = 1800          # ... and this soon after a check that failed
 CARRY_MAX = 3600            # a failed read keeps a seat's last good reading in the graph, burn and profile only this long after it was read (carry_good)
 PY = ["py", "-3"]
 IDLE_PRIORITY_CLASS = 0x40
@@ -3729,6 +3730,7 @@ class Store:
     switch_state = (None, None, None)
     codex_refresh_error = None
     drift_failed_at = None
+    drift_error = ""             # why that check failed
 
     def __init__(self):
         self.lock = threading.RLock()
@@ -3854,26 +3856,34 @@ class Store:
     def drift_check(self, now, here=None, py=None, force=False, fetch=False, out=None, nofetch=False):
         """rotator-sync.py --check --quiet at most every DRIFT_EVERY, when the script sits next to this one. It writes .rotator-drift.json under STATE (--state, so QUOTA_STATE_DIR redirects it with everything else; the update journal belongs to the live folder, not to STATE); only 0 and 1 (files differ) complete a check. Exit 2 (argparse: an older rotator-sync that does not know --fetch or --no-fetch) runs the check once more without that flag. `force` ignores the interval (Settings' Check now; the recovery check after a timed-out update). `fetch` (Check now only) also passes --fetch: GitHub is asked, not just the clone as the last fetch left it. `nofetch` (the recovery check) passes --no-fetch: the clone is compared as it is, however old the last fetch, because the network is the likeliest reason the pull timed out. `out`, a list, gets rotator-sync's output text (stdout and stderr) appended, also when the check timed out (what it printed up to then): the recovery check reads its notes from it."""
         script = os.path.join(here or HERE, "rotator-sync.py")
+        # shortcut: a failure is known in memory only, so a dashboard restarted after one waits the full DRIFT_EVERY; store it when that matters
+        every = DRIFT_EVERY if self.drift_failed_at is None else DRIFT_RETRY
         with self.lock, pcache_txn() as cache:
-            if not os.path.isfile(script) or (not force and now - (cache.get("drift_run") or 0) < DRIFT_EVERY):
+            if not os.path.isfile(script) or (not force and now - (cache.get("drift_run") or 0) < every):
                 return False
             cache["drift_run"] = int(now)           # first, so a hang or crash is not retried every sample
+        why = ""
         try:
             argv = (py or PY) + [script, "--check", "--quiet"]
             tail = ["--state", os.path.join(STATE, ".rotator-drift.json")]
             r = run_bounded(argv + (["--fetch"] if fetch else ["--no-fetch"] if nofetch else []) + tail, 120, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
             if (fetch or nofetch) and r.returncode == 2:         # argparse: this rotator-sync is older than the dashboard and has no --fetch / --no-fetch
                 r = run_bounded(argv + tail, 120, text=True, stdin=subprocess.DEVNULL, creationflags=CHILD_FLAGS)
-            self.drift_failed_at = None if r.returncode in (0, 1) else int(now)
+            if r.returncode not in (0, 1):
+                said = [x.strip() for x in ((r.stdout or "") + "\n" + (r.stderr or "")).splitlines() if x.strip()]
+                why = "exit code %d%s" % (r.returncode, ": " + said[-1] if said else "")
             if out is not None:
                 out.append((r.stdout or "") + "\n" + (r.stderr or ""))
         except subprocess.TimeoutExpired as e:      # killed at the limit: what it printed before that (its recovery line comes first) is still the answer to "were the files put back"
-            self.drift_failed_at = int(now)
+            why = "it did not finish within 120 s"
             got = partial_output(e)
             if out is not None and got.strip():      # nothing printed before the limit says nothing: `out` stays empty, which the caller reads as "the check did not complete"
                 out.append(got)
-        except (OSError, subprocess.SubprocessError):
-            self.drift_failed_at = int(now)
+        except (OSError, subprocess.SubprocessError) as e:
+            why = "it could not be started (%s)" % e
+        self.drift_failed_at, self.drift_error = int(now) if why else None, scrub_update(why).rstrip(".")[:200]
+        if why:
+            applog("update check failed: %s" % self.drift_error)
         return True
 
     def update_info(self):
@@ -3900,9 +3910,10 @@ class Store:
             # Keep the last comparison for installed-build identification. An old
             # difference list does not authorize an automatic update after a failed check.
             names, held = [], None
-            d = dict(d, fetchFailed=True, fetchFailedAt=self.drift_failed_at, fetchError="Update check failed. Verify the clone origin and retry.")
+            d = dict(d, fetchFailed=True, fetchFailedAt=self.drift_failed_at, fetchError=self.drift_error)
         return {"auto": autoupdate_enabled(), "state": UPDATE["state"], "text": UPDATE["text"], "restart": UPDATE["restart"], "checkout": checkout, "installed": sha, "held": held, "differing": names,
                 "checked": int(_f(d.get("checked")) or 0) or None, "done": done, "fetched": int(_f(d.get("fetched")) or 0) or None,
+                "checkFailed": self.drift_failed_at is not None,      # the check itself failed: nothing was compared (fetchFailed alone: compared with the clone as the last fetch left it)
                 "fetchFailed": d.get("fetchFailed") is True, "fetchError": scrub_update(str(d.get("fetchError") or ""))[:200], "fetchFailedAt": int(_f(d.get("fetchFailedAt")) or 0) or None}
 
     def publish_update(self):
@@ -6467,6 +6478,22 @@ def selftest():
             finally:
                 globals()["run_bounded"] = run_was_
             assert st.drift_failed_at and not st.update_info()["differing"] and st.update_info()["fetchFailed"]
+            # a failed check leaves a log line and its reason, and runs again after DRIFT_RETRY; a check that worked waits DRIFT_EVERY (#143)
+            log_was_, said_, t_ = globals()["applog"], [], 504 * DRIFT_EVERY
+            globals()["applog"] = said_.append
+            try:
+                assert st.update_info()["checkFailed"] and st.update_info()["fetchError"] == "it did not finish within 120 s"
+                assert not st.drift_check(t_ + DRIFT_RETRY - 1, td3_, [sys.executable])
+                bad_ = os.path.join(td, "bad")
+                os.makedirs(bad_)
+                open(os.path.join(bad_, "rotator-sync.py"), "w").write("import sys;print('first');sys.stderr.write('no clone for a@x.org.' + chr(10));sys.exit(3)")
+                assert st.drift_check(t_ + DRIFT_RETRY, bad_, [sys.executable]) and said_ == ["update check failed: exit code 3: no clone for [email]"], said_
+                assert st.update_info()["fetchError"] == "exit code 3: no clone for [email]"
+                assert st.drift_check(t_ + 2 * DRIFT_RETRY, bad_, [os.path.join(td, "no-such-python")]) and said_[1].startswith("update check failed: it could not be started ("), said_
+                assert st.drift_check(t_ + 3 * DRIFT_RETRY, td3_, [sys.executable]) and len(said_) == 2 and not st.update_info()["checkFailed"]
+                assert not st.drift_check(t_ + 3 * DRIFT_RETRY + DRIFT_EVERY - 1, td3_, [sys.executable])
+            finally:
+                globals()["applog"] = log_was_
             assert st.drift_check(505 * DRIFT_EVERY, td3_, [sys.executable], force=True) and st.drift_failed_at is None
             # update_info: what the Settings page's Updates section shows
             keep_st_, keep_chk_ = globals()["STATE"], globals()["in_checkout"]

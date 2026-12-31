@@ -1240,12 +1240,12 @@ class FakeUpdateStore:
     """The slice of the dashboard's Store that the Updates section talks to."""
     def __init__(self, checked=100):
         self.blob, self.checked, self.differing, self.forced, self.fetches, self.rebuilds = {"providers": []}, checked, [], [], [], 0
-        self.fetched, self.fetch_failed, self.failed_at = None, False, None          # what rotator-sync's drift state says about the last fetch
+        self.check_failed, self.fetched, self.fetch_failed, self.failed_at = False, None, False, None          # what rotator-sync's drift state says about the last fetch
         self.lock = threading.RLock()
 
     def update_info(self):
         return {"auto": True, "state": "idle", "text": "", "checkout": False, "installed": "abc1234", "differing": list(self.differing), "checked": self.checked, "done": None,
-                "fetched": self.fetched, "fetchFailed": self.fetch_failed, "fetchError": "Could not resolve host: github.com" if self.fetch_failed else "", "fetchFailedAt": self.failed_at}
+                "fetched": self.fetched, "checkFailed": self.check_failed, "fetchFailed": self.fetch_failed, "fetchError": "Could not resolve host: github.com" if self.fetch_failed else "", "fetchFailedAt": self.failed_at}
 
     def drift_check(self, now, force=False, fetch=False):
         self.forced.append(force)
@@ -1297,7 +1297,9 @@ class TestUpdates(Base):
         self.us.fetched = self.us.failed_at = None                                          # never fetched, no time recorded: nothing to name
         self.clock[0] += 5
         self.assertEqual(self.do(action="update.check")[1]["text"], "The last attempt to reach GitHub failed: Could not resolve host: github.com; compared with the local copy.")
-        self.us.fetch_failed = False                                                        # reachable again: the plain answer returns
+        self.us.check_failed = True                                                         # the check itself failed: its reason, not "could not reach GitHub"
+        self.assertEqual(self.do(action="update.check")[1], {"outcome": "error", "text": "The update check failed: Could not resolve host: github.com. It runs again by itself within about 30 minutes."})
+        self.us.check_failed = self.us.fetch_failed = False                                 # reachable again: the plain answer returns
         self.clock[0] += 5
         self.assertEqual(self.do(action="update.check")[1], {"outcome": "ok", "text": "Up to date with GitHub."})
 

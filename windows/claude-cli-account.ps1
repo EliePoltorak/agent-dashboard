@@ -156,9 +156,10 @@ function New-ProbeUnknownResult {
   [pscustomobject]@{ label=$Label; ok=$false; access='unknown'; http=$null; code=$null; net=[bool]$Network; timedOut=[bool]$TimedOut; note=(ConvertTo-SanitizedNote $Note) }
 }
 
-# A call that ran into -TimeoutSec says nothing about the seat: say "no answer", so it does not read as a refusal or a cap.
+# A call that ran into -TimeoutSec, or whose reply stalled after its headers (-OperationTimeoutSeconds, a TimeoutException), says nothing about the seat:
+# say "no answer", so it does not read as a refusal or a cap.
 function New-ProbeNetworkResult([string]$Label, $Exception) {
-  if ($Exception -is [OperationCanceledException]) { return (New-ProbeUnknownResult $Label 'no answer within 12 s; not marking disabled' -Network -TimedOut) }
+  if ($Exception -is [OperationCanceledException] -or $Exception -is [TimeoutException]) { return (New-ProbeUnknownResult $Label 'no answer within 12 s; not marking disabled' -Network -TimedOut) }
   New-ProbeUnknownResult $Label ("probe failed: network; not marking disabled (" + $Exception.Message + ")") -Network
 }
 function Write-SeatHealth {
@@ -352,7 +353,7 @@ function Probe-Usage {
   $family = $Model
   try {
     if ($family -notin @('haiku','fable')) { throw 'Usage probes require a family selector' }
-    $cat = Invoke-WebRequest -SkipHttpErrorCheck -Method Get -Uri 'https://api.anthropic.com/v1/models?limit=100' -Headers $hdr -TimeoutSec 12
+    $cat = Invoke-WebRequest -SkipHttpErrorCheck -Method Get -Uri 'https://api.anthropic.com/v1/models?limit=100' -Headers $hdr -TimeoutSec 12 -OperationTimeoutSeconds 12      # the second one bounds a reply that stalls after its headers (#138)
   } catch {
     return (New-ProbeNetworkResult $Label $_.Exception)
   }
@@ -378,7 +379,7 @@ function Probe-Usage {
               messages=@(@{ role='user'; content='.' }) } | ConvertTo-Json -Depth 6 -Compress)
   try {
     $r = Invoke-WebRequest -SkipHttpErrorCheck -Method Post -Uri 'https://api.anthropic.com/v1/messages' `
-           -Headers $hdr -Body $body -ContentType 'application/json' -TimeoutSec 12
+           -Headers $hdr -Body $body -ContentType 'application/json' -TimeoutSec 12 -OperationTimeoutSeconds 12
   } catch {
     return (New-ProbeNetworkResult $Label $_.Exception)
   }
@@ -625,7 +626,7 @@ function Get-UsageCached {
     if ($isFable -and $proved) { Clear-AccessDisabled $Label }
     if ($script:UnknownProbeMemo.ContainsKey($memoKey)) { [void]$script:UnknownProbeMemo.Remove($memoKey) }
     Write-UsageCacheFile $cf $Label @{ ts = $observedAt.ToUnixTimeSeconds(); observed_ms = $observedAt.ToUnixTimeMilliseconds(); data = $d } $isFable $FableWrites
-  } elseif ($HonorAccessCooldown -and $d.access -eq 'unknown') {
+  } elseif ($d.access -eq 'unknown') {      # also on a live read (cooldown not honoured): it never reads the memo, but the print loop after it does (#139)
     $script:UnknownProbeMemo[$memoKey] = $d
   }
   return $d

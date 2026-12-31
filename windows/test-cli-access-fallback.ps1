@@ -649,6 +649,27 @@ Check 'a real -TimeoutSec failure is read as a timeout' ((New-ProbeNetworkResult
 try { $ex = $null; $null = Invoke-WebRequest "http://127.0.0.1:$port/" -NoProxy -TimeoutSec 60 } catch { $ex = $_.Exception }
 Check 'a refused connection is not' ($ex -and -not (New-ProbeNetworkResult 'A' $ex).timedOut) "$($ex.GetType().FullName)"
 
+# a reply that sends its headers and then stalls: the real Probe-Usage gives up at its limit and reads it as "no answer", in both of its calls (#138)
+Reset-Case
+$tcp = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $tcp.Start(); $script:stallUrl = "http://127.0.0.1:$($tcp.LocalEndpoint.Port)/"
+$srv = [powershell]::Create().AddScript({ param($t) $ErrorActionPreference = 'Stop'
+  $b = [Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 100`r`n`r`n{")
+  while ($true) { $c = $t.AcceptTcpClient(); $c.GetStream().Write($b, 0, $b.Length); Start-Sleep 5; $c.Close() } }).AddArgument($tcp)
+$null = $srv.BeginInvoke()
+function Invoke-WebRequest { <# MOCK-NO-NETWORK: the call goes to the stalling server, its limits cut to 1 s #>
+  param([switch]$SkipHttpErrorCheck, $Method, $Uri, $Headers, $Body, $ContentType, $TimeoutSec, $OperationTimeoutSeconds)
+  if ($script:stallAt -ne 'models' -and $Uri -like '*/models*') { return [pscustomobject]@{ StatusCode=200; Content='{"has_more":false,"data":[{"id":"claude-haiku-4-5","created_at":"2025-01-01"}]}' } }
+  $x = @{}; if ($OperationTimeoutSeconds) { $x.OperationTimeoutSeconds = 1 }
+  Microsoft.PowerShell.Utility\Invoke-WebRequest $script:stallUrl -NoProxy -TimeoutSec 1 @x
+}
+$mockOverride = $global:ClaudeRotatorProbeOverride; $global:ClaudeRotatorProbeOverride = $null
+try {
+  foreach ($script:stallAt in 'models', 'messages') {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $u = Probe-Usage 'A' 'haiku'
+    Check "a reply that stalls after its headers ($script:stallAt) is given up at the limit, as no answer" ($u.timedOut -and $sw.Elapsed.TotalSeconds -lt 4) "$($sw.Elapsed.TotalSeconds) s, $($u.note)"
+  }
+} finally { $global:ClaudeRotatorProbeOverride = $mockOverride; Remove-Item function:Invoke-WebRequest; $tcp.Stop(); $srv.Stop(); $srv.Dispose() }      # the listener first: a server waiting for a call cannot be stopped
+
 # --- the real parallel prefetch: failures in the workers reach this process's memo, so they are not probed again ---
 # Probe-Usage itself is replaced (the workers copy its definition), so nothing can reach the network.
 Reset-Case
@@ -677,9 +698,25 @@ try { Prefetch-Usage @('A','B') $true $true $true @('A'); Show-Usage *> $null }
 finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
 $sent = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG | ForEach-Object Name | Sort-Object) -join ','
 $env:CLAUDE_ROTATOR_TEST_PROBE_LOG = $null
-Check 'workers: only the seat on the retry list (A, not B) has its usage probe sent twice, a Fable probe goes once; Show-Usage without -Refresh (C to F) asks each once (--usage and --status pass it, not covered here)' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
+Check 'workers: only the seat on the retry list (A, not B) has its usage probe sent twice, a Fable probe goes once; Show-Usage without -Refresh (C to F) asks each once' ($sent -eq 'A_fable_1,A_haiku_1,A_haiku_2,B_fable_1,B_haiku_1,C_fable_1,C_haiku_1,D_fable_1,D_haiku_1,E_fable_1,E_haiku_1,F_fable_1,F_haiku_1') $sent
 $memoKeys = @($script:UnknownProbeMemo.Keys | Sort-Object) -join ','
 Check 'workers: an answered retry (A) leaves no failure behind, an unanswered single try (B) does' ($memoKeys -eq 'A|-fable,B|,B|-fable,C|,C|-fable,D|,D|-fable,E|,E|-fable,F|,F|-fable') $memoKeys
+
+# --usage and --status (a live read) ask a silent seat once: the print loop takes the workers' failure and does not probe again (#139)
+Reset-Case
+$env:CLAUDE_ROTATOR_TEST_PROBE_LOG = Join-Path $root 'live-probes'
+$null = New-Item -ItemType Directory -Force -Path $env:CLAUDE_ROTATOR_TEST_PROBE_LOG
+$origProbe = ${function:Probe-Usage}
+function Probe-Usage { param([string]$Label, [string]$Model) <# MOCK-NO-NETWORK #>
+  Set-Content -LiteralPath (Join-Path $env:CLAUDE_ROTATOR_TEST_PROBE_LOG "$Label`_$Model`_$([guid]::NewGuid().ToString('N'))") -Value ''
+  New-ProbeNetworkResult $Label ([Threading.Tasks.TaskCanceledException]::new('t')) }
+if ((Get-Command Probe-Usage -CommandType Function).Definition -notmatch 'MOCK-NO-NETWORK') { Write-Host 'ABORT: Probe-Usage is not the mock' -ForegroundColor Red; exit 2 }
+$env:CLAUDE_ROTATOR_SELFTEST = '0'
+try { $shown = Show-Usage $true $false *>&1 | Out-String }
+finally { $env:CLAUDE_ROTATOR_SELFTEST = '1'; ${function:Probe-Usage} = $origProbe }
+$sent = @(Get-ChildItem -LiteralPath $env:CLAUDE_ROTATOR_TEST_PROBE_LOG | ForEach-Object { $_.Name -replace '_[0-9a-f]+$' } | Group-Object | ForEach-Object { "$($_.Name)=$($_.Count)" }) -join ','
+$env:CLAUDE_ROTATOR_TEST_PROBE_LOG = $null
+Check 'a live usage read asks each silent seat once per model, and still says why it has no figures' ($sent -eq ((@('A','B','C','D','E','F') | ForEach-Object { "$_`_fable=1"; "$_`_haiku=1" }) -join ',') -and $shown -match 'no answer within 12 s') "$sent $shown"
 
 # --- a pair the caller's memo already holds a failure for is not sent to a worker again (unless the cooldown is not honoured) ---
 $allModels = @(@{ m='haiku'; s='' }, @{ m='fable'; s='-fable' })
