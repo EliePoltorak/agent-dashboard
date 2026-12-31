@@ -147,6 +147,8 @@
   - Classification is cached in ~/.claude-app-seats\.sync-classify-cache.json keyed by file
     size+mtime, so repeated runs don't re-read every transcript. Classification and title lookups
     stream JSONL one line at a time; memory depends on the largest line, not the number of turns.
+    Without -KeepResumable, classification stops once the first instruction (or 40 lines) and
+    -MinAssistant turns are read, so its time does not grow with the length of a conversation.
 #>
 [CmdletBinding()]
 param(
@@ -390,9 +392,12 @@ $script:cacheDirty = $false
 
 function Get-Class($file) {
   # 'v3' (orch-pass / PR-shepherd signature, 2026-11-02) and 'v2' bust entries classified before the 2026-07-07 command-wrapper/interrupted fixes.
-  $key = 'v3|{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
+  $id = '{0}|{1}' -f $file.Length, $file.LastWriteTimeUtc.Ticks
   $hit = $cache[$file.BaseName]
-  if ($hit -and $hit.k -eq $key) { return $hit }
+  if ($hit -and $hit.k -eq "v3|$id") { return $hit }
+  # 'start': only the start of the file was read (below). It answers a default run, never -KeepResumable or a higher -MinAssistant.
+  if ($hit -and $hit.k -eq "start|$id" -and -not $KeepResumable -and $hit.asst -ge $MinAssistant) { return $hit }
+  $prefix = 'v3'
   $fi = $null; $n = 0; $asst = 0; $merged = $false; $clean = $true
   # Scan small batches backwards for the last actual turn. Parsing every message as JSON would be
   # slow; keeping only the last line would lose the answer behind malformed rows, wrappers or metadata.
@@ -403,6 +408,9 @@ function Get-Class($file) {
       $n++
       if ($n -le 40 -and $null -eq $fi) { $fi = Get-Instruction $line }
       $asst += [regex]::Count($line, '"type":"assistant"')
+      # Nothing further down changes a default run's answer (merged and clean serve -KeepResumable only). A seat switch waits on
+      # this with the app closed: 3 GB of changed transcripts read to the end took it 6 to 11 minutes.
+      if (-not $KeepResumable -and $asst -ge $MinAssistant -and ($null -ne $fi -or $n -ge 40)) { $prefix = 'start'; break }
       if (-not $merged -and $line -match '(?i)merged pull request|"merged"\s*:\s*true') { $merged = $true }
       if ($line -match '"type":\s*"(user|assistant)"') {
         $tail.Add($line); $chars += $line.Length
@@ -414,12 +422,12 @@ function Get-Class($file) {
     }
   } finally { $sr.Dispose() }
   $entry = [pscustomobject]@{
-    k      = $key
+    k      = "$prefix|$id"
     asst   = $asst
     sig    = [bool]($fi -match $AutoSignature)
     mpr    = [bool]($fi -match $MergePrSignature)
-    merged = $merged
-    clean  = (Test-EndsClean $tail $clean)
+    merged = if ($prefix -eq 'v3') { $merged }   # $null: not read
+    clean  = if ($prefix -eq 'v3') { Test-EndsClean $tail $clean }
   }
   $script:cache[$file.BaseName] = $entry
   $script:cacheDirty = $true

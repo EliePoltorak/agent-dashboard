@@ -8,6 +8,7 @@ try {
   $env:USERPROFILE = $root
   $cachePath = Join-Path $root 'cache.json'
   $transcripts = @()
+  $KeepResumable = $true; $MinAssistant = 6   # the whole-file answers first; the default run, which stops early, is further down
   $src = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'sync-app-history.ps1'))
   $start = $src.IndexOf('$AutoSignature = ', [StringComparison]::Ordinal)
   $end = $src.IndexOf('function Get-ModelFor(', [StringComparison]::Ordinal)
@@ -89,6 +90,31 @@ try {
   Check 'bounded peak working set for classification and title lookup' ($growth -lt 256MB)
   [IO.File]::Delete($big)
   Check 'warm hit needs no file read' (((Get-Class $tFile['large']).asst -eq 16385) -and (Get-TitleFor 'large') -ceq 'last rename')
+
+  # A default run stops at the first instruction and $MinAssistant turns, however long the conversation is. Everything past
+  # the first 64 KB is locked, so a reader that goes on fails instead of only being slow.
+  $KeepResumable = $false
+  $long = Join-Path $root 'long.jsonl'
+  [IO.File]::WriteAllText($long, $prompt + "`n" + (($endTurn + "`n") * 20) + (('{"pad":"' + ('p' * 4096) + '"}' + "`n") * 64) + '{"merged":true}' + "`n" + $tool)
+  $tFile['long'] = Get-Item -LiteralPath $long
+  $held = [IO.FileStream]::new($long, 'Open', 'ReadWrite', 'ReadWrite')
+  try {
+    $held.Lock(64KB, $held.Length - 64KB)
+    $c = $null; try { $c = Get-Class $tFile['long'] } catch { }
+    Check 'a default run reads only the start of a long transcript' ($c -and $c.asst -ge 6 -and -not $c.sig)
+    Check 'its cached answer serves the next default run' ([object]::ReferenceEquals((Get-Class $tFile['long']), $c))
+  } finally { $held.Dispose() }
+  $MinAssistant = 20
+  Check 'a higher -MinAssistant reads on' ((Get-Class $tFile['long']).asst -eq 20)
+  $KeepResumable = $true
+  $c = Get-Class $tFile['long']
+  Check '-KeepResumable reads to the end' ($c.asst -eq 21 -and $c.merged -and -not $c.clean)
+  $KeepResumable = $false; $MinAssistant = 6
+  Check 'a default run uses a whole-file answer, saved by an earlier version too' ([object]::ReferenceEquals((Get-Class $tFile['long']), $c))
+  $c = Fixture 'late' ((($endTurn + "`n") * 39) + $cmd + "`n" + $endTurn)
+  Check 'enough turns do not hide an automated instruction at row 40' ($c.sig -and $c.mpr)
+  $c = Fixture 'short' ((@($prompt, $endTurn, $endTurn, $tool)) -join "`n")
+  Check 'too few turns: read to the end' ($c.asst -eq 3 -and -not $c.clean)
   'sync-app-history transcript tests: ok'
 } finally {
   $env:USERPROFILE = $originalProfile

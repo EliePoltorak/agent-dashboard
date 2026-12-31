@@ -1112,7 +1112,8 @@ claude-sync-history -Cwd 'C:\path\to\project'  # a different workspace
   when enabled** via the Windows scheduled task `Claude app-history sync` (hidden window, via
   `sync-app-history-hidden.vbs`; classification cached in
   `~/.claude-app-seats\.sync-classify-cache.json` so periodic runs only re-read changed
-  transcripts). Manage: `Disable-ScheduledTask` / `Enable-ScheduledTask -TaskName 'Claude app-history sync'`.
+  transcripts, and without `-KeepResumable` only their start: up to the first instruction and `-MinAssistant` turns).
+  Manage: `Disable-ScheduledTask` / `Enable-ScheduledTask -TaskName 'Claude app-history sync'`.
   Manual runs still fine any time.
 
 **Hidden task results.** If you use this task, back up the existing launcher and copy
