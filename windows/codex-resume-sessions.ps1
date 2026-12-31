@@ -122,14 +122,10 @@ if (-not $AppOnly) {
 if (-not $CliOnly) {
   if ($RestartApp) {
     Write-Host "`nCodex app: restart + prompt" -ForegroundColor Green
-    # Ask the app to close and give it time to finish any token refresh. Never force-stop it, and never touch
-    # a non-app Codex process: if it will not close, stop here rather than relaunch over a live login.
-    foreach ($w in @(Get-CodexDesktopProcs | Where-Object { $_.MainWindowHandle -ne 0 })) { [void]$w.CloseMainWindow() }
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Date) -lt $deadline -and @(Get-CodexDesktopProcs).Count) { Start-Sleep -Milliseconds 500 }
-    $left = @(Get-CodexDesktopProcs)
-    if ($left.Count) {
-      Write-Host "The Codex app is still running after 15 s (PIDs $($left.Id -join ', ')). Not restarting it. Close the Codex app yourself, then run this again with -RestartApp." -ForegroundColor Red
+    # Never force-stop it, and never touch a non-app Codex process: if it will not close, stop here rather than relaunch over a live login.
+    $why = Close-CodexDesktopApp
+    if ($why) {
+      Write-Host "The Codex app $why. Not restarting it. Quit it from its icon in the system tray, then run this again with -RestartApp." -ForegroundColor Red
       exit 1
     }
     Start-Sleep 2

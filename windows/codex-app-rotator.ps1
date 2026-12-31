@@ -8,8 +8,8 @@ CLI. So there is nothing app-specific to swap — switching the account is just 
 job. What the APP additionally needs is a clean restart, because a running app caches the token
 in memory and rewrites auth.json on refresh (which would clobber a switch made underneath it).
 
-This script therefore: asks the app to close (and exits 3, changing nothing, if it is still running
-15 s later: close it yourself and retry) -> switches the shared login via codex-cli-account.ps1 ->
+This script therefore: closes the app (and exits 3, changing nothing, if it cannot do so safely or it is still
+running 60 s later: quit it from its tray icon and retry) -> switches the shared login via codex-cli-account.ps1 ->
 relaunches the app so its app-server reads the new account. --status/--list/--usage delegate to
 the CLI rotator (same accounts).
 
@@ -20,7 +20,7 @@ USAGE  (run from a normal terminal)
   codex-app-rotator.ps1 --switch <label>     (aliases: --use/--to, or just <label>)
   codex-app-rotator.ps1 --rotate              (aliases: --toggle/--swap/--next)
   codex-app-rotator.ps1 --no-relaunch <...>   (switch but leave the app closed)
-  codex-app-rotator.ps1 --force <...>         (only if the app will not close: stop what is left by PID after 15 s)
+  codex-app-rotator.ps1 --force <...>         (only if the app will not close: stop what is left by PID)
 #>
 param([Parameter(ValueFromRemainingArguments=$true)][string[]]$Args)
 $ErrorActionPreference = 'Continue'
@@ -28,7 +28,7 @@ $ErrorActionPreference = 'Continue'
 $here  = Split-Path -Parent $PSCommandPath
 $Cli   = Join-Path $here 'codex-cli-account.ps1'
 $Aumid = 'OpenAI.Codex_2p2nqsd0c76g0!App'
-. (Join-Path $here 'CodexDesktopProcs.ps1')   # Get-CodexDesktopProcs: quit the whole tree or a surviving child keeps the cached token and rewrites auth.json
+. (Join-Path $here 'CodexDesktopProcs.ps1')   # Get-CodexDesktopProcs, Close-CodexDesktopApp: quit the whole tree or a surviving child keeps the cached token and rewrites auth.json
 
 if (-not (Get-Command Get-CodexDesktopProcs -ErrorAction SilentlyContinue)) { [Console]::Error.WriteLine('CodexDesktopProcs.ps1 did not load (Get-CodexDesktopProcs is missing); cannot tell whether the Codex app is running. Stopping.'); exit 2 }
 function App-Procs { @(Get-CodexDesktopProcs) }
@@ -36,23 +36,19 @@ function Quit-App {
   $p = @(App-Procs)
   if (-not $p) { return }
   Write-Host "Quitting the Codex app (PIDs $($p.Id -join ', '))..." -ForegroundColor DarkGray
-  # Ask the window to close and give the app-server time to finish any token refresh and write
-  # auth.json. A force-kill mid-refresh loses the new token and leaves a revoked one on disk, so
-  # if the app is still running after 15s we stop and say so; only an explicit --force (never
-  # passed by the dashboard) stops what is left, by PID.
-  foreach ($w in @($p | Where-Object { $_.MainWindowHandle -ne 0 })) { [void]$w.CloseMainWindow() }
-  $deadline = (Get-Date).AddSeconds(15)
-  while ((Get-Date) -lt $deadline -and @(App-Procs).Count) { Start-Sleep -Milliseconds 500 }
-  $left = @(App-Procs)
-  if ($left -and -not $Force) {
-    Write-Host "The Codex app (PIDs $($left.Id -join ', ')) was still running 15 s after it was asked to close. Nothing was changed." -ForegroundColor Red
-    Write-Host "If it lives in the system tray, quit it from the tray icon." -ForegroundColor Red
-    Write-Host "Close the Codex app yourself, then retry." -ForegroundColor Red
+  # A force-kill while the app renews its login loses the new token and leaves a revoked one on disk, so if the app does not
+  # close we stop and say so; only an explicit --force (never passed by the dashboard) stops what is left, by PID.
+  $script:AppEnded = $true
+  $why = Close-CodexDesktopApp
+  if (-not $why) { return }
+  if (-not $Force) {
+    # the dashboard shows only this last line
+    Write-Host "The Codex app $why. Nothing was changed. Quit it from its icon in the system tray, then retry." -ForegroundColor Red
     exit 3
   }
+  $left = @(App-Procs)
   if ($left) {
-    Write-Host "Still running after 15s; --force given, force-closing PIDs $($left.Id -join ', ')." -ForegroundColor DarkYellow
-    $script:ForceKilled = $true
+    Write-Host "The Codex app $why; --force given, force-closing PIDs $($left.Id -join ', ')." -ForegroundColor DarkYellow
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep 2
   }
@@ -99,13 +95,13 @@ switch ($mode) {
     if ($LASTEXITCODE -ne 0) {
       $code = $LASTEXITCODE
       # Nothing changed, so put the app back the way it was.
-      # A force-kill can tear auth.json mid-refresh. Relaunching onto a torn file would hand the app
+      # Ending the app can tear auth.json mid-refresh. Relaunching onto a torn file would hand the app
       # garbage, and restoring an older backup could replay a revoked token, so stop and say so
       # (Grok review 2026-10-30).
       $authOk = $true
-      if ($script:ForceKilled) { try { $null = Get-Content "$env:USERPROFILE\.codex\auth.json" -Raw | ConvertFrom-Json } catch { $authOk = $false } }
+      if ($script:AppEnded) { try { $null = Get-Content "$env:USERPROFILE\.codex\auth.json" -Raw | ConvertFrom-Json } catch { $authOk = $false } }
       if (-not $authOk) {
-        Write-Host "Switch failed (exit $code), and ~/.codex/auth.json no longer parses after the force-close. NOT relaunching." -ForegroundColor Red
+        Write-Host "Switch failed (exit $code), and ~/.codex/auth.json no longer parses after the app was closed. NOT relaunching." -ForegroundColor Red
         Write-Host "Check it by hand; the pre-switch copies are in ~/.codex/.auth-backups/. A plain 'codex login' is the safe fix." -ForegroundColor Red
       }
       elseif ($wasRunning -and -not $NoRelaunch) { Launch-App; Write-Host "Switch failed (exit $code); relaunched the app on its old account." -ForegroundColor Red }
