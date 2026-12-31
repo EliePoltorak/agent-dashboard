@@ -710,11 +710,13 @@ class TestRemoveRestore(Base):
         code, r = self.do(action="codex.check", label="M")                                      # the same account as A
         self.assertEqual(code, 400)
         self.assertIn("seat A", r["text"])
+        self.assertIn("If seat A stops working, remove it, then restore the new copy from Removed seats.", r["text"])
         self.assertFalse(os.path.exists(os.path.join(self.homes, "M")))
         self.assertFalse(os.path.exists(os.path.join(self.homes, ".pending", "M")))
         self.assertEqual(len(self.provider("codex")["removed"]), 1)
         self.assertTrue(glob.glob(os.path.join(self.homes, ".removed", "M-*", "auth.json")))    # the pending copy was moved aside, not deleted
-        code, r = self.do(action="restore", provider="codex", id=self.provider("codex")["removed"][0]["id"])
+        duplicate = self.provider("codex")["removed"][0]["id"]
+        code, r = self.do(action="restore", provider="codex", id=duplicate)
         self.assertEqual(code, 409)                                                              # Restore runs the same account check: a rejected duplicate stays out of the pool
         self.assertIn("seat A", r["text"])
         self.assertFalse(os.path.exists(os.path.join(self.homes, "M")))
@@ -724,6 +726,14 @@ class TestRemoveRestore(Base):
         self.assertTrue(os.path.isfile(os.path.join(self.homes, ".removed", r["id"], "auth.json")))
         self.assertEqual(self.do(action="restore", provider="codex", id=r["id"])[0], 200)
         self.assertTrue(os.path.isfile(os.path.join(self.homes, "N", "auth.json")))
+        put(os.path.join(self.home, ".codex", ".active-account"), "N")
+        code, original = self.do(action="remove", provider="codex", label="A")
+        self.assertEqual(code, 200)
+        self.assertEqual(self.do(action="restore", provider="codex", id=duplicate)[0], 200)
+        with open(os.path.join(self.homes, "M", "auth.json")) as f:
+            self.assertEqual(json.load(f)["tokens"]["id_token"], jwt("ONE@x.example"))
+        with open(os.path.join(self.homes, ".removed", original["id"], "auth.json")) as f:
+            self.assertEqual(json.load(f)["tokens"]["id_token"], jwt("one@x.example"))
 
     def test_codex_login_with_an_unreadable_account_is_refused_by_check_and_restore(self):
         self.codex_seat("A", "one@x.example")

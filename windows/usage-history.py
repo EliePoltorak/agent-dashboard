@@ -1222,18 +1222,21 @@ def pcache_merge(before, after, *, refreshed=None):
 
 def read_live(pid, label, fetch, every, now, force, cache, login=None):
     """A rate-limited live provider: reuse the last result inside `every` seconds unless forced.
-    `login` stamps the login file, for an address that needs a request: a read that could not ask (email None) keeps it while that file is unchanged; one that was told there is none ("") drops it.
-    An address other than the one before is another account: the seat gets the time as "lg", so no reading of the account before it is shown for it (see of_login)."""
+    An unknown address drops the displayed email unless the read could not ask (None) and the seat's login file is unchanged.
+    Keep the last known address privately in the provider cache for comparison across gaps. A change stamps the seat
+    with the time as "lg" so it cannot show a previous account's reading (see of_login)."""
     c = cache.get(pid) or {}
     if not force and c.get("at") and now - c["at"] < every:
         return c.get("seat")
     stamp = login() if login else None      # taken before fetch reads the file: a rewrite in between drops the address next time
     seat, email = fetch(now)
-    was = ((cache.get("emails") or {}).get(pid) or {}).get(label)
+    was = c.get("lastEmail") or ((cache.get("emails") or {}).get(pid) or {}).get(label)
     lg = int(now) if email and was and was.lower() != email.lower() else c.get("lg")
     if seat and lg:
         seat = dict(seat, lg=lg)
     cache[pid] = {"at": int(now), "seat": seat, **({"login": stamp} if stamp else {}), **({"lg": lg} if lg else {})}
+    if email or was:
+        cache[pid]["lastEmail"] = email or was
     if email:
         cache.setdefault("emails", {}).setdefault(pid, {})[label] = email
     elif email == "" or not (seat and stamp and stamp == c.get("login") == login()):      # none, signed out or maybe another login: unknown, never the previous account's
@@ -1813,7 +1816,7 @@ def app_login(label, run=run_bounded):
     if not org:
         return "pending", None          # this account's own login, its organization not recorded yet: wait for the probe to record it, decrypting nothing meanwhile
     try:
-        r = run(["pwsh", "-NoProfile", "-NonInteractive", "-File", os.path.join(HERE, "app-login-token.ps1"), "-Seat", label, "-Org", org], stdin=subprocess.DEVNULL,
+        r = run(["pwsh", "-NoProfile", "-NonInteractive", "-File", os.path.join(HERE, "app-login-token.ps1"), "-Seat", label, "-Org", org, "-KeepPriority"], stdin=subprocess.DEVNULL,
                 timeout=60, creationflags=CHILD_FLAGS)
         j = json.loads(r.stdout.decode("utf-8", "replace"))
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -2016,12 +2019,17 @@ def lift_awaits(codex, seen):
 GEMINI_EVERY = 240          # s: under SAMPLE_EVERY, so the sampler always reads again, but a Refresh moments before a sample is not asked twice
 
 
+def _live_error(pid, cache, exc):
+    applog("sample: %s read failed: %s: %s" % (pid, type(exc).__name__, exc))
+    lg = (cache.get(pid) or {}).get("lg")
+    return {"ok": False, "note": "%s usage unavailable (%s)" % (pid.capitalize(), type(exc).__name__), **({"lg": lg} if lg else {})}
+
+
 def _live_grok(rec, cache, now, force):
     try:
         seat = read_live("grok", "grok", fetch_grok, GROK_EVERY, now, force, cache)
     except Exception as e:              # one provider's surprise must not cost the whole sample: it becomes that provider's note (not cached, so the next sample retries)
-        applog("sample: grok read failed: %s: %s" % (type(e).__name__, e))
-        seat = {"ok": False, "note": "Grok usage unavailable (%s)" % type(e).__name__}
+        seat = _live_error("grok", cache, e)
     if seat:
         rec["grok"] = {"grok": seat}
 
@@ -2030,8 +2038,7 @@ def _live_muse(rec, cache, now, force):
     try:
         seat = read_live("muse", "muse", fetch_muse, MUSE_EVERY, now, force, cache)
     except Exception as e:
-        applog("sample: muse read failed: %s: %s" % (type(e).__name__, e))
-        seat = {"ok": False, "note": "Muse usage unavailable (%s)" % type(e).__name__}
+        seat = _live_error("muse", cache, e)
     if seat:
         rec["muse"] = {"muse": seat}
         if seat.get("plan"):
@@ -2047,8 +2054,7 @@ def _live_kimi(rec, cache, now, force):
     try:
         seat = read_live("kimi", "kimi", fetch_kimi, KIMI_EVERY, now, force, cache, kimi_login_stamp)
     except Exception as e:
-        applog("sample: kimi read failed: %s: %s" % (type(e).__name__, e))
-        seat = {"ok": False, "note": "Kimi usage unavailable (%s)" % type(e).__name__}
+        seat = _live_error("kimi", cache, e)
     if seat:
         rec["kimi"] = {"kimi": seat}
 
@@ -5380,10 +5386,33 @@ def selftest():
             json.dump({"https://auth.example": {"key": "k", "email": "grok@example.com"}}, fh)
         cache_ = {}
         read_live("grok", "grok", fetch_grok, 300, 1000, True, cache_)
-        assert cache_["emails"] == {"grok": {"grok": "grok@example.com"}} and "grok@" not in json.dumps(cache_["grok"]), cache_
+        assert cache_["emails"] == {"grok": {"grok": "grok@example.com"}} and "grok@" not in json.dumps(cache_["grok"]["seat"]), cache_
         os.remove(os.path.join(td, ".grok", "auth.json"))
         read_live("grok", "grok", fetch_grok, 300, 2000, True, cache_)
         assert cache_["emails"] == {"grok": {}}, cache_
+
+    # An unknown address clears the display but does not break the comparison with the last known login.
+    for mail_, expected_ in (("b@x.example", 3000), ("A@x.example", None)):
+        cache_, seats_ = {}, []
+        for now_, address_ in ((1000, "a@x.example"), (2000, None), (3000, mail_)):
+            seats_.append(read_live("grok", "grok", lambda n: ({"ts": n}, address_), 300, now_, True, cache_))
+            if not address_:
+                assert not cache_["emails"]["grok"]
+        assert seats_[-1].get("lg") == expected_ and "@" not in json.dumps(seats_), seats_
+
+    # A failed read under a new login, then an exception: only an unchanged login can reuse the good reading.
+    for pid_, live_ in (("grok", _live_grok), ("muse", _live_muse), ("kimi", _live_kimi)):
+        for mail_, expected_ in (("b@x.example", 2000), ("a@x.example", None)):
+            cache_, rows_ = {}, [{"t": t} for t in (1000, 2000, 3000)]
+            def fetch_(now):
+                if now == 3000:
+                    raise RuntimeError()
+                return ({"ts": now, "w": 0.5}, "a@x.example") if now == 1000 else ({"ok": False}, mail_)
+            with patch.dict(globals(), {"fetch_" + pid_: fetch_}, kimi_login_stamp=lambda: None, applog=lambda msg: None):
+                for row_ in rows_:
+                    live_(row_, cache_, row_["t"], True)
+            assert rows_[-1][pid_][pid_].get("lg") == expected_, (pid_, rows_)
+            assert ("w" in latest_of(rows_, pid_)[pid_][pid_]) == (expected_ is None), (pid_, rows_)
 
     # Claude emails: email.txt wins (trimmed), the backfill map fills in only when the file is missing or empty
     with tempfile.TemporaryDirectory() as td:
@@ -8284,7 +8313,7 @@ def selftest():
                 assert app_login("E", ok_("acct-E")) == (None, None) and not runs                    # no owner file: cannot be tied to the seat, never decrypted either
                 open(os.path.join(APP_SEATS, "E", "owner-uuid.txt"), "w").write("acct-E")
                 assert app_login("A", okr) == ("ok", "tok-app") and app_login("B", ok_("acct-B")) == ("ok", "tok-app")     # email from meta.txt, or email.txt
-                assert runs[0][0][-4:] == ["-Seat", "A", "-Org", ORG_] and runs[0][0][-5].endswith("app-login-token.ps1") and runs[0][1]["creationflags"] == CHILD_FLAGS
+                assert runs[0][0][-5:] == ["-Seat", "A", "-Org", ORG_, "-KeepPriority"] and runs[0][0][-6].endswith("app-login-token.ps1") and runs[0][1]["creationflags"] == CHILD_FLAGS
                 assert app_login("C", okr) == (None, None) and app_login("D", okr) == (None, None) and len(runs) == 2      # another account's login, or none: never asked
                 assert app_login("A", hp_(b'{"state":"expired","expiresAt":1}')) == ("expired", None)
                 # the login is this seat's (owner and organization known): a helper that could not tell is a failed read, never "no login" (which falls back to token.txt)
@@ -8310,6 +8339,12 @@ def selftest():
                 r_ = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", os.path.join(HERE, "app-login-token.ps1"), "-SelfTest"], stdin=subprocess.DEVNULL,
                                     capture_output=True, timeout=120, creationflags=CHILD_FLAGS)
                 assert r_.returncode == 0 and b"app-login-token selftest: ok" in r_.stdout, r_.stdout[-400:]
+                for switch_, priority_ in (("-KeepPriority", b"BelowNormal"), ("", b"Idle")):
+                    cmd_ = ("$ErrorActionPreference = 'Stop'; (Get-Process -Id $PID).PriorityClass = 'BelowNormal'; "
+                            "& ./app-login-token.ps1 -Seat Z %s | Out-Null; (Get-Process -Id $PID).PriorityClass.ToString()" % switch_)
+                    r_ = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", cmd_], cwd=HERE, env=dict(os.environ, USERPROFILE=jd, APPDATA=jd),
+                                        stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=CHILD_FLAGS)
+                    assert r_.returncode == 0 and r_.stdout.strip() == priority_, r_
         finally:
             globals()["APP_SEATS"] = keep_as
         # a seat with an app login but no known organization: the credit read sends nothing (no setup-token fallback), sets no hold, a short retry and a
