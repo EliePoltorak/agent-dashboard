@@ -1685,7 +1685,11 @@ function Ping-ActiveSessions {
   try {
     try {
       $mx = New-Object System.Threading.Mutex($false, $LockName)
-      $got = $mx.WaitOne(($TimeoutSec + 60) * 1000)
+      $got = $mx.WaitOne(0)
+      if (-not $got) {
+        Write-RotateLog '  (another notification is still running: waiting for it, then notifying)' DarkYellow
+        $got = $mx.WaitOne(($TimeoutSec + 60) * 1000)
+      }
     } catch { $got = $_.Exception.GetBaseException() -is [System.Threading.AbandonedMutexException] }
     if (-not $got) { Write-RotateLog '  (another notification still holds its lock: notifying anyway)' DarkYellow }
     $psi = [System.Diagnostics.ProcessStartInfo]::new('pwsh')

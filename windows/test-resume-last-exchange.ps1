@@ -8,6 +8,7 @@ script's top-level code does not run) against transcript tails shaped like the t
 2026-12-03 matar stalls.
 #>
 $ErrorActionPreference = 'Stop'
+try { (Get-Process -Id $PID).PriorityClass = 'Idle' } catch {}      # first: every child below inherits Idle
 $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { Write-Host "  PASS  $name" -ForegroundColor Green }
@@ -221,8 +222,10 @@ Write-Host 'Limit stop found behind skipped lines, pid 11: task-notification'
   $holder = [powershell]::Create().AddScript({ param($n, $f) $m = [Threading.Mutex]::new($false, $n); $null = $m.WaitOne(); Set-Content $f 'held'; Start-Sleep 4; $t = [DateTime]::UtcNow.Ticks; $m.ReleaseMutex(); $m.Dispose(); $t }).AddArgument($pingLock).AddArgument((Join-Path $Root 'held.txt'))
   $h = $holder.BeginInvoke()
   while (-not (Test-Path (Join-Path $Root 'held.txt')) -and -not $h.IsCompleted) { Start-Sleep -Milliseconds 50 }
+  $script:rlog = @()
   Ping-ActiveSessions 'msg' -TimeoutSec 60 -LockName $pingLock
   $released = [int64]$holder.EndInvoke($h)[0]; $holder.Dispose()
+  Check '#142 ... and the wait is logged' (@($script:rlog | Where-Object { $_ -match 'another notification is still running: waiting' }).Count -eq 1) ($script:rlog -join ' | ')
   Check '#142 two notifications never run at once: the later one waits, then runs' ([int64](Get-Content (Join-Path $Root 'second.txt')) -ge $released)
 } finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
 
