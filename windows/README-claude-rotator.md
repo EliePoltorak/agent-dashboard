@@ -644,6 +644,12 @@ written once, after the install) and `sidebar-departure.json` (ONE marker per se
 `.sidebar-sync-work\<gen>\` (one generation per switch, named `<stamp>-<pid/random>`, allocated under the seat lock; the staging copy, which is removed again on every exit the script itself takes (a hard kill can leave it) (only the two database folders; the small files stay), `report.txt`, `verify.txt`, `decision.json` (the stage's `{target, gen, not_synced, dismissed}`, and with `sidebarGroups` on also `groups_redo` when group edits were dropped, written atomically just BEFORE it commits the state, so a stage killed at its 60 s limit or crashing anywhere from the commit on still leaves the not-synced seats for the rotator's note; a write that fails is reported on stderr), and `dropped-pending.json`: written by the verify whenever it finds pins the app dropped at launch (before it waits for the seat lock), `{target, baseline_gen, created, dropped}`, honoured at a departure only for the same target + baseline gen + creation times, and carried across a stash-install lineage continuation; removed with its generation directory; newest 10 kept) and
 `.sidebar-sync-backups\<gen>\` (the config as it was before the rotator replaced it; newest 10 kept).
 
+**How long the sidebar step takes (#92).** `.sidebar-record-index.json` keeps what the step read from each chat record, with the record's size and write time, so a
+switch opens only the records that changed. It is saved after each account, so a step stopped at its 60 s limit does not start from zero the next time. It holds chat titles, like the records
+themselves. A missing or damaged index only means that every record is read; it can be deleted at any time, and `--reset` deletes it too. `timings.txt` in the switch's
+`.sidebar-sync-work\<gen>\` has one line per finished part of the step: how long it took, how much of that was processor time, and the time since the start. After a
+step that was cut off, the part it was in is the one after the last line. The dry run and the check after launch read every record and use no index.
+
 **If all pins disappear (#93).** Two empty stores can mean a reset as well as a deliberate unpin-all.
 When more than one distinct pin was expected (after subtracting known launch drops), the sync holds the mapped removals
 instead of spreading them. This is not a cap: partial removals and unpinning a lone last pin still work normally.
@@ -804,7 +810,7 @@ not-synced lines. It is a preview, not a copy of every rotator rule: it covers o
 **Reset steps** (a seat's sidebar got corrupted, or you want it to start clean): quit the app, then
 `py -3 -I windows\sidebar-sync.py --forget <seat>` (drops that seat's baseline and its departure marker; its next departure
 contributes nothing and its pins sync again after the next switch in). To forget everything, run `py -3 -I windows\sidebar-sync.py --reset` (app closed; it refuses
-while a switch, capture or keep-alive holds the seat lock, or a sidebar stage or check holds the sync lock): it deletes every seat's baseline and departure marker, and the global state file last. The next
+while a switch, capture or keep-alive holds the seat lock, or a sidebar stage or check holds the sync lock): it deletes every seat's baseline and departure marker, the record index, and the global state file last. The next
 stage starts again from the entered seat's own pins and each seat's edits are merged as you leave it. Do not delete `.sidebar-sync-state.json` by hand: with the markers
 left in place, every old departure is merged again.
 
