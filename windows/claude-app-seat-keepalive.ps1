@@ -27,12 +27,19 @@ SAFETY CONTRACT (mirrors codex_failover_review.py -> refresh_auth)
   - Never touches the LIVE seat (the app owns that chain; refreshing it would revoke the app's token).
   - One lock, shared with claude-app-rotator.ps1 (.seat-write.lock, DeleteOnClose so a crash can't
     wedge it): a switch/capture never interleaves with a refresh. Busy => skip this run.
-  - Backup of config.json to .keepalive-backups\<stamp>\<seat>\ before every write; the write is a
-    same-directory temp + File.Replace (atomic). Only the one encrypted string is replaced in the
-    raw text, so nothing else in config.json is re-serialized.
+  - A seat's config.json is copied to .keepalive-backups\<seat>\ BEFORE each request; no copy, no
+    request. It replaces only this seat's previous copy of that name, once read back (still encrypted,
+    same parent folder as the seats). Dated copies left by older versions are never deleted.
+  - Each new key is saved as soon as its reply arrives, before the next request: written and flushed to a
+    sibling file, then renamed over config.json, so either the old or the new file is whole. If the rename
+    keeps failing, the sibling stays and the next run puts it in place before it asks for anything.
+    Only the one encrypted string is replaced in the raw text; nothing else is re-serialized.
+  - A failed save is logged as SAVE FAILED and makes the run exit 1, whatever the other seats did.
+  - NOT covered: a reply lost on the network (or a crash before the save) after the server has replaced
+    the key. The new key is then gone and the seat needs one sign-in; the backup holds only the old key.
   - invalid_grant => the seat is already dead: reported, file untouched (needs ONE re-login).
   - Never prints, logs or stores a token: only 8-hex SHA-256 prefixes, to prove rotation.
-  - Never raises: every seat and entry is try/caught; the script exits 0.
+  - Try each eligible seat independently. Exit 1 on an aborted run, a failed save, or when all attempts fail; idle runs exit 0.
 
 USAGE (pwsh 7)
   claude-app-seat-keepalive.ps1              # refresh what is due (the scheduled task runs this)
@@ -122,7 +129,61 @@ function Invoke-Refresh($ck, $entry) {
 function Enter-SeatLock {
   try { [IO.FileStream]::new($LockPath, 'CreateNew', 'Write', 'None', 1, [IO.FileOptions]::DeleteOnClose) } catch { $null }
 }
-function Read-State { try { Get-Content $StatePath -Raw | ConvertFrom-Json -AsHashtable } catch { @{} } }
+function Get-SavePath([string]$cfgPath, [string]$raw) {
+  # The sibling a new login is written to. Named after the content it replaces, so a leftover is only ever
+  # put in place over that same file, never over a login captured since.
+  "$cfgPath.keepalive-$(Get-TokId $raw)"
+}
+function Publish-File([string]$path, [string]$tmp, $text) {
+  # On disk in $tmp first, then one rename over $path. $null text: $tmp is already whole, only rename it.
+  # Retries because a scanner or reader can hold the file for a moment. Once $tmp is whole it is never rewritten.
+  $whole = $null -eq $text
+  for ($try = 1; ; $try++) {
+    try {
+      if (-not $whole) {
+        $bytes = $Utf8NoBom.GetBytes([string]$text)
+        $fs = [IO.FileStream]::new($tmp, 'Create', 'Write', 'None', 4096, [IO.FileOptions]::WriteThrough)
+        try { $fs.Write($bytes, 0, $bytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+        $whole = $true
+      }
+      [IO.File]::Move($tmp, $path, $true)
+      return
+    } catch {
+      if ($try -ge 6) {
+        if (-not $whole) { try { [IO.File]::Delete($tmp) } catch {} }   # a half-written file helps nobody
+        throw
+      }
+      Start-Sleep -Milliseconds (200 * $try)
+    }
+  }
+}
+function Backup-Seat([string]$name, [string]$raw) {
+  $dir = Join-Path $BackupRoot $name
+  [void][IO.Directory]::CreateDirectory($dir)
+  $bk = Join-Path $dir 'config.json'
+  # Read back before it replaces this seat's previous backup. Nothing else in $BackupRoot is touched: the
+  # dated copies older versions left there may be the only way back into an account.
+  Publish-File "$bk.new" "$bk.tmp" $raw
+  if ([IO.File]::ReadAllText("$bk.new") -cne $raw) { throw 'the new backup does not match the seat file' }
+  Publish-File $bk "$bk.new" $null
+}
+function Read-State {
+  # An empty file can produce no pipeline output, not an exception. Don't unwrap [ {} ] as a valid map either.
+  if (-not [IO.File]::Exists($StatePath)) { return @{} }
+  $raw = [IO.File]::ReadAllText($StatePath)   # a real I/O failure must not overwrite existing state
+  try { $saved = ConvertFrom-Json -InputObject $raw -AsHashtable -NoEnumerate } catch { return @{} }
+  if ($saved -is [Collections.IDictionary]) { return $saved }
+  return @{}
+}
+function Save-State([Collections.IDictionary]$value) {
+  # Finish serializing and close the sibling file before replacing the last good state.
+  $path = "$StatePath.$([guid]::NewGuid().ToString('N')).tmp"
+  try {
+    $json = ConvertTo-Json -InputObject $value -Depth 5 -WarningAction Stop
+    [IO.File]::WriteAllText($path, $json, $Utf8NoBom)
+    [IO.File]::Move($path, $StatePath, $true)
+  } finally { if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) } }
+}
 
 if ($SelfTest) {
   $key = Get-AppKey
@@ -153,9 +214,11 @@ try {
     if (-not $liveUuid) { Write-Log 'SKIP: cannot read the live account uuid - refusing to guess which seat is live'; exit 0 }
     $seats = Get-ChildItem $SeatRoot -Directory | Where-Object { $_.Name -notmatch '^\.' -and (Test-Path "$($_.FullName)\config.json") -and (Test-Path "$($_.FullName)\owner-uuid.txt") }
     if ($Seat) { $seats = $seats | Where-Object { $_.Name -ieq $Seat } }
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # A live/not-due seat is not a successful attempt. Count a refresh only after its snapshot verifies.
+    $failed = $false; $succeeded = $false; $saveFailed = $false; $noReply = $false
     foreach ($s in $seats) {
-      $tmp = $null
+      if ($noReply) { Write-Log 'STOPPED: no more requests in this run, so a bad connection cannot cost another seat its key. The next run goes on'; break }
+      $tmp = $null; $unsaved = $false   # $unsaved: the server has replaced a key and config.json does not have the new one yet
       try {
         $owner = "$(Get-Content "$($s.FullName)\owner-uuid.txt" -Raw)".Trim()
         if (-not $owner) { Write-Log "seat $($s.Name): owner-uuid.txt is empty - skipped (re-capture the seat)"; continue }
@@ -166,8 +229,29 @@ try {
         if ($cfg.lastKnownAccountUuid -and $cfg.lastKnownAccountUuid -ne $owner) { Write-Log "seat $($s.Name): snapshot uuid != owner-uuid - skipped (poisoned snapshot)"; continue }
         $b64 = $cfg.'oauth:tokenCacheV2'
         if (-not $b64) { Write-Log "seat $($s.Name): no tokenCacheV2 - skipped"; continue }
+        if (-not $Status -and -not $DryRun) {
+          $tmp = Get-SavePath $cfgPath $raw
+          if ([IO.File]::Exists($tmp)) {
+            # An earlier run got a new key but could not finish the save. The key in config.json is dead: never send it.
+            $unsaved = $true
+            $new = [IO.File]::ReadAllText($tmp)
+            $whole = try {
+              $nc = $new | ConvertFrom-Json
+              $nc.lastKnownAccountUuid -eq $cfg.lastKnownAccountUuid -and (Unprotect-Blob $key $nc.'oauth:tokenCacheV2' | ConvertFrom-Json -AsHashtable).Count -gt 0
+            } catch { $false }
+            if ($whole) {
+              Publish-File $cfgPath $tmp $null
+              Write-Log "seat $($s.Name): put the login an earlier run could not save in place"
+              $raw = $new; $b64 = $nc.'oauth:tokenCacheV2'
+            } else { Write-Log "WARN seat $($s.Name): $tmp is not a whole login - ignored" }
+            $unsaved = $false
+          }
+          foreach ($f in [IO.Directory]::GetFiles($s.FullName, 'config.json.keepalive-*')) {
+            if ($f -ne $tmp) { Write-Log "NOTE seat $($s.Name): $f was made for an older config.json - not used. It can be deleted once this seat signs in without asking" }
+          }
+          $tmp = $null
+        }
         $cache = Unprotect-Blob $key $b64 | ConvertFrom-Json -AsHashtable
-        $changed = $false
         foreach ($k in @($cache.Keys)) {
           $e = $cache[$k]; $ck = Split-CacheKey $k
           if (-not $e -or -not $e.refreshToken -or -not $ck) { continue }
@@ -179,60 +263,69 @@ try {
           $ageD = if ($st -and $st.rtId -eq $rtId) { ($nowMs - [double]$st.lastRefreshMs) / 86400000 } else { $null }
           if ($Status) {
             $lr = if ($st) { "$($st.result) $([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$st.lastRefreshMs).ToLocalTime().ToString('MM-dd HH:mm'))" } else { 'never' }
+            $succeeded = $true
             Write-Host ("{0,-70} access exp {1}  last keepalive: {2}{3}" -f $tag, $expL, $lr, $(if ($st -and $st.rtId -ne $rtId) { ' (rt changed since - app refreshed it)' } else { '' }))
             continue
           }
           if ($leftD -gt $LongLivedDays) { continue }                       # long-lived: refreshing would shorten it
           if (-not $Force -and $null -ne $ageD -and $ageD -lt $EveryDays) { continue }  # ours, and recent enough
           if ($st -and $st.result -eq 'dead' -and $st.rtId -eq $rtId) { continue }  # already reported dead; needs a login
-          if ($DryRun) { Write-Log "DRY-RUN would refresh $tag (access exp $expL)"; continue }
-          try {
-            $r = Invoke-Refresh $ck $e
-            if ($r.StatusCode -eq 200) {
-              $j = $r.Content | ConvertFrom-Json
-              if (-not $j.access_token) { Write-Log "ERROR $tag : 200 without access_token - left as is"; continue }
-              $e.token = $j.access_token
-              if ($j.refresh_token) { $e.refreshToken = $j.refresh_token }
-              $e.expiresAt = $nowMs + [int64]$j.expires_in * 1000
-              $newId = Get-TokId $e.refreshToken
-              $state[$sk] = @{ rtId = $newId; lastRefreshMs = $nowMs; result = 'ok' }
-              $changed = $true
-              Write-Log "refreshed $tag : rt $rtId -> $newId, access now expires $([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$e.expiresAt).ToLocalTime().ToString('yyyy-MM-dd HH:mm'))"
-            } elseif ($r.StatusCode -eq 400 -and $r.Content -match 'invalid_grant') {
-              $state[$sk] = @{ rtId = $rtId; lastRefreshMs = $nowMs; result = 'dead' }
-              Write-Log "DEAD $tag : $(Get-ErrCode $r.Content). Seat needs ONE re-login on its next switch-in; left untouched."
-            } else {
-              Write-Log "ERROR $tag : HTTP $($r.StatusCode) $(Get-ErrCode $r.Content) - left as is, will retry next run"
-            }
-          } catch { Write-Log "ERROR $tag : $($_.Exception.GetType().Name) - left as is" }
-        }
-        if ($changed) {
-          $plain = $cache | ConvertTo-Json -Compress -Depth 10
-          $nb64 = Protect-Blob $key $plain
-          if ((Unprotect-Blob $key $nb64) -ne $plain) { throw 're-encrypt round-trip mismatch' }
-          if (@((ConvertFrom-Json $plain -AsHashtable).Keys).Count -ne @($cache.Keys).Count) { throw 'entry count changed' }
+          if ($DryRun) { $succeeded = $true; Write-Log "DRY-RUN would refresh $tag (access exp $expL)"; continue }
+          # Everything that can fail without a new key in hand comes before the request.
           $i = $raw.IndexOf($b64)
           if ($i -lt 0 -or $i -ne $raw.LastIndexOf($b64)) { throw 'tokenCacheV2 not found exactly once in raw config.json' }
-          $bk = Join-Path $BackupRoot "$stamp\$($s.Name)"
-          New-Item -ItemType Directory -Path $bk -Force | Out-Null
-          Copy-Item $cfgPath (Join-Path $bk 'config.json') -Force
-          $tmp = "$cfgPath.keepalive-tmp"
-          [IO.File]::WriteAllText($tmp, $raw.Substring(0, $i) + $nb64 + $raw.Substring($i + $b64.Length), $Utf8NoBom)
-          [IO.File]::Move($tmp, $cfgPath, $true)   # same-volume rename over the old file = atomic
-          $check = (Get-Content $cfgPath -Raw | ConvertFrom-Json).'oauth:tokenCacheV2'
-          if ((Unprotect-Blob $key $check) -ne $plain) { throw 'post-write verify failed' }
-          Write-Log "seat $($s.Name): snapshot updated (backup $bk)"
+          Backup-Seat $s.Name $raw   # before every request: the second one's copy holds the first one's new key
+          try { $r = Invoke-Refresh $ck $e }
+          catch {
+            $failed = $true; $noReply = $true
+            Write-Log "ERROR $tag : $($_.Exception.GetType().Name) - no reply. File left as is; if the server did replace the key, the next run reports DEAD"
+            break
+          }
+          if ($r.StatusCode -eq 200) {
+            $unsaved = $true
+            $j = $r.Content | ConvertFrom-Json
+            if (-not $j.access_token) { $unsaved = $false; $failed = $true; Write-Log "ERROR $tag : 200 without access_token - left as is"; continue }
+            $e.token = $j.access_token
+            if ($j.refresh_token) { $e.refreshToken = $j.refresh_token } else { $unsaved = $false }   # no new key: the old one still counts
+            $e.expiresAt = $nowMs + [int64]($j.expires_in -as [int64]) * 1000   # a bad expires_in must not cost the key
+            $plain = $cache | ConvertTo-Json -Compress -Depth 10
+            $nb64 = Protect-Blob $key $plain
+            if ((Unprotect-Blob $key $nb64) -cne $plain) { throw 're-encrypt round-trip mismatch' }
+            $new = $raw.Substring(0, $i) + $nb64 + $raw.Substring($i + $b64.Length)
+            $tmp = Get-SavePath $cfgPath $raw
+            Publish-File $cfgPath $tmp $new
+            if ([IO.File]::ReadAllText($cfgPath) -cne $new) { throw 'post-write verify failed' }
+            $unsaved = $false
+            $raw = $new; $b64 = $nb64
+            $newId = Get-TokId $e.refreshToken
+            $state[$sk] = @{ rtId = $newId; lastRefreshMs = $nowMs; result = 'ok' }
+            $succeeded = $true
+            Write-Log "refreshed $tag : rt $rtId -> $newId, access now expires $([DateTimeOffset]::FromUnixTimeMilliseconds([int64]$e.expiresAt).ToLocalTime().ToString('yyyy-MM-dd HH:mm')); snapshot updated"
+          } elseif ($r.StatusCode -eq 400 -and $r.Content -match 'invalid_grant') {
+            $failed = $true
+            $state[$sk] = @{ rtId = $rtId; lastRefreshMs = $nowMs; result = 'dead' }
+            Write-Log "DEAD $tag : $(Get-ErrCode $r.Content). Seat needs ONE re-login on its next switch-in; left untouched."
+          } else {
+            $failed = $true
+            Write-Log "ERROR $tag : HTTP $($r.StatusCode) $(Get-ErrCode $r.Content) - left as is, will retry next run"
+          }
         }
       } catch {
-        # ponytail: if the server already rotated a token and the write then failed, that entry's new
-        # refresh token is lost => the seat needs a re-login, i.e. exactly today's failure, never worse.
-        if ($tmp -and (Test-Path $tmp)) { Write-Log "RECOVER seat $($s.Name): the refreshed tokens are ONLY in $tmp - move it over config.json" }
-        Write-Log "ERROR seat $($s.Name): $($_.Exception.GetType().Name): $($_.Exception.Message -replace 'sk-ant-[A-Za-z0-9_-]+','[REDACTED]') - seat file untouched unless 'snapshot updated' was logged"
+        $failed = $true
+        $why = "$($_.Exception.GetType().Name): $($_.Exception.Message -replace 'sk-ant-[A-Za-z0-9_-]+','[REDACTED]')"
+        if ($unsaved) {
+          $saveFailed = $true
+          $where = if ($tmp -and [IO.File]::Exists($tmp)) { "The new login is in $tmp and the next run puts it in place. Do not switch to this seat before that." }
+                   else { 'The new key may be lost: if the next run reports DEAD, this seat needs ONE sign-in.' }
+          Write-Log "SAVE FAILED seat $($s.Name): the server replaced this seat's key but config.json does not have the new one. $where ($why)"
+        } else { Write-Log "ERROR seat $($s.Name): $why - nothing was lost; earlier 'snapshot updated' lines stand" }
       }
     }
-    if (-not $Status -and -not $DryRun) { $state | ConvertTo-Json -Depth 5 | Set-Content $StatePath -Encoding UTF8 }
+    if (-not $Status -and -not $DryRun) { Save-State $state }
+    if ($saveFailed -or ($failed -and -not $succeeded)) { exit 1 }
   } finally { if ($lock) { $lock.Dispose() } }
 } catch {
   Write-Log "ERROR (run aborted, nothing changed after this point): $($_.Exception.GetType().Name)"
+  exit 1
 }
 exit 0
