@@ -308,6 +308,13 @@ focus — the VS Code path, which kills and relaunches, is deliberately never us
 *proactive* session rotation does not ping: nothing was blocked, so there is nothing to resume and
 a ping would only interrupt.
 
+**The notification runs after the check lock is released (#142).** It used to run inside it, and on 2026-12-28/29 it held the lock for up
+to 17 minutes, so no check could switch seats. `Invoke-CheckRotate` now releases `Global\claude-rotator-check` first and then calls
+`Ping-ActiveSessions`, which takes a lock of its own (`Global\claude-rotator-notify`): a second notification waits for the first and then
+looks at every session again. A notification that fails or runs longer than 30 minutes is stopped and logged; the switch stands either way.
+Claude Code's own search helpers (`rg --ant-search-server`, image name `claude.exe`) are not sessions and are left out
+(`Test-SearchHelper` in `claude-resume-sessions.ps1`); they were most of that time. Tests: `test-resume-last-exchange.ps1`, `test-cli-access-fallback.ps1`.
+
 ⚠ **A SESSION cap counts as a cap — it did not until 2026-09-22, and that is why stalled review
 sessions were never woken.** `Invoke-CheckRotate` classified only `w7_stat` and the Fable status,
 never `s5_stat`, so the one window that actually blocks a running session rotated with `$capped`
@@ -437,7 +444,7 @@ errors, so this usually shows up as a pause, not a failure.
   limit may not have gone through the proxy. A burn rate is projected only from samples at least
   2 min apart. Checks are serialised by a mutex
   (`Global\claude-rotator-check`), so the task, the hook and the proxy cannot rotate twice off one
-  reading.
+  reading. Notifying sessions is outside it (#142, above).
 - **StopFailure hook.** `stopfailure-rotate.py` (next to `claude-cli-account.ps1`) is registered in
   `~\.claude\settings.json`. When any session stops on `rate_limit` / `billing_error`, or on a
   subscription-disabled 403 (`oauth_org_not_allowed`), it launches `--check-rotate --now` and

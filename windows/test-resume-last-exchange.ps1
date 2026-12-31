@@ -8,6 +8,7 @@ script's top-level code does not run) against transcript tails shaped like the t
 2026-12-03 matar stalls.
 #>
 $ErrorActionPreference = 'Stop'
+try { (Get-Process -Id $PID).PriorityClass = 'Idle' } catch {}      # first: every child below inherits Idle
 $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail = '') {
   if ($ok) { Write-Host "  PASS  $name" -ForegroundColor Green }
@@ -173,25 +174,72 @@ try {
 }
 
 # #75: Ping-ActiveSessions (claude-cli-account.ps1) logs what the resume script printed: limit-held skips by pid and reason, counted apart from
-# the idle ones, and each looked-past verdict. The real function, with the resume script stubbed by a `pwsh` function.
+# the idle ones, and each looked-past verdict. The real function, run from a temp folder beside a stub claude-resume-sessions.ps1 (never the real one).
 $acctAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'claude-cli-account.ps1'), [ref]$null, [ref]$null)
-# dot-sourced from a file next to this one, so its $PSCommandPath finds claude-resume-sessions.ps1 as in production (a [scriptblock]::Create has none)
-$pingFile = Join-Path $PSScriptRoot (".ping-test-" + [guid]::NewGuid().ToString('N') + ".ps1")
-Set-Content -LiteralPath $pingFile -Value $acctAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Ping-ActiveSessions' }, $true).Extent.Text -Encoding utf8
-try { . $pingFile } finally { Remove-Item -LiteralPath $pingFile -Force }
 $Root = Join-Path ([IO.Path]::GetTempPath()) ("ping-test-" + [guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $Root | Out-Null
+$stub = Join-Path $Root 'claude-resume-sessions.ps1'; $pingLock = 'Global\claude-rotator-notify-test-' + [guid]::NewGuid().ToString('N')
 $script:rlog = @()
 function Write-RotateLog([string]$m, [string]$c) { $script:rlog += $m }
-function pwsh { @('Own-window session pid 11', 'OK injected into PID 11', 'Skipped idle session pid 12: its last turn ended normally (finished, or waiting on a question)',
-  'Skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)', 'Skipped held session pid 14: no turn in the tail (only harness entries)',
-  'Limit stop found behind skipped lines, pid 11: task-notification') }
 try {
-  Ping-ActiveSessions 'msg'
+  # dot-sourced from a file, so its $PSCommandPath finds the script beside it as in production (a [scriptblock]::Create has none)
+  $defs = foreach ($n in 'ConvertTo-SanitizedNote', 'Ping-ActiveSessions') { $acctAst.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text }
+  Set-Content -LiteralPath (Join-Path $Root 'ping.ps1') -Value ($defs -join "`n") -Encoding utf8
+  . (Join-Path $Root 'ping.ps1')
+  Set-Content -LiteralPath $stub -Encoding utf8 -Value @'
+param([switch]$OwnWindowOnly, [string]$Prompt)
+Write-Host "args own=$OwnWindowOnly prompt=$Prompt" *> "$PSScriptRoot\args.txt"
+Write-Host 'Own-window session pid 11'; Write-Host 'OK injected into PID 11'
+Write-Host 'Skipped idle session pid 12: its last turn ended normally (finished, or waiting on a question)'
+Write-Host 'Skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)'
+Write-Host 'Skipped held session pid 14: no turn in the tail (only harness entries)'
+Write-Host 'Limit stop found behind skipped lines, pid 11: task-notification'
+'@
+  $msg = 'Usage reset: the "session" limit capped - continue where you left off.'
+  Ping-ActiveSessions $msg -LockName $pingLock
+  Check '#142 the resume script gets -OwnWindowOnly and the whole message' ((Get-Content (Join-Path $Root 'args.txt') -Raw).Trim() -ceq "args own=True prompt=$msg") (Get-Content (Join-Path $Root 'args.txt') -Raw)
   $sum = @($script:rlog | Where-Object { $_ -like '  pinged *' })
   Check '#75 Ping-ActiveSessions counts idle and held skips apart' (($sum.Count -eq 1) -and ($sum[0] -like '*skipped 1 not stopped by a limit, skipped 2 held (not resumed, see above)*') -and ($sum[0] -like '  pinged 1 *')) ($sum -join ' | ')
   Check '#75 each held skip is logged by pid and reason' ((@($script:rlog) -contains '  skipped held session pid 13: automatic continue was cancelled (/rate-limit-options)') -and (@($script:rlog) -contains '  skipped held session pid 14: no turn in the tail (only harness entries)')) ($script:rlog -join ' | ')
   Check '#75 a verdict a looked-past line decided is logged with its kind' (@($script:rlog) -contains '  limit stop found behind skipped lines, pid 11: task-notification') ($script:rlog -join ' | ')
-} finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue; Remove-Item Function:\pwsh }
+
+  # #142: it runs outside the check lock, so a failure or a hang must end, be logged, and leave the caller running
+  $script:rlog = @()
+  Set-Content -LiteralPath $stub -Encoding utf8 -Value 'param([switch]$OwnWindowOnly, [string]$Prompt); throw "boom 17"'
+  Ping-ActiveSessions 'msg' -LockName $pingLock
+  Check '#142 a notification that fails is logged with its reason' (@($script:rlog | Where-Object { $_ -match 'notification FAILED, exit 1; the switch stands: .*boom 17' }).Count -eq 1) ($script:rlog -join ' | ')
+
+  $script:rlog = @(); $sw = [Diagnostics.Stopwatch]::StartNew()
+  Set-Content -LiteralPath $stub -Encoding utf8 -Value 'param([switch]$OwnWindowOnly, [string]$Prompt); Write-Host "Own-window session pid 11"; Write-Host "OK injected into PID 11"; Set-Content "$PSScriptRoot\hang.pid" $PID; Start-Sleep 300'
+  Ping-ActiveSessions 'msg' -TimeoutSec 15 -LockName $pingLock
+  Check '#142 a notification that hangs is stopped at its limit and logged' ($sw.Elapsed.TotalSeconds -lt 60 -and @($script:rlog | Where-Object { $_ -match 'notification stopped after 15 s; the switch stands' }).Count -eq 1) ("{0:n0}s {1}" -f $sw.Elapsed.TotalSeconds, ($script:rlog -join ' | '))
+  Check '#142 ... what it did before that is still counted' (@($script:rlog | Where-Object { $_ -like '  pinged 1 *' }).Count -eq 1) ($script:rlog -join ' | ')
+  $hung = "$(Get-Content (Join-Path $Root 'hang.pid') -ErrorAction SilentlyContinue)".Trim()
+  if ($hung) { Wait-Process -Id $hung -Timeout 15 -ErrorAction SilentlyContinue }      # a kill returns before the process is gone
+  Check '#142 ... and its process is gone' ($hung -and -not (Get-Process -Id $hung -ErrorAction SilentlyContinue)) "pid '$hung'"
+
+  # two at once: the later one starts its script only after the earlier one let go
+  Set-Content -LiteralPath $stub -Encoding utf8 -Value 'param([switch]$OwnWindowOnly, [string]$Prompt); Set-Content "$PSScriptRoot\second.txt" ([DateTime]::UtcNow.Ticks)'
+  $holder = [powershell]::Create().AddScript({ param($n, $f) $m = [Threading.Mutex]::new($false, $n); $null = $m.WaitOne(); Set-Content $f 'held'; Start-Sleep 4; $t = [DateTime]::UtcNow.Ticks; $m.ReleaseMutex(); $m.Dispose(); $t }).AddArgument($pingLock).AddArgument((Join-Path $Root 'held.txt'))
+  $h = $holder.BeginInvoke()
+  while (-not (Test-Path (Join-Path $Root 'held.txt')) -and -not $h.IsCompleted) { Start-Sleep -Milliseconds 50 }
+  $script:rlog = @()
+  Ping-ActiveSessions 'msg' -TimeoutSec 60 -LockName $pingLock
+  $released = [int64]$holder.EndInvoke($h)[0]; $holder.Dispose()
+  Check '#142 ... and the wait is logged' (@($script:rlog | Where-Object { $_ -match 'another notification is still running: waiting' }).Count -eq 1) ($script:rlog -join ' | ')
+  Check '#142 two notifications never run at once: the later one waits, then runs' ([int64](Get-Content (Join-Path $Root 'second.txt')) -ge $released)
+} finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
+
+# #142: Claude Code's search helpers are not sessions. The script's own filter, over a made-up process list.
+foreach ($n in 'Test-SearchHelper') { . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text)) }
+$filter = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$targets' }, $true).Extent.Text
+$exe = 'C:\Users\u\.local\bin\claude.exe'
+$helpers = 'rg --ant-search-server', 'rg  --ant-search-server --x', "$exe --ant-search-server", '"C:\a b\claude.exe" --ant-search-server'
+$real = $exe, "$exe  --model opus --resume 9b97efd4-6c2d-4598-a712-0781012e8bcd", "$exe --model opus `"Leave out rg --ant-search-server helpers (#142)`"",
+  "$exe `"--ant-search-server is what the helpers run with`"", "`"C:\a b\claude.exe`" --add-dir C:\x--ant-search-server", "$exe --ant-search-server-notes"
+$k = 0; $procs = foreach ($c in @($helpers) + @($real)) { $k++; [pscustomobject]@{ Name = 'claude.exe'; ProcessId = $k; CommandLine = $c } }
+. ([scriptblock]::Create($filter))
+Check '#142 no search helper is taken for a session' (@($targets | Where-Object { $_.CommandLine -in $helpers }).Count -eq 0) (($targets.CommandLine) -join ' | ')
+Check '#142 no real session is left out, not even one that names the switch' (-not (Compare-Object $real @($targets.CommandLine))) (($targets.CommandLine) -join ' | ')
 $resSrc = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'claude-resume-sessions.ps1') -Raw
 Check '#75 the resume script prints the lines Ping-ActiveSessions reads' (($resSrc -match [regex]::Escape('$what = if ($v.Count -gt 2 -and $v[2] -eq ''limit'') { ''held'' } else { ''idle'' }')) -and ($resSrc -match [regex]::Escape('Write-Host "Skipped $what session pid $($r.Pid): $($v[1])"')) -and ($resSrc -match [regex]::Escape('Write-Host "Limit stop found behind skipped lines, pid $($r.Pid): $($v[2])"'))) 'wording drifted between the two scripts'
 

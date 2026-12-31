@@ -1087,15 +1087,19 @@ function Write-RotateLog {
 
 # Three things can now ask for a check: the 5-minute task, the StopFailure hook (a session just
 # hit a rate limit) and the local proxy (a request just got a quota 429). One at a time, or two
-# of them rotate twice off the same reading.
+# of them rotate twice off the same reading. The lock covers the reading and the switch only: sessions
+# are notified after it is released, so a slow notification never blocks the next switch (#142).
 function Invoke-CheckRotate {
   param([int]$Threshold = 0, [bool]$DryRun = $false, [bool]$ForceNow = $false, [string]$Source = '')
   $mx = New-Object System.Threading.Mutex($false, 'Global\claude-rotator-check')
   $got = $false
   try { $got = $mx.WaitOne(90000) } catch [System.Threading.AbandonedMutexException] { $got = $true }
   if (-not $got) { Write-RotateLog "another rotation check held the lock for 90s - skipped$(if ($Source) { " ($Source)" })" DarkYellow; $mx.Dispose(); return 0 }
-  try { return (Invoke-CheckRotateCore $Threshold $DryRun $ForceNow $Source) }
+  $script:PendingPing = $null      # set by the core when a cap rotation leaves sessions to notify
+  try { $rc = Invoke-CheckRotateCore $Threshold $DryRun $ForceNow $Source }
   finally { $mx.ReleaseMutex(); $mx.Dispose() }
+  if ($script:PendingPing) { Ping-ActiveSessions $script:PendingPing }
+  return $rc
 }
 
 # A repeat check soon after NO USABLE TARGET (#97): while the active seat is capped, the proxy and the StopFailure hook ask again every
@@ -1545,12 +1549,11 @@ function Invoke-CheckRotateCore {
   # blocked, so there is nothing to tell a session it can now resume — pinging then would just
   # interrupt working sessions for no reason. Subscription-disabled is a cap: the session is stuck.
   if ($capped) {
-    $ping = if ($capped -eq 'access') {
+    $script:PendingPing = if ($capped -eq 'access') {
       "Claude subscription access was refused on the previous seat, so the CLI account was rotated to $($win.label). Continue where you left off."
     } else {
       "Usage reset: the {0} limit capped, so the CLI account was rotated to {1}. Fresh {0} quota is available now - continue where you left off." -f $capped, $win.label
     }
-    Ping-ActiveSessions $ping
   }
   return 0
 }
@@ -1669,14 +1672,36 @@ function Select-RotationTarget {
 # the VS Code path in claude-resume-sessions.ps1 KILLS and relaunches a session and steals focus,
 # which is not something an unattended watcher may do to someone who is working. Own-window
 # conhost sessions take WriteConsoleInput with no focus steal.
+# It runs outside the check lock, so it has its own: two at once could both find a session stopped and type into it twice. The later one
+# waits, then looks again, so it still reaches a session that stopped on the seat the earlier one announced. A notification that hangs is
+# stopped after $TimeoutSec and logged (17 min was the longest seen, #142); no session is dropped for a lock that never comes.
 function Ping-ActiveSessions {
-  param([string]$Message)
+  param([string]$Message, [int]$TimeoutSec = 1800, [string]$LockName = 'Global\claude-rotator-notify')      # the last two are test seams
   # The dashboard's Settings page switches auto-resume off by creating this marker; removing it switches it back on.
   if (Test-Path -LiteralPath (Join-Path $Root '.auto-resume-off')) { Write-RotateLog '  (auto-resume is off in Settings: running sessions not pinged)' DarkGray; return }
   $script = Join-Path (Split-Path -Parent $PSCommandPath) 'claude-resume-sessions.ps1'
   if (-not (Test-Path $script)) { Write-RotateLog "  (cannot ping sessions: $script missing)" DarkYellow; return }
+  $mx = $null; $got = $false; $p = $null
   try {
-    $out = & pwsh -NoProfile -File $script -OwnWindowOnly -Prompt $Message 2>&1
+    try {
+      $mx = New-Object System.Threading.Mutex($false, $LockName)
+      $got = $mx.WaitOne(0)
+      if (-not $got) {
+        Write-RotateLog '  (another notification is still running: waiting for it, then notifying)' DarkYellow
+        $got = $mx.WaitOne(($TimeoutSec + 60) * 1000)
+      }
+    } catch { $got = $_.Exception.GetBaseException() -is [System.Threading.AbandonedMutexException] }
+    if (-not $got) { Write-RotateLog '  (another notification still holds its lock: notifying anyway)' DarkYellow }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new('pwsh')
+    foreach ($a in '-NoProfile', '-File', $script, '-OwnWindowOnly', '-Prompt', $Message) { $psi.ArgumentList.Add($a) }
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $so = $p.StandardOutput.ReadToEndAsync(); $se = $p.StandardError.ReadToEndAsync()
+    $done = $p.WaitForExit($TimeoutSec * 1000)
+    if (-not $done) { try { $p.Kill($true) } catch {} }      # our own child and its tree, by handle
+    $out = if ($so.Wait(5000)) { $so.Result -split '\r?\n' } else { @() }      # what it printed before it was stopped still counts
+    if (-not $done) { Write-RotateLog "  (notification stopped after $TimeoutSec s; the switch stands, but sessions it had not reached were not notified)" Red }
+    elseif ($p.ExitCode -ne 0) { Write-RotateLog "  (notification FAILED, exit $($p.ExitCode); the switch stands: $(if ($se.Wait(5000)) { ConvertTo-SanitizedNote (($se.Result -replace '\e\[[0-9;]*m') -split '\r?\n' | Where-Object { $_.Trim() } | Select-Object -Last 1) }))" Red }      # PowerShell puts the reason on the last line
     # Count what the INJECTOR confirmed, not the header line the caller prints before trying.
     # 'Own-window session pid' is written ahead of the WriteConsoleInput attempt, so counting it
     # reported every failed inject as a successful ping — in a log whose whole job is to tell you
@@ -1704,6 +1729,7 @@ function Ping-ActiveSessions {
     }
     Write-RotateLog "  pinged $n running own-window session(s)$($skip)$($miss): $Message" $(if ($miss) { 'DarkYellow' } else { 'Gray' })
   } catch { Write-RotateLog "  (ping failed: $($_.Exception.Message))" DarkYellow }
+  finally { if ($p) { $p.Dispose() }; if ($mx) { if ($got) { $mx.ReleaseMutex() }; $mx.Dispose() } }
 }
 
 # Capture guards (headroom's connect.py idea). A token already stored under another label would
