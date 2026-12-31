@@ -17,7 +17,7 @@ The pin list lives in THREE places the app reads: IndexedDB `store:pin-state:dfr
 `LSS-persisted.starred-local-code-sessions` and claude_desktop_config.json `preferences.epitaxyPrefs.starred-local-code-sessions`. Session
 ids differ per seat, so pins are mapped through `cliSessionId`. The design is in the plan (wiki handoffs, sidebar-sync-issue10-plan).
 
-Python's own writes: the global state file (one atomic replace, either after the decision and BEFORE any staged copy is built, or on explicit unpin confirmation), <gen>\\, and the one narrowing
+Python's own writes: the record index (.sidebar-record-index.json, --stage only; it can be deleted at any time), the global state file (one atomic replace, either after the decision and BEFORE any staged copy is built, or on explicit unpin confirmation), <gen>\\, and the one narrowing
 of a seat's baseline by --verify (under the seat lock, temp + replace, never creating the file); --forget and --reset delete files. Every profile, marker and config
 write is the rotator's. Stdlib only. Run as `py -3 -I sidebar-sync.py ...`.
 
@@ -49,7 +49,11 @@ import sidebar_ldb as L  # noqa: E402
 STATE = '.sidebar-sync-state.json'
 WORK = '.sidebar-sync-work'
 DECISION = 'decision.json'          # <gen>\decision.json: the not_synced / dismissed (and, groups on, groups_redo) seats, written just BEFORE the state commit (before the databases are staged)
+TIMINGS = 'timings.txt'             # <gen>\timings.txt: how long each part of the stage took, one line per finished part
 SYNC_LOCK = '.sidebar-sync.lock'
+RECORD_INDEX = '.sidebar-record-index.json'      # what the stage read from each chat record, so that an unchanged record is not read again (class RecordIndex)
+INDEX_HEAD = 'sidebar-record-index 1 '           # its first line: this, then the SHA-256 of the rest. Raise the number when read_record or the entry shape changes
+INDEX_SETTLE = 2                                 # s: a record written this recently is not indexed (a second write could leave the same size and time), as in sync-app-history.ps1
 # the ONE advice for dropped GROUP edits, true on every path (the rotator's $GroupRedoAdvice is the same text). Not on the seat that has them: its next baseline is its own stash, so repeating them there is no change.
 # Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too. It asks for a NEW switch without a problem (to another seat and back: a switch to the seat the app is on saves no baseline) instead of naming words of
 # the last line, which is reworded and cut at 80 characters. Five minutes: the check's second group read comes a little after three (--settle + --regroup, plus start-up and lock waits).
@@ -184,20 +188,68 @@ class View:
         return {r.sid for r in self.by_cli.get(cli, [])}
 
 
-def read_view(app_dir, acct):
-    """Every org folder of the account: <app>\\claude-code-sessions\\<acct>\\<org>\\local_*.json. Unreadable records are skipped."""
-    recs = {}
-    for p in glob.glob(os.path.join(app_dir, 'claude-code-sessions', acct, '*', 'local_*.json')):
+class RecordIndex:
+    """{account: {"<org>/<file>": [size, write time in ns, the read_record fields or null]}}. Only --stage uses it, under the sync lock and the history lock.
+    A missing, damaged or older-version file is an empty index: every record is read, as without one."""
+
+    def __init__(self, path, accts):
+        self.path, self.accts, self.read = path, {}, 0          # read: how many records the last read_view took from disk
         try:
-            j = jread(p)
-            cli = j.get('cliSessionId')
-            sid = j.get('sessionId') or os.path.splitext(os.path.basename(p))[0]
-            if not isinstance(cli, str) or not cli or not isinstance(sid, str):
-                continue
-            last = j.get('lastActivityAt')
-            recs[sid] = Rec(sid, cli, bool(j.get('isArchived')), last if isinstance(last, (int, float)) else 0, str(j.get('title') or sid), os.path.basename(os.path.dirname(p)))
+            with open(path, 'rb') as f:
+                head, body = f.readline(), f.read()
+            if head.decode('ascii').strip() == INDEX_HEAD + hashlib.sha256(body).hexdigest():
+                self.accts = {k: v for k, v in json.loads(body).items() if k in accts}
+        except (OSError, ValueError):
+            pass
+
+    def put(self, acct, entries):
+        """Saved after each account, so a stage that is cut off keeps what it read. A write that fails costs the next stage time, nothing else."""
+        if self.accts.get(acct) == entries:
+            return
+        self.accts[acct] = entries
+        body = json.dumps(self.accts, separators=(',', ':')).encode('ascii')
+        try:
+            with open(self.path + '.tmp', 'wb') as f:
+                f.write((INDEX_HEAD + hashlib.sha256(body).hexdigest() + '\n').encode('ascii') + body)
+            os.replace(self.path + '.tmp', self.path)
+        except OSError:
+            pass
+
+
+def read_record(p):
+    """[sid, cli, archived, last, title] of one record file, None when it names no session. Raises OSError, ValueError or AttributeError when it cannot be read."""
+    j = jread(p)
+    cli = j.get('cliSessionId')
+    sid = j.get('sessionId') or os.path.splitext(os.path.basename(p))[0]
+    if not isinstance(cli, str) or not cli or not isinstance(sid, str):
+        return None
+    last = j.get('lastActivityAt')
+    return [sid, cli, bool(j.get('isArchived')), last if isinstance(last, (int, float)) else 0, str(j.get('title') or sid)]
+
+
+def read_view(app_dir, acct, index=None):
+    """Every org folder of the account: <app>\\claude-code-sessions\\<acct>\\<org>\\local_*.json. Unreadable records are skipped (and never indexed).
+    With an `index`, a record whose size and write time are the indexed ones is not opened."""
+    recs, entries, read = {}, {}, 0
+    old = index.accts.get(acct, {}) if index else {}
+    for p in glob.glob(os.path.join(app_dir, 'claude-code-sessions', acct, '*', 'local_*.json')):
+        org = os.path.basename(os.path.dirname(p))
+        key = org + '/' + os.path.basename(p)
+        try:
+            st = os.stat(p)                      # before the read: a write in between leaves an entry that no longer matches. Not scandir's copy, which can be stale
+            e = old.get(key)
+            if not e or e[:2] != [st.st_size, st.st_mtime_ns]:
+                read += 1
+                e = [st.st_size, st.st_mtime_ns, read_record(p)]
+            if time.time() - st.st_mtime >= INDEX_SETTLE:
+                entries[key] = e
         except (OSError, ValueError, AttributeError):
             continue
+        if e[2]:
+            recs[e[2][0]] = Rec(*e[2], org)
+    if index:
+        index.read = read
+        index.put(acct, entries)
     return View(recs)
 
 
@@ -1523,6 +1575,27 @@ class HistLock:
             ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self.h))
 
 
+def part_timer(path):
+    """-> done(part): appends to `path` how long the part that just ended took. Written part by part, so a stage that is killed leaves the times of the parts it finished
+    (the part it was in is the one after the last line). Processor time far below elapsed time means the part was waiting: for the disk, a lock or a busy PC."""
+    start = time.perf_counter()
+    last = [start, time.process_time()]
+
+    def add(line):
+        try:
+            with open(path, 'a', encoding='utf-8', newline='\n') as f:
+                f.write(line + '\n')
+        except OSError:
+            pass                                 # a timing that cannot be written must not cost the pins
+
+    def done(part):
+        now = [time.perf_counter(), time.process_time()]
+        add('%8.2f s  %8.2f s  %8.2f s  %s' % (now[0] - last[0], now[1] - last[1], now[0] - start, part))
+        last[:] = now
+    add('stage started %s, after %.2f s of processor time to load\n   elapsed   processor  since start  part' % (time.strftime('%Y-%m-%d %H:%M:%S %z'), last[1]))
+    return done
+
+
 # ---- inputs from disk ---------------------------------------------------------------------------------------------------------
 
 def load_pending_dropped(seats_root):
@@ -1566,22 +1639,24 @@ def load_markers(seats_root, seats):
     return out
 
 
-def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known=None, extra=None, dfs=None, gstate=None):
+def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known=None, extra=None, dfs=None, gstate=None, index=None, done=lambda part: None):
     """views and stash pins, read only for the seats the decision needs: the target, every seat with a marker not yet merged, and (records only, for the report's
     titles) the leaving seat. `extra` = {seat: (ls_dir, idb_dir)} replaces a seat's stash dirs (dry run's live snapshot). `known` = {seat: Pins} already read by
-    this stage (the target's, read first): not read again."""
+    this stage (the target's, read first): not read again. `index` = the stage's RecordIndex, `done` = its part_timer."""
     merged = state['seats']
     pending = {s for s, m in markers.items() if merged.get(s, {}).get('dep') != m['dep'] or (gstate is not None and gstate['gdeps'].get(s) != m['dep'])}
     views, stash = {}, {}
     for s, acct in seats.items():
         need = s == target or s in pending or s in (extra or {})
         if need or s == leaving:
-            views[s] = read_view(app_dir, acct)
+            views[s] = read_view(app_dir, acct, index)
+            done('chat records of %s: %d sessions, %s' % (s, len(views[s].recs), '%d records read from disk' % index.read if index else 'no index'))
         if need:
             dirs = (extra or {}).get(s) or seat_dirs(os.path.join(seats_root, s))
             stash[s] = (known or {}).get(s) or read_pins(*dirs)
             if dfs is not None and s not in dfs:
                 dfs[s] = read_df(dirs[0])
+            done('pin databases of %s' % s)
     return views, stash
 
 
@@ -1755,6 +1830,7 @@ def run_stage(a):
     if os.path.exists(os.path.join(gdir, 'result.json')):          # a generation is used by one stage only (the rotator allocates it unique)
         sys.stderr.write('sidebar-sync: generation %s already has a result\n' % gen)
         return 1
+    done = part_timer(os.path.join(gdir, TIMINGS))
     res = {'status': 'skipped', 'n': 0, 'reason': ''}
     plan = None
     stash_cfg = ('refused: the target seat was not read', 'stash')
@@ -1798,7 +1874,9 @@ def run_stage(a):
         if tp.ok and os.path.exists(mp):
             marker_ok = check_marker(load_marker(mp), tp) is None
         write_text(os.path.join(gdir, 'stash-result.json'), jdump({'target': a.target, 'gen': gen, 'config': stash_cfg[0], 'config_pair': 'stash', 'marker_ok': marker_ok}))
+        done('pin databases of %s, its baseline and config' % a.target)
         with Lock(os.path.join(seats_root, SYNC_LOCK)), HistLock(os.path.join(seats_root, HIST_LOCK)):
+            done('waiting for the sync and history locks')
             spath = os.path.join(seats_root, STATE)
             state = load_state(spath)
             markers = load_markers(seats_root, seats)
@@ -1816,7 +1894,9 @@ def run_stage(a):
             if gdrop:
                 gskip = 'a group error (%s)' % gerr0
             dfs = {a.target: Df(False, 'its store cannot be saved') if gdrop else tdf} if gs0 is not None and tdf is not None else None
-            views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp}, dfs=dfs, gstate=gs0)
+            index = RecordIndex(os.path.join(seats_root, RECORD_INDEX), set(seats.values()))
+            done('sync state, departure markers and record index')
+            views, stash = gather(seats_root, app_dir, seats, a.target, state, markers, leaving=a.leaving, known={a.target: tp}, dfs=dfs, gstate=gs0, index=index, done=done)
             if gs0 is not None:
                 try:
                     gs0 = early_pending(gpath, gs0, seats, markers, stash, dfs, views)      # the FIRST durable group write, before anything that can fail
@@ -1853,6 +1933,7 @@ def run_stage(a):
             if gp is not None and gp.dirty:
                 write_gstate(gpath, gp.state)       # S25: the group state first; a failed write skips the stage BEFORE the pin commit, so nothing is half-committed
             write_state(spath, plan.state)          # THE COMMIT: the merged departures and what was read from the target; nothing here depends on the install
+            done('working out the changes and saving the state')
             gputs = gp.puts if gp is not None else None
             n = len(plan.adds) + len(plan.removes) + (gp.n if gputs else 0)
             if plan.new_list is not None:
@@ -1880,6 +1961,7 @@ def run_stage(a):
                     except Skip as e:
                         plan.skips.append(str(e))
                         n = 0
+                done('building the changed databases and the config')
                 if config_outcome.startswith('refused'):
                     plan.lines.append(config_outcome)
             if plan.skips:
@@ -1917,6 +1999,7 @@ def run_stage(a):
         res['groups_redo'] = sorted(plan.g.redo)
     res.update({'target': a.target, 'gen': gen, 'pair': 'staged' if (os.path.isdir(os.path.join(gdir, LS_DIR[0])) and os.path.isdir(os.path.join(gdir, IDB_DIR[0]))
                                                                       and os.path.exists(os.path.join(gdir, 'baseline.json'))) else 'stash'})
+    done('report')
     write_text(os.path.join(gdir, 'result.json'), jdump(res))
     print(summary_line(res, os.path.join(gdir, 'report.txt')))
     return 0
@@ -2977,7 +3060,7 @@ def run_reset(a):
                         os.unlink(os.path.join(d, f))
                     except FileNotFoundError:
                         pass
-            for f in (STATE, STATE + '.tmp', GSTATE, GSTATE + '.tmp'):          # the group state last: a state deleted alone replays every old marker
+            for f in (RECORD_INDEX, RECORD_INDEX + '.tmp', STATE, STATE + '.tmp', GSTATE, GSTATE + '.tmp'):          # the group state last: a state deleted alone replays every old marker
                 try:
                     os.unlink(os.path.join(a.seats, f))
                 except FileNotFoundError:
