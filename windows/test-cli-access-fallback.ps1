@@ -612,12 +612,13 @@ Check 'a saved cap that has run out does not count' ($logT -match 'no answer fro
 Invoke-TimeoutCase 'network'
 Check 'another network failure is not asked again, and is not called capped' ($rcT -eq 3 -and $script:probes['D'] -eq 1 -and $logT -match 'no answer from D: not known' -and $logT -notmatch 'every alternative is capped') "rc=$rcT count=$($script:probes['D']) $logT"
 Invoke-TimeoutCase 'http401'
-Check 'a dead token is not called possibly usable' ($logT -match 'every alternative is capped' -and $logT -notmatch 'no answer from') $logT
+Check 'a dead token is not called possibly usable, nor capped' ($logT -match 'cannot be used \(reasons above\): D; every other alternative is capped' -and $logT -notmatch 'no answer from') $logT
 Invoke-TimeoutCase 'http401' 'D'
 Check 'a dead token on the desktop-app seat stays visible beside the app-seat reason' ($logT -match 'D=sn/a/wn/a \(claude-account \(desktop app\) is on this seat; probe failed: http 401') $logT
 Initialize-TimeoutCase 'network+fable-disabled'
 $rows = @(Rank-Accounts $true); $d = $rows | Where-Object label -eq 'D'
-Check 'no usage reading, but Fable refused with a 403: refused, not possibly usable' (-not $d.unknown -and $d.why -match 'network.*subscription access refused \(403\)' -and (Get-NoSeatText $rows) -match '^Every account is capped') "unknown=$($d.unknown) why=$($d.why)"
+Check 'no usage reading, but Fable refused with a 403: refused, not possibly usable' (-not $d.unknown -and $d.why -match 'network.*subscription access refused \(403\)' -and $d.why -notmatch 'not marking disabled') "unknown=$($d.unknown) why=$($d.why)"
+Check 'a refused seat is named in the closing line, not counted as capped (#140)' ((Get-NoSeatText $rows) -match '^No account is usable\. Not a cap: D \(.*refused \(403\)\)\.') (Get-NoSeatText $rows)
 
 # --best and --switch best with no seat to offer: both exit, so each runs in a child. The child gets this file's probe mock and throwaway home; --switch itself is
 # not run (it writes the real user environment once it finds a seat), only the function that resolves its 'best'.
@@ -630,14 +631,29 @@ param([string]`$How)
 if (`$How -eq 'best') { & '$($PSScriptRoot -replace "'", "''")/claude-cli-account.ps1' --best; exit `$LASTEXITCODE } else { Resolve-Target 'best' }
 "@
 $tryAgain = 'No usable account answered. Try again.'; $allCapped = 'Every account is capped. Nothing to switch to.'
-foreach ($t in @('resolve','timeout','',$tryAgain), @('resolve','timeout','D',$allCapped), @('best','network','',$tryAgain), @('best','timeout','D',$allCapped)) {
+foreach ($t in @('resolve','timeout','',$tryAgain), @('resolve','timeout','D',$allCapped), @('best','network','',$tryAgain), @('best','timeout','D',$allCapped), @('best','http401','','No account is usable. Not a cap: D (probe failed: http 401'), @('best','http401','D',$allCapped)) {
   Initialize-TimeoutCase $t[1] $t[2]
   $env:CLAUDE_ROTATOR_TEST_PLAN_D = $t[1]
   $out = pwsh -NoProfile -File $kid $t[0] *>&1 | Out-String; $rcK = $LASTEXITCODE
-  $row = if ($t[0] -eq 'resolve') { $true } elseif ($t[2]) { $out -match 'D\s+UNUSABLE \(claude-account' } else { $out -match 'D\s+NO ANSWER' }
+  $row = if ($t[0] -eq 'resolve') { $true } elseif ($t[2]) { $out -match 'D\s+UNUSABLE \(claude-account' } elseif ($t[1] -eq 'http401') { $out -match 'D\s+UNUSABLE \(probe failed' } else { $out -match 'D\s+NO ANSWER' }
   Check "$(if ($t[0] -eq 'best') { '--best' } else { '--switch best' }): D $($t[1])$(if ($t[2]) { ', the desktop-app seat' }) -> $($t[3])" ($rcK -eq 1 -and $out.Contains($t[3]) -and $row) "rc=$rcK $out"
 }
+# D answers with an error and no usage figures, every other seat is capped: D is the last resort, and its usage is shown as unknown (#141)
+Initialize-TimeoutCase 'default-500'; $env:CLAUDE_ROTATOR_TEST_PLAN_D = 'default-500'
+$out = pwsh -NoProfile -File $kid 'best' *>&1 | Out-String
+Check '--best shows an unread seat as n/a, not 0%' ($LASTEXITCODE -eq 0 -and $out -match 'D\s+session\s+n/a\s+weekly\s+n/a \(renews \?') $out
 $env:CLAUDE_ROTATOR_TEST_PLAN_D = $null
+Invoke-TimeoutCase 'default-500'
+Check 'the rotation takes an unread seat when no other is usable, and logs its usage as unknown' ((Get-ActiveLabel) -eq 'D' -and $rcT -eq 0 -and $logT -match "ROTATED 'B' -> D \(.*\) session n/a, weekly n/a") "rc=$rcT active=$(Get-ActiveLabel) $logT"
+# beside measured seats it comes last, however full they are: under the bar, and over it when the active seat is blocked
+foreach ($used in 0.50, 0.95) {
+  Reset-Case; Clear-AppIdentity; $script:plan['A'] = 'default-500'
+  foreach ($l in 'B','C','D','E','F') { $script:head[$l] = $used }
+  $order = @(Rank-Accounts $true).label -join ''
+  $script:UnknownProbeMemo = @{}
+  $pick = (Select-RotationTarget 90 -OverBarFallback:($used -gt 0.9)).label
+  Check "an unread seat comes after seats measured at $used" ($order -match 'A$' -and $pick -and $pick -ne 'A') "order=$order pick=$pick"
+}
 Clear-AppIdentity
 Reset-Case; Clear-AppIdentity; Set-Active 'A'; $script:plan['A'] = 'timeout'
 $null = Invoke-CheckRotate 0 $false $true 'test'

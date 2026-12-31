@@ -919,8 +919,10 @@ function Rank-Accounts {
       $isApp  = ($appSeats -contains $l)
       $capped = [bool]$u.net -and ((Test-CapCached $l 'default') -or (Test-CapCached $l 'fable'))
       $refused = [bool]$u.net -and [bool](Read-AccessDisabled $l)
-      $why = "$(if ($isApp) { 'claude-account (desktop app) is on this seat; ' })$($u.note)$(if ($refused) { '; subscription access refused (403)' } elseif ($capped) { '; cached cap in force' })"
-      [pscustomobject]@{ label=$l; usable=$false; why=$why; access=$whyAccess; net=[bool]$u.net; unknown=([bool]$u.net -and -not $isApp -and -not $capped -and -not $refused); score=9 }
+      $note = if ($refused) { $u.note -replace '; not marking disabled', '' } else { $u.note }     # Fable's 403 in the same run did mark it
+      $why = "$(if ($isApp) { 'claude-account (desktop app) is on this seat; ' })$note$(if ($refused) { '; subscription access refused (403)' } elseif ($capped) { '; cached cap in force' })"
+      [pscustomobject]@{ label=$l; usable=$false; why=$why; access=$whyAccess; net=[bool]$u.net; unknown=([bool]$u.net -and -not $isApp -and -not $capped -and -not $refused)
+                       broken=(-not $isApp -and ($refused -or -not $u.net)); score=9 }     # broken: refused, or its token or service failed; waiting for a reset does not help
       continue
     }
     $s5 = [double]$u.s5_util; $w7 = [double]$u.w7_util
@@ -951,22 +953,22 @@ function Rank-Accounts {
     [pscustomobject]@{
       label = $l; usable = (-not $capped -and -not $fCapped -and -not $fDenied -and -not $isApp); why = $why; access = $(if ($fDenied) { 'disabled' } else { 'ok' })
       w7reset = $(if ($u.w7_reset) { [int64]$u.w7_reset } else { [int64]::MaxValue })
-      # A cap supplied only by the cache came with a reading that read no window: a number that reading did not carry is not a 0%
-      # reading (a missing s5_util or w7_util casts to 0), so report it as unknown. The NO USABLE TARGET line prints n/a for $null,
-      # and usage-history.py --backfill parses that line. A w7_util the reading did carry is kept, even beside a cached weekly cap.
+      # A number the reading did not carry (an error status with no usage figures) is not a 0% reading (a missing s5_util or w7_util casts
+      # to 0), so report it as unknown, unless the reading itself says capped. It is printed as n/a, and usage-history.py --backfill parses
+      # those log lines. A w7_util the reading did carry is kept, even beside a cached weekly cap.
       score = [math]::Max($s5, $w7)
-      # (s5_util is always missing here: a cache-only cap needs $noWin, which requires it. w7_util is not part of $noWin.)
-      s5 = $(if ($capped -and -not $capLive) { $null } else { $s5 })
-      w7 = $(if ($capped -and -not $capLive -and $null -eq $u.w7_util) { $null } else { $w7 })
+      s5 = $(if (-not $capLive -and $null -eq $u.s5_util) { $null } else { $s5 })
+      w7 = $(if (-not $capLive -and $null -eq $u.w7_util) { $null } else { $w7 })
       fable = $(if ($fu.ok -and $null -ne $fu.oi7_util) { [double]$fu.oi7_util } else { $null })
-      fableCapped = $fCapped
+      fableCapped = $fCapped; broken = ($fDenied -and -not $isApp)
     }
   }
   # Rank on the SESSION window alone. Weekly is no longer a reason to avoid an account (it is
   # cap-only now), and sorting by max(session,weekly) actively penalised a high-weekly account —
-  # exactly backwards from "burn weekly through to 100%".
-  @($rows | Sort-Object @{ e = { -not $_.usable } }, s5)
+  # exactly backwards from "burn weekly through to 100%". A seat whose session figure is unknown comes after every measured one (#141).
+  @($rows | Sort-Object @{ e = { -not $_.usable } }, @{ e = { $null -eq $_.s5 } }, s5)
 }
+function Format-Share($Value) { if ($null -eq $Value) { 'n/a' } else { '{0}%' -f [int][math]::Round($Value * 100) } }
 
 # ---------- automatic rotation (--check-rotate, driven by a scheduled task) ----------
 # One SHOT per tick, not a resident loop: a loop dies at reboot, orphans, and needs supervising.
@@ -1503,13 +1505,12 @@ function Invoke-CheckRotateCore {
     # the owner — the same boundary codex_failover_review.py draws around redeeming a reset.
     $rows = @(Rank-Accounts $false $false)
     $silent = @($rows | Where-Object { $_.unknown -and $_.label -ne $act }).label -join ', '
+    $broken = @($rows | Where-Object { $_.broken -and $_.label -ne $act }).label -join ', '
     $detail = ($rows | ForEach-Object {
-                 $sTxt = if ($null -eq $_.s5) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.s5*100) }
-                 $wTxt = if ($null -eq $_.w7) { 'n/a' } else { '{0}%' -f [int][math]::Round($_.w7*100) }
-                 "{0}=s{1}/w{2}{3}" -f $_.label, $sTxt, $wTxt, $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
+                 "{0}=s{1}/w{2}{3}" -f $_.label, (Format-Share $_.s5), (Format-Share $_.w7), $(if ($_.why) { " ($($_.why))" } else { '' }) }) -join ' '
     Write-RotateLog "NO USABLE TARGET - staying on '$act'. $detail" Red
-    if ($silent) { Write-RotateLog "  no answer from ${silent}: not known to be unusable, the next check asks again." DarkYellow }
-    else { Write-RotateLog ("  every alternative is capped, fable-capped, the desktop-app seat{0}. Owner action needed." -f $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red }
+    if ($silent) { Write-RotateLog "  no answer from ${silent}: not known to be unusable, it is asked again the next time the seats are ranked." DarkYellow }
+    else { Write-RotateLog ("  {0} is capped, fable-capped, the desktop-app seat{1}. Owner action needed." -f $(if ($broken) { "cannot be used (reasons above): $broken; every other alternative" } else { 'every alternative' }), $(if ($overBar) { ', or already at 100% session' } else { ", or already >= $sessBar% session" })) Red }
     # Only memoize the over-bar decision: it does not depend on the active seat's omitted usage caches.
     # A process-local failed probe can hide a cache reading that the next process would see.
     $rankedInputs = if ($observation) { $observation.inputs }
@@ -1531,8 +1532,7 @@ function Invoke-CheckRotateCore {
   $target = if ($win.usageUnknown) {
     "{0} ({1}) usage unknown (network); not marked disabled" -f $win.label, (Profile-Email $win.label)
   } else {
-    "{0} ({1}) session {2}%, weekly {3}%, fable {4}" -f $win.label, (Profile-Email $win.label),
-            [int][math]::Round($win.s5 * 100), [int][math]::Round($win.w7 * 100),
+    "{0} ({1}) session {2}, weekly {3}, fable {4}" -f $win.label, (Profile-Email $win.label), (Format-Share $win.s5), (Format-Share $win.w7),
             $(if ($null -eq $win.fable) { 'unknown' } else { "$([int][math]::Round($win.fable*100))%" })
   }
   if ($DryRun) {
@@ -1641,8 +1641,10 @@ function Select-RotationTarget {
     return $null
   }
   $usable = @(Rank-Accounts $true $false -NoTargetObservation $NoTargetObservation | Where-Object { $_.usable })
+  $blind  = @($usable | Where-Object { $null -eq $_.s5 })     # its probe gave no session figure: a last resort, after every measured seat (#141)
+  $usable = @($usable | Where-Object { $null -ne $_.s5 })
   $viable = @($usable | Where-Object { ([int][math]::Round($_.s5 * 100)) -lt $Bar })
-  if (-not $viable -and -not $OverBarFallback) { return $null }
+  if (-not $viable -and -not $blind -and -not $OverBarFallback) { return $null }
   # Among viable seats, prefer the one whose WEEKLY window renews SOONEST (owner, 2026-08-16):
   # that quota is use-it-or-lose-it, so burn the most perishable first. It costs nothing to know —
   # the reset epoch rides along on the session probe we already paid for. Same reasoning as
@@ -1653,7 +1655,7 @@ function Select-RotationTarget {
   $ordered = if ($roomy) { @($roomy | Sort-Object { [int64]$_.w7reset }) } else { @($viable | Sort-Object s5) }
   # One ranking, one pass, each seat probed once: a seat the loop below rejects (Fable-capped) is never tried again.
   if ($OverBarFallback) { $ordered = @($ordered) + @($usable | Where-Object { @($ordered).label -notcontains $_.label -and ([int][math]::Round($_.s5 * 100)) -lt 100 } | Sort-Object s5) }
-  foreach ($c in $ordered) {
+  foreach ($c in @($ordered) + $blind) {
     $fu = Get-UsageCached $c.label $true 'fable' '-fable' -FableWrites $NoTargetObservation.fableWrites
     if ($fu.access -eq 'disabled') { continue }                       # the Fable probe was an explicit access refusal: never a target
     if ($fu.ok -and $fu.oi7_stat -eq 'rejected') { continue }         # Gate C needs Fable
@@ -1761,7 +1763,10 @@ function Save-ProfileToken {
 
 # Why --best and --switch best have no seat to offer (`unknown`: see Rank-Accounts).
 function Get-NoSeatText($Rows) {
-  if ($Rows.unknown -contains $true) { 'No usable account answered. Try again.' } else { 'Every account is capped. Nothing to switch to.' }
+  if ($Rows.unknown -contains $true) { return 'No usable account answered. Try again.' }
+  $broken = @($Rows | Where-Object broken | ForEach-Object { "$($_.label) ($($_.why))" }) -join ', '
+  if ($broken) { return "No account is usable. Not a cap: $broken. Any other is capped or the desktop-app seat." }
+  'Every account is capped. Nothing to switch to.'
 }
 
 function Resolve-Target {
@@ -1772,7 +1777,7 @@ function Resolve-Target {
     $r = @(Rank-Accounts $true)
     $w = @($r | Where-Object usable)[0]
     if (-not $w) { Write-Host (Get-NoSeatText $r) -ForegroundColor Red; exit 1 }
-    Write-Host ("Best headroom: {0} ({1}) - session {2}%" -f $w.label, (Profile-Email $w.label), [int][math]::Round($w.s5 * 100)) -ForegroundColor Cyan
+    Write-Host ("Best headroom: {0} ({1}) - session {2}" -f $w.label, (Profile-Email $w.label), (Format-Share $w.s5)) -ForegroundColor Cyan
     if ($w.fableCapped) { Write-Host "  NOTE: its FABLE window is capped - fine for Opus/Sonnet work, not for a Fable review." -ForegroundColor DarkYellow }
     return $w.label
   }
@@ -1897,7 +1902,7 @@ switch ($mode) {
   'best' {
     $r = Rank-Accounts $true
     # Same order the watcher rotates in, so what you read is what it would do.
-    $r = @(@($r | Where-Object usable | Sort-Object { [int64]$_.w7reset }) + @($r | Where-Object { -not $_.usable } | Sort-Object s5))
+    $r = @(@($r | Where-Object usable | Sort-Object { $null -eq $_.s5 }, { [int64]$_.w7reset }) + @($r | Where-Object { -not $_.usable } | Sort-Object s5))
     if (-not $r) { Write-Host "No profiles with tokens." -ForegroundColor Yellow; exit 1 }
     $act = Get-ActiveLabel
     Write-Host ""
@@ -1908,9 +1913,9 @@ switch ($mode) {
       if (-not $x.usable) { Write-Host ("  {0} {1,-8} UNUSABLE ({2})" -f $mark, $x.label, $x.why) -ForegroundColor Red; continue }
       $fs = if ($null -eq $x.fable) { 'fable  n/a' }
             else { "fable {0,3}%{1}" -f [int][math]::Round($x.fable * 100), $(if ($x.fableCapped) { ' CAPPED' } else { '' }) }
-      Write-Host ("  {0} {1,-8} session {2,3}%   weekly {3,3}% (renews {4,-6})   {5}   {6}" -f `
-        $mark, $x.label, [int][math]::Round($x.s5 * 100), [int][math]::Round($x.w7 * 100),
-        (RelReset $x.w7reset), $fs, (Profile-Email $x.label))
+      Write-Host ("  {0} {1,-8} session {2,4}   weekly {3,4} (renews {4,-6})   {5}   {6}" -f `
+        $mark, $x.label, (Format-Share $x.s5), (Format-Share $x.w7),
+        (RelReset $(if ($x.w7reset -ne [int64]::MaxValue) { $x.w7reset })), $fs, (Profile-Email $x.label))
     }
     $win = @($r | Where-Object usable)[0]
     Write-Host ""

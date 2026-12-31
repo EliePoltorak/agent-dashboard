@@ -3348,7 +3348,7 @@ def _pct(m, i=1):
 
 def parse_log_line(msg):
     """-> {label: {"w": x, "f": y}} (fractions, only the keys this line carries)."""
-    m = re.match(r"ROTATED '[A-Za-z]+' -> ([A-Za-z]+) \(.*?\) session \d+%, weekly (\d+)%(?:, fable (\d+)%)?", msg)
+    m = re.match(r"ROTATED '[A-Za-z]+' -> ([A-Za-z]+) \(.*?\) session (?:\d+%|n/a), weekly (\d+)%(?:, fable (\d+)%)?", msg)
     if m:
         v = {"w": _pct(m, 2)}
         if m.group(3) is not None:
@@ -7813,6 +7813,7 @@ def selftest():
     assert parse_log_line("ROTATED 'Personal' -> Work (w@x.org) session 0%, weekly 41%, fable 14%") == {"Work": {"w": 0.41, "f": 0.14}}
     assert parse_log_line("ROTATED 'F' -> Work (w@x.org) session 0%, weekly 41%") == {"Work": {"w": 0.41}} and parse_log_line("ROTATED 'Personal' -> A (a@x.org) session 0%, weekly 7%") == {"A": {"w": 0.07}}
     assert parse_log_line("NO USABLE TARGET - staying on 'Work'. Personal=s0%/w80% Work=s1%/w60% C=s0%/w5% (capped)") == {"Personal": {"w": 0.8}, "Work": {"w": 0.6}, "C": {"w": 0.05}}
+    assert parse_log_line("ROTATED 'F' -> A (a@x.org) session n/a, weekly 7%, fable unknown") == {"A": {"w": 0.07}} and parse_log_line("ROTATED 'F' -> A (a@x.org) session n/a, weekly n/a, fable 3%") == {}
     # a seat whose session usage is unknown (the rotator prints n/a) still yields its weekly reading; an unknown weekly yields nothing
     assert parse_log_line("NO USABLE TARGET - staying on 'Work'. A=sn/a/w10% (capped (cached cap in force)) B=sn/a/wn/a (capped (cached cap in force)) C=s5%/w20%") == {"A": {"w": 0.1}, "C": {"w": 0.2}}
     assert parse_log_line("TRIGGER: active account 'Personal' WEEKLY window CAPPED at 100% (session 20%) [via proxy]") == {"Personal": {"w": 1.0}}

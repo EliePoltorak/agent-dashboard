@@ -840,7 +840,7 @@ Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --
   (($src -match '\$in0 = if \(\$ForceNow -and -not \$DryRun -and \$Threshold -le 0\) \{ Get-RankingInputs \$act \}') -and ($src -match 'if \(\$in0 -and \(Test-NoTargetRepeat \$st\.noTarget \$act \$now \$in0\)\)') -and ($src -match '\$st\.noTarget = \$null')) 'the call sites changed'
 # Exercise --now's actual core, selector, and ranking without real accounts or probes.
 & {
-  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts') {
+  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts', 'Format-Share') {
     . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
   }
   $Root = Join-Path ([IO.Path]::GetTempPath()) ("rot97-race-" + [guid]::NewGuid().ToString('N'))
@@ -909,7 +909,7 @@ Check '#97 Invoke-CheckRotateCore skips through Test-NoTargetRepeat, only for --
 
 # Apply the real cache writer to a stable Fable rejection, then distinguish a later publisher's allowance.
 & {
-  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts', 'Get-UsageCached', 'Write-UsageCacheFile',
+  foreach ($n in 'Invoke-CheckRotateCore', 'Select-RotationTarget', 'Rank-Accounts', 'Format-Share', 'Get-UsageCached', 'Write-UsageCacheFile',
                 'Read-UsageCacheFile', 'Get-CacheObservationMs', 'Get-FableObservationMs', 'Set-CacheClaimInference', 'Set-FableClaimInference') {
     . ([scriptblock]::Create($ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text))
   }
