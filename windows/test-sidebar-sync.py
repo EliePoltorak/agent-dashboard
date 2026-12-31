@@ -3,7 +3,9 @@
   py -3 -I windows/test-sidebar-sync.py
 """
 import contextlib
+import hashlib
 import importlib.util
+import inspect
 import io
 import itertools
 import json
@@ -5135,6 +5137,188 @@ def test_groups_r1(tmp):
         check('R-DE unconfirmed visit, %s: %s' % (label, 'reported' if want else 'not reported'), any('(reordered groups)' in x for x in lines) == want and ('D' in gp.redo) == want, str(lines))
 
 
+def test_record_index(tmp):
+    """The record index (#92): never another result than reading every record, only fewer reads."""
+    root = os.path.join(tmp, 'ri')
+    check('RI read_record is the one this index version was made with (changed it? raise the number in INDEX_HEAD, then update both here)',
+          (SS.INDEX_HEAD, hashlib.sha256(inspect.getsource(SS.read_record).encode()).hexdigest()[:16]) == ('sidebar-record-index 1 ', 'd5e43d46a8be6e8b'))
+    old = time.time() - 3600
+
+    def path(w, acct, sid, org=ORG):
+        return os.path.join(w.app, 'claude-code-sessions', acct, org, sid + '.json')
+
+    def age(w, back=0):
+        for d, _, fs in os.walk(os.path.join(w.app, 'claude-code-sessions')):
+            for f in fs:
+                os.utime(os.path.join(d, f), (old - back, old - back))
+
+    def flat(v):
+        return [(k, [getattr(r, a) for a in SS.Rec.__slots__]) for k, r in v.recs.items()], {c: [r.sid for r in rs] for c, rs in v.by_cli.items()}
+
+    def look(w, accts=('ac',)):
+        """(records read from disk, is the result the one without an index) of a new process over these accounts."""
+        ix, n, same = SS.RecordIndex(os.path.join(w.seats, SS.RECORD_INDEX), {'ac', 'ad'}), 0, True
+        for ac in accts:
+            v = SS.read_view(w.app, ac, ix)
+            n += ix.read
+            same = same and flat(v) == flat(SS.read_view(w.app, ac))
+        return n, same
+
+    w = World(root)
+    ipath = os.path.join(w.seats, SS.RECORD_INDEX)
+    for i in range(6):
+        w.rec('ac', 'local_%d' % i, 'cli%d' % (i // 2), archived=i % 2 == 0, last=i + 0.5, title='\u05e9\u05dc\u05d5\u05dd %d' % i)
+        w.rec('ad', 'local_d%d' % i, 'cli%d' % i)
+    w.rec('ac', 'local_0', 'cliOther', org='org-2')                               # one session id in two workspaces: the last one read counts, with the index too
+    for name, body in (('local_nocli', '{"sessionId":"x"}'), ('local_broken', '{"sessionId":'), ('local_list', '[]'), ('local_bare', '{"cliSessionId":"cliB","lastActivityAt":"no"}')):
+        open(path(w, 'ac', name), 'w').write(body)
+    age(w)
+    check('RI first look: every record is read, same result as without an index', look(w, ('ac', 'ad')) == (17, True))
+    check('RI second look: only the two unreadable records are opened again, same result', look(w, ('ac', 'ad')) == (2, True))
+
+    w.rec('ac', 'local_1', 'cli0', title='t', last=99)
+    check('RI a changed record is read', look(w) == (3, True))
+    os.utime(path(w, 'ac', 'local_1'), (old, old))
+    look(w)
+    was = os.path.getsize(path(w, 'ac', 'local_1'))
+    w.rec('ac', 'local_1', 'cli0', title='u', last=99)
+    os.utime(path(w, 'ac', 'local_1'), (old + 60, old + 60))
+    check('RI same size, new write time: read', os.path.getsize(path(w, 'ac', 'local_1')) == was and look(w) == (3, True))
+    w.rec('ac', 'local_1', 'cli0', title='longer', last=99)
+    os.utime(path(w, 'ac', 'local_1'), (old + 60, old + 60))
+    check('RI same write time, new size: read', look(w) == (3, True))
+    w.drop_rec('ac', 'local_2')
+    check('RI a deleted record is gone from the result and from the index', look(w) == (2, True) and 'local_2.json' not in open(ipath).read())
+    open(path(w, 'ac', 'local_3'), 'w').write('{"sess')
+    os.utime(path(w, 'ac', 'local_3'), (old + 60, old + 60))
+    check('RI a record that got damaged is skipped, never served from the index', look(w) == (3, True) and 'local_3' not in SS.read_view(w.app, 'ac', SS.RecordIndex(ipath, {'ac'})).recs)
+    w.rec('ac', 'local_new', 'cliN')
+    check('RI a record written less than 2 s ago is not indexed: read again next time', look(w) == (4, True) and look(w) == (4, True))
+    age(w)
+    look(w, ('ac', 'ad'))
+
+    good = open(ipath, 'rb').read()
+    flip = good.replace(b'true', b'false', 1)                                     # still valid JSON, but another answer
+    for label, bad in (('cut short', good[:len(good) // 2]), ('one value changed', flip), ('empty', b''), ('not an index', b'\xff\x00\n[]'),
+                       ('another version', good.replace(b'index 1 ', b'index 0 ', 1))):
+        assert bad != good
+        open(ipath, 'wb').write(bad)
+        check('RI damaged index (%s): everything is read, same result' % label, look(w, ('ac', 'ad')) == (17, True))
+    os.unlink(ipath)
+    check('RI missing index: everything is read', look(w, ('ac', 'ad')) == (17, True))
+    os.unlink(ipath)
+    os.mkdir(ipath)
+    check('RI an index that cannot be read or written: same result', look(w) == (11, True) and look(w) == (11, True))
+    os.rmdir(ipath)
+    look(w, ('ac', 'ad'))
+    check('RI an account that is no seat any more leaves the index', 'local_d0' in open(ipath).read()
+          and SS.read_view(w.app, 'ac', SS.RecordIndex(ipath, {'ac'})) and list(SS.RecordIndex(ipath, {'ac'}).accts) == ['ac'])
+
+    # the whole stage: with a warm index, with none and with a damaged one, the same pins, groups and committed state
+    accts = {s: GA[s] for s in ('C', 'D', 'E')}
+
+    def world(name, groups=False):
+        """C pinned 1 and 5 (archived) and, with groups, made a group; E unpinned 7; both departures are unmerged. D has 7 pinned."""
+        x = World(os.path.join(root, name))
+        for s, ac in accts.items():
+            x.seat(s, ac, [])
+            for i in range(8):
+                x.rec(ac, 'local_%s%d' % (s, i), 'cli%d' % i, archived=i == 5, last=i)
+        x.rec(accts['C'], 'local_C1b', 'cli1', archived=True, last=50)
+        age(x)
+        x.state({'cli%d' % i: i == 7 for i in range(8)})
+        for s, before, after, at in (('E', ['local_E7'], [], 1), ('C', [], ['local_C1', 'local_C5'], 2)):
+            x.set_pins(s, after)
+            if groups:
+                gdepart(x, s, mk_df(gscope(s), []), mk_df(gscope(s), [('cg-a', 'Alpha')], {'local_C1': 'cg-a', 'local_C6': 'cg-a'}) if s == 'C' else mk_df(gscope(s), []), dep='d' + s, at=at, pins=before)
+            else:
+                x.marker(s, x.baseline(s, before), dep='d' + s, at=at)
+        x.set_pins('D', ['local_D7'])
+        if groups:
+            put_df(x, 'D', mk_df(gscope('D'), []))
+        json.dump({'preferences': {'epitaxyPrefs': {SS.CFG_PIN: ['local_D7']}}}, open(os.path.join(x.app, 'claude_desktop_config.json'), 'w', newline='\n'), indent=2)
+        return x
+
+    for groups in (False, True):
+        got = {}
+        for mode in ('none', 'warm', 'damaged'):
+            x = world('%s%d' % (mode, groups), groups)
+            xi = os.path.join(x.seats, SS.RECORD_INDEX)
+            if mode != 'none':
+                ix = SS.RecordIndex(xi, set(accts.values()))
+                for ac in accts.values():
+                    SS.read_view(x.app, ac, ix)
+            for s, ac in accts.items():                                            # one record per account changes after the index was made
+                x.rec(ac, 'local_%s6' % s, 'cli6', archived=True, last=70)
+            if mode == 'damaged':
+                open(xi, 'r+b').truncate(200)
+            g = x.stage('C', 'D', 'gx', groups=groups)
+            tm = g.f(SS.TIMINGS)
+            got[mode] = (g.rc, g.result, g.pins(), g.f('report.txt'), x.committed(), g.f('config.json')['b64'], (gmembers(gen_df(g).obj, gscope('D')), ops_of(x)) if groups else None)
+            check('RI stage (%s index, groups %s): the timings name each part' % (mode, groups),
+                  all(t in tm for t in ('stage started ', 'waiting for the sync and history locks', 'pin databases of E', 'building the changed databases')) and tm.rstrip().endswith('report')
+                  and all('chat records of %s: %d sessions, %d records read from disk' % (s, n, 1 if mode == 'warm' else n) in tm for s, n in (('C', 9), ('D', 8), ('E', 8))), tm)
+        check('RI stage, groups %s: the same pins, groups, report and state with a warm, a damaged and no index' % groups,
+              got['none'] == got['warm'] == got['damaged'] and got['none'][2] == ['local_D1', 'local_D5'] and got['none'][1]['status'] == 'synced'
+              and (not groups or got['none'][6][0] == {'local_D1': 'Alpha', 'local_D6': 'Alpha'}), str(got))
+
+    # a stage cut off after the first account keeps that account, and its timings say how far it came
+    x = world('cut')
+    real, calls = SS.read_view, []
+
+    def cut(app, acct, index=None):
+        calls.append(acct)
+        if len(calls) == 2:
+            raise KeyboardInterrupt                                                # not an Exception: nothing in the stage handles it, as with a kill
+        return real(app, acct, index)
+    SS.read_view = cut
+    try:
+        x.stage('C', 'D', 'gc')
+        stopped = False
+    except KeyboardInterrupt:
+        stopped = True
+    finally:
+        SS.read_view = real
+    tm = open(os.path.join(x.seats, SS.WORK, 'gc', SS.TIMINGS)).read()
+    kept = SS.RecordIndex(os.path.join(x.seats, SS.RECORD_INDEX), set(accts.values())).accts
+    check('RI cut off after the first account: that account is kept', stopped and calls[0] == accts['C'] and list(kept) == calls[:1] and len(kept[calls[0]]) == 9, str(calls))
+    check('RI cut off: the timings show the finished parts only', 'chat records of C' in tm and 'chat records of D' not in tm and 'pin databases of C' not in tm and x.committed()['gen'] == 'g0', tm)
+    g = x.stage('C', 'D', 'gd')
+    check('RI the next stage does not read that account again', 'chat records of C: 9 sessions, 0 records' in g.f(SS.TIMINGS) and g.pins() == ['local_D1', 'local_D5'], g.f(SS.TIMINGS))
+
+    # cut off in the middle of an account: what was read of it is kept, and the entries it had not reached yet are not lost
+    y = World(os.path.join(root, 'mid'))
+    for i in range(9):
+        y.rec('ac', 'local_%d' % i, 'cli%d' % i)
+    age(y)
+    yi, real_rec, real_save, n = os.path.join(y.seats, SS.RECORD_INDEX), SS.read_record, SS.INDEX_SAVE, []
+
+    def cut_rec(p):
+        n.append(p)
+        if len(n) == 5:
+            raise KeyboardInterrupt
+        return real_rec(p)
+
+    def cut_view():
+        n.clear()
+        SS.read_record, SS.INDEX_SAVE = cut_rec, 0
+        try:
+            SS.read_view(y.app, 'ac', SS.RecordIndex(yi, {'ac'}))
+            return False
+        except KeyboardInterrupt:
+            return True
+        finally:
+            SS.read_record, SS.INDEX_SAVE = real_rec, real_save
+    check('RI cut off inside an account: the 4 records it read are kept, the next look reads the other 5', cut_view() and look(y) == (5, True) and look(y) == (0, True))
+    age(y, 60)
+    check('RI cut off inside an account it knew: the entries not reached stay, and are not believed for a changed file',
+          cut_view() and len(SS.RecordIndex(yi, {'ac'}).accts['ac']) == 9 and look(y) == (5, True))
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        SS.main(['--reset', '--seats', x.seats, '--app', x.app])
+    check('RI --reset removes the index', not os.path.exists(os.path.join(x.seats, SS.RECORD_INDEX)))
+
+
 def idle_priority():
     """Owner rule 10e: the test and every child it starts run at IDLE priority."""
     if os.name == 'nt':
@@ -5155,6 +5339,8 @@ def main():
         if '--fix3-only' in sys.argv:            # just the fix-round-3 tests
             test_groups_fix3(tmp)
             test_groups_prepush(tmp)
+        elif '--index-only' in sys.argv:         # just the record index (#92)
+            test_record_index(tmp)
         elif '--r1-only' in sys.argv:            # just the PR #111 round-1 fix tests
             test_groups_copies()
             test_groups_r1(tmp)
@@ -5166,6 +5352,7 @@ def main():
                 test_stage_guard(tmp)
                 test_v8_versions()
                 test_logic(tmp)
+                test_record_index(tmp)
             test_groups(tmp)
             test_groups_fix1(tmp)
             test_groups_fix2(tmp)
