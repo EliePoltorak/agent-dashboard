@@ -452,6 +452,12 @@ class StageGuard:
         self.tables = {}
         self.logs = None
 
+    def fork(self):
+        """A guard with the same proofs for ONE staging copy: what is appended to that copy is not expected of the next one."""
+        g = StageGuard(self.keep)
+        g.hashes, g.tables, g.logs = {n: h.copy() for n, h in self.hashes.items()}, self.tables, self.logs
+        return g
+
     def check(self, path, digest):
         name = os.path.basename(path)
         if self.logs is None:                    # never overwrite a proof, even on retry after a failed first read

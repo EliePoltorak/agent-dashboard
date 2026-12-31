@@ -1,0 +1,27 @@
+{
+ "prefs": [
+  "pinnedOrder",
+  "homeProjectsPinnedOrder",
+  "groupByByMode",
+  "sortByByMode",
+  "recentsTypeFilter",
+  "recentsStatusFilter",
+  "coworkActivityDays",
+  "recentsOwnerPick",
+  "recentsScheduledFilter",
+  "routinesSidebarPlacement",
+  "navPinnedIds",
+  "navPinV"
+ ],
+ "groupFields": [
+  "customGroups",
+  "customGroupAssignments",
+  "customGroupOrder",
+  "customGroupOrderedIds",
+  "customGroupFiledApart",
+  "customGroupRecentsShow",
+  "customGroupFilingStars"
+ ],
+ "sections": "sidebarSections",
+ "source": "claude.ai bundle of 2026-12-12/13 (spec $F / Lj / serverPartialize KyG); code reading. A key a future app build adds is missing from the base (local wins for it): re-run the journey after an app update."
+}
