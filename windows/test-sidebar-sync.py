@@ -3,7 +3,9 @@
   py -3 -I windows/test-sidebar-sync.py
 """
 import contextlib
+import hashlib
 import importlib.util
+import inspect
 import io
 import itertools
 import json
@@ -5138,6 +5140,8 @@ def test_groups_r1(tmp):
 def test_record_index(tmp):
     """The record index (#92): never another result than reading every record, only fewer reads."""
     root = os.path.join(tmp, 'ri')
+    check('RI read_record is the one this index version was made with (changed it? raise the number in INDEX_HEAD, then update both here)',
+          (SS.INDEX_HEAD, hashlib.sha256(inspect.getsource(SS.read_record).encode()).hexdigest()[:16]) == ('sidebar-record-index 1 ', 'd5e43d46a8be6e8b'))
     old = time.time() - 3600
 
     def path(w, acct, sid, org=ORG):
@@ -5278,9 +5282,38 @@ def test_record_index(tmp):
     tm = open(os.path.join(x.seats, SS.WORK, 'gc', SS.TIMINGS)).read()
     kept = SS.RecordIndex(os.path.join(x.seats, SS.RECORD_INDEX), set(accts.values())).accts
     check('RI cut off after the first account: that account is kept', stopped and calls[0] == accts['C'] and list(kept) == calls[:1] and len(kept[calls[0]]) == 9, str(calls))
-    check('RI cut off: the timings show the finished parts only', 'chat records of C' in tm and 'chat records of D' not in tm and x.committed()['gen'] == 'g0', tm)
+    check('RI cut off: the timings show the finished parts only', 'chat records of C' in tm and 'chat records of D' not in tm and 'pin databases of C' not in tm and x.committed()['gen'] == 'g0', tm)
     g = x.stage('C', 'D', 'gd')
     check('RI the next stage does not read that account again', 'chat records of C: 9 sessions, 0 records' in g.f(SS.TIMINGS) and g.pins() == ['local_D1', 'local_D5'], g.f(SS.TIMINGS))
+
+    # cut off in the middle of an account: what was read of it is kept, and the entries it had not reached yet are not lost
+    y = World(os.path.join(root, 'mid'))
+    for i in range(9):
+        y.rec('ac', 'local_%d' % i, 'cli%d' % i)
+    age(y)
+    yi, real_rec, real_save, n = os.path.join(y.seats, SS.RECORD_INDEX), SS.read_record, SS.INDEX_SAVE, []
+
+    def cut_rec(p):
+        n.append(p)
+        if len(n) == 5:
+            raise KeyboardInterrupt
+        return real_rec(p)
+
+    def cut_view():
+        n.clear()
+        SS.read_record, SS.INDEX_SAVE = cut_rec, 0
+        try:
+            SS.read_view(y.app, 'ac', SS.RecordIndex(yi, {'ac'}))
+            return False
+        except KeyboardInterrupt:
+            return True
+        finally:
+            SS.read_record, SS.INDEX_SAVE = real_rec, real_save
+    check('RI cut off inside an account: the 4 records it read are kept, the next look reads the other 5', cut_view() and look(y) == (5, True) and look(y) == (0, True))
+    age(y, 60)
+    check('RI cut off inside an account it knew: the entries not reached stay, and are not believed for a changed file',
+          cut_view() and len(SS.RecordIndex(yi, {'ac'}).accts['ac']) == 9 and look(y) == (5, True))
+
     with contextlib.redirect_stdout(io.StringIO()):
         SS.main(['--reset', '--seats', x.seats, '--app', x.app])
     check('RI --reset removes the index', not os.path.exists(os.path.join(x.seats, SS.RECORD_INDEX)))

@@ -54,6 +54,7 @@ SYNC_LOCK = '.sidebar-sync.lock'
 RECORD_INDEX = '.sidebar-record-index.json'      # what the stage read from each chat record, so that an unchanged record is not read again (class RecordIndex)
 INDEX_HEAD = 'sidebar-record-index 1 '           # its first line: this, then the SHA-256 of the rest. Raise the number when read_record or the entry shape changes
 INDEX_SETTLE = 2                                 # s: a record written this recently is not indexed (a second write could leave the same size and time), as in sync-app-history.ps1
+INDEX_SAVE = 5                                   # s: how often the index is saved while an account is being read
 # the ONE advice for dropped GROUP edits, true on every path (the rotator's $GroupRedoAdvice is the same text). Not on the seat that has them: its next baseline is its own stash, so repeating them there is no change.
 # Not in a visit without a confirmed baseline (after a failed install, a refused config, or in the first minutes): its edits are dropped too. It asks for a NEW switch without a problem (to another seat and back: a switch to the seat the app is on saves no baseline) instead of naming words of
 # the last line, which is reworded and cut at 80 characters. Five minutes: the check's second group read comes a little after three (--settle + --regroup, plus start-up and lock waits).
@@ -203,7 +204,7 @@ class RecordIndex:
             pass
 
     def put(self, acct, entries):
-        """Saved after each account, so a stage that is cut off keeps what it read. A write that fails costs the next stage time, nothing else."""
+        """Saved every INDEX_SAVE seconds and after each account, so a stage that is cut off keeps what it read, however large the account. A write that fails costs the next stage time, nothing else."""
         if self.accts.get(acct) == entries:
             return
         self.accts[acct] = entries
@@ -232,6 +233,7 @@ def read_view(app_dir, acct, index=None):
     With an `index`, a record whose size and write time are the indexed ones is not opened."""
     recs, entries, read = {}, {}, 0
     old = index.accts.get(acct, {}) if index else {}
+    saved = time.monotonic()
     for p in glob.glob(os.path.join(app_dir, 'claude-code-sessions', acct, '*', 'local_*.json')):
         org = os.path.basename(os.path.dirname(p))
         key = org + '/' + os.path.basename(p)
@@ -247,6 +249,9 @@ def read_view(app_dir, acct, index=None):
             continue
         if e[2]:
             recs[e[2][0]] = Rec(*e[2], org)
+        if index and time.monotonic() - saved >= INDEX_SAVE:
+            index.put(acct, {**old, **entries})  # the records not reached yet keep their old entries: each is still checked against its file when used
+            saved = time.monotonic()
     if index:
         index.read = read
         index.put(acct, entries)
@@ -1646,17 +1651,17 @@ def gather(seats_root, app_dir, seats, target, state, markers, leaving='', known
     merged = state['seats']
     pending = {s for s, m in markers.items() if merged.get(s, {}).get('dep') != m['dep'] or (gstate is not None and gstate['gdeps'].get(s) != m['dep'])}
     views, stash = {}, {}
-    for s, acct in seats.items():
-        need = s == target or s in pending or s in (extra or {})
-        if need or s == leaving:
+    needed = [s for s in seats if s == target or s in pending or s in (extra or {})]
+    for s, acct in seats.items():                # every seat's records before any pin database: records are indexed as they are read, so a stage that is cut off keeps them
+        if s in needed or s == leaving:
             views[s] = read_view(app_dir, acct, index)
             done('chat records of %s: %d sessions, %s' % (s, len(views[s].recs), '%d records read from disk' % index.read if index else 'no index'))
-        if need:
-            dirs = (extra or {}).get(s) or seat_dirs(os.path.join(seats_root, s))
-            stash[s] = (known or {}).get(s) or read_pins(*dirs)
-            if dfs is not None and s not in dfs:
-                dfs[s] = read_df(dirs[0])
-            done('pin databases of %s' % s)
+    for s in needed:
+        dirs = (extra or {}).get(s) or seat_dirs(os.path.join(seats_root, s))
+        stash[s] = (known or {}).get(s) or read_pins(*dirs)
+        if dfs is not None and s not in dfs:
+            dfs[s] = read_df(dirs[0])
+        done('pin databases of %s' % s)
     return views, stash
 
 

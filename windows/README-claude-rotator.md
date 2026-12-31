@@ -645,8 +645,9 @@ written once, after the install) and `sidebar-departure.json` (ONE marker per se
 `.sidebar-sync-backups\<gen>\` (the config as it was before the rotator replaced it; newest 10 kept).
 
 **How long the sidebar step takes (#92).** `.sidebar-record-index.json` keeps what the step read from each chat record, with the record's size and write time, so a
-switch opens only the records that changed. It is saved after each account, so a step stopped at its 60 s limit does not start from zero the next time. It holds chat titles, like the records
-themselves. A missing or damaged index only means that every record is read; it can be deleted at any time, and `--reset` deletes it too. `timings.txt` in the switch's
+switch opens only the records that changed. It is saved every 5 seconds and after each account, so a step stopped at its 60 s limit does not start from zero the next time. It holds chat titles, like the records
+themselves. A missing or damaged index never gives a wrong result, but every record is read again: with many thousands of records the next few switches can
+be cut off at the limit, without syncing pins, until the index is filled. `--reset` deletes it too. All records are read before the pin databases. `timings.txt` in the switch's
 `.sidebar-sync-work\<gen>\` has one line per finished part of the step: how long it took, how much of that was processor time, and the time since the start. After a
 step that was cut off, the part it was in is the one after the last line. The dry run and the check after launch read every record and use no index.
 
