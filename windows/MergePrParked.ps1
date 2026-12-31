@@ -331,7 +331,7 @@ function ConvertTo-UtcStamp($t) {
   return [DateTimeOffset]::Parse([string]$t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal)
 }
 function Test-ParkedLockAnswered {
-  # The transcript read runs inside the synchronous ping loop, under the rotation mutex and the
+  # The transcript read runs inside the synchronous ping loop, under the
   # proxy's 150 s wait on a held request (a 217 MB transcript took about two minutes). BudgetSec is
   # this process's CPU time for the scan (a live 37 MB transcript took 3.4-4.6 s at idle priority on a
   # loaded machine; it is mostly the per-line pre-filters, and still rises somewhat under load);
