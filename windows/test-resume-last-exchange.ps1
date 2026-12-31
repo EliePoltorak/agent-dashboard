@@ -213,6 +213,7 @@ Write-Host 'Limit stop found behind skipped lines, pid 11: task-notification'
   Check '#142 a notification that hangs is stopped at its limit and logged' ($sw.Elapsed.TotalSeconds -lt 60 -and @($script:rlog | Where-Object { $_ -match 'notification stopped after 15 s; the switch stands' }).Count -eq 1) ("{0:n0}s {1}" -f $sw.Elapsed.TotalSeconds, ($script:rlog -join ' | '))
   Check '#142 ... what it did before that is still counted' (@($script:rlog | Where-Object { $_ -like '  pinged 1 *' }).Count -eq 1) ($script:rlog -join ' | ')
   $hung = "$(Get-Content (Join-Path $Root 'hang.pid') -ErrorAction SilentlyContinue)".Trim()
+  if ($hung) { Wait-Process -Id $hung -Timeout 15 -ErrorAction SilentlyContinue }      # a kill returns before the process is gone
   Check '#142 ... and its process is gone' ($hung -and -not (Get-Process -Id $hung -ErrorAction SilentlyContinue)) "pid '$hung'"
 
   # two at once: the later one starts its script only after the earlier one let go
@@ -220,7 +221,7 @@ Write-Host 'Limit stop found behind skipped lines, pid 11: task-notification'
   $holder = [powershell]::Create().AddScript({ param($n, $f) $m = [Threading.Mutex]::new($false, $n); $null = $m.WaitOne(); Set-Content $f 'held'; Start-Sleep 4; $t = [DateTime]::UtcNow.Ticks; $m.ReleaseMutex(); $m.Dispose(); $t }).AddArgument($pingLock).AddArgument((Join-Path $Root 'held.txt'))
   $h = $holder.BeginInvoke()
   while (-not (Test-Path (Join-Path $Root 'held.txt')) -and -not $h.IsCompleted) { Start-Sleep -Milliseconds 50 }
-  Ping-ActiveSessions 'msg' -LockName $pingLock
+  Ping-ActiveSessions 'msg' -TimeoutSec 60 -LockName $pingLock
   $released = [int64]$holder.EndInvoke($h)[0]; $holder.Dispose()
   Check '#142 two notifications never run at once: the later one waits, then runs' ([int64](Get-Content (Join-Path $Root 'second.txt')) -ge $released)
 } finally { Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction SilentlyContinue }
